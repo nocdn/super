@@ -1,32 +1,45 @@
-//
-//  SuperApp.swift
-//  Super
-//
-//  Created by Bartosz Bak on 22/06/2026.
-//
-
+import AppKit
 import SwiftUI
-import SwiftData
 
 @main
 struct SuperApp: App {
-    var sharedModelContainer: ModelContainer = {
-        let schema = Schema([
-            Item.self,
-        ])
-        let modelConfiguration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: false)
+    @StateObject private var appState: SuperAppState
 
-        do {
-            return try ModelContainer(for: schema, configurations: [modelConfiguration])
-        } catch {
-            fatalError("Could not create ModelContainer: \(error)")
-        }
-    }()
+    init() {
+        let appState = SuperAppState.shared
+
+        _appState = StateObject(wrappedValue: appState)
+        NSApplication.shared.setActivationPolicy(.accessory)
+        SuperLog.info("SuperApp initialized; activationPolicy=accessory")
+    }
 
     var body: some Scene {
-        WindowGroup {
-            ContentView()
+        MenuBarExtra("Super", systemImage: "bolt.circle.fill") {
+            Toggle(
+                "Start at login",
+                isOn: Binding(
+                    get: { appState.startsAtLogin },
+                    set: { appState.setStartsAtLogin($0) }
+                )
+            )
+
+            Divider()
+
+            Toggle(
+                "⌘ + x to cut",
+                isOn: Binding(
+                    get: { appState.cutShortcutEnabled },
+                    set: { appState.setCutShortcutEnabled($0) }
+                )
+            )
+
+            Divider()
+
+            Button("Quit Super") {
+                NSApplication.shared.terminate(nil)
+            }
+            .keyboardShortcut("q")
         }
-        .modelContainer(sharedModelContainer)
+        .menuBarExtraStyle(.menu)
     }
 }

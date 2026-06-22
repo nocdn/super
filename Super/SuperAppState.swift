@@ -1,0 +1,106 @@
+import Combine
+import ServiceManagement
+
+final class SuperAppState: ObservableObject {
+    static let shared = SuperAppState()
+
+    @Published private var loginItemStatus: SMAppService.Status
+    @Published private(set) var cutShortcutEnabled: Bool
+
+    private let cutPasteController: FinderCutPasteController
+    private let cutShortcutDefaultsKey = "cutShortcutEnabled"
+
+    var startsAtLogin: Bool {
+        if case .enabled = loginItemStatus {
+            return true
+        }
+
+        return false
+    }
+
+    init(cutPasteController: FinderCutPasteController = FinderCutPasteController()) {
+        self.cutPasteController = cutPasteController
+        self.loginItemStatus = SMAppService.mainApp.status
+
+        if UserDefaults.standard.object(forKey: cutShortcutDefaultsKey) == nil {
+            self.cutShortcutEnabled = true
+        } else {
+            self.cutShortcutEnabled = UserDefaults.standard.bool(forKey: cutShortcutDefaultsKey)
+        }
+
+        SuperLog.info(
+            """
+            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); cutShortcutEnabled=\(cutShortcutEnabled)
+            """
+        )
+
+        let shouldEnableCutShortcut = cutShortcutEnabled
+        DispatchQueue.main.async { [cutPasteController] in
+            SuperLog.info("app state activating cut shortcut after launch; enabled=\(shouldEnableCutShortcut)")
+            cutPasteController.setEnabled(shouldEnableCutShortcut)
+        }
+    }
+
+    func setStartsAtLogin(_ shouldStartAtLogin: Bool) {
+        SuperLog.info("start-at-login toggle requested; shouldStartAtLogin=\(shouldStartAtLogin); currentStatus=\(SMAppService.mainApp.status.logDescription)")
+
+        do {
+            if shouldStartAtLogin {
+                try registerLoginItemIfNeeded()
+            } else {
+                try unregisterLoginItemIfNeeded()
+            }
+        } catch {
+            SuperLog.error("could not update the login item", error: error)
+        }
+
+        refreshLoginItemStatus()
+        SuperLog.info("start-at-login status refreshed; status=\(loginItemStatus.logDescription)")
+    }
+
+    func setCutShortcutEnabled(_ isEnabled: Bool) {
+        SuperLog.info("cut shortcut toggle requested; isEnabled=\(isEnabled)")
+        cutShortcutEnabled = isEnabled
+        UserDefaults.standard.set(isEnabled, forKey: cutShortcutDefaultsKey)
+        cutPasteController.setEnabled(isEnabled)
+    }
+
+    private func registerLoginItemIfNeeded() throws {
+        switch SMAppService.mainApp.status {
+        case .enabled:
+            return
+        default:
+            try SMAppService.mainApp.register()
+        }
+    }
+
+    private func unregisterLoginItemIfNeeded() throws {
+        switch SMAppService.mainApp.status {
+        case .enabled, .requiresApproval:
+            try SMAppService.mainApp.unregister()
+        default:
+            return
+        }
+    }
+
+    private func refreshLoginItemStatus() {
+        loginItemStatus = SMAppService.mainApp.status
+    }
+}
+
+private extension SMAppService.Status {
+    var logDescription: String {
+        switch self {
+        case .notRegistered:
+            return "notRegistered"
+        case .enabled:
+            return "enabled"
+        case .requiresApproval:
+            return "requiresApproval"
+        case .notFound:
+            return "notFound"
+        @unknown default:
+            return "unknown(\(rawValue))"
+        }
+    }
+}
