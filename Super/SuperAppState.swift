@@ -7,12 +7,17 @@ final class SuperAppState: ObservableObject {
     @Published private var loginItemStatus: SMAppService.Status
     @Published private(set) var cutShortcutEnabled: Bool
     @Published private(set) var miniBrowserEnabled: Bool
+    @Published private(set) var monitorCopyFolderEnabled: Bool
+    @Published private(set) var monitorCopyFolderPath: String?
 
     private let cutPasteController: FinderCutPasteController
     private let miniBrowserController: MiniBrowserController
     private let miniBrowserShortcutController: MiniBrowserShortcutController
+    private let folderCopyMonitorController: FolderCopyMonitorController
     private let cutShortcutDefaultsKey = "cutShortcutEnabled"
     private let miniBrowserDefaultsKey = "miniBrowserEnabled"
+    private let monitorCopyFolderDefaultsKey = "monitorCopyFolderEnabled"
+    private let monitorCopyFolderPathDefaultsKey = "monitorCopyFolderPath"
 
     var startsAtLogin: Bool {
         if case .enabled = loginItemStatus {
@@ -25,11 +30,13 @@ final class SuperAppState: ObservableObject {
     init(
         cutPasteController: FinderCutPasteController = FinderCutPasteController(),
         miniBrowserController: MiniBrowserController = MiniBrowserController(),
-        miniBrowserShortcutController: MiniBrowserShortcutController = MiniBrowserShortcutController()
+        miniBrowserShortcutController: MiniBrowserShortcutController = MiniBrowserShortcutController(),
+        folderCopyMonitorController: FolderCopyMonitorController = FolderCopyMonitorController()
     ) {
         self.cutPasteController = cutPasteController
         self.miniBrowserController = miniBrowserController
         self.miniBrowserShortcutController = miniBrowserShortcutController
+        self.folderCopyMonitorController = folderCopyMonitorController
         self.loginItemStatus = SMAppService.mainApp.status
 
         if UserDefaults.standard.object(forKey: cutShortcutDefaultsKey) == nil {
@@ -44,11 +51,14 @@ final class SuperAppState: ObservableObject {
             self.miniBrowserEnabled = UserDefaults.standard.bool(forKey: miniBrowserDefaultsKey)
         }
 
+        self.monitorCopyFolderEnabled = UserDefaults.standard.bool(forKey: monitorCopyFolderDefaultsKey)
+        self.monitorCopyFolderPath = UserDefaults.standard.string(forKey: monitorCopyFolderPathDefaultsKey)
+
         self.miniBrowserShortcutController.delegate = self
 
         SuperLog.info(
             """
-            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); cutShortcutEnabled=\(cutShortcutEnabled); miniBrowserEnabled=\(miniBrowserEnabled)
+            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); cutShortcutEnabled=\(cutShortcutEnabled); miniBrowserEnabled=\(miniBrowserEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
             """
         )
 
@@ -63,6 +73,7 @@ final class SuperAppState: ObservableObject {
         }
 
         miniBrowserShortcutController.start()
+        restoreFolderCopyMonitorIfNeeded()
     }
 
     func setStartsAtLogin(_ shouldStartAtLogin: Bool) {
@@ -94,6 +105,87 @@ final class SuperAppState: ObservableObject {
         miniBrowserEnabled = isEnabled
         UserDefaults.standard.set(isEnabled, forKey: miniBrowserDefaultsKey)
         miniBrowserController.setVisible(isEnabled)
+    }
+
+    var hasMonitorCopyFolder: Bool {
+        monitorCopyFolderPath != nil
+    }
+
+    func setMonitorCopyFolderEnabled(_ isEnabled: Bool) {
+        SuperLog.info("monitor copy folder toggle requested; isEnabled=\(isEnabled)")
+
+        if isEnabled {
+            guard let path = monitorCopyFolderPath else {
+                // No folder chosen yet; nothing to monitor.
+                SuperLog.error("cannot enable monitor copy folder because no folder has been chosen")
+                monitorCopyFolderEnabled = false
+                objectWillChange.send()
+                return
+            }
+
+            folderCopyMonitorController.startWatching(URL(fileURLWithPath: path))
+            monitorCopyFolderEnabled = true
+            UserDefaults.standard.set(true, forKey: monitorCopyFolderDefaultsKey)
+        } else {
+            folderCopyMonitorController.stopWatching()
+            monitorCopyFolderEnabled = false
+            UserDefaults.standard.set(false, forKey: monitorCopyFolderDefaultsKey)
+        }
+    }
+
+    func chooseMonitorCopyFolder() {
+        SuperLog.info("monitor copy folder choose folder requested")
+
+        guard let folder = folderCopyMonitorController.promptForFolder() else {
+            return
+        }
+
+        monitorCopyFolderPath = folder.path
+        UserDefaults.standard.set(folder.path, forKey: monitorCopyFolderPathDefaultsKey)
+
+        // Choosing a folder automatically enables monitoring (and switches the
+        // watcher to the newly chosen folder).
+        folderCopyMonitorController.startWatching(folder)
+        monitorCopyFolderEnabled = true
+        UserDefaults.standard.set(true, forKey: monitorCopyFolderDefaultsKey)
+    }
+
+    func clearMonitorCopyFolder() {
+        SuperLog.info("monitor copy folder clear selected folder requested")
+
+        folderCopyMonitorController.stopWatching()
+        monitorCopyFolderEnabled = false
+        monitorCopyFolderPath = nil
+        UserDefaults.standard.set(false, forKey: monitorCopyFolderDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: monitorCopyFolderPathDefaultsKey)
+    }
+
+    private func restoreFolderCopyMonitorIfNeeded() {
+        guard let path = monitorCopyFolderPath else {
+            if monitorCopyFolderEnabled {
+                SuperLog.error("monitor copy folder was enabled but no saved folder path was found; disabling")
+                monitorCopyFolderEnabled = false
+                UserDefaults.standard.set(false, forKey: monitorCopyFolderDefaultsKey)
+            }
+            return
+        }
+
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            SuperLog.error("monitor copy folder saved path no longer exists; clearing; path=\(path)")
+            monitorCopyFolderEnabled = false
+            monitorCopyFolderPath = nil
+            UserDefaults.standard.set(false, forKey: monitorCopyFolderDefaultsKey)
+            UserDefaults.standard.removeObject(forKey: monitorCopyFolderPathDefaultsKey)
+            return
+        }
+
+        guard monitorCopyFolderEnabled else {
+            return
+        }
+
+        SuperLog.info("restoring monitor copy folder after launch; path=\(path)")
+        folderCopyMonitorController.startWatching(URL(fileURLWithPath: path))
     }
 
     private func registerLoginItemIfNeeded() throws {

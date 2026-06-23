@@ -42,6 +42,26 @@ struct SuperApp: App {
             )
             .keyboardShortcut("b", modifiers: [.command, .option])
 
+            Menu("Monitor copy folder") {
+                Toggle(
+                    "Enable monitoring",
+                    isOn: Binding(
+                        get: { appState.monitorCopyFolderEnabled },
+                        set: { appState.setMonitorCopyFolderEnabled($0) }
+                    )
+                )
+                .disabled(!appState.hasMonitorCopyFolder)
+
+                Button("Choose folder to watch") {
+                    appState.chooseMonitorCopyFolder()
+                }
+
+                Button("Clear selected folder") {
+                    appState.clearMonitorCopyFolder()
+                }
+                .disabled(!appState.hasMonitorCopyFolder)
+            }
+
             Divider()
 
             Button("Quit Super") {
