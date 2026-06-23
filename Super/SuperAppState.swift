@@ -10,6 +10,7 @@ final class SuperAppState: ObservableObject {
 
     private let cutPasteController: FinderCutPasteController
     private let miniBrowserController: MiniBrowserController
+    private let miniBrowserShortcutController: MiniBrowserShortcutController
     private let cutShortcutDefaultsKey = "cutShortcutEnabled"
     private let miniBrowserDefaultsKey = "miniBrowserEnabled"
 
@@ -23,10 +24,12 @@ final class SuperAppState: ObservableObject {
 
     init(
         cutPasteController: FinderCutPasteController = FinderCutPasteController(),
-        miniBrowserController: MiniBrowserController = MiniBrowserController()
+        miniBrowserController: MiniBrowserController = MiniBrowserController(),
+        miniBrowserShortcutController: MiniBrowserShortcutController = MiniBrowserShortcutController()
     ) {
         self.cutPasteController = cutPasteController
         self.miniBrowserController = miniBrowserController
+        self.miniBrowserShortcutController = miniBrowserShortcutController
         self.loginItemStatus = SMAppService.mainApp.status
 
         if UserDefaults.standard.object(forKey: cutShortcutDefaultsKey) == nil {
@@ -40,6 +43,8 @@ final class SuperAppState: ObservableObject {
         } else {
             self.miniBrowserEnabled = UserDefaults.standard.bool(forKey: miniBrowserDefaultsKey)
         }
+
+        self.miniBrowserShortcutController.delegate = self
 
         SuperLog.info(
             """
@@ -56,6 +61,8 @@ final class SuperAppState: ObservableObject {
             SuperLog.info("app state activating cut shortcut after launch; enabled=\(shouldEnableCutShortcut)")
             cutPasteController.setEnabled(shouldEnableCutShortcut)
         }
+
+        miniBrowserShortcutController.start()
     }
 
     func setStartsAtLogin(_ shouldStartAtLogin: Bool) {
@@ -109,6 +116,13 @@ final class SuperAppState: ObservableObject {
 
     private func refreshLoginItemStatus() {
         loginItemStatus = SMAppService.mainApp.status
+    }
+}
+
+extension SuperAppState: MiniBrowserShortcutControllerDelegate {
+    func toggleMiniBrowserFromShortcut() {
+        SuperLog.info("mini browser shortcut requested toggle")
+        setMiniBrowserEnabled(!miniBrowserEnabled)
     }
 }
 

@@ -40,6 +40,7 @@ struct SuperApp: App {
                     set: { appState.setMiniBrowserEnabled($0) }
                 )
             )
+            .keyboardShortcut("b", modifiers: [.command, .option])
 
             Divider()
 
