@@ -6,9 +6,12 @@ final class SuperAppState: ObservableObject {
 
     @Published private var loginItemStatus: SMAppService.Status
     @Published private(set) var cutShortcutEnabled: Bool
+    @Published private(set) var miniBrowserEnabled: Bool
 
     private let cutPasteController: FinderCutPasteController
+    private let miniBrowserController: MiniBrowserController
     private let cutShortcutDefaultsKey = "cutShortcutEnabled"
+    private let miniBrowserDefaultsKey = "miniBrowserEnabled"
 
     var startsAtLogin: Bool {
         if case .enabled = loginItemStatus {
@@ -18,8 +21,12 @@ final class SuperAppState: ObservableObject {
         return false
     }
 
-    init(cutPasteController: FinderCutPasteController = FinderCutPasteController()) {
+    init(
+        cutPasteController: FinderCutPasteController = FinderCutPasteController(),
+        miniBrowserController: MiniBrowserController = MiniBrowserController()
+    ) {
         self.cutPasteController = cutPasteController
+        self.miniBrowserController = miniBrowserController
         self.loginItemStatus = SMAppService.mainApp.status
 
         if UserDefaults.standard.object(forKey: cutShortcutDefaultsKey) == nil {
@@ -28,14 +35,24 @@ final class SuperAppState: ObservableObject {
             self.cutShortcutEnabled = UserDefaults.standard.bool(forKey: cutShortcutDefaultsKey)
         }
 
+        if UserDefaults.standard.object(forKey: miniBrowserDefaultsKey) == nil {
+            self.miniBrowserEnabled = true
+        } else {
+            self.miniBrowserEnabled = UserDefaults.standard.bool(forKey: miniBrowserDefaultsKey)
+        }
+
         SuperLog.info(
             """
-            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); cutShortcutEnabled=\(cutShortcutEnabled)
+            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); cutShortcutEnabled=\(cutShortcutEnabled); miniBrowserEnabled=\(miniBrowserEnabled)
             """
         )
 
         let shouldEnableCutShortcut = cutShortcutEnabled
-        DispatchQueue.main.async { [cutPasteController] in
+        let shouldShowMiniBrowser = miniBrowserEnabled
+        DispatchQueue.main.async { [cutPasteController, miniBrowserController] in
+            SuperLog.info("app state applying mini browser launch visibility; enabled=\(shouldShowMiniBrowser)")
+            miniBrowserController.setVisible(shouldShowMiniBrowser)
+
             SuperLog.info("app state activating cut shortcut after launch; enabled=\(shouldEnableCutShortcut)")
             cutPasteController.setEnabled(shouldEnableCutShortcut)
         }
@@ -63,6 +80,13 @@ final class SuperAppState: ObservableObject {
         cutShortcutEnabled = isEnabled
         UserDefaults.standard.set(isEnabled, forKey: cutShortcutDefaultsKey)
         cutPasteController.setEnabled(isEnabled)
+    }
+
+    func setMiniBrowserEnabled(_ isEnabled: Bool) {
+        SuperLog.info("mini browser toggle requested; isEnabled=\(isEnabled)")
+        miniBrowserEnabled = isEnabled
+        UserDefaults.standard.set(isEnabled, forKey: miniBrowserDefaultsKey)
+        miniBrowserController.setVisible(isEnabled)
     }
 
     private func registerLoginItemIfNeeded() throws {

@@ -33,6 +33,14 @@ struct SuperApp: App {
                 )
             )
 
+            Toggle(
+                "Mini browser",
+                isOn: Binding(
+                    get: { appState.miniBrowserEnabled },
+                    set: { appState.setMiniBrowserEnabled($0) }
+                )
+            )
+
             Divider()
 
             Button("Quit Super") {
