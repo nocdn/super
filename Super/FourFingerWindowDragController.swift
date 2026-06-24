@@ -14,7 +14,7 @@ final class FourFingerWindowDragController {
     private var frameCount = 0
 
     private let movementThreshold: CGFloat = 0.006
-    private let updateInterval: TimeInterval = 1.0 / 100.0
+    private let updateInterval: TimeInterval = 0
     private let movementScale: CGFloat = 1.0
 
     init() {
@@ -567,7 +567,7 @@ final class MultitouchDeviceListener {
     private var frameWatchdogTimer: Timer?
     private var frameReceiveCount = 0
     private var listenerStartTime: TimeInterval = 0
-    private var noFrameRestartCount = 0
+    private var hasLoggedNoFrameIdleState = false
 
     func start() -> Bool {
         SuperLog.info("MultitouchDeviceListener.start requested")
@@ -602,6 +602,7 @@ final class MultitouchDeviceListener {
             self.device = device
             isRunning = true
             frameReceiveCount = 0
+            hasLoggedNoFrameIdleState = false
             listenerStartTime = ProcessInfo.processInfo.systemUptime
             MultitouchDeviceListener.activeListener = self
             scheduleFrameWatchdog()
@@ -643,7 +644,7 @@ final class MultitouchDeviceListener {
 
     private func scheduleFrameWatchdog() {
         frameWatchdogTimer?.invalidate()
-        frameWatchdogTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+        frameWatchdogTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             self?.checkFrameWatchdog()
         }
         SuperLog.info("MultitouchDeviceListener frame watchdog scheduled")
@@ -662,19 +663,12 @@ final class MultitouchDeviceListener {
             return
         }
 
-        guard elapsed >= 2.5 else {
+        guard !hasLoggedNoFrameIdleState else {
             return
         }
 
-        guard noFrameRestartCount < 3 else {
-            SuperLog.error("MultitouchDeviceListener frame watchdog saw no frames after restart attempts; elapsed=\(String(format: "%.1f", elapsed)); restartCount=\(noFrameRestartCount)")
-            return
-        }
-
-        noFrameRestartCount += 1
-        SuperLog.error("MultitouchDeviceListener frame watchdog saw no frames; restarting listener; elapsed=\(String(format: "%.1f", elapsed)); restartCount=\(noFrameRestartCount)")
-        stop()
-        _ = start()
+        hasLoggedNoFrameIdleState = true
+        SuperLog.info("MultitouchDeviceListener frame watchdog has not seen frames yet; elapsed=\(String(format: "%.1f", elapsed)); this is expected while the trackpad is idle")
     }
 
     fileprivate func receive(
@@ -712,7 +706,6 @@ final class MultitouchDeviceListener {
 
             self.frameReceiveCount += 1
             if self.frameReceiveCount == 1 {
-                self.noFrameRestartCount = 0
                 SuperLog.info("MultitouchDeviceListener first frame received; touchCount=\(copiedFrame.touches.count); frame=\(copiedFrame.frame); timestamp=\(copiedFrame.timestamp)")
             }
 
