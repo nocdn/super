@@ -42,6 +42,14 @@ struct SuperApp: App {
             )
             .keyboardShortcut("b", modifiers: [.command, .option])
 
+            Toggle(
+                "Four-finger window drag",
+                isOn: Binding(
+                    get: { appState.fourFingerWindowDragEnabled },
+                    set: { appState.setFourFingerWindowDragEnabled($0) }
+                )
+            )
+
             Menu("Monitor copy folder") {
                 Toggle(
                     "Enable monitoring",
@@ -60,6 +68,16 @@ struct SuperApp: App {
                     appState.clearMonitorCopyFolder()
                 }
                 .disabled(!appState.hasMonitorCopyFolder)
+            }
+
+            Divider()
+
+            Button("Open log file") {
+                appState.openLogFile()
+            }
+
+            Button("Reveal log file") {
+                appState.revealLogFile()
             }
 
             Divider()

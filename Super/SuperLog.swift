@@ -1,7 +1,7 @@
 import Foundation
 
 enum SuperLog {
-    private static var logFileURL: URL {
+    static var logFileURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/Super/Super.log")
     }

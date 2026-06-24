@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import ServiceManagement
 
@@ -7,15 +8,18 @@ final class SuperAppState: ObservableObject {
     @Published private var loginItemStatus: SMAppService.Status
     @Published private(set) var cutShortcutEnabled: Bool
     @Published private(set) var miniBrowserEnabled: Bool
+    @Published private(set) var fourFingerWindowDragEnabled: Bool
     @Published private(set) var monitorCopyFolderEnabled: Bool
     @Published private(set) var monitorCopyFolderPath: String?
 
     private let cutPasteController: FinderCutPasteController
     private let miniBrowserController: MiniBrowserController
     private let miniBrowserShortcutController: MiniBrowserShortcutController
+    private let fourFingerWindowDragController: FourFingerWindowDragController
     private let folderCopyMonitorController: FolderCopyMonitorController
     private let cutShortcutDefaultsKey = "cutShortcutEnabled"
     private let miniBrowserDefaultsKey = "miniBrowserEnabled"
+    private let fourFingerWindowDragDefaultsKey = "fourFingerWindowDragEnabled"
     private let monitorCopyFolderDefaultsKey = "monitorCopyFolderEnabled"
     private let monitorCopyFolderPathDefaultsKey = "monitorCopyFolderPath"
 
@@ -31,11 +35,13 @@ final class SuperAppState: ObservableObject {
         cutPasteController: FinderCutPasteController = FinderCutPasteController(),
         miniBrowserController: MiniBrowserController = MiniBrowserController(),
         miniBrowserShortcutController: MiniBrowserShortcutController = MiniBrowserShortcutController(),
+        fourFingerWindowDragController: FourFingerWindowDragController = FourFingerWindowDragController(),
         folderCopyMonitorController: FolderCopyMonitorController = FolderCopyMonitorController()
     ) {
         self.cutPasteController = cutPasteController
         self.miniBrowserController = miniBrowserController
         self.miniBrowserShortcutController = miniBrowserShortcutController
+        self.fourFingerWindowDragController = fourFingerWindowDragController
         self.folderCopyMonitorController = folderCopyMonitorController
         self.loginItemStatus = SMAppService.mainApp.status
 
@@ -51,6 +57,12 @@ final class SuperAppState: ObservableObject {
             self.miniBrowserEnabled = UserDefaults.standard.bool(forKey: miniBrowserDefaultsKey)
         }
 
+        if UserDefaults.standard.object(forKey: fourFingerWindowDragDefaultsKey) == nil {
+            self.fourFingerWindowDragEnabled = true
+        } else {
+            self.fourFingerWindowDragEnabled = UserDefaults.standard.bool(forKey: fourFingerWindowDragDefaultsKey)
+        }
+
         self.monitorCopyFolderEnabled = UserDefaults.standard.bool(forKey: monitorCopyFolderDefaultsKey)
         self.monitorCopyFolderPath = UserDefaults.standard.string(forKey: monitorCopyFolderPathDefaultsKey)
 
@@ -58,18 +70,22 @@ final class SuperAppState: ObservableObject {
 
         SuperLog.info(
             """
-            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); cutShortcutEnabled=\(cutShortcutEnabled); miniBrowserEnabled=\(miniBrowserEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
+            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); cutShortcutEnabled=\(cutShortcutEnabled); miniBrowserEnabled=\(miniBrowserEnabled); fourFingerWindowDragEnabled=\(fourFingerWindowDragEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
             """
         )
 
         let shouldEnableCutShortcut = cutShortcutEnabled
         let shouldShowMiniBrowser = miniBrowserEnabled
-        DispatchQueue.main.async { [cutPasteController, miniBrowserController] in
+        let shouldEnableFourFingerWindowDrag = fourFingerWindowDragEnabled
+        DispatchQueue.main.async { [cutPasteController, miniBrowserController, fourFingerWindowDragController] in
             SuperLog.info("app state applying mini browser launch visibility; enabled=\(shouldShowMiniBrowser)")
             miniBrowserController.setVisible(shouldShowMiniBrowser)
 
             SuperLog.info("app state activating cut shortcut after launch; enabled=\(shouldEnableCutShortcut)")
             cutPasteController.setEnabled(shouldEnableCutShortcut)
+
+            SuperLog.info("app state activating four finger window drag after launch; enabled=\(shouldEnableFourFingerWindowDrag)")
+            fourFingerWindowDragController.setEnabled(shouldEnableFourFingerWindowDrag)
         }
 
         miniBrowserShortcutController.start()
@@ -105,6 +121,23 @@ final class SuperAppState: ObservableObject {
         miniBrowserEnabled = isEnabled
         UserDefaults.standard.set(isEnabled, forKey: miniBrowserDefaultsKey)
         miniBrowserController.setVisible(isEnabled)
+    }
+
+    func setFourFingerWindowDragEnabled(_ isEnabled: Bool) {
+        SuperLog.info("four finger window drag toggle requested; isEnabled=\(isEnabled)")
+        fourFingerWindowDragEnabled = isEnabled
+        UserDefaults.standard.set(isEnabled, forKey: fourFingerWindowDragDefaultsKey)
+        fourFingerWindowDragController.setEnabled(isEnabled)
+    }
+
+    func openLogFile() {
+        SuperLog.info("open log file requested; path=\(SuperLog.logFileURL.path)")
+        NSWorkspace.shared.open(SuperLog.logFileURL)
+    }
+
+    func revealLogFile() {
+        SuperLog.info("reveal log file requested; path=\(SuperLog.logFileURL.path)")
+        NSWorkspace.shared.activateFileViewerSelecting([SuperLog.logFileURL])
     }
 
     var hasMonitorCopyFolder: Bool {
