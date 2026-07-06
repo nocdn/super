@@ -25,6 +25,9 @@ struct SuperApp: App {
 
             Divider()
 
+            Text(appState.featurePermissionStatusText)
+                .disabled(true)
+
             Toggle(
                 "⌘ + x to cut",
                 isOn: Binding(
@@ -32,6 +35,7 @@ struct SuperApp: App {
                     set: { appState.setCutShortcutEnabled($0) }
                 )
             )
+            .disabled(!appState.featurePermissionsGranted)
 
             Toggle(
                 "Mini browser",
@@ -41,14 +45,16 @@ struct SuperApp: App {
                 )
             )
             .keyboardShortcut("b", modifiers: [.command, .option])
+            .disabled(!appState.featurePermissionsGranted)
 
             Toggle(
-                "Four-finger window drag",
+                "Middle click",
                 isOn: Binding(
-                    get: { appState.fourFingerWindowDragEnabled },
-                    set: { appState.setFourFingerWindowDragEnabled($0) }
+                    get: { appState.middleClickEnabled },
+                    set: { appState.setMiddleClickEnabled($0) }
                 )
             )
+            .disabled(!appState.featurePermissionsGranted)
 
             Menu("Monitor copy folder") {
                 Toggle(
@@ -58,26 +64,38 @@ struct SuperApp: App {
                         set: { appState.setMonitorCopyFolderEnabled($0) }
                     )
                 )
-                .disabled(!appState.hasMonitorCopyFolder)
+                .disabled(!appState.featurePermissionsGranted || !appState.hasMonitorCopyFolder)
 
                 Button("Choose folder to watch") {
                     appState.chooseMonitorCopyFolder()
                 }
+                .disabled(!appState.featurePermissionsGranted)
 
                 Button("Clear selected folder") {
                     appState.clearMonitorCopyFolder()
                 }
-                .disabled(!appState.hasMonitorCopyFolder)
+                .disabled(!appState.featurePermissionsGranted || !appState.hasMonitorCopyFolder)
             }
+            .disabled(!appState.featurePermissionsGranted)
 
             Divider()
 
-            Button("Open log file") {
-                appState.openLogFile()
-            }
+            Menu("Logs") {
+                Button("Open log file") {
+                    appState.openLogFile()
+                }
 
-            Button("Reveal log file") {
-                appState.revealLogFile()
+                Button("Reveal log file") {
+                    appState.revealLogFile()
+                }
+
+                Button("Copy latest log") {
+                    appState.copyLatestLog()
+                }
+
+                Button("Clear logs") {
+                    appState.clearLogs()
+                }
             }
 
             Divider()

@@ -2,28 +2,28 @@ import AppKit
 import ApplicationServices
 import Darwin
 
-final class FourFingerWindowDragController {
+final class MiddleClickController {
     private let multitouchListener = MultitouchDeviceListener()
     private var authorizationRetryTimer: Timer?
     private var authorizationRetryCount = 0
     private var isEnabled = false
-    private var candidate: GestureCandidate?
-    private var drag: ActiveDrag?
-    private var suppressedUntilFingerCountChange = false
-    private var lastObservedTouchCount: Int?
-    private var frameCount = 0
+    private var activeTap: ThreeFingerTapCandidate?
+    private var sequenceStartTime: TimeInterval?
+    private var suppressedUntilAllTouchesEnd = false
 
-    private let movementThreshold: CGFloat = 0.006
-    private let updateInterval: TimeInterval = 0
-    private let movementScale: CGFloat = 1.0
+    private let targetFingerCount = 3
+    private let maxFingerGatherDuration: TimeInterval = 0.20
+    private let maxTapDuration: TimeInterval = 0.35
+    private let maxCentroidTravel: CGFloat = 0.05
+    private let maxFingerTravel: CGFloat = 0.08
 
     init() {
         multitouchListener.delegate = self
-        SuperLog.info("FourFingerWindowDragController initialized")
+        SuperLog.info("MiddleClickController initialized")
     }
 
     func setEnabled(_ enabled: Bool) {
-        SuperLog.info("FourFingerWindowDragController.setEnabled(\(enabled))")
+        SuperLog.info("MiddleClickController.setEnabled(\(enabled))")
         isEnabled = enabled
 
         if enabled {
@@ -35,10 +35,10 @@ final class FourFingerWindowDragController {
 
     private func startIfAuthorized() {
         let accessibilityTrusted = isAccessibilityTrusted(promptIfNeeded: true)
-        SuperLog.info("four finger drag permission check; accessibilityTrusted=\(accessibilityTrusted)")
+        SuperLog.info("middle click permission check; accessibilityTrusted=\(accessibilityTrusted)")
 
         guard accessibilityTrusted else {
-            SuperLog.error("four finger drag cannot start until Accessibility permission is granted")
+            SuperLog.error("middle click cannot start until Accessibility permission is granted")
             scheduleAuthorizationRetry()
             return
         }
@@ -48,9 +48,9 @@ final class FourFingerWindowDragController {
         authorizationRetryCount = 0
 
         if multitouchListener.start() {
-            SuperLog.info("four finger drag multitouch listener started")
+            SuperLog.info("middle click multitouch listener started")
         } else {
-            SuperLog.error("four finger drag multitouch listener did not start; check previous logs for private framework load errors")
+            SuperLog.error("middle click multitouch listener did not start; check previous logs for private framework load errors")
         }
     }
 
@@ -59,8 +59,7 @@ final class FourFingerWindowDragController {
         authorizationRetryTimer = nil
         authorizationRetryCount = 0
 
-        endDrag(reason: "feature disabled")
-        resetGestureState(reason: "feature disabled")
+        resetTouchState(reason: "feature disabled")
         multitouchListener.stop()
     }
 
@@ -77,12 +76,12 @@ final class FourFingerWindowDragController {
 
     private func scheduleAuthorizationRetry() {
         guard authorizationRetryTimer == nil else {
-            SuperLog.info("four finger drag authorization retry timer already scheduled")
+            SuperLog.info("middle click authorization retry timer already scheduled")
             return
         }
 
         authorizationRetryCount = 0
-        SuperLog.info("scheduling four finger drag authorization retry timer")
+        SuperLog.info("scheduling middle click authorization retry timer")
 
         authorizationRetryTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] timer in
             guard let self else {
@@ -94,7 +93,7 @@ final class FourFingerWindowDragController {
             let accessibilityTrusted = self.isAccessibilityTrusted(promptIfNeeded: false)
 
             if self.authorizationRetryCount == 1 || self.authorizationRetryCount.isMultiple(of: 10) {
-                SuperLog.info("four finger drag authorization retry; attempt=\(self.authorizationRetryCount); accessibilityTrusted=\(accessibilityTrusted)")
+                SuperLog.info("middle click authorization retry; attempt=\(self.authorizationRetryCount); accessibilityTrusted=\(accessibilityTrusted)")
             }
 
             guard accessibilityTrusted else {
@@ -104,7 +103,7 @@ final class FourFingerWindowDragController {
             timer.invalidate()
             self.authorizationRetryTimer = nil
             self.authorizationRetryCount = 0
-            SuperLog.info("four finger drag Accessibility permission granted; starting listener")
+            SuperLog.info("middle click Accessibility permission granted; starting listener")
             self.startIfAuthorized()
         }
     }
@@ -114,311 +113,165 @@ final class FourFingerWindowDragController {
             return
         }
 
-        frameCount += 1
-        let touches = frame.touches.filter(\.isContact)
-        let touchCount = touches.count
+        let contacts = frame.touches.filter(\.isContact)
+        let contactCount = contacts.count
+        let now = ProcessInfo.processInfo.systemUptime
 
-        if touchCount != lastObservedTouchCount {
-            SuperLog.info("four finger drag touch count changed; previous=\(lastObservedTouchCount.map(String.init) ?? "nil"); current=\(touchCount); frame=\(frame.frame); rawTouchCount=\(frame.touches.count); timestamp=\(frame.timestamp)")
-            lastObservedTouchCount = touchCount
-            suppressedUntilFingerCountChange = false
+        if contactCount == 0 {
+            if let activeTap {
+                finishTap(activeTap, at: now, frame: frame.frame)
+            }
+
+            resetTouchState(reason: "all touches ended", logCandidate: false)
+            return
         }
 
-        guard touchCount == 4 else {
-            if drag != nil {
-                endDrag(reason: "touch count changed to \(touchCount)")
-            }
-            if candidate != nil {
-                resetGestureState(reason: "touch count changed to \(touchCount)")
+        if sequenceStartTime == nil {
+            sequenceStartTime = now
+        }
+
+        guard !suppressedUntilAllTouchesEnd else {
+            return
+        }
+
+        if activeTap != nil {
+            continueTap(with: contacts, contactCount: contactCount, at: now, frame: frame.frame)
+            return
+        }
+
+        guard contactCount == targetFingerCount else {
+            return
+        }
+
+        let sequenceElapsed = now - (sequenceStartTime ?? now)
+        guard sequenceElapsed <= maxFingerGatherDuration else {
+            return
+        }
+
+        startTap(with: contacts, at: now, frame: frame.frame)
+    }
+
+    private func startTap(with touches: [TrackpadTouch], at time: TimeInterval, frame: Int) {
+        let positions = Dictionary(uniqueKeysWithValues: touches.map { touch in
+            (touch.id, CGPoint(x: CGFloat(touch.x), y: CGFloat(touch.y)))
+        })
+        let centroid = Self.centroid(of: touches)
+        let candidate = ThreeFingerTapCandidate(
+            startTime: sequenceStartTime ?? time,
+            startFrame: frame,
+            startCentroid: centroid,
+            startPositions: positions,
+            maxCentroidTravel: 0,
+            maxFingerTravel: 0,
+            isEnding: false
+        )
+
+        activeTap = candidate
+        SuperLog.info("middle click candidate started; frame=\(frame); centroid=\(Self.describe(centroid)); touches=\(Self.describeTouches(touches))")
+    }
+
+    private func continueTap(
+        with touches: [TrackpadTouch],
+        contactCount: Int,
+        at time: TimeInterval,
+        frame: Int
+    ) {
+        guard var candidate = activeTap else {
+            return
+        }
+
+        if contactCount < targetFingerCount {
+            candidate.isEnding = true
+            activeTap = candidate
+
+            if time - candidate.startTime > maxTapDuration {
+                cancelTap(reason: "tap duration exceeded while ending", suppressUntilAllTouchesEnd: true)
             }
             return
         }
 
-        guard !suppressedUntilFingerCountChange else {
+        guard contactCount == targetFingerCount else {
+            cancelTap(reason: "contact count changed to \(contactCount)", suppressUntilAllTouchesEnd: true)
+            return
+        }
+
+        guard !candidate.isEnding else {
+            cancelTap(reason: "contacts resumed after release began", suppressUntilAllTouchesEnd: true)
+            return
+        }
+
+        let duration = time - candidate.startTime
+        guard duration <= maxTapDuration else {
+            cancelTap(reason: "tap duration exceeded", suppressUntilAllTouchesEnd: true)
             return
         }
 
         let centroid = Self.centroid(of: touches)
-        let now = ProcessInfo.processInfo.systemUptime
+        let centroidTravel = Self.distance(from: candidate.startCentroid, to: centroid)
+        var maxFingerDistance = candidate.maxFingerTravel
 
-        if drag != nil {
-            updateDrag(to: centroid, at: now, frame: frame.frame)
-            return
-        }
-
-        if candidate == nil {
-            candidate = GestureCandidate(
-                startCentroid: centroid,
-                startTime: now,
-                startFrame: frame.frame
-            )
-            SuperLog.info("four finger drag candidate started; frame=\(frame.frame); centroid=\(Self.describe(centroid)); touches=\(Self.describeTouches(touches))")
-            return
-        }
-
-        guard let candidate else {
-            return
-        }
-
-        let normalizedDelta = CGPoint(
-            x: centroid.x - candidate.startCentroid.x,
-            y: centroid.y - candidate.startCentroid.y
-        )
-        let distance = hypot(normalizedDelta.x, normalizedDelta.y)
-
-        guard distance >= movementThreshold else {
-            return
-        }
-
-        beginDrag(
-            startCentroid: candidate.startCentroid,
-            currentCentroid: centroid,
-            normalizedDelta: normalizedDelta,
-            at: now,
-            frame: frame.frame
-        )
-    }
-
-    private func beginDrag(
-        startCentroid: CGPoint,
-        currentCentroid: CGPoint,
-        normalizedDelta: CGPoint,
-        at time: TimeInterval,
-        frame: Int
-    ) {
-        let mouseLocation = NSEvent.mouseLocation
-        let axMouseLocation = Self.accessibilityPoint(fromCocoaPoint: mouseLocation)
-        let screen = Self.screen(containing: mouseLocation)
-        SuperLog.info("four finger drag threshold crossed; frame=\(frame); startCentroid=\(Self.describe(startCentroid)); currentCentroid=\(Self.describe(currentCentroid)); normalizedDelta=\(Self.describe(normalizedDelta)); mouseCocoa=\(Self.describe(mouseLocation)); mouseAX=\(Self.describe(axMouseLocation)); screenFrame=\(Self.describe(screen?.frame))")
-
-        guard let target = findMovableWindow(at: axMouseLocation) else {
-            SuperLog.error("four finger drag could not find a movable window under mouse; suppressing until touch count changes")
-            suppressedUntilFingerCountChange = true
-            resetGestureState(reason: "no movable window")
-            return
-        }
-
-        drag = ActiveDrag(
-            window: target.window,
-            windowDescription: target.description,
-            startWindowPosition: target.position,
-            startCentroid: startCentroid,
-            screenSize: screen?.frame.size ?? Self.defaultScreenSize,
-            lastUpdateTime: 0,
-            updateCount: 0,
-            skippedUpdateCount: 0,
-            failedUpdateCount: 0,
-            startTime: time
-        )
-        SuperLog.info("four finger drag started; frame=\(frame); target=\(target.description); startWindowPosition=\(Self.describe(target.position)); screenSize=\(Self.describe(screen?.frame.size ?? Self.defaultScreenSize))")
-        updateDrag(to: currentCentroid, at: time, frame: frame, force: true)
-    }
-
-    private func updateDrag(
-        to centroid: CGPoint,
-        at time: TimeInterval,
-        frame: Int,
-        force: Bool = false
-    ) {
-        guard var drag else {
-            return
-        }
-
-        if !force && time - drag.lastUpdateTime < updateInterval {
-            drag.skippedUpdateCount += 1
-            self.drag = drag
-            return
-        }
-
-        let normalizedDelta = CGPoint(
-            x: centroid.x - drag.startCentroid.x,
-            y: centroid.y - drag.startCentroid.y
-        )
-        let pixelDelta = CGPoint(
-            x: normalizedDelta.x * drag.screenSize.width * movementScale,
-            y: -normalizedDelta.y * drag.screenSize.height * movementScale
-        )
-        var newPosition = CGPoint(
-            x: drag.startWindowPosition.x + pixelDelta.x,
-            y: drag.startWindowPosition.y + pixelDelta.y
-        )
-
-        guard let axValue = AXValueCreate(.cgPoint, &newPosition) else {
-            SuperLog.error("four finger drag could not create AXValue for new position=\(Self.describe(newPosition))")
-            return
-        }
-
-        let status = AXUIElementSetAttributeValue(
-            drag.window,
-            kAXPositionAttribute as CFString,
-            axValue
-        )
-
-        let updateDelta = drag.lastUpdateTime > 0 ? time - drag.lastUpdateTime : 0
-        drag.lastUpdateTime = time
-        drag.updateCount += 1
-        if status != .success {
-            drag.failedUpdateCount += 1
-        }
-
-        if drag.updateCount == 1 || drag.updateCount.isMultiple(of: 15) || status != .success {
-            SuperLog.info("four finger drag update; frame=\(frame); target=\(drag.windowDescription); status=\(status.rawValue); updateCount=\(drag.updateCount); failedUpdateCount=\(drag.failedUpdateCount); skippedUpdateCount=\(drag.skippedUpdateCount); updateDelta=\(String(format: "%.4f", updateDelta)); centroid=\(Self.describe(centroid)); normalizedDelta=\(Self.describe(normalizedDelta)); pixelDelta=\(Self.describe(pixelDelta)); newPosition=\(Self.describe(newPosition))")
-        }
-
-        self.drag = drag
-    }
-
-    private func endDrag(reason: String) {
-        guard let drag else {
-            return
-        }
-
-        let duration = ProcessInfo.processInfo.systemUptime - drag.startTime
-        let averageUpdateHz = duration > 0 ? Double(drag.updateCount) / duration : 0
-        SuperLog.info("four finger drag ended; reason=\(reason); target=\(drag.windowDescription); duration=\(String(format: "%.3f", duration)); updates=\(drag.updateCount); averageUpdateHz=\(String(format: "%.1f", averageUpdateHz)); skippedUpdates=\(drag.skippedUpdateCount); failedUpdates=\(drag.failedUpdateCount)")
-        self.drag = nil
-    }
-
-    private func resetGestureState(reason: String) {
-        if let candidate {
-            SuperLog.info("four finger drag candidate reset; reason=\(reason); startFrame=\(candidate.startFrame); startCentroid=\(Self.describe(candidate.startCentroid))")
-        }
-        candidate = nil
-    }
-
-    private func findMovableWindow(at point: CGPoint) -> WindowTarget? {
-        let systemWide = AXUIElementCreateSystemWide()
-        var elementValue: AXUIElement?
-        let hitStatus = AXUIElementCopyElementAtPosition(
-            systemWide,
-            Float(point.x),
-            Float(point.y),
-            &elementValue
-        )
-
-        guard hitStatus == .success, let element = elementValue else {
-            SuperLog.error("four finger drag AX hit-test failed; status=\(hitStatus.rawValue); point=\(Self.describe(point))")
-            return nil
-        }
-
-        let window = resolveWindow(from: element) ?? element
-        var pid: pid_t = 0
-        AXUIElementGetPid(window, &pid)
-
-        if pid == ProcessInfo.processInfo.processIdentifier {
-            SuperLog.error("four finger drag ignored Super's own window; pid=\(pid)")
-            return nil
-        }
-
-        let role = stringAttribute(kAXRoleAttribute, from: window) ?? "unknown"
-        let title = stringAttribute(kAXTitleAttribute, from: window) ?? "untitled"
-        let appName = NSRunningApplication(processIdentifier: pid)?.localizedName ?? "unknown"
-
-        var settable = DarwinBoolean(false)
-        let settableStatus = AXUIElementIsAttributeSettable(
-            window,
-            kAXPositionAttribute as CFString,
-            &settable
-        )
-        guard settableStatus == .success, settable.boolValue else {
-            SuperLog.error("four finger drag target position is not settable; status=\(settableStatus.rawValue); settable=\(settable.boolValue); app=\(appName); pid=\(pid); role=\(role); title=\(title)")
-            return nil
-        }
-
-        guard let position = pointAttribute(kAXPositionAttribute, from: window) else {
-            SuperLog.error("four finger drag could not read target position; app=\(appName); pid=\(pid); role=\(role); title=\(title)")
-            return nil
-        }
-
-        AXUIElementSetMessagingTimeout(window, 0.2)
-
-        let description = "app=\(appName); pid=\(pid); role=\(role); title=\(title)"
-        SuperLog.info("four finger drag found target window; \(description); position=\(Self.describe(position)); hitPoint=\(Self.describe(point))")
-
-        return WindowTarget(
-            window: window,
-            position: position,
-            description: description
-        )
-    }
-
-    private func resolveWindow(from element: AXUIElement) -> AXUIElement? {
-        if let role = stringAttribute(kAXRoleAttribute, from: element), role == kAXWindowRole {
-            return element
-        }
-
-        if let window = axElementAttribute(kAXWindowAttribute, from: element) {
-            return window
-        }
-
-        var current: AXUIElement? = element
-        for _ in 0..<8 {
-            guard let parent = current.flatMap({ axElementAttribute(kAXParentAttribute, from: $0) }) else {
-                break
+        for touch in touches {
+            guard let startPosition = candidate.startPositions[touch.id] else {
+                cancelTap(reason: "touch identity changed", suppressUntilAllTouchesEnd: true)
+                return
             }
 
-            if let role = stringAttribute(kAXRoleAttribute, from: parent), role == kAXWindowRole {
-                return parent
-            }
-
-            current = parent
+            let position = CGPoint(x: CGFloat(touch.x), y: CGFloat(touch.y))
+            maxFingerDistance = max(maxFingerDistance, Self.distance(from: startPosition, to: position))
         }
 
-        return nil
+        candidate.maxCentroidTravel = max(candidate.maxCentroidTravel, centroidTravel)
+        candidate.maxFingerTravel = maxFingerDistance
+
+        guard candidate.maxCentroidTravel <= maxCentroidTravel else {
+            cancelTap(reason: "centroid moved \(Self.describe(candidate.maxCentroidTravel))", suppressUntilAllTouchesEnd: true)
+            return
+        }
+
+        guard candidate.maxFingerTravel <= maxFingerTravel else {
+            cancelTap(reason: "finger moved \(Self.describe(candidate.maxFingerTravel))", suppressUntilAllTouchesEnd: true)
+            return
+        }
+
+        activeTap = candidate
     }
 
-    private func axElementAttribute(_ attribute: String, from element: AXUIElement) -> AXUIElement? {
-        var value: CFTypeRef?
-        let status = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
-        guard status == .success, let value else {
-            return nil
+    private func finishTap(_ candidate: ThreeFingerTapCandidate, at time: TimeInterval, frame: Int) {
+        let duration = time - candidate.startTime
+
+        guard duration <= maxTapDuration else {
+            SuperLog.info("middle click candidate ignored; reason=tap duration exceeded; duration=\(String(format: "%.3f", duration)); frame=\(frame)")
+            return
         }
 
-        guard CFGetTypeID(value) == AXUIElementGetTypeID() else {
-            SuperLog.error("four finger drag Accessibility attribute was not an AXUIElement; attribute=\(attribute)")
-            return nil
+        guard candidate.maxCentroidTravel <= maxCentroidTravel,
+              candidate.maxFingerTravel <= maxFingerTravel else {
+            SuperLog.info("middle click candidate ignored; reason=movement threshold exceeded; duration=\(String(format: "%.3f", duration)); maxCentroidTravel=\(Self.describe(candidate.maxCentroidTravel)); maxFingerTravel=\(Self.describe(candidate.maxFingerTravel)); frame=\(frame)")
+            return
         }
 
-        return (value as! AXUIElement)
+        SuperLog.info("middle click three-finger tap recognized; duration=\(String(format: "%.3f", duration)); startFrame=\(candidate.startFrame); endFrame=\(frame); maxCentroidTravel=\(Self.describe(candidate.maxCentroidTravel)); maxFingerTravel=\(Self.describe(candidate.maxFingerTravel))")
+        MiddleMouseClickSynthesizer.postClick()
     }
 
-    private func stringAttribute(_ attribute: String, from element: AXUIElement) -> String? {
-        var value: CFTypeRef?
-        let status = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
-        guard status == .success, let value else {
-            return nil
+    private func cancelTap(reason: String, suppressUntilAllTouchesEnd: Bool) {
+        if let activeTap {
+            let duration = ProcessInfo.processInfo.systemUptime - activeTap.startTime
+            SuperLog.info("middle click candidate cancelled; reason=\(reason); duration=\(String(format: "%.3f", duration)); startFrame=\(activeTap.startFrame); maxCentroidTravel=\(Self.describe(activeTap.maxCentroidTravel)); maxFingerTravel=\(Self.describe(activeTap.maxFingerTravel))")
         }
 
-        guard CFGetTypeID(value) == CFStringGetTypeID() else {
-            return nil
-        }
-
-        return value as? String
+        activeTap = nil
+        suppressedUntilAllTouchesEnd = suppressUntilAllTouchesEnd
     }
 
-    private func pointAttribute(_ attribute: String, from element: AXUIElement) -> CGPoint? {
-        var value: CFTypeRef?
-        let status = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
-        guard status == .success, let value else {
-            return nil
+    private func resetTouchState(reason: String, logCandidate: Bool = true) {
+        if logCandidate, let activeTap {
+            SuperLog.info("middle click candidate reset; reason=\(reason); startFrame=\(activeTap.startFrame)")
         }
 
-        guard CFGetTypeID(value) == AXValueGetTypeID() else {
-            SuperLog.error("four finger drag Accessibility attribute was not an AXValue; attribute=\(attribute)")
-            return nil
-        }
-
-        let axValue = value as! AXValue
-        guard AXValueGetType(axValue) == .cgPoint else {
-            return nil
-        }
-
-        var point = CGPoint.zero
-        guard AXValueGetValue(axValue, .cgPoint, &point) else {
-            return nil
-        }
-
-        return point
+        activeTap = nil
+        sequenceStartTime = nil
+        suppressedUntilAllTouchesEnd = false
     }
 
     private static func centroid(of touches: [TrackpadTouch]) -> CGPoint {
@@ -435,45 +288,16 @@ final class FourFingerWindowDragController {
         )
     }
 
-    private static func screen(containing point: CGPoint) -> NSScreen? {
-        NSScreen.screens.first { screen in
-            screen.frame.contains(point)
-        } ?? NSScreen.main
-    }
-
-    private static var defaultScreenSize: CGSize {
-        NSScreen.main?.frame.size ?? CGSize(width: 1440, height: 900)
-    }
-
-    private static func accessibilityPoint(fromCocoaPoint point: CGPoint) -> CGPoint {
-        if let eventLocation = CGEvent(source: nil)?.location {
-            return eventLocation
-        }
-
-        let mainHeight = NSScreen.screens.first?.frame.height ?? defaultScreenSize.height
-        return CGPoint(x: point.x, y: mainHeight - point.y)
+    private static func distance(from first: CGPoint, to second: CGPoint) -> CGFloat {
+        hypot(second.x - first.x, second.y - first.y)
     }
 
     private static func describe(_ point: CGPoint) -> String {
         String(format: "(%.3f, %.3f)", point.x, point.y)
     }
 
-    private static func describe(_ size: CGSize) -> String {
-        String(format: "(%.1f x %.1f)", size.width, size.height)
-    }
-
-    private static func describe(_ rect: CGRect?) -> String {
-        guard let rect else {
-            return "nil"
-        }
-
-        return String(
-            format: "(x=%.1f, y=%.1f, w=%.1f, h=%.1f)",
-            rect.origin.x,
-            rect.origin.y,
-            rect.size.width,
-            rect.size.height
-        )
+    private static func describe(_ value: CGFloat) -> String {
+        String(format: "%.4f", Double(value))
     }
 
     private static func describeTouches(_ touches: [TrackpadTouch]) -> String {
@@ -493,48 +317,81 @@ final class FourFingerWindowDragController {
     }
 }
 
-extension FourFingerWindowDragController: MultitouchDeviceListenerDelegate {
-    func multitouchDeviceListener(_ listener: MultitouchDeviceListener, didReceive frame: TrackpadTouchFrame) {
+extension MiddleClickController: MultitouchDeviceListenerDelegate {
+    fileprivate func multitouchDeviceListener(_ listener: MultitouchDeviceListener, didReceive frame: TrackpadTouchFrame) {
         handleFrame(frame)
     }
 }
 
-private struct GestureCandidate {
-    let startCentroid: CGPoint
+private struct ThreeFingerTapCandidate {
     let startTime: TimeInterval
     let startFrame: Int
-}
-
-private struct ActiveDrag {
-    let window: AXUIElement
-    let windowDescription: String
-    let startWindowPosition: CGPoint
     let startCentroid: CGPoint
-    let screenSize: CGSize
-    var lastUpdateTime: TimeInterval
-    var updateCount: Int
-    var skippedUpdateCount: Int
-    var failedUpdateCount: Int
-    let startTime: TimeInterval
+    let startPositions: [Int32: CGPoint]
+    var maxCentroidTravel: CGFloat
+    var maxFingerTravel: CGFloat
+    var isEnding: Bool
 }
 
-private struct WindowTarget {
-    let window: AXUIElement
-    let position: CGPoint
-    let description: String
+private enum MiddleMouseClickSynthesizer {
+    private static var nextEventNumber: Int64 = 1
+
+    static func postClick() {
+        let location = CGEvent(source: nil)?.location ?? fallbackQuartzMouseLocation()
+        let eventNumber = nextEventNumber
+        nextEventNumber += 1
+
+        SuperLog.info("posting middle mouse click; eventNumber=\(eventNumber); location=\(describe(location))")
+        post(type: .otherMouseDown, at: location, eventNumber: eventNumber, pressure: 1)
+        post(type: .otherMouseUp, at: location, eventNumber: eventNumber, pressure: 0)
+    }
+
+    private static func post(
+        type: CGEventType,
+        at location: CGPoint,
+        eventNumber: Int64,
+        pressure: Double
+    ) {
+        guard let event = CGEvent(
+            mouseEventSource: nil,
+            mouseType: type,
+            mouseCursorPosition: location,
+            mouseButton: .center
+        ) else {
+            SuperLog.error("could not create middle mouse event; type=\(type.rawValue); location=\(describe(location))")
+            return
+        }
+
+        event.setIntegerValueField(.mouseEventNumber, value: eventNumber)
+        event.setIntegerValueField(.mouseEventClickState, value: 1)
+        event.setIntegerValueField(.mouseEventButtonNumber, value: Int64(CGMouseButton.center.rawValue))
+        event.setDoubleValueField(.mouseEventPressure, value: pressure)
+        event.post(tap: .cghidEventTap)
+    }
+
+    private static func fallbackQuartzMouseLocation() -> CGPoint {
+        let cocoaLocation = NSEvent.mouseLocation
+        let mainScreenHeight = NSScreen.screens.first?.frame.height ?? 0
+
+        return CGPoint(x: cocoaLocation.x, y: mainScreenHeight - cocoaLocation.y)
+    }
+
+    private static func describe(_ point: CGPoint) -> String {
+        String(format: "(%.1f, %.1f)", point.x, point.y)
+    }
 }
 
-protocol MultitouchDeviceListenerDelegate: AnyObject {
+private protocol MultitouchDeviceListenerDelegate: AnyObject {
     func multitouchDeviceListener(_ listener: MultitouchDeviceListener, didReceive frame: TrackpadTouchFrame)
 }
 
-struct TrackpadTouchFrame {
+private struct TrackpadTouchFrame {
     let touches: [TrackpadTouch]
     let timestamp: Double
     let frame: Int
 }
 
-struct TrackpadTouch {
+private struct TrackpadTouch {
     let id: Int32
     let state: Int32
     let x: Float
@@ -558,7 +415,7 @@ private enum MTTouchState: Int32 {
     case outOfRange = 7
 }
 
-final class MultitouchDeviceListener {
+private final class MultitouchDeviceListener {
     weak var delegate: MultitouchDeviceListenerDelegate?
 
     private var api: MultitouchSupportAPI?

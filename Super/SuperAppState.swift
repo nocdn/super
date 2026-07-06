@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import Combine
 import ServiceManagement
 
@@ -8,18 +9,23 @@ final class SuperAppState: ObservableObject {
     @Published private var loginItemStatus: SMAppService.Status
     @Published private(set) var cutShortcutEnabled: Bool
     @Published private(set) var miniBrowserEnabled: Bool
-    @Published private(set) var fourFingerWindowDragEnabled: Bool
+    @Published private(set) var middleClickEnabled: Bool
     @Published private(set) var monitorCopyFolderEnabled: Bool
     @Published private(set) var monitorCopyFolderPath: String?
+    @Published private(set) var featurePermissionsGranted: Bool
+    @Published private(set) var featurePermissionStatusText: String
 
     private let cutPasteController: FinderCutPasteController
     private let miniBrowserController: MiniBrowserController
     private let miniBrowserShortcutController: MiniBrowserShortcutController
-    private let fourFingerWindowDragController: FourFingerWindowDragController
+    private let middleClickController: MiddleClickController
     private let folderCopyMonitorController: FolderCopyMonitorController
+    private var permissionState: RequiredPermissionState
+    private var permissionRefreshTimer: Timer?
+    private var hasRequestedRequiredPermissions = false
     private let cutShortcutDefaultsKey = "cutShortcutEnabled"
     private let miniBrowserDefaultsKey = "miniBrowserEnabled"
-    private let fourFingerWindowDragDefaultsKey = "fourFingerWindowDragEnabled"
+    private let middleClickDefaultsKey = "middleClickEnabled"
     private let monitorCopyFolderDefaultsKey = "monitorCopyFolderEnabled"
     private let monitorCopyFolderPathDefaultsKey = "monitorCopyFolderPath"
 
@@ -35,14 +41,19 @@ final class SuperAppState: ObservableObject {
         cutPasteController: FinderCutPasteController = FinderCutPasteController(),
         miniBrowserController: MiniBrowserController = MiniBrowserController(),
         miniBrowserShortcutController: MiniBrowserShortcutController = MiniBrowserShortcutController(),
-        fourFingerWindowDragController: FourFingerWindowDragController = FourFingerWindowDragController(),
+        middleClickController: MiddleClickController = MiddleClickController(),
         folderCopyMonitorController: FolderCopyMonitorController = FolderCopyMonitorController()
     ) {
+        let initialPermissionState = Self.currentRequiredPermissionState()
+
         self.cutPasteController = cutPasteController
         self.miniBrowserController = miniBrowserController
         self.miniBrowserShortcutController = miniBrowserShortcutController
-        self.fourFingerWindowDragController = fourFingerWindowDragController
+        self.middleClickController = middleClickController
         self.folderCopyMonitorController = folderCopyMonitorController
+        self.permissionState = initialPermissionState
+        self.featurePermissionsGranted = initialPermissionState.allGranted
+        self.featurePermissionStatusText = initialPermissionState.menuStatusText
         self.loginItemStatus = SMAppService.mainApp.status
 
         if UserDefaults.standard.object(forKey: cutShortcutDefaultsKey) == nil {
@@ -57,11 +68,7 @@ final class SuperAppState: ObservableObject {
             self.miniBrowserEnabled = UserDefaults.standard.bool(forKey: miniBrowserDefaultsKey)
         }
 
-        if UserDefaults.standard.object(forKey: fourFingerWindowDragDefaultsKey) == nil {
-            self.fourFingerWindowDragEnabled = true
-        } else {
-            self.fourFingerWindowDragEnabled = UserDefaults.standard.bool(forKey: fourFingerWindowDragDefaultsKey)
-        }
+        self.middleClickEnabled = UserDefaults.standard.bool(forKey: middleClickDefaultsKey)
 
         self.monitorCopyFolderEnabled = UserDefaults.standard.bool(forKey: monitorCopyFolderDefaultsKey)
         self.monitorCopyFolderPath = UserDefaults.standard.string(forKey: monitorCopyFolderPathDefaultsKey)
@@ -70,26 +77,17 @@ final class SuperAppState: ObservableObject {
 
         SuperLog.info(
             """
-            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); cutShortcutEnabled=\(cutShortcutEnabled); miniBrowserEnabled=\(miniBrowserEnabled); fourFingerWindowDragEnabled=\(fourFingerWindowDragEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
+            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); permissions=\(initialPermissionState.logDescription); cutShortcutEnabled=\(cutShortcutEnabled); miniBrowserEnabled=\(miniBrowserEnabled); middleClickEnabled=\(middleClickEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
             """
         )
 
-        let shouldEnableCutShortcut = cutShortcutEnabled
-        let shouldShowMiniBrowser = miniBrowserEnabled
-        let shouldEnableFourFingerWindowDrag = fourFingerWindowDragEnabled
-        DispatchQueue.main.async { [cutPasteController, miniBrowserController, fourFingerWindowDragController] in
-            SuperLog.info("app state applying mini browser launch visibility; enabled=\(shouldShowMiniBrowser)")
-            miniBrowserController.setVisible(shouldShowMiniBrowser)
-
-            SuperLog.info("app state activating cut shortcut after launch; enabled=\(shouldEnableCutShortcut)")
-            cutPasteController.setEnabled(shouldEnableCutShortcut)
-
-            SuperLog.info("app state activating four finger window drag after launch; enabled=\(shouldEnableFourFingerWindowDrag)")
-            fourFingerWindowDragController.setEnabled(shouldEnableFourFingerWindowDrag)
+        DispatchQueue.main.async { [weak self] in
+            self?.requestRequiredPermissionsIfNeeded()
+            self?.applyFeatureActivation(reason: "launch")
+            self?.schedulePermissionRefresh()
         }
 
         miniBrowserShortcutController.start()
-        restoreFolderCopyMonitorIfNeeded()
     }
 
     func setStartsAtLogin(_ shouldStartAtLogin: Bool) {
@@ -110,6 +108,10 @@ final class SuperAppState: ObservableObject {
     }
 
     func setCutShortcutEnabled(_ isEnabled: Bool) {
+        guard canSetFeatureEnabled(isEnabled, featureName: "cut shortcut") else {
+            return
+        }
+
         SuperLog.info("cut shortcut toggle requested; isEnabled=\(isEnabled)")
         cutShortcutEnabled = isEnabled
         UserDefaults.standard.set(isEnabled, forKey: cutShortcutDefaultsKey)
@@ -117,17 +119,25 @@ final class SuperAppState: ObservableObject {
     }
 
     func setMiniBrowserEnabled(_ isEnabled: Bool) {
+        guard canSetFeatureEnabled(isEnabled, featureName: "mini browser") else {
+            return
+        }
+
         SuperLog.info("mini browser toggle requested; isEnabled=\(isEnabled)")
         miniBrowserEnabled = isEnabled
         UserDefaults.standard.set(isEnabled, forKey: miniBrowserDefaultsKey)
         miniBrowserController.setVisible(isEnabled)
     }
 
-    func setFourFingerWindowDragEnabled(_ isEnabled: Bool) {
-        SuperLog.info("four finger window drag toggle requested; isEnabled=\(isEnabled)")
-        fourFingerWindowDragEnabled = isEnabled
-        UserDefaults.standard.set(isEnabled, forKey: fourFingerWindowDragDefaultsKey)
-        fourFingerWindowDragController.setEnabled(isEnabled)
+    func setMiddleClickEnabled(_ isEnabled: Bool) {
+        guard canSetFeatureEnabled(isEnabled, featureName: "middle click") else {
+            return
+        }
+
+        SuperLog.info("middle click toggle requested; isEnabled=\(isEnabled)")
+        middleClickEnabled = isEnabled
+        UserDefaults.standard.set(isEnabled, forKey: middleClickDefaultsKey)
+        middleClickController.setEnabled(isEnabled)
     }
 
     func openLogFile() {
@@ -140,11 +150,37 @@ final class SuperAppState: ObservableObject {
         NSWorkspace.shared.activateFileViewerSelecting([SuperLog.logFileURL])
     }
 
+    func copyLatestLog() {
+        let logFileURL = SuperLog.latestLogFileURL()
+
+        do {
+            let contents = try String(contentsOf: logFileURL, encoding: .utf8)
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(contents, forType: .string)
+            SuperLog.info("copy latest log requested; path=\(logFileURL.path); characterCount=\(contents.count)")
+        } catch {
+            SuperLog.error("could not copy latest log; path=\(logFileURL.path)", error: error)
+        }
+    }
+
+    func clearLogs() {
+        do {
+            try SuperLog.clearAllLogs()
+        } catch {
+            SuperLog.error("could not clear logs", error: error)
+        }
+    }
+
     var hasMonitorCopyFolder: Bool {
         monitorCopyFolderPath != nil
     }
 
     func setMonitorCopyFolderEnabled(_ isEnabled: Bool) {
+        guard canSetFeatureEnabled(isEnabled, featureName: "monitor copy folder") else {
+            return
+        }
+
         SuperLog.info("monitor copy folder toggle requested; isEnabled=\(isEnabled)")
 
         if isEnabled {
@@ -167,6 +203,10 @@ final class SuperAppState: ObservableObject {
     }
 
     func chooseMonitorCopyFolder() {
+        guard canSetFeatureEnabled(true, featureName: "monitor copy folder") else {
+            return
+        }
+
         SuperLog.info("monitor copy folder choose folder requested")
 
         guard let folder = folderCopyMonitorController.promptForFolder() else {
@@ -221,6 +261,79 @@ final class SuperAppState: ObservableObject {
         folderCopyMonitorController.startWatching(URL(fileURLWithPath: path))
     }
 
+    private func canSetFeatureEnabled(_ isEnabled: Bool, featureName: String) -> Bool {
+        guard isEnabled, !featurePermissionsGranted else {
+            return true
+        }
+
+        SuperLog.info("blocked feature enable until required permissions are granted; feature=\(featureName); permissions=\(permissionState.logDescription)")
+        requestRequiredPermissionsIfNeeded()
+        return false
+    }
+
+    private func applyFeatureActivation(reason: String) {
+        SuperLog.info("app state applying feature activation; reason=\(reason); permissionsGranted=\(featurePermissionsGranted)")
+
+        guard featurePermissionsGranted else {
+            cutPasteController.setEnabled(false)
+            miniBrowserController.setVisible(false)
+            middleClickController.setEnabled(false)
+            folderCopyMonitorController.stopWatching()
+            return
+        }
+
+        miniBrowserController.setVisible(miniBrowserEnabled)
+        cutPasteController.setEnabled(cutShortcutEnabled)
+        middleClickController.setEnabled(middleClickEnabled)
+        restoreFolderCopyMonitorIfNeeded()
+    }
+
+    private func schedulePermissionRefresh() {
+        permissionRefreshTimer?.invalidate()
+        permissionRefreshTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.refreshRequiredPermissions()
+        }
+    }
+
+    private func refreshRequiredPermissions() {
+        let currentState = Self.currentRequiredPermissionState()
+        guard currentState != permissionState else {
+            return
+        }
+
+        SuperLog.info("required permission state changed; previous=\(permissionState.logDescription); current=\(currentState.logDescription)")
+        permissionState = currentState
+        featurePermissionsGranted = currentState.allGranted
+        featurePermissionStatusText = currentState.menuStatusText
+        applyFeatureActivation(reason: "permission state changed")
+    }
+
+    private func requestRequiredPermissionsIfNeeded() {
+        guard !hasRequestedRequiredPermissions, !featurePermissionsGranted else {
+            return
+        }
+
+        hasRequestedRequiredPermissions = true
+        SuperLog.info("requesting missing required permissions; permissions=\(permissionState.logDescription)")
+
+        if !permissionState.accessibilityTrusted {
+            let promptOption = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            let options = [promptOption: true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(options)
+        }
+
+        if !permissionState.inputMonitoringTrusted {
+            _ = CGRequestListenEventAccess()
+        }
+    }
+
+    private static func currentRequiredPermissionState() -> RequiredPermissionState {
+        RequiredPermissionState(
+            accessibilityTrusted: AXIsProcessTrusted(),
+            inputMonitoringTrusted: CGPreflightListenEventAccess()
+        )
+    }
+
     private func registerLoginItemIfNeeded() throws {
         switch SMAppService.mainApp.status {
         case .enabled:
@@ -246,8 +359,43 @@ final class SuperAppState: ObservableObject {
 
 extension SuperAppState: MiniBrowserShortcutControllerDelegate {
     func toggleMiniBrowserFromShortcut() {
+        guard featurePermissionsGranted else {
+            SuperLog.info("mini browser shortcut ignored until required permissions are granted; permissions=\(permissionState.logDescription)")
+            requestRequiredPermissionsIfNeeded()
+            return
+        }
+
         SuperLog.info("mini browser shortcut requested toggle")
         setMiniBrowserEnabled(!miniBrowserEnabled)
+    }
+}
+
+private struct RequiredPermissionState: Equatable {
+    let accessibilityTrusted: Bool
+    let inputMonitoringTrusted: Bool
+
+    var allGranted: Bool {
+        accessibilityTrusted && inputMonitoringTrusted
+    }
+
+    var menuStatusText: String {
+        guard !allGranted else {
+            return "Permissions granted"
+        }
+
+        var missing: [String] = []
+        if !accessibilityTrusted {
+            missing.append("Accessibility")
+        }
+        if !inputMonitoringTrusted {
+            missing.append("Input Monitoring")
+        }
+
+        return "Permissions needed: \(missing.joined(separator: ", "))"
+    }
+
+    var logDescription: String {
+        "accessibilityTrusted=\(accessibilityTrusted); inputMonitoringTrusted=\(inputMonitoringTrusted)"
     }
 }
 

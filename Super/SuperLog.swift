@@ -1,9 +1,13 @@
 import Foundation
 
 enum SuperLog {
-    static var logFileURL: URL {
+    static var logDirectoryURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/Super/Super.log")
+            .appendingPathComponent("Library/Logs/Super")
+    }
+
+    static var logFileURL: URL {
+        logDirectoryURL.appendingPathComponent("Super.log")
     }
 
     static func info(_ message: String) {
@@ -16,6 +20,52 @@ enum SuperLog {
 
     static func error(_ message: String, error: Error) {
         write(level: "ERROR", message: "\(message): \(error.localizedDescription)")
+    }
+
+    static func latestLogFileURL() -> URL {
+        let fileManager = FileManager.default
+        let directoryURL = logDirectoryURL
+        let fileURLs = (try? fileManager.contentsOfDirectory(
+            at: directoryURL,
+            includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+
+        return fileURLs
+            .filter { url in
+                let values = try? url.resourceValues(forKeys: [.isRegularFileKey])
+                return values?.isRegularFile == true
+            }
+            .max { lhs, rhs in
+                let lhsDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let rhsDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return lhsDate < rhsDate
+            } ?? logFileURL
+    }
+
+    static func clearAllLogs() throws {
+        let fileManager = FileManager.default
+        try fileManager.createDirectory(
+            at: logDirectoryURL,
+            withIntermediateDirectories: true
+        )
+
+        let fileURLs = try fileManager.contentsOfDirectory(
+            at: logDirectoryURL,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        )
+
+        for fileURL in fileURLs {
+            let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey])
+            guard values?.isRegularFile == true else {
+                continue
+            }
+
+            try fileManager.removeItem(at: fileURL)
+        }
+
+        fileManager.createFile(atPath: logFileURL.path, contents: nil)
     }
 
     private static func write(level: String, message: String) {
