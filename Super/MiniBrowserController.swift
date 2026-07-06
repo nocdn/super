@@ -7,6 +7,7 @@ import WebKit
 final class MiniBrowserController {
     private let state = MiniBrowserState()
     private var panel: NSPanel?
+    var onCloseShortcut: (() -> Void)?
 
     func setVisible(_ isVisible: Bool) {
         if isVisible {
@@ -29,7 +30,12 @@ final class MiniBrowserController {
     }
 
     private func makePanel() -> NSPanel {
-        let contentView = MiniBrowserView(state: state)
+        let contentView = MiniBrowserView(
+            state: state,
+            onCloseShortcut: { [weak self] in
+                self?.onCloseShortcut?()
+            }
+        )
         let hostingController = NSHostingController(rootView: contentView)
         let panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 720, height: 520),
@@ -142,6 +148,7 @@ private enum MiniBrowserURLParser {
 
 private struct MiniBrowserView: View {
     @ObservedObject var state: MiniBrowserState
+    let onCloseShortcut: () -> Void
 
     var body: some View {
         NavigationStack {
@@ -151,7 +158,8 @@ private struct MiniBrowserView: View {
                 stopLoadingToken: state.stopLoadingToken,
                 onLoadingChanged: { isLoading in
                     state.setLoading(isLoading)
-                }
+                },
+                onCloseShortcut: onCloseShortcut
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .navigationTitle("")
@@ -831,20 +839,26 @@ private struct MiniBrowserWebView: NSViewRepresentable {
     let reloadToken: Int
     let stopLoadingToken: Int
     let onLoadingChanged: (Bool) -> Void
+    let onCloseShortcut: () -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onLoadingChanged: onLoadingChanged)
+        Coordinator(
+            onLoadingChanged: onLoadingChanged,
+            onCloseShortcut: onCloseShortcut
+        )
     }
 
     func makeNSView(context: Context) -> WKWebView {
         let webView = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
         webView.allowsBackForwardNavigationGestures = true
         webView.navigationDelegate = context.coordinator
+        context.coordinator.installKeyboardShortcutMonitor(for: webView)
         return webView
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
         context.coordinator.onLoadingChanged = onLoadingChanged
+        context.coordinator.onCloseShortcut = onCloseShortcut
 
         if context.coordinator.stopLoadingToken != stopLoadingToken {
             context.coordinator.stopLoadingToken = stopLoadingToken
@@ -881,15 +895,139 @@ private struct MiniBrowserWebView: NSViewRepresentable {
         webView.load(URLRequest(url: url))
     }
 
+    static func dismantleNSView(_ nsView: WKWebView, coordinator: Coordinator) {
+        coordinator.removeKeyboardShortcutMonitor()
+    }
+
     final class Coordinator: NSObject, WKNavigationDelegate {
+        private enum KeyboardShortcutAction {
+            case close
+            case zoomIn
+            case zoomOut
+        }
+
+        private static let zoomLevels: [CGFloat] = [
+            0.5,
+            0.67,
+            0.8,
+            0.9,
+            1,
+            1.1,
+            1.25,
+            1.5,
+            1.75,
+            2,
+            2.5,
+            3
+        ]
+
         var loadedURL: URL?
         var loadedBlankPage = false
         var reloadToken = 0
         var stopLoadingToken = 0
         var onLoadingChanged: (Bool) -> Void
+        var onCloseShortcut: () -> Void
+        private var pageZoom: CGFloat = 1
+        private var keyboardShortcutMonitor: Any?
 
-        init(onLoadingChanged: @escaping (Bool) -> Void) {
+        init(
+            onLoadingChanged: @escaping (Bool) -> Void,
+            onCloseShortcut: @escaping () -> Void
+        ) {
             self.onLoadingChanged = onLoadingChanged
+            self.onCloseShortcut = onCloseShortcut
+        }
+
+        deinit {
+            removeKeyboardShortcutMonitor()
+        }
+
+        func installKeyboardShortcutMonitor(for webView: WKWebView) {
+            removeKeyboardShortcutMonitor()
+
+            keyboardShortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak webView] event in
+                guard let self,
+                      let webView,
+                      let window = webView.window,
+                      event.window === window,
+                      let action = Self.keyboardShortcutAction(for: event)
+                else {
+                    return event
+                }
+
+                self.applyKeyboardShortcut(action, to: webView)
+                return nil
+            }
+        }
+
+        func removeKeyboardShortcutMonitor() {
+            guard let keyboardShortcutMonitor else {
+                return
+            }
+
+            NSEvent.removeMonitor(keyboardShortcutMonitor)
+            self.keyboardShortcutMonitor = nil
+        }
+
+        private static func keyboardShortcutAction(for event: NSEvent) -> KeyboardShortcutAction? {
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            guard flags.contains(.command),
+                  !flags.contains(.option),
+                  !flags.contains(.control)
+            else {
+                return nil
+            }
+
+            switch event.keyCode {
+            case 13:
+                return .close
+            case 24, 69:
+                return .zoomIn
+            case 27, 78:
+                return .zoomOut
+            default:
+                break
+            }
+
+            let characters = event.charactersIgnoringModifiers ?? event.characters ?? ""
+            if characters.lowercased() == "w" {
+                return .close
+            }
+
+            if characters == "+" || characters == "=" {
+                return .zoomIn
+            }
+
+            if characters == "-" {
+                return .zoomOut
+            }
+
+            return nil
+        }
+
+        private func applyKeyboardShortcut(_ action: KeyboardShortcutAction, to webView: WKWebView) {
+            let targetIndex: Int
+            switch action {
+            case .close:
+                onCloseShortcut()
+                return
+            case .zoomIn:
+                guard let currentIndex = Self.zoomLevels.nearestIndex(to: pageZoom) else {
+                    return
+                }
+
+                targetIndex = min(currentIndex + 1, Self.zoomLevels.count - 1)
+            case .zoomOut:
+                guard let currentIndex = Self.zoomLevels.nearestIndex(to: pageZoom) else {
+                    return
+                }
+
+                targetIndex = max(currentIndex - 1, 0)
+            }
+
+            let zoomLevel = Self.zoomLevels[targetIndex]
+            pageZoom = zoomLevel
+            webView.pageZoom = zoomLevel
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -916,6 +1054,18 @@ private struct MiniBrowserWebView: NSViewRepresentable {
             DispatchQueue.main.async { [onLoadingChanged] in
                 onLoadingChanged(isLoading)
             }
+        }
+    }
+}
+
+private extension Array where Element == CGFloat {
+    func nearestIndex(to value: CGFloat) -> Int? {
+        guard !isEmpty else {
+            return nil
+        }
+
+        return indices.min { firstIndex, secondIndex in
+            abs(self[firstIndex] - value) < abs(self[secondIndex] - value)
         }
     }
 }

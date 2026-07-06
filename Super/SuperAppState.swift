@@ -74,6 +74,9 @@ final class SuperAppState: ObservableObject {
         self.monitorCopyFolderPath = UserDefaults.standard.string(forKey: monitorCopyFolderPathDefaultsKey)
 
         self.miniBrowserShortcutController.delegate = self
+        self.miniBrowserController.onCloseShortcut = { [weak self] in
+            self?.disableMiniBrowserFromWindowShortcut()
+        }
 
         SuperLog.info(
             """
@@ -286,6 +289,15 @@ final class SuperAppState: ObservableObject {
         cutPasteController.setEnabled(cutShortcutEnabled)
         middleClickController.setEnabled(middleClickEnabled)
         restoreFolderCopyMonitorIfNeeded()
+    }
+
+    private func disableMiniBrowserFromWindowShortcut() {
+        guard miniBrowserEnabled else {
+            return
+        }
+
+        SuperLog.info("mini browser Command-W requested disable")
+        setMiniBrowserEnabled(false)
     }
 
     private func schedulePermissionRefresh() {
