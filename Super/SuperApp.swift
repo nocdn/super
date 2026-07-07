@@ -22,11 +22,13 @@ struct SuperApp: App {
                     set: { appState.setStartsAtLogin($0) }
                 )
             )
+            .help("Registers Super as a macOS login item so it starts automatically after you sign in.")
 
             Divider()
 
             Text(appState.featurePermissionStatusText)
                 .disabled(true)
+                .help("Super needs Accessibility and Input Monitoring permissions to watch shortcuts and post native input events.")
 
             Toggle(
                 "⌘ + x to cut",
@@ -36,6 +38,7 @@ struct SuperApp: App {
                 )
             )
             .disabled(!appState.featurePermissionsGranted)
+            .help("When Finder is frontmost, Command-X copies the selected files, remembers them as cut items, and Command-V moves them with Finder's native Option-Command-V.")
 
             Toggle(
                 "Mini browser",
@@ -46,6 +49,7 @@ struct SuperApp: App {
             )
             .keyboardShortcut("b", modifiers: [.command, .option])
             .disabled(!appState.featurePermissionsGranted)
+            .help("Shows a floating browser panel. You can also toggle it with Option-Command-B, and Command-W in the panel turns it off.")
 
             Toggle(
                 "Middle click",
@@ -55,6 +59,7 @@ struct SuperApp: App {
                 )
             )
             .disabled(!appState.featurePermissionsGranted)
+            .help("Converts a quick three-finger trackpad tap into a middle mouse click using native input events.")
 
             Menu("Monitor copy folder") {
                 Toggle(
@@ -65,18 +70,22 @@ struct SuperApp: App {
                     )
                 )
                 .disabled(!appState.featurePermissionsGranted || !appState.hasMonitorCopyFolder)
+                .help("Starts or stops watching the selected folder. New direct child files are copied to the clipboard after they finish writing, then moved to the Trash.")
 
                 Button("Choose folder to watch") {
                     appState.chooseMonitorCopyFolder()
                 }
                 .disabled(!appState.featurePermissionsGranted)
+                .help("Opens a native folder picker. Choosing a folder saves it and immediately starts monitoring it.")
 
                 Button("Clear selected folder") {
                     appState.clearMonitorCopyFolder()
                 }
                 .disabled(!appState.featurePermissionsGranted || !appState.hasMonitorCopyFolder)
+                .help("Stops folder monitoring and forgets the saved folder without changing any existing files.")
             }
             .disabled(!appState.featurePermissionsGranted)
+            .help("Watches one selected folder with macOS file events and copies newly added files to the clipboard.")
 
             Divider()
 
@@ -84,19 +93,24 @@ struct SuperApp: App {
                 Button("Open log file") {
                     appState.openLogFile()
                 }
+                .help("Opens the current Super log file in the default text editor.")
 
                 Button("Reveal log file") {
                     appState.revealLogFile()
                 }
+                .help("Shows the current Super log file in Finder.")
 
                 Button("Copy latest log") {
                     appState.copyLatestLog()
                 }
+                .help("Copies the contents of the newest Super log file to the clipboard.")
 
                 Button("Clear logs") {
                     appState.clearLogs()
                 }
+                .help("Deletes Super's stored log files.")
             }
+            .help("Open, reveal, copy, or clear Super's diagnostic logs.")
 
             Divider()
 
@@ -104,6 +118,7 @@ struct SuperApp: App {
                 NSApplication.shared.terminate(nil)
             }
             .keyboardShortcut("q")
+            .help("Stops Super's background features and exits the menu bar app.")
         }
         .menuBarExtraStyle(.menu)
     }
