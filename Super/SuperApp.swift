@@ -61,6 +61,16 @@ struct SuperApp: App {
             .disabled(!appState.featurePermissionsGranted)
             .help("Converts a quick three-finger trackpad tap into a middle mouse click using native input events.")
 
+            Toggle(
+                "Window management",
+                isOn: Binding(
+                    get: { appState.windowManagementEnabled },
+                    set: { appState.setWindowManagementEnabled($0) }
+                )
+            )
+            .disabled(!appState.featurePermissionsGranted)
+            .help("Enables Option-H/L/K/J/U/O/N/Comma, Option-Space, and Option-G window placement shortcuts.")
+
             Menu("Monitor copy folder") {
                 Toggle(
                     "Enable monitoring",

@@ -10,6 +10,7 @@ final class SuperAppState: ObservableObject {
     @Published private(set) var cutShortcutEnabled: Bool
     @Published private(set) var miniBrowserEnabled: Bool
     @Published private(set) var middleClickEnabled: Bool
+    @Published private(set) var windowManagementEnabled: Bool
     @Published private(set) var monitorCopyFolderEnabled: Bool
     @Published private(set) var monitorCopyFolderPath: String?
     @Published private(set) var featurePermissionsGranted: Bool
@@ -19,6 +20,7 @@ final class SuperAppState: ObservableObject {
     private let miniBrowserController: MiniBrowserController
     private let miniBrowserShortcutController: MiniBrowserShortcutController
     private let middleClickController: MiddleClickController
+    private let windowManagementController: WindowManagementController
     private let folderCopyMonitorController: FolderCopyMonitorController
     private var permissionState: RequiredPermissionState
     private var permissionRefreshTimer: Timer?
@@ -26,6 +28,7 @@ final class SuperAppState: ObservableObject {
     private let cutShortcutDefaultsKey = "cutShortcutEnabled"
     private let miniBrowserDefaultsKey = "miniBrowserEnabled"
     private let middleClickDefaultsKey = "middleClickEnabled"
+    private let windowManagementDefaultsKey = "windowManagementEnabled"
     private let monitorCopyFolderDefaultsKey = "monitorCopyFolderEnabled"
     private let monitorCopyFolderPathDefaultsKey = "monitorCopyFolderPath"
 
@@ -42,6 +45,7 @@ final class SuperAppState: ObservableObject {
         miniBrowserController: MiniBrowserController = MiniBrowserController(),
         miniBrowserShortcutController: MiniBrowserShortcutController = MiniBrowserShortcutController(),
         middleClickController: MiddleClickController = MiddleClickController(),
+        windowManagementController: WindowManagementController = WindowManagementController(),
         folderCopyMonitorController: FolderCopyMonitorController = FolderCopyMonitorController()
     ) {
         let initialPermissionState = Self.currentRequiredPermissionState()
@@ -50,6 +54,7 @@ final class SuperAppState: ObservableObject {
         self.miniBrowserController = miniBrowserController
         self.miniBrowserShortcutController = miniBrowserShortcutController
         self.middleClickController = middleClickController
+        self.windowManagementController = windowManagementController
         self.folderCopyMonitorController = folderCopyMonitorController
         self.permissionState = initialPermissionState
         self.featurePermissionsGranted = initialPermissionState.allGranted
@@ -70,6 +75,12 @@ final class SuperAppState: ObservableObject {
 
         self.middleClickEnabled = UserDefaults.standard.bool(forKey: middleClickDefaultsKey)
 
+        if UserDefaults.standard.object(forKey: windowManagementDefaultsKey) == nil {
+            self.windowManagementEnabled = true
+        } else {
+            self.windowManagementEnabled = UserDefaults.standard.bool(forKey: windowManagementDefaultsKey)
+        }
+
         self.monitorCopyFolderEnabled = UserDefaults.standard.bool(forKey: monitorCopyFolderDefaultsKey)
         self.monitorCopyFolderPath = UserDefaults.standard.string(forKey: monitorCopyFolderPathDefaultsKey)
 
@@ -80,7 +91,7 @@ final class SuperAppState: ObservableObject {
 
         SuperLog.info(
             """
-            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); permissions=\(initialPermissionState.logDescription); cutShortcutEnabled=\(cutShortcutEnabled); miniBrowserEnabled=\(miniBrowserEnabled); middleClickEnabled=\(middleClickEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
+            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); permissions=\(initialPermissionState.logDescription); cutShortcutEnabled=\(cutShortcutEnabled); miniBrowserEnabled=\(miniBrowserEnabled); middleClickEnabled=\(middleClickEnabled); windowManagementEnabled=\(windowManagementEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
             """
         )
 
@@ -141,6 +152,17 @@ final class SuperAppState: ObservableObject {
         middleClickEnabled = isEnabled
         UserDefaults.standard.set(isEnabled, forKey: middleClickDefaultsKey)
         middleClickController.setEnabled(isEnabled)
+    }
+
+    func setWindowManagementEnabled(_ isEnabled: Bool) {
+        guard canSetFeatureEnabled(isEnabled, featureName: "window management") else {
+            return
+        }
+
+        SuperLog.info("window management toggle requested; isEnabled=\(isEnabled)")
+        windowManagementEnabled = isEnabled
+        UserDefaults.standard.set(isEnabled, forKey: windowManagementDefaultsKey)
+        windowManagementController.setEnabled(isEnabled)
     }
 
     func openLogFile() {
@@ -281,6 +303,7 @@ final class SuperAppState: ObservableObject {
             cutPasteController.setEnabled(false)
             miniBrowserController.setVisible(false)
             middleClickController.setEnabled(false)
+            windowManagementController.setEnabled(false)
             folderCopyMonitorController.stopWatching()
             return
         }
@@ -288,6 +311,7 @@ final class SuperAppState: ObservableObject {
         miniBrowserController.setVisible(miniBrowserEnabled)
         cutPasteController.setEnabled(cutShortcutEnabled)
         middleClickController.setEnabled(middleClickEnabled)
+        windowManagementController.setEnabled(windowManagementEnabled)
         restoreFolderCopyMonitorIfNeeded()
     }
 
