@@ -14,7 +14,7 @@ struct SuperApp: App {
     }
 
     var body: some Scene {
-        MenuBarExtra("Super", systemImage: "bolt.circle.fill") {
+        MenuBarExtra("Super", systemImage: "app.shadow") {
             Toggle(
                 "Start at login",
                 isOn: Binding(
