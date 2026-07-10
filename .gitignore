@@ -1,0 +1,75 @@
+# Xcode / Swift build artifacts
+.derivedData/
+DerivedData/
+build/
+Build/
+*.xcuserstate
+*.xcscmblueprint
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Xcode user-specific data
+xcuserdata/
+*.xccheckout
+*.xcworkspace/xcuserdata/
+Super.xcodeproj/project.xcworkspace/xcuserdata/
+Super.xcodeproj/xcuserdata/
+
+# Swift Package Manager
+.build/
+.swiftpm/
+Packages/
+Package.resolved
+*.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/configuration/
+
+# CocoaPods / Carthage (if ever used)
+Pods/
+Carthage/Build/
+Carthage/Checkouts/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.DocumentRevisions-V100
+.fseventsd
+.Spotlight-V100
+.TemporaryItems
+.Trashes
+.VolumeIcon.icns
+.com.apple.timemachine.donotpresent
+.AppleDB
+.AppleDesktop
+Network Trash Folder
+Temporary Items
+.apdisk
+
+# Editors / IDEs
+.idea/
+*.swp
+*~
+.vscode/
+*.code-workspace
+
+# Playgrounds
+timeline.xctimeline
+playground.xcworkspace
+
+# Archives & packaging
+*.app
+!Super/
+*.xcarchive
+fastlane/report.xml
+fastlane/Preview.html
+fastlane/screenshots/**/*.png
+fastlane/test_output
+
+# Logs & temp
+*.log
+*.tmp
+tmp/
+.temp/

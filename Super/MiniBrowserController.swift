@@ -61,6 +61,10 @@ final class MiniBrowserController {
             .fullScreenAuxiliary
         ]
         panel.isReleasedWhenClosed = false
+        // Follow the system appearance so WebKit advertises prefers-color-scheme: dark
+        // and the chrome/empty page match the rest of the Mac in dark mode.
+        panel.appearance = NSApp.effectiveAppearance
+        panel.backgroundColor = NSColor.windowBackgroundColor
         panel.minSize = NSSize(width: 460, height: 320)
         panel.center()
         panel.setFrameAutosaveName("SuperMiniBrowserPanel")
@@ -162,6 +166,7 @@ private struct MiniBrowserView: View {
                 onCloseShortcut: onCloseShortcut
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(nsColor: .windowBackgroundColor))
             .navigationTitle("")
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
@@ -169,6 +174,7 @@ private struct MiniBrowserView: View {
                 }
             }
         }
+        .background(Color(nsColor: .windowBackgroundColor))
         .background(
             TitlebarInstallerHost(
                 text: Binding(
@@ -852,13 +858,19 @@ private struct MiniBrowserWebView: NSViewRepresentable {
         let webView = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
         webView.allowsBackForwardNavigationGestures = true
         webView.navigationDelegate = context.coordinator
+        // Avoid a white flash under page content; use the system window background instead.
+        webView.underPageBackgroundColor = .windowBackgroundColor
+        // On macOS, WebKit maps the view's NSAppearance to CSS prefers-color-scheme.
+        webView.appearance = NSApp.effectiveAppearance
         context.coordinator.installKeyboardShortcutMonitor(for: webView)
+        context.coordinator.applyAppearance(to: webView)
         return webView
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
         context.coordinator.onLoadingChanged = onLoadingChanged
         context.coordinator.onCloseShortcut = onCloseShortcut
+        context.coordinator.applyAppearance(to: webView)
 
         if context.coordinator.stopLoadingToken != stopLoadingToken {
             context.coordinator.stopLoadingToken = stopLoadingToken
@@ -867,11 +879,15 @@ private struct MiniBrowserWebView: NSViewRepresentable {
         }
 
         guard let url else {
-            if !context.coordinator.loadedBlankPage {
+            let blankHTML = Self.blankPageHTML(for: NSApp.effectiveAppearance)
+            if !context.coordinator.loadedBlankPage
+                || context.coordinator.loadedBlankHTML != blankHTML
+            {
                 context.coordinator.loadedBlankPage = true
+                context.coordinator.loadedBlankHTML = blankHTML
                 context.coordinator.loadedURL = nil
                 context.coordinator.setLoading(false)
-                webView.loadHTMLString("", baseURL: nil)
+                webView.loadHTMLString(blankHTML, baseURL: nil)
             }
 
             return
@@ -889,10 +905,39 @@ private struct MiniBrowserWebView: NSViewRepresentable {
         }
 
         context.coordinator.loadedBlankPage = false
+        context.coordinator.loadedBlankHTML = nil
         context.coordinator.loadedURL = url
         context.coordinator.reloadToken = reloadToken
         context.coordinator.setLoading(true)
         webView.load(URLRequest(url: url))
+    }
+
+    /// Empty-state page that uses system CSS colors so dark mode is not a white flash.
+    private static func blankPageHTML(for appearance: NSAppearance) -> String {
+        let prefersDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let colorScheme = prefersDark ? "dark" : "light"
+        return """
+        <!DOCTYPE html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8">
+          <meta name="color-scheme" content="light dark">
+          <meta name="supported-color-schemes" content="light dark">
+          <style>
+            :root { color-scheme: light dark; }
+            html, body {
+              margin: 0;
+              width: 100%;
+              height: 100%;
+              background: Canvas;
+              color: CanvasText;
+              color-scheme: \(colorScheme);
+            }
+          </style>
+        </head>
+        <body></body>
+        </html>
+        """
     }
 
     static func dismantleNSView(_ nsView: WKWebView, coordinator: Coordinator) {
@@ -923,6 +968,7 @@ private struct MiniBrowserWebView: NSViewRepresentable {
 
         var loadedURL: URL?
         var loadedBlankPage = false
+        var loadedBlankHTML: String?
         var reloadToken = 0
         var stopLoadingToken = 0
         var onLoadingChanged: (Bool) -> Void
@@ -940,6 +986,16 @@ private struct MiniBrowserWebView: NSViewRepresentable {
 
         deinit {
             removeKeyboardShortcutMonitor()
+        }
+
+        /// Keep WebKit's appearance aligned with the Mac's light/dark mode.
+        /// WebKit advertises CSS `prefers-color-scheme` from the view's NSAppearance.
+        func applyAppearance(to webView: WKWebView) {
+            let appearance = NSApp.effectiveAppearance
+            webView.appearance = appearance
+            webView.underPageBackgroundColor = .windowBackgroundColor
+            webView.window?.appearance = appearance
+            webView.window?.backgroundColor = .windowBackgroundColor
         }
 
         func installKeyboardShortcutMonitor(for webView: WKWebView) {
@@ -1031,6 +1087,7 @@ private struct MiniBrowserWebView: NSViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            applyAppearance(to: webView)
             setLoading(true)
         }
 

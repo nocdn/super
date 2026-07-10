@@ -17,7 +17,7 @@ final class SuperGlobalHotKeyController {
             case .toggleBrightScreen:
                 return "Option-B"
             case .toggleNoSleepLidClose:
-                return "Option-Command-L"
+                return "Option-Command-S"
             }
         }
     }
@@ -46,7 +46,7 @@ final class SuperGlobalHotKeyController {
         )
         registerHotKey(
             action: .toggleNoSleepLidClose,
-            keyCode: UInt32(kVK_ANSI_L),
+            keyCode: UInt32(kVK_ANSI_S),
             modifiers: UInt32(cmdKey | optionKey)
         )
     }
