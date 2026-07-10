@@ -7,7 +7,6 @@ final class SuperAppState: ObservableObject {
     static let shared = SuperAppState()
 
     @Published private var loginItemStatus: SMAppService.Status
-    @Published private(set) var cutShortcutEnabled: Bool
     @Published private(set) var miniBrowserEnabled: Bool
     @Published private(set) var middleClickEnabled: Bool
     @Published private(set) var windowManagementEnabled: Bool
@@ -17,7 +16,6 @@ final class SuperAppState: ObservableObject {
     @Published private(set) var featurePermissionsGranted: Bool
     @Published private(set) var featurePermissionStatusText: String
 
-    private let cutPasteController: FinderCutPasteController
     private let miniBrowserController: MiniBrowserController
     private let globalHotKeyController: SuperGlobalHotKeyController
     private let middleClickController: MiddleClickController
@@ -27,7 +25,6 @@ final class SuperAppState: ObservableObject {
     private var permissionState: RequiredPermissionState
     private var permissionRefreshTimer: Timer?
     private var hasRequestedRequiredPermissions = false
-    private let cutShortcutDefaultsKey = "cutShortcutEnabled"
     private let miniBrowserDefaultsKey = "miniBrowserEnabled"
     private let middleClickDefaultsKey = "middleClickEnabled"
     private let windowManagementDefaultsKey = "windowManagementEnabled"
@@ -44,7 +41,6 @@ final class SuperAppState: ObservableObject {
     }
 
     init(
-        cutPasteController: FinderCutPasteController = FinderCutPasteController(),
         miniBrowserController: MiniBrowserController = MiniBrowserController(),
         globalHotKeyController: SuperGlobalHotKeyController = SuperGlobalHotKeyController(),
         middleClickController: MiddleClickController = MiddleClickController(),
@@ -54,7 +50,6 @@ final class SuperAppState: ObservableObject {
     ) {
         let initialPermissionState = Self.currentRequiredPermissionState()
 
-        self.cutPasteController = cutPasteController
         self.miniBrowserController = miniBrowserController
         self.globalHotKeyController = globalHotKeyController
         self.middleClickController = middleClickController
@@ -65,12 +60,6 @@ final class SuperAppState: ObservableObject {
         self.featurePermissionsGranted = initialPermissionState.allGranted
         self.featurePermissionStatusText = initialPermissionState.menuStatusText
         self.loginItemStatus = SMAppService.mainApp.status
-
-        if UserDefaults.standard.object(forKey: cutShortcutDefaultsKey) == nil {
-            self.cutShortcutEnabled = true
-        } else {
-            self.cutShortcutEnabled = UserDefaults.standard.bool(forKey: cutShortcutDefaultsKey)
-        }
 
         // Mini browser is session-only: always start closed on launch so it never
         // auto-opens after Super restarts or login. Hotkey/menu still toggle it during the session.
@@ -97,7 +86,7 @@ final class SuperAppState: ObservableObject {
 
         SuperLog.info(
             """
-            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); permissions=\(initialPermissionState.logDescription); cutShortcutEnabled=\(cutShortcutEnabled); miniBrowserEnabled=\(miniBrowserEnabled); middleClickEnabled=\(middleClickEnabled); windowManagementEnabled=\(windowManagementEnabled); brightScreenEnabled=\(brightScreenEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
+            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); permissions=\(initialPermissionState.logDescription); miniBrowserEnabled=\(miniBrowserEnabled); middleClickEnabled=\(middleClickEnabled); windowManagementEnabled=\(windowManagementEnabled); brightScreenEnabled=\(brightScreenEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
             """
         )
 
@@ -127,17 +116,6 @@ final class SuperAppState: ObservableObject {
 
         refreshLoginItemStatus()
         SuperLog.info("start-at-login status refreshed; status=\(loginItemStatus.logDescription)")
-    }
-
-    func setCutShortcutEnabled(_ isEnabled: Bool) {
-        guard canSetFeatureEnabled(isEnabled, featureName: "cut shortcut") else {
-            return
-        }
-
-        SuperLog.info("cut shortcut toggle requested; isEnabled=\(isEnabled)")
-        cutShortcutEnabled = isEnabled
-        UserDefaults.standard.set(isEnabled, forKey: cutShortcutDefaultsKey)
-        cutPasteController.setEnabled(isEnabled)
     }
 
     func setMiniBrowserEnabled(_ isEnabled: Bool) {
@@ -325,7 +303,6 @@ final class SuperAppState: ObservableObject {
         brightScreenController.setEnabled(brightScreenEnabled)
 
         guard featurePermissionsGranted else {
-            cutPasteController.setEnabled(false)
             miniBrowserController.setVisible(false)
             middleClickController.setEnabled(false)
             windowManagementController.setEnabled(false)
@@ -334,7 +311,6 @@ final class SuperAppState: ObservableObject {
         }
 
         miniBrowserController.setVisible(miniBrowserEnabled)
-        cutPasteController.setEnabled(cutShortcutEnabled)
         middleClickController.setEnabled(middleClickEnabled)
         windowManagementController.setEnabled(windowManagementEnabled)
         restoreFolderCopyMonitorIfNeeded()

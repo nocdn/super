@@ -32,16 +32,6 @@ struct SuperApp: App {
                 .help("Super needs Accessibility and Input Monitoring permissions to watch shortcuts and post native input events.")
 
             Toggle(
-                "⌘ + x to cut",
-                isOn: Binding(
-                    get: { appState.cutShortcutEnabled },
-                    set: { appState.setCutShortcutEnabled($0) }
-                )
-            )
-            .disabled(!appState.featurePermissionsGranted)
-            .help("When Finder is frontmost, Command-X copies the selected files, remembers them as cut items, and Command-V moves them with Finder's native Option-Command-V.")
-
-            Toggle(
                 "Mini browser",
                 isOn: Binding(
                     get: { appState.miniBrowserEnabled },
