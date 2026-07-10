@@ -8,6 +8,7 @@ final class SuperGlobalHotKeyController {
     enum Action: UInt32 {
         case toggleMiniBrowser = 1
         case toggleBrightScreen = 2
+        case toggleNoSleepLidClose = 3
 
         var shortcutDescription: String {
             switch self {
@@ -15,6 +16,8 @@ final class SuperGlobalHotKeyController {
                 return "Option-Command-B"
             case .toggleBrightScreen:
                 return "Option-B"
+            case .toggleNoSleepLidClose:
+                return "Option-Command-L"
             }
         }
     }
@@ -40,6 +43,11 @@ final class SuperGlobalHotKeyController {
             action: .toggleBrightScreen,
             keyCode: UInt32(kVK_ANSI_B),
             modifiers: UInt32(optionKey)
+        )
+        registerHotKey(
+            action: .toggleNoSleepLidClose,
+            keyCode: UInt32(kVK_ANSI_L),
+            modifiers: UInt32(cmdKey | optionKey)
         )
     }
 
@@ -87,6 +95,8 @@ final class SuperGlobalHotKeyController {
                 self.delegate?.toggleMiniBrowserFromShortcut()
             case .toggleBrightScreen:
                 self.delegate?.toggleBrightScreenFromShortcut()
+            case .toggleNoSleepLidClose:
+                self.delegate?.toggleNoSleepLidCloseFromShortcut()
             }
         }
 
@@ -161,6 +171,7 @@ final class SuperGlobalHotKeyController {
 protocol SuperGlobalHotKeyControllerDelegate: AnyObject {
     func toggleMiniBrowserFromShortcut()
     func toggleBrightScreenFromShortcut()
+    func toggleNoSleepLidCloseFromShortcut()
 }
 
 private let superGlobalHotKeyEventHandler: EventHandlerUPP = { _, event, userData in

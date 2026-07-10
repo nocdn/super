@@ -72,6 +72,17 @@ struct SuperApp: App {
             .keyboardShortcut("b", modifiers: [.option])
             .help("Boosts MacBook Pro XDR display brightness for non-HDR content using EDR engagement and gamma table scaling.")
 
+            Toggle(
+                appState.noSleepLidCloseEnabled ? "Not sleeping on close" : "No sleep lid close",
+                isOn: Binding(
+                    get: { appState.noSleepLidCloseEnabled },
+                    set: { appState.setNoSleepLidCloseEnabled($0) }
+                )
+            )
+            .keyboardShortcut("l", modifiers: [.command, .option])
+            .disabled(appState.noSleepLidCloseIsBusy)
+            .help("When enabled, keeps the Mac awake when the lid closes (sudo pmset disablesleep). Uses Touch ID when configured for sudo. Super starts with this off so lid-close sleep is normal. Shortcut: Option-Command-L.")
+
             Menu("Monitor copy folder") {
                 Toggle(
                     "Enable monitoring",

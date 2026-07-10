@@ -11,6 +11,9 @@ final class SuperAppState: ObservableObject {
     @Published private(set) var middleClickEnabled: Bool
     @Published private(set) var windowManagementEnabled: Bool
     @Published private(set) var brightScreenEnabled: Bool
+    /// Reflects the live kernel `SleepDisabled` flag (lid-close sleep suppressed when true).
+    @Published private(set) var noSleepLidCloseEnabled: Bool
+    @Published private(set) var noSleepLidCloseIsBusy: Bool
     @Published private(set) var monitorCopyFolderEnabled: Bool
     @Published private(set) var monitorCopyFolderPath: String?
     @Published private(set) var featurePermissionsGranted: Bool
@@ -21,9 +24,11 @@ final class SuperAppState: ObservableObject {
     private let middleClickController: MiddleClickController
     private let windowManagementController: WindowManagementController
     private let brightScreenController: BrightScreenController
+    private let noSleepLidCloseController: NoSleepLidCloseController
     private let folderCopyMonitorController: FolderCopyMonitorController
     private var permissionState: RequiredPermissionState
     private var permissionRefreshTimer: Timer?
+    private var noSleepLidCloseRefreshTimer: Timer?
     private var hasRequestedRequiredPermissions = false
     private let miniBrowserDefaultsKey = "miniBrowserEnabled"
     private let middleClickDefaultsKey = "middleClickEnabled"
@@ -46,6 +51,7 @@ final class SuperAppState: ObservableObject {
         middleClickController: MiddleClickController = MiddleClickController(),
         windowManagementController: WindowManagementController = WindowManagementController(),
         brightScreenController: BrightScreenController = BrightScreenController(),
+        noSleepLidCloseController: NoSleepLidCloseController = NoSleepLidCloseController(),
         folderCopyMonitorController: FolderCopyMonitorController = FolderCopyMonitorController()
     ) {
         let initialPermissionState = Self.currentRequiredPermissionState()
@@ -55,6 +61,7 @@ final class SuperAppState: ObservableObject {
         self.middleClickController = middleClickController
         self.windowManagementController = windowManagementController
         self.brightScreenController = brightScreenController
+        self.noSleepLidCloseController = noSleepLidCloseController
         self.folderCopyMonitorController = folderCopyMonitorController
         self.permissionState = initialPermissionState
         self.featurePermissionsGranted = initialPermissionState.allGranted
@@ -76,6 +83,12 @@ final class SuperAppState: ObservableObject {
 
         self.brightScreenEnabled = UserDefaults.standard.bool(forKey: brightScreenDefaultsKey)
 
+        // No Sleep on lid close is session-only and always starts disabled (Mac sleeps
+        // on lid close like normal). It is never restored from UserDefaults. The live
+        // menu state is still driven by the real `SleepDisabled` flag after launch cleanup.
+        self.noSleepLidCloseEnabled = false
+        self.noSleepLidCloseIsBusy = false
+
         self.monitorCopyFolderEnabled = UserDefaults.standard.bool(forKey: monitorCopyFolderDefaultsKey)
         self.monitorCopyFolderPath = UserDefaults.standard.string(forKey: monitorCopyFolderPathDefaultsKey)
 
@@ -86,7 +99,7 @@ final class SuperAppState: ObservableObject {
 
         SuperLog.info(
             """
-            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); permissions=\(initialPermissionState.logDescription); miniBrowserEnabled=\(miniBrowserEnabled); middleClickEnabled=\(middleClickEnabled); windowManagementEnabled=\(windowManagementEnabled); brightScreenEnabled=\(brightScreenEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
+            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); permissions=\(initialPermissionState.logDescription); miniBrowserEnabled=\(miniBrowserEnabled); middleClickEnabled=\(middleClickEnabled); windowManagementEnabled=\(windowManagementEnabled); brightScreenEnabled=\(brightScreenEnabled); noSleepLidCloseEnabled=\(noSleepLidCloseEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
             """
         )
 
@@ -98,6 +111,8 @@ final class SuperAppState: ObservableObject {
             self?.applyFeatureActivation(reason: "launch")
             self?.globalHotKeyController.start()
             self?.schedulePermissionRefresh()
+            self?.resetNoSleepLidCloseOnLaunch()
+            self?.scheduleNoSleepLidCloseRefresh()
         }
     }
 
@@ -160,9 +175,57 @@ final class SuperAppState: ObservableObject {
         brightScreenController.setEnabled(isEnabled)
     }
 
+    /// Toggles kernel lid-close sleep via `sudo pmset`. Menu state always re-syncs from
+    /// the live `SleepDisabled` flag so the checkmark stays accurate.
+    func setNoSleepLidCloseEnabled(_ isEnabled: Bool) {
+        guard !noSleepLidCloseIsBusy else {
+            SuperLog.info("no sleep lid close toggle ignored because a change is already in progress")
+            refreshNoSleepLidCloseFromSystem(reason: "busy toggle ignored")
+            return
+        }
+
+        let currentlyEnabled = noSleepLidCloseController.isSleepDisabled()
+        guard currentlyEnabled != isEnabled else {
+            noSleepLidCloseEnabled = currentlyEnabled
+            SuperLog.info("no sleep lid close already at requested state; isEnabled=\(isEnabled)")
+            return
+        }
+
+        SuperLog.info("no sleep lid close toggle requested; isEnabled=\(isEnabled); currentlyEnabled=\(currentlyEnabled)")
+        noSleepLidCloseIsBusy = true
+
+        // Bring Super forward so the Touch ID / password sheet is visible for a menu-bar app.
+        NSApp.activate(ignoringOtherApps: true)
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+
+            do {
+                try self.noSleepLidCloseController.setSleepDisabled(isEnabled)
+                SuperLog.info("no sleep lid close privileged change succeeded; requested=\(isEnabled)")
+            } catch {
+                SuperLog.error("no sleep lid close privileged change failed", error: error)
+            }
+
+            await MainActor.run {
+                self.noSleepLidCloseIsBusy = false
+                self.refreshNoSleepLidCloseFromSystem(reason: "after toggle")
+            }
+        }
+    }
+
     func prepareForTermination() {
         SuperLog.info("app preparing for termination")
         brightScreenController.prepareForTermination()
+        // Restore normal lid sleep when credentials are still cached (no prompt on quit).
+        // Avoid interactive sudo here — a Touch ID sheet would hang app termination.
+        if noSleepLidCloseController.isSleepDisabled() {
+            SuperLog.info("restoring lid sleep on termination (non-interactive)")
+            let restored = noSleepLidCloseController.tryRestoreSleepWithoutPrompt()
+            if !restored {
+                SuperLog.warning("SleepDisabled still on after Super quit; toggle it off from Super or run: sudo pmset -a disablesleep 0")
+            }
+        }
     }
 
     func openLogFile() {
@@ -332,6 +395,46 @@ final class SuperAppState: ObservableObject {
         }
     }
 
+    /// On every Super launch, prefer normal lid-close sleep (feature off by default).
+    /// Uses non-interactive sudo only so launch never pops Touch ID / password.
+    private func resetNoSleepLidCloseOnLaunch() {
+        SuperLog.info("no sleep lid close launch reset starting")
+        Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+
+            let wasDisabled = self.noSleepLidCloseController.isSleepDisabled()
+            if wasDisabled {
+                SuperLog.info("SleepDisabled was on at launch; attempting silent restore so Super starts with normal lid sleep")
+                _ = self.noSleepLidCloseController.tryRestoreSleepWithoutPrompt()
+            }
+
+            await MainActor.run {
+                self.refreshNoSleepLidCloseFromSystem(reason: "launch reset")
+            }
+        }
+    }
+
+    private func scheduleNoSleepLidCloseRefresh() {
+        noSleepLidCloseRefreshTimer?.invalidate()
+        // Keep the menu checkmark aligned with the real kernel flag (e.g. if something
+        // else changes `pmset`, or a timed external tool clears SleepDisabled).
+        noSleepLidCloseRefreshTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            self?.refreshNoSleepLidCloseFromSystem(reason: "periodic refresh")
+        }
+    }
+
+    private func refreshNoSleepLidCloseFromSystem(reason: String) {
+        guard !noSleepLidCloseIsBusy else {
+            return
+        }
+
+        let actual = noSleepLidCloseController.isSleepDisabled()
+        if actual != noSleepLidCloseEnabled {
+            SuperLog.info("no sleep lid close state refreshed; reason=\(reason); previous=\(noSleepLidCloseEnabled); actual=\(actual)")
+            noSleepLidCloseEnabled = actual
+        }
+    }
+
     private func refreshRequiredPermissions() {
         let currentState = Self.currentRequiredPermissionState()
         guard currentState != permissionState else {
@@ -409,6 +512,11 @@ extension SuperAppState: SuperGlobalHotKeyControllerDelegate {
     func toggleBrightScreenFromShortcut() {
         SuperLog.info("bright screen shortcut requested toggle; currentlyEnabled=\(brightScreenEnabled)")
         setBrightScreenEnabled(!brightScreenEnabled)
+    }
+
+    func toggleNoSleepLidCloseFromShortcut() {
+        SuperLog.info("no sleep lid close shortcut requested toggle; currentlyEnabled=\(noSleepLidCloseEnabled)")
+        setNoSleepLidCloseEnabled(!noSleepLidCloseEnabled)
     }
 }
 
