@@ -107,11 +107,15 @@ final class WindowManagementController {
             &eventHotKeyID
         )
 
-        guard status == noErr,
-              eventHotKeyID.signature == WindowManagementAction.signature,
+        guard status == noErr else {
+            return status
+        }
+
+        guard eventHotKeyID.signature == WindowManagementAction.signature,
               let action = WindowManagementAction(rawValue: eventHotKeyID.id)
         else {
-            return status
+            // Let other Super hotkey handlers (Bright Screen, Mini browser) receive this event.
+            return OSStatus(eventNotHandledErr) // eventNotHandledErr is Int in Swift Carbon headers
         }
 
         DispatchQueue.main.async { [weak self] in

@@ -11,6 +11,7 @@ final class SuperAppState: ObservableObject {
     @Published private(set) var miniBrowserEnabled: Bool
     @Published private(set) var middleClickEnabled: Bool
     @Published private(set) var windowManagementEnabled: Bool
+    @Published private(set) var brightScreenEnabled: Bool
     @Published private(set) var monitorCopyFolderEnabled: Bool
     @Published private(set) var monitorCopyFolderPath: String?
     @Published private(set) var featurePermissionsGranted: Bool
@@ -18,9 +19,10 @@ final class SuperAppState: ObservableObject {
 
     private let cutPasteController: FinderCutPasteController
     private let miniBrowserController: MiniBrowserController
-    private let miniBrowserShortcutController: MiniBrowserShortcutController
+    private let globalHotKeyController: SuperGlobalHotKeyController
     private let middleClickController: MiddleClickController
     private let windowManagementController: WindowManagementController
+    private let brightScreenController: BrightScreenController
     private let folderCopyMonitorController: FolderCopyMonitorController
     private var permissionState: RequiredPermissionState
     private var permissionRefreshTimer: Timer?
@@ -29,6 +31,7 @@ final class SuperAppState: ObservableObject {
     private let miniBrowserDefaultsKey = "miniBrowserEnabled"
     private let middleClickDefaultsKey = "middleClickEnabled"
     private let windowManagementDefaultsKey = "windowManagementEnabled"
+    private let brightScreenDefaultsKey = "brightScreenEnabled"
     private let monitorCopyFolderDefaultsKey = "monitorCopyFolderEnabled"
     private let monitorCopyFolderPathDefaultsKey = "monitorCopyFolderPath"
 
@@ -43,18 +46,20 @@ final class SuperAppState: ObservableObject {
     init(
         cutPasteController: FinderCutPasteController = FinderCutPasteController(),
         miniBrowserController: MiniBrowserController = MiniBrowserController(),
-        miniBrowserShortcutController: MiniBrowserShortcutController = MiniBrowserShortcutController(),
+        globalHotKeyController: SuperGlobalHotKeyController = SuperGlobalHotKeyController(),
         middleClickController: MiddleClickController = MiddleClickController(),
         windowManagementController: WindowManagementController = WindowManagementController(),
+        brightScreenController: BrightScreenController = BrightScreenController(),
         folderCopyMonitorController: FolderCopyMonitorController = FolderCopyMonitorController()
     ) {
         let initialPermissionState = Self.currentRequiredPermissionState()
 
         self.cutPasteController = cutPasteController
         self.miniBrowserController = miniBrowserController
-        self.miniBrowserShortcutController = miniBrowserShortcutController
+        self.globalHotKeyController = globalHotKeyController
         self.middleClickController = middleClickController
         self.windowManagementController = windowManagementController
+        self.brightScreenController = brightScreenController
         self.folderCopyMonitorController = folderCopyMonitorController
         self.permissionState = initialPermissionState
         self.featurePermissionsGranted = initialPermissionState.allGranted
@@ -67,11 +72,10 @@ final class SuperAppState: ObservableObject {
             self.cutShortcutEnabled = UserDefaults.standard.bool(forKey: cutShortcutDefaultsKey)
         }
 
-        if UserDefaults.standard.object(forKey: miniBrowserDefaultsKey) == nil {
-            self.miniBrowserEnabled = true
-        } else {
-            self.miniBrowserEnabled = UserDefaults.standard.bool(forKey: miniBrowserDefaultsKey)
-        }
+        // Mini browser is session-only: always start closed on launch so it never
+        // auto-opens after Super restarts or login. Hotkey/menu still toggle it during the session.
+        self.miniBrowserEnabled = false
+        UserDefaults.standard.set(false, forKey: miniBrowserDefaultsKey)
 
         self.middleClickEnabled = UserDefaults.standard.bool(forKey: middleClickDefaultsKey)
 
@@ -81,27 +85,31 @@ final class SuperAppState: ObservableObject {
             self.windowManagementEnabled = UserDefaults.standard.bool(forKey: windowManagementDefaultsKey)
         }
 
+        self.brightScreenEnabled = UserDefaults.standard.bool(forKey: brightScreenDefaultsKey)
+
         self.monitorCopyFolderEnabled = UserDefaults.standard.bool(forKey: monitorCopyFolderDefaultsKey)
         self.monitorCopyFolderPath = UserDefaults.standard.string(forKey: monitorCopyFolderPathDefaultsKey)
 
-        self.miniBrowserShortcutController.delegate = self
+        self.globalHotKeyController.delegate = self
         self.miniBrowserController.onCloseShortcut = { [weak self] in
             self?.disableMiniBrowserFromWindowShortcut()
         }
 
         SuperLog.info(
             """
-            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); permissions=\(initialPermissionState.logDescription); cutShortcutEnabled=\(cutShortcutEnabled); miniBrowserEnabled=\(miniBrowserEnabled); middleClickEnabled=\(middleClickEnabled); windowManagementEnabled=\(windowManagementEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
+            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); permissions=\(initialPermissionState.logDescription); cutShortcutEnabled=\(cutShortcutEnabled); miniBrowserEnabled=\(miniBrowserEnabled); middleClickEnabled=\(middleClickEnabled); windowManagementEnabled=\(windowManagementEnabled); brightScreenEnabled=\(brightScreenEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
             """
         )
 
+        // Register global hotkeys and activate features after the app run loop is up.
+        // Carbon hotkeys registered during SuperAppState.init (before NSApplication is ready)
+        // can appear registered but never fire.
         DispatchQueue.main.async { [weak self] in
             self?.requestRequiredPermissionsIfNeeded()
             self?.applyFeatureActivation(reason: "launch")
+            self?.globalHotKeyController.start()
             self?.schedulePermissionRefresh()
         }
-
-        miniBrowserShortcutController.start()
     }
 
     func setStartsAtLogin(_ shouldStartAtLogin: Bool) {
@@ -163,6 +171,20 @@ final class SuperAppState: ObservableObject {
         windowManagementEnabled = isEnabled
         UserDefaults.standard.set(isEnabled, forKey: windowManagementDefaultsKey)
         windowManagementController.setEnabled(isEnabled)
+    }
+
+    /// Bright Screen only needs CoreGraphics/Metal display access; it is not gated on
+    /// Accessibility / Input Monitoring like the other Super features.
+    func setBrightScreenEnabled(_ isEnabled: Bool) {
+        SuperLog.info("bright screen toggle requested; isEnabled=\(isEnabled)")
+        brightScreenEnabled = isEnabled
+        UserDefaults.standard.set(isEnabled, forKey: brightScreenDefaultsKey)
+        brightScreenController.setEnabled(isEnabled)
+    }
+
+    func prepareForTermination() {
+        SuperLog.info("app preparing for termination")
+        brightScreenController.prepareForTermination()
     }
 
     func openLogFile() {
@@ -297,7 +319,10 @@ final class SuperAppState: ObservableObject {
     }
 
     private func applyFeatureActivation(reason: String) {
-        SuperLog.info("app state applying feature activation; reason=\(reason); permissionsGranted=\(featurePermissionsGranted)")
+        SuperLog.info("app state applying feature activation; reason=\(reason); permissionsGranted=\(featurePermissionsGranted); brightScreenEnabled=\(brightScreenEnabled)")
+
+        // Bright Screen does not require Accessibility / Input Monitoring.
+        brightScreenController.setEnabled(brightScreenEnabled)
 
         guard featurePermissionsGranted else {
             cutPasteController.setEnabled(false)
@@ -393,7 +418,7 @@ final class SuperAppState: ObservableObject {
     }
 }
 
-extension SuperAppState: MiniBrowserShortcutControllerDelegate {
+extension SuperAppState: SuperGlobalHotKeyControllerDelegate {
     func toggleMiniBrowserFromShortcut() {
         guard featurePermissionsGranted else {
             SuperLog.info("mini browser shortcut ignored until required permissions are granted; permissions=\(permissionState.logDescription)")
@@ -403,6 +428,11 @@ extension SuperAppState: MiniBrowserShortcutControllerDelegate {
 
         SuperLog.info("mini browser shortcut requested toggle")
         setMiniBrowserEnabled(!miniBrowserEnabled)
+    }
+
+    func toggleBrightScreenFromShortcut() {
+        SuperLog.info("bright screen shortcut requested toggle; currentlyEnabled=\(brightScreenEnabled)")
+        setBrightScreenEnabled(!brightScreenEnabled)
     }
 }
 

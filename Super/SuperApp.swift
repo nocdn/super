@@ -3,6 +3,7 @@ import SwiftUI
 
 @main
 struct SuperApp: App {
+    @NSApplicationDelegateAdaptor(SuperAppDelegate.self) private var appDelegate
     @StateObject private var appState: SuperAppState
 
     init() {
@@ -71,6 +72,16 @@ struct SuperApp: App {
             .disabled(!appState.featurePermissionsGranted)
             .help("Enables Option-H/L/K/J/U/O/N/Comma, Option-Space, and Option-G window placement shortcuts.")
 
+            Toggle(
+                "Bright Screen",
+                isOn: Binding(
+                    get: { appState.brightScreenEnabled },
+                    set: { appState.setBrightScreenEnabled($0) }
+                )
+            )
+            .keyboardShortcut("b", modifiers: [.option])
+            .help("Boosts MacBook Pro XDR display brightness for non-HDR content using EDR engagement and gamma table scaling.")
+
             Menu("Monitor copy folder") {
                 Toggle(
                     "Enable monitoring",
@@ -131,5 +142,12 @@ struct SuperApp: App {
             .help("Stops Super's background features and exits the menu bar app.")
         }
         .menuBarExtraStyle(.menu)
+    }
+}
+
+/// Restores display color state when Super quits so a Bright Screen boost cannot stick.
+final class SuperAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationWillTerminate(_ notification: Notification) {
+        SuperAppState.shared.prepareForTermination()
     }
 }
