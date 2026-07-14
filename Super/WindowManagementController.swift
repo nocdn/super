@@ -340,11 +340,17 @@ final class WindowManagementController {
             return false
         }
 
-        let sizeError = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue)
+        let initialSizeError = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue)
         let positionError = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, positionValue)
+        // macOS constrains a size write to the window's current screen position.
+        // Reapply it after moving so the complete target frame fits on the first action.
+        let finalSizeError = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue)
 
-        guard sizeError == .success, positionError == .success else {
-            SuperLog.error("window management could not set focused window frame; reason=\(reason); app=\(appName); targetFrame=\(Self.describe(frame)); sizeError=\(sizeError.rawValue); positionError=\(positionError.rawValue)")
+        guard initialSizeError == .success,
+              positionError == .success,
+              finalSizeError == .success
+        else {
+            SuperLog.error("window management could not set focused window frame; reason=\(reason); app=\(appName); targetFrame=\(Self.describe(frame)); initialSizeError=\(initialSizeError.rawValue); positionError=\(positionError.rawValue); finalSizeError=\(finalSizeError.rawValue)")
             return false
         }
 
