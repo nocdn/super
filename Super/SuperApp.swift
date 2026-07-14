@@ -81,7 +81,7 @@ struct SuperApp: App {
             )
             .keyboardShortcut("s", modifiers: [.command, .option])
             .disabled(appState.noSleepLidCloseIsBusy)
-            .help("When enabled, keeps the Mac awake when the lid closes (sudo pmset disablesleep). Uses Touch ID when configured for sudo. Super starts with this off so lid-close sleep is normal. Shortcut: Option-Command-S.")
+            .help("Reflects the live lid-close sleep state. When enabled, keeps the Mac awake when the lid closes and reminds you after two hours. Shortcut: Option-Command-S.")
 
             Menu("Monitor copy folder") {
                 Toggle(

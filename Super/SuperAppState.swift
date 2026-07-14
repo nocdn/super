@@ -26,10 +26,12 @@ final class SuperAppState: ObservableObject {
     private let windowManagementController: WindowManagementController
     private let brightScreenController: BrightScreenController
     private let noSleepLidCloseController: NoSleepLidCloseController
+    private let noSleepLidCloseReminderController: NoSleepLidCloseReminderController
     private let folderCopyMonitorController: FolderCopyMonitorController
     private var permissionState: RequiredPermissionState
     private var permissionRefreshTimer: Timer?
     private var noSleepLidCloseRefreshTimer: Timer?
+    private var noSleepLidCloseEnabledBySuper = false
     private var hasRequestedAccessibilityPermission = false
     private var hasRequestedInputMonitoringPermission = false
     private var isRelaunchingForPermissionTransition = false
@@ -55,9 +57,11 @@ final class SuperAppState: ObservableObject {
         windowManagementController: WindowManagementController = WindowManagementController(),
         brightScreenController: BrightScreenController = BrightScreenController(),
         noSleepLidCloseController: NoSleepLidCloseController = NoSleepLidCloseController(),
+        noSleepLidCloseReminderController: NoSleepLidCloseReminderController = NoSleepLidCloseReminderController(),
         folderCopyMonitorController: FolderCopyMonitorController = FolderCopyMonitorController()
     ) {
         let initialPermissionState = Self.currentRequiredPermissionState()
+        let initialNoSleepLidCloseEnabled = noSleepLidCloseController.isSleepDisabled()
 
         self.miniBrowserController = miniBrowserController
         self.globalHotKeyController = globalHotKeyController
@@ -65,6 +69,7 @@ final class SuperAppState: ObservableObject {
         self.windowManagementController = windowManagementController
         self.brightScreenController = brightScreenController
         self.noSleepLidCloseController = noSleepLidCloseController
+        self.noSleepLidCloseReminderController = noSleepLidCloseReminderController
         self.folderCopyMonitorController = folderCopyMonitorController
         self.permissionState = initialPermissionState
         self.featurePermissionsGranted = initialPermissionState.allGranted
@@ -86,10 +91,9 @@ final class SuperAppState: ObservableObject {
 
         self.brightScreenEnabled = UserDefaults.standard.bool(forKey: brightScreenDefaultsKey)
 
-        // No Sleep on lid close is session-only and always starts disabled (Mac sleeps
-        // on lid close like normal). It is never restored from UserDefaults. The live
-        // menu state is still driven by the real `SleepDisabled` flag after launch cleanup.
-        self.noSleepLidCloseEnabled = false
+        // Read the live kernel state so manually applied pmset changes are reflected
+        // as soon as the menu appears.
+        self.noSleepLidCloseEnabled = initialNoSleepLidCloseEnabled
         self.noSleepLidCloseIsBusy = false
 
         self.monitorCopyFolderEnabled = UserDefaults.standard.bool(forKey: monitorCopyFolderDefaultsKey)
@@ -98,6 +102,12 @@ final class SuperAppState: ObservableObject {
         self.globalHotKeyController.delegate = self
         self.miniBrowserController.onCloseShortcut = { [weak self] in
             self?.disableMiniBrowserFromWindow()
+        }
+        self.noSleepLidCloseReminderController.onDisableRequested = { [weak self] in
+            self?.setNoSleepLidCloseEnabled(false)
+        }
+        self.noSleepLidCloseReminderController.onSnoozeRequested = { [weak self] in
+            self?.snoozeNoSleepLidCloseReminder()
         }
 
         SuperLog.info(
@@ -114,7 +124,7 @@ final class SuperAppState: ObservableObject {
             self?.applyFeatureActivation(reason: "launch")
             self?.globalHotKeyController.start()
             self?.schedulePermissionRefresh()
-            self?.resetNoSleepLidCloseOnLaunch()
+            self?.refreshNoSleepLidCloseFromSystem(reason: "launch")
             self?.scheduleNoSleepLidCloseRefresh()
         }
     }
@@ -190,6 +200,7 @@ final class SuperAppState: ObservableObject {
         let currentlyEnabled = noSleepLidCloseController.isSleepDisabled()
         guard currentlyEnabled != isEnabled else {
             noSleepLidCloseEnabled = currentlyEnabled
+            noSleepLidCloseReminderController.setNoSleepEnabled(currentlyEnabled)
             SuperLog.info("no sleep lid close already at requested state; isEnabled=\(isEnabled)")
             return
         }
@@ -202,15 +213,21 @@ final class SuperAppState: ObservableObject {
 
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
+            let changeSucceeded: Bool
 
             do {
                 try self.noSleepLidCloseController.setSleepDisabled(isEnabled)
+                changeSucceeded = true
                 SuperLog.info("no sleep lid close privileged change succeeded; requested=\(isEnabled)")
             } catch {
+                changeSucceeded = false
                 SuperLog.error("no sleep lid close privileged change failed", error: error)
             }
 
             await MainActor.run {
+                if changeSucceeded {
+                    self.noSleepLidCloseEnabledBySuper = isEnabled
+                }
                 self.noSleepLidCloseIsBusy = false
                 self.refreshNoSleepLidCloseFromSystem(reason: "after toggle")
             }
@@ -222,9 +239,12 @@ final class SuperAppState: ObservableObject {
         brightScreenController.prepareForTermination()
         // Restore normal lid sleep when credentials are still cached (no prompt on quit).
         // Avoid interactive sudo here — a Touch ID sheet would hang app termination.
-        if noSleepLidCloseController.isSleepDisabled() {
+        if noSleepLidCloseEnabledBySuper && noSleepLidCloseController.isSleepDisabled() {
             SuperLog.info("restoring lid sleep on termination (non-interactive)")
             let restored = noSleepLidCloseController.tryRestoreSleepWithoutPrompt()
+            if restored {
+                noSleepLidCloseReminderController.setNoSleepEnabled(false)
+            }
             if !restored {
                 SuperLog.warning("SleepDisabled still on after Super quit; toggle it off from Super or run: sudo pmset -a disablesleep 0")
             }
@@ -398,25 +418,6 @@ final class SuperAppState: ObservableObject {
         }
     }
 
-    /// On every Super launch, prefer normal lid-close sleep (feature off by default).
-    /// Uses non-interactive sudo only so launch never pops Touch ID / password.
-    private func resetNoSleepLidCloseOnLaunch() {
-        SuperLog.info("no sleep lid close launch reset starting")
-        Task.detached(priority: .utility) { [weak self] in
-            guard let self else { return }
-
-            let wasDisabled = self.noSleepLidCloseController.isSleepDisabled()
-            if wasDisabled {
-                SuperLog.info("SleepDisabled was on at launch; attempting silent restore so Super starts with normal lid sleep")
-                _ = self.noSleepLidCloseController.tryRestoreSleepWithoutPrompt()
-            }
-
-            await MainActor.run {
-                self.refreshNoSleepLidCloseFromSystem(reason: "launch reset")
-            }
-        }
-    }
-
     private func scheduleNoSleepLidCloseRefresh() {
         noSleepLidCloseRefreshTimer?.invalidate()
         // Keep the menu checkmark aligned with the real kernel flag (e.g. if something
@@ -435,7 +436,20 @@ final class SuperAppState: ObservableObject {
         if actual != noSleepLidCloseEnabled {
             SuperLog.info("no sleep lid close state refreshed; reason=\(reason); previous=\(noSleepLidCloseEnabled); actual=\(actual)")
             noSleepLidCloseEnabled = actual
+            if !actual {
+                noSleepLidCloseEnabledBySuper = false
+            }
         }
+        noSleepLidCloseReminderController.setNoSleepEnabled(actual)
+    }
+
+    private func snoozeNoSleepLidCloseReminder() {
+        refreshNoSleepLidCloseFromSystem(reason: "before reminder snooze")
+        guard noSleepLidCloseEnabled else {
+            return
+        }
+
+        noSleepLidCloseReminderController.snooze()
     }
 
     private func refreshRequiredPermissions() {
