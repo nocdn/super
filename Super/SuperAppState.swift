@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Combine
+import IOKit.hidsystem
 import ServiceManagement
 
 final class SuperAppState: ObservableObject {
@@ -29,7 +30,9 @@ final class SuperAppState: ObservableObject {
     private var permissionState: RequiredPermissionState
     private var permissionRefreshTimer: Timer?
     private var noSleepLidCloseRefreshTimer: Timer?
-    private var hasRequestedRequiredPermissions = false
+    private var hasRequestedAccessibilityPermission = false
+    private var hasRequestedInputMonitoringPermission = false
+    private var isRelaunchingForPermissionTransition = false
     private let miniBrowserDefaultsKey = "miniBrowserEnabled"
     private let middleClickDefaultsKey = "middleClickEnabled"
     private let windowManagementDefaultsKey = "windowManagementEnabled"
@@ -436,7 +439,19 @@ final class SuperAppState: ObservableObject {
     }
 
     private func refreshRequiredPermissions() {
-        let currentState = Self.currentRequiredPermissionState()
+        let inputMonitoringTrusted = Self.isInputMonitoringTrusted()
+        if inputMonitoringTrusted != permissionState.inputMonitoringTrusted {
+            handleInputMonitoringStateChange(
+                inputMonitoringTrusted,
+                reason: inputMonitoringTrusted ? "permission granted" : "permission revoked"
+            )
+            return
+        }
+
+        let currentState = RequiredPermissionState(
+            accessibilityTrusted: inputMonitoringTrusted ? AXIsProcessTrusted() : nil,
+            inputMonitoringTrusted: inputMonitoringTrusted
+        )
         guard currentState != permissionState else {
             return
         }
@@ -445,33 +460,105 @@ final class SuperAppState: ObservableObject {
         permissionState = currentState
         featurePermissionsGranted = currentState.allGranted
         featurePermissionStatusText = currentState.menuStatusText
+        requestRequiredPermissionsIfNeeded()
         applyFeatureActivation(reason: "permission state changed")
     }
 
     private func requestRequiredPermissionsIfNeeded() {
-        guard !hasRequestedRequiredPermissions, !featurePermissionsGranted else {
+        guard !featurePermissionsGranted else {
             return
         }
 
-        hasRequestedRequiredPermissions = true
-        SuperLog.info("requesting missing required permissions; permissions=\(permissionState.logDescription)")
-
-        if !permissionState.accessibilityTrusted {
-            let promptOption = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-            let options = [promptOption: true] as CFDictionary
-            _ = AXIsProcessTrustedWithOptions(options)
-        }
-
         if !permissionState.inputMonitoringTrusted {
-            _ = CGRequestListenEventAccess()
+            guard !hasRequestedInputMonitoringPermission else {
+                return
+            }
+
+            hasRequestedInputMonitoringPermission = true
+            SuperLog.info("requesting Input Monitoring permission before checking Accessibility")
+            if IOHIDRequestAccess(kIOHIDRequestTypeListenEvent) {
+                handleInputMonitoringStateChange(true, reason: "request returned granted")
+            }
+            return
         }
+
+        guard permissionState.accessibilityTrusted != true,
+              !hasRequestedAccessibilityPermission else {
+            return
+        }
+
+        hasRequestedAccessibilityPermission = true
+        SuperLog.info("requesting Accessibility permission after Input Monitoring")
+        let promptOption = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        let options = [promptOption: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(options)
     }
 
     private static func currentRequiredPermissionState() -> RequiredPermissionState {
-        RequiredPermissionState(
-            accessibilityTrusted: AXIsProcessTrusted(),
-            inputMonitoringTrusted: CGPreflightListenEventAccess()
+        let inputMonitoringTrusted = isInputMonitoringTrusted()
+        return RequiredPermissionState(
+            accessibilityTrusted: inputMonitoringTrusted ? AXIsProcessTrusted() : nil,
+            inputMonitoringTrusted: inputMonitoringTrusted
         )
+    }
+
+    private static func isInputMonitoringTrusted() -> Bool {
+        IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
+    }
+
+    private func handleInputMonitoringStateChange(_ isTrusted: Bool, reason: String) {
+        guard isTrusted != permissionState.inputMonitoringTrusted else {
+            return
+        }
+
+        let previousState = permissionState
+        let currentState = RequiredPermissionState(
+            accessibilityTrusted: nil,
+            inputMonitoringTrusted: isTrusted
+        )
+        SuperLog.info("Input Monitoring permission state changed; reason=\(reason); previous=\(previousState.logDescription); current=\(currentState.logDescription)")
+        permissionState = currentState
+        featurePermissionsGranted = false
+        featurePermissionStatusText = currentState.menuStatusText
+        applyFeatureActivation(reason: "Input Monitoring permission state changed")
+        relaunchForPermissionTransition(reason: reason)
+    }
+
+    private func relaunchForPermissionTransition(reason: String) {
+        guard !isRelaunchingForPermissionTransition else {
+            return
+        }
+
+        isRelaunchingForPermissionTransition = true
+        permissionRefreshTimer?.invalidate()
+        permissionRefreshTimer = nil
+
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = false
+        configuration.createsNewApplicationInstance = true
+        SuperLog.info("relaunching after Input Monitoring permission transition; reason=\(reason)")
+
+        NSWorkspace.shared.openApplication(
+            at: Bundle.main.bundleURL,
+            configuration: configuration
+        ) { [weak self] runningApplication, error in
+            DispatchQueue.main.async {
+                guard let self else {
+                    return
+                }
+
+                if let error {
+                    SuperLog.error("could not relaunch after Input Monitoring permission transition", error: error)
+                    self.isRelaunchingForPermissionTransition = false
+                    self.schedulePermissionRefresh()
+                    self.requestRequiredPermissionsIfNeeded()
+                    return
+                }
+
+                SuperLog.info("replacement app instance launched; processIdentifier=\(runningApplication?.processIdentifier ?? 0); terminating current instance")
+                NSApp.terminate(nil)
+            }
+        }
     }
 
     private func registerLoginItemIfNeeded() throws {
@@ -521,31 +608,28 @@ extension SuperAppState: SuperGlobalHotKeyControllerDelegate {
 }
 
 private struct RequiredPermissionState: Equatable {
-    let accessibilityTrusted: Bool
+    let accessibilityTrusted: Bool?
     let inputMonitoringTrusted: Bool
 
     var allGranted: Bool {
-        accessibilityTrusted && inputMonitoringTrusted
+        accessibilityTrusted == true && inputMonitoringTrusted
     }
 
     var menuStatusText: String {
-        guard !allGranted else {
-            return "Permissions granted"
+        guard inputMonitoringTrusted else {
+            return "Permissions needed: Input Monitoring"
         }
 
-        var missing: [String] = []
-        if !accessibilityTrusted {
-            missing.append("Accessibility")
-        }
-        if !inputMonitoringTrusted {
-            missing.append("Input Monitoring")
+        guard accessibilityTrusted == true else {
+            return "Permissions needed: Accessibility"
         }
 
-        return "Permissions needed: \(missing.joined(separator: ", "))"
+        return "Permissions granted"
     }
 
     var logDescription: String {
-        "accessibilityTrusted=\(accessibilityTrusted); inputMonitoringTrusted=\(inputMonitoringTrusted)"
+        let accessibilityDescription = accessibilityTrusted.map { String($0) } ?? "unchecked"
+        return "accessibilityTrusted=\(accessibilityDescription); inputMonitoringTrusted=\(inputMonitoringTrusted)"
     }
 }
 
