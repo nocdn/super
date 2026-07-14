@@ -94,7 +94,7 @@ final class SuperAppState: ObservableObject {
 
         self.globalHotKeyController.delegate = self
         self.miniBrowserController.onCloseShortcut = { [weak self] in
-            self?.disableMiniBrowserFromWindowShortcut()
+            self?.disableMiniBrowserFromWindow()
         }
 
         SuperLog.info(
@@ -379,12 +379,12 @@ final class SuperAppState: ObservableObject {
         restoreFolderCopyMonitorIfNeeded()
     }
 
-    private func disableMiniBrowserFromWindowShortcut() {
+    private func disableMiniBrowserFromWindow() {
         guard miniBrowserEnabled else {
             return
         }
 
-        SuperLog.info("mini browser Command-W requested disable")
+        SuperLog.info("mini browser window requested disable")
         setMiniBrowserEnabled(false)
     }
 

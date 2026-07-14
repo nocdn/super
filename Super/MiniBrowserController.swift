@@ -4,7 +4,7 @@ import os
 import SwiftUI
 import WebKit
 
-final class MiniBrowserController {
+final class MiniBrowserController: NSObject, NSWindowDelegate {
     private let state = MiniBrowserState()
     private var panel: NSPanel?
     var onCloseShortcut: (() -> Void)?
@@ -61,6 +61,7 @@ final class MiniBrowserController {
             .fullScreenAuxiliary
         ]
         panel.isReleasedWhenClosed = false
+        panel.delegate = self
         // Follow the system appearance so WebKit advertises prefers-color-scheme: dark
         // and the chrome/empty page match the rest of the Mac in dark mode.
         panel.appearance = NSApp.effectiveAppearance
@@ -70,6 +71,10 @@ final class MiniBrowserController {
         panel.setFrameAutosaveName("SuperMiniBrowserPanel")
 
         return panel
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        onCloseShortcut?()
     }
 }
 
