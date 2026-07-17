@@ -70,7 +70,7 @@ struct SuperApp: App {
                 )
             )
             .keyboardShortcut("b", modifiers: [.option])
-            .help("Boosts MacBook Pro XDR display brightness for non-HDR content using EDR engagement and gamma table scaling.")
+            .help("Boosts MacBook Pro XDR display brightness for non-HDR content using EDR engagement and gamma table scaling. Reminds you after one hour.")
 
             Toggle(
                 appState.noSleepLidCloseEnabled ? "Not sleeping on close" : "No sleep on lid close",

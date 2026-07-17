@@ -25,6 +25,7 @@ final class SuperAppState: ObservableObject {
     private let middleClickController: MiddleClickController
     private let windowManagementController: WindowManagementController
     private let brightScreenController: BrightScreenController
+    private let brightScreenReminderController: BrightScreenReminderController
     private let noSleepLidCloseController: NoSleepLidCloseController
     private let noSleepLidCloseReminderController: NoSleepLidCloseReminderController
     private let folderCopyMonitorController: FolderCopyMonitorController
@@ -56,6 +57,7 @@ final class SuperAppState: ObservableObject {
         middleClickController: MiddleClickController = MiddleClickController(),
         windowManagementController: WindowManagementController = WindowManagementController(),
         brightScreenController: BrightScreenController = BrightScreenController(),
+        brightScreenReminderController: BrightScreenReminderController = BrightScreenReminderController(),
         noSleepLidCloseController: NoSleepLidCloseController = NoSleepLidCloseController(),
         noSleepLidCloseReminderController: NoSleepLidCloseReminderController = NoSleepLidCloseReminderController(),
         folderCopyMonitorController: FolderCopyMonitorController = FolderCopyMonitorController()
@@ -68,6 +70,7 @@ final class SuperAppState: ObservableObject {
         self.middleClickController = middleClickController
         self.windowManagementController = windowManagementController
         self.brightScreenController = brightScreenController
+        self.brightScreenReminderController = brightScreenReminderController
         self.noSleepLidCloseController = noSleepLidCloseController
         self.noSleepLidCloseReminderController = noSleepLidCloseReminderController
         self.folderCopyMonitorController = folderCopyMonitorController
@@ -102,6 +105,12 @@ final class SuperAppState: ObservableObject {
         self.globalHotKeyController.delegate = self
         self.miniBrowserController.onCloseShortcut = { [weak self] in
             self?.disableMiniBrowserFromWindow()
+        }
+        self.brightScreenReminderController.onDisableRequested = { [weak self] in
+            self?.setBrightScreenEnabled(false)
+        }
+        self.brightScreenReminderController.onSnoozeRequested = { [weak self] in
+            self?.snoozeBrightScreenReminder()
         }
         self.noSleepLidCloseReminderController.onDisableRequested = { [weak self] in
             self?.setNoSleepLidCloseEnabled(false)
@@ -186,6 +195,7 @@ final class SuperAppState: ObservableObject {
         brightScreenEnabled = isEnabled
         UserDefaults.standard.set(isEnabled, forKey: brightScreenDefaultsKey)
         brightScreenController.setEnabled(isEnabled)
+        brightScreenReminderController.setBrightScreenEnabled(isEnabled)
     }
 
     /// Toggles kernel lid-close sleep via `sudo pmset`. Menu state always re-syncs from
@@ -387,6 +397,7 @@ final class SuperAppState: ObservableObject {
 
         // Bright Screen does not require Accessibility / Input Monitoring.
         brightScreenController.setEnabled(brightScreenEnabled)
+        brightScreenReminderController.setBrightScreenEnabled(brightScreenEnabled)
 
         guard featurePermissionsGranted else {
             miniBrowserController.setVisible(false)
@@ -450,6 +461,15 @@ final class SuperAppState: ObservableObject {
         }
 
         noSleepLidCloseReminderController.snooze()
+    }
+
+    private func snoozeBrightScreenReminder() {
+        guard brightScreenEnabled else {
+            brightScreenReminderController.setBrightScreenEnabled(false)
+            return
+        }
+
+        brightScreenReminderController.snooze()
     }
 
     private func refreshRequiredPermissions() {

@@ -1,7 +1,7 @@
 import Foundation
 import UserNotifications
 
-final class NoSleepLidCloseReminderController: NSObject, UNUserNotificationCenterDelegate {
+final class NoSleepLidCloseReminderController: NSObject {
     var onDisableRequested: (() -> Void)?
     var onSnoozeRequested: (() -> Void)?
 
@@ -27,8 +27,6 @@ final class NoSleepLidCloseReminderController: NSObject, UNUserNotificationCente
         self.userDefaults = userDefaults
         super.init()
 
-        notificationCenter.delegate = self
-
         let disableAction = UNNotificationAction(
             identifier: Self.disableActionIdentifier,
             title: "Yes, disable",
@@ -45,7 +43,9 @@ final class NoSleepLidCloseReminderController: NSObject, UNUserNotificationCente
             intentIdentifiers: [],
             options: []
         )
-        notificationCenter.setNotificationCategories([category])
+        SuperNotificationCenterRouter.shared.register(category: category) { [weak self] response in
+            self?.handleNotificationResponse(response) ?? false
+        }
     }
 
     func setNoSleepEnabled(_ isEnabled: Bool) {
@@ -159,34 +159,22 @@ final class NoSleepLidCloseReminderController: NSObject, UNUserNotificationCente
         SuperLog.info("no sleep lid close reminder cleared")
     }
 
-    func userNotificationCenter(
-        _ center: UNUserNotificationCenter,
-        willPresent notification: UNNotification,
-        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
-    ) {
-        completionHandler([.banner, .sound])
-    }
-
-    func userNotificationCenter(
-        _ center: UNUserNotificationCenter,
-        didReceive response: UNNotificationResponse,
-        withCompletionHandler completionHandler: @escaping () -> Void
-    ) {
+    private func handleNotificationResponse(_ response: UNNotificationResponse) -> Bool {
         switch response.actionIdentifier {
         case Self.disableActionIdentifier:
             DispatchQueue.main.async { [weak self] in
                 SuperLog.info("no sleep lid close reminder requested disable")
                 self?.onDisableRequested?()
-                completionHandler()
             }
+            return true
         case Self.snoozeActionIdentifier:
             DispatchQueue.main.async { [weak self] in
                 SuperLog.info("no sleep lid close reminder requested snooze")
                 self?.onSnoozeRequested?()
-                completionHandler()
             }
+            return true
         default:
-            completionHandler()
+            return false
         }
     }
 }
