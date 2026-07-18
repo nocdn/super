@@ -53,6 +53,16 @@ struct SuperApp: App {
             .help("Converts a quick three-finger trackpad tap into a middle mouse click using native input events.")
 
             Toggle(
+                "Stable mouse",
+                isOn: Binding(
+                    get: { appState.stableMouseEnabled },
+                    set: { appState.setStableMouseEnabled($0) }
+                )
+            )
+            .disabled(!appState.featurePermissionsGranted)
+            .help("While enabled, automatically uses linear pointer tracking, disables wheel acceleration, slightly increases wheel speed, and uses traditional scrolling whenever an external mouse is connected, then restores your previous settings when it disconnects.")
+
+            Toggle(
                 "Window management",
                 isOn: Binding(
                     get: { appState.windowManagementEnabled },

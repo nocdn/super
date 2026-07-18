@@ -10,6 +10,7 @@ final class SuperAppState: ObservableObject {
     @Published private var loginItemStatus: SMAppService.Status
     @Published private(set) var miniBrowserEnabled: Bool
     @Published private(set) var middleClickEnabled: Bool
+    @Published private(set) var stableMouseEnabled: Bool
     @Published private(set) var windowManagementEnabled: Bool
     @Published private(set) var brightScreenEnabled: Bool
     /// Reflects the live kernel `SleepDisabled` flag (lid-close sleep suppressed when true).
@@ -23,6 +24,7 @@ final class SuperAppState: ObservableObject {
     private let miniBrowserController: MiniBrowserController
     private let globalHotKeyController: SuperGlobalHotKeyController
     private let middleClickController: MiddleClickController
+    private let stableMouseController: StableMouseController
     private let windowManagementController: WindowManagementController
     private let brightScreenController: BrightScreenController
     private let brightScreenReminderController: BrightScreenReminderController
@@ -38,6 +40,7 @@ final class SuperAppState: ObservableObject {
     private var isRelaunchingForPermissionTransition = false
     private let miniBrowserDefaultsKey = "miniBrowserEnabled"
     private let middleClickDefaultsKey = "middleClickEnabled"
+    private let stableMouseDefaultsKey = "stableMouseEnabled"
     private let windowManagementDefaultsKey = "windowManagementEnabled"
     private let brightScreenDefaultsKey = "brightScreenEnabled"
     private let monitorCopyFolderDefaultsKey = "monitorCopyFolderEnabled"
@@ -55,6 +58,7 @@ final class SuperAppState: ObservableObject {
         miniBrowserController: MiniBrowserController = MiniBrowserController(),
         globalHotKeyController: SuperGlobalHotKeyController = SuperGlobalHotKeyController(),
         middleClickController: MiddleClickController = MiddleClickController(),
+        stableMouseController: StableMouseController = StableMouseController(),
         windowManagementController: WindowManagementController = WindowManagementController(),
         brightScreenController: BrightScreenController = BrightScreenController(),
         brightScreenReminderController: BrightScreenReminderController = BrightScreenReminderController(),
@@ -68,6 +72,7 @@ final class SuperAppState: ObservableObject {
         self.miniBrowserController = miniBrowserController
         self.globalHotKeyController = globalHotKeyController
         self.middleClickController = middleClickController
+        self.stableMouseController = stableMouseController
         self.windowManagementController = windowManagementController
         self.brightScreenController = brightScreenController
         self.brightScreenReminderController = brightScreenReminderController
@@ -85,6 +90,7 @@ final class SuperAppState: ObservableObject {
         UserDefaults.standard.set(false, forKey: miniBrowserDefaultsKey)
 
         self.middleClickEnabled = UserDefaults.standard.bool(forKey: middleClickDefaultsKey)
+        self.stableMouseEnabled = UserDefaults.standard.bool(forKey: stableMouseDefaultsKey)
 
         if UserDefaults.standard.object(forKey: windowManagementDefaultsKey) == nil {
             self.windowManagementEnabled = true
@@ -121,7 +127,7 @@ final class SuperAppState: ObservableObject {
 
         SuperLog.info(
             """
-            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); permissions=\(initialPermissionState.logDescription); miniBrowserEnabled=\(miniBrowserEnabled); middleClickEnabled=\(middleClickEnabled); windowManagementEnabled=\(windowManagementEnabled); brightScreenEnabled=\(brightScreenEnabled); noSleepLidCloseEnabled=\(noSleepLidCloseEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
+            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); permissions=\(initialPermissionState.logDescription); miniBrowserEnabled=\(miniBrowserEnabled); middleClickEnabled=\(middleClickEnabled); stableMouseEnabled=\(stableMouseEnabled); windowManagementEnabled=\(windowManagementEnabled); brightScreenEnabled=\(brightScreenEnabled); noSleepLidCloseEnabled=\(noSleepLidCloseEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
             """
         )
 
@@ -175,6 +181,17 @@ final class SuperAppState: ObservableObject {
         middleClickEnabled = isEnabled
         UserDefaults.standard.set(isEnabled, forKey: middleClickDefaultsKey)
         middleClickController.setEnabled(isEnabled)
+    }
+
+    func setStableMouseEnabled(_ isEnabled: Bool) {
+        guard canSetFeatureEnabled(isEnabled, featureName: "stable mouse") else {
+            return
+        }
+
+        SuperLog.info("stable mouse toggle requested; isEnabled=\(isEnabled)")
+        stableMouseEnabled = isEnabled
+        UserDefaults.standard.set(isEnabled, forKey: stableMouseDefaultsKey)
+        stableMouseController.setEnabled(isEnabled)
     }
 
     func setWindowManagementEnabled(_ isEnabled: Bool) {
@@ -246,6 +263,7 @@ final class SuperAppState: ObservableObject {
 
     func prepareForTermination() {
         SuperLog.info("app preparing for termination")
+        stableMouseController.prepareForTermination()
         brightScreenController.prepareForTermination()
         // Restore normal lid sleep when credentials are still cached (no prompt on quit).
         // Avoid interactive sudo here — a Touch ID sheet would hang app termination.
@@ -393,13 +411,15 @@ final class SuperAppState: ObservableObject {
     }
 
     private func applyFeatureActivation(reason: String) {
-        SuperLog.info("app state applying feature activation; reason=\(reason); permissionsGranted=\(featurePermissionsGranted); brightScreenEnabled=\(brightScreenEnabled)")
+        SuperLog.info("app state applying feature activation; reason=\(reason); permissionsGranted=\(featurePermissionsGranted); stableMouseEnabled=\(stableMouseEnabled); brightScreenEnabled=\(brightScreenEnabled)")
 
         // Bright Screen does not require Accessibility / Input Monitoring.
         brightScreenController.setEnabled(brightScreenEnabled)
         brightScreenReminderController.setBrightScreenEnabled(brightScreenEnabled)
 
         guard featurePermissionsGranted else {
+            // Revoking permissions must also remove any live mouse profile immediately.
+            stableMouseController.setEnabled(false)
             miniBrowserController.setVisible(false)
             middleClickController.setEnabled(false)
             windowManagementController.setEnabled(false)
@@ -407,6 +427,7 @@ final class SuperAppState: ObservableObject {
             return
         }
 
+        stableMouseController.setEnabled(stableMouseEnabled)
         miniBrowserController.setVisible(miniBrowserEnabled)
         middleClickController.setEnabled(middleClickEnabled)
         windowManagementController.setEnabled(windowManagementEnabled)
