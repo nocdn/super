@@ -1,31 +1,17 @@
 import Carbon
 import Foundation
 
-/// Global Carbon hotkeys for Super menu-bar features.
-/// SwiftUI MenuBarExtra `.keyboardShortcut` only works while the menu is key,
-/// so accessory apps need RegisterEventHotKey for system-wide shortcuts.
+/// Permission-free Carbon hotkeys for Super's configurable feature shortcuts.
 final class SuperGlobalHotKeyController {
-    enum Action: UInt32 {
-        case toggleMiniBrowser = 1
-        case toggleBrightScreen = 2
-        case toggleNoSleepLidClose = 3
-
-        var shortcutDescription: String {
-            switch self {
-            case .toggleMiniBrowser:
-                return "Option-Command-B"
-            case .toggleBrightScreen:
-                return "Option-B"
-            case .toggleNoSleepLidClose:
-                return "Option-Command-S"
-            }
-        }
-    }
+    static let shared = SuperGlobalHotKeyController()
 
     weak var delegate: SuperGlobalHotKeyControllerDelegate?
+    var onShortcutRecordingChanged: ((Bool) -> Void)?
 
     private var eventHandler: EventHandlerRef?
-    private var hotKeys: [Action: EventHotKeyRef] = [:]
+    private var hotKeys: [SuperShortcutAction: EventHotKeyRef] = [:]
+    private var isStarted = false
+    private var isRecordingShortcut = false
     private static let signature = fourCharCode("SUPR")
 
     deinit {
@@ -33,33 +19,47 @@ final class SuperGlobalHotKeyController {
     }
 
     func start() {
+        guard !isStarted else {
+            shortcutsDidChange()
+            return
+        }
+
+        isStarted = true
         installEventHandlerIfNeeded()
-        registerHotKey(
-            action: .toggleMiniBrowser,
-            keyCode: UInt32(kVK_ANSI_B),
-            modifiers: UInt32(cmdKey | optionKey)
-        )
-        registerHotKey(
-            action: .toggleBrightScreen,
-            keyCode: UInt32(kVK_ANSI_B),
-            modifiers: UInt32(optionKey)
-        )
-        registerHotKey(
-            action: .toggleNoSleepLidClose,
-            keyCode: UInt32(kVK_ANSI_S),
-            modifiers: UInt32(cmdKey | optionKey)
-        )
+        registerConfiguredHotKeys()
     }
 
     func stop() {
-        for hotKey in hotKeys.values {
-            UnregisterEventHotKey(hotKey)
-        }
-        hotKeys.removeAll()
+        isStarted = false
+        isRecordingShortcut = false
+        unregisterConfiguredHotKeys()
 
         if let eventHandler {
             RemoveEventHandler(eventHandler)
             self.eventHandler = nil
+        }
+    }
+
+    func shortcutsDidChange() {
+        guard isStarted else { return }
+        unregisterConfiguredHotKeys()
+        if !isRecordingShortcut {
+            registerConfiguredHotKeys()
+        }
+    }
+
+    func setShortcutRecordingActive(_ active: Bool) {
+        guard isRecordingShortcut != active else { return }
+        isRecordingShortcut = active
+
+        if active {
+            unregisterConfiguredHotKeys()
+            onShortcutRecordingChanged?(true)
+        } else {
+            onShortcutRecordingChanged?(false)
+            if isStarted {
+                registerConfiguredHotKeys()
+            }
         }
     }
 
@@ -81,12 +81,15 @@ final class SuperGlobalHotKeyController {
 
         guard status == noErr,
               eventHotKeyID.signature == Self.signature,
-              let action = Action(rawValue: eventHotKeyID.id)
+              let action = SuperShortcutAction.allCases.first(where: {
+                  $0.hotKeyID == eventHotKeyID.id
+              })
         else {
             return status == noErr ? OSStatus(eventNotHandledErr) : status
         }
 
-        SuperLog.info("global hotkey received; shortcut=\(action.shortcutDescription)")
+        let shortcut = SuperSettings.shared.shortcut(for: action)?.displayString ?? "Unassigned"
+        SuperLog.info("global hotkey received; shortcut=\(shortcut); action=\(action.title)")
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -103,21 +106,35 @@ final class SuperGlobalHotKeyController {
         return noErr
     }
 
-    private func registerHotKey(action: Action, keyCode: UInt32, modifiers: UInt32) {
-        if hotKeys[action] != nil {
-            SuperLog.info("global hotkey already registered; shortcut=\(action.shortcutDescription)")
-            return
-        }
+    private func registerConfiguredHotKeys() {
+        guard hotKeys.isEmpty, !isRecordingShortcut else { return }
+        installEventHandlerIfNeeded()
 
+        for action in SuperShortcutAction.allCases {
+            guard let shortcut = SuperSettings.shared.shortcut(for: action) else {
+                continue
+            }
+            registerHotKey(action: action, shortcut: shortcut)
+        }
+    }
+
+    private func unregisterConfiguredHotKeys() {
+        for hotKey in hotKeys.values {
+            UnregisterEventHotKey(hotKey)
+        }
+        hotKeys.removeAll()
+    }
+
+    private func registerHotKey(action: SuperShortcutAction, shortcut: SuperShortcut) {
         var registeredHotKey: EventHotKeyRef?
         let hotKeyID = EventHotKeyID(
             signature: Self.signature,
-            id: action.rawValue
+            id: action.hotKeyID
         )
 
         let status = RegisterEventHotKey(
-            keyCode,
-            modifiers,
+            shortcut.keyCode,
+            shortcut.carbonModifiers,
             hotKeyID,
             GetApplicationEventTarget(),
             OptionBits(kEventHotKeyNoOptions),
@@ -125,12 +142,14 @@ final class SuperGlobalHotKeyController {
         )
 
         guard status == noErr, let registeredHotKey else {
-            SuperLog.error("could not register global hotkey; shortcut=\(action.shortcutDescription); status=\(status)")
+            SuperLog.error(
+                "could not register global hotkey; shortcut=\(shortcut.displayString); action=\(action.title); status=\(status)"
+            )
             return
         }
 
         hotKeys[action] = registeredHotKey
-        SuperLog.info("registered global hotkey \(action.shortcutDescription)")
+        SuperLog.info("registered global hotkey \(shortcut.displayString) for \(action.title)")
     }
 
     private func installEventHandlerIfNeeded() {

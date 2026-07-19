@@ -16,6 +16,7 @@ final class WindowManagementController {
     private var eventHandler: EventHandlerRef?
     private var hotKeys: [WindowManagementAction: EventHotKeyRef] = [:]
     private var isEnabled = false
+    private var isShortcutRecording = false
 
     init() {
         SuperLog.info("WindowManagementController initialized")
@@ -29,11 +30,33 @@ final class WindowManagementController {
         SuperLog.info("WindowManagementController.setEnabled(\(enabled))")
         isEnabled = enabled
 
-        if enabled {
+        if enabled, !isShortcutRecording {
             start()
         } else {
             stop()
         }
+    }
+
+    func setShortcutRecordingActive(_ active: Bool) {
+        guard isShortcutRecording != active else { return }
+        isShortcutRecording = active
+
+        if active {
+            stop()
+        } else if isEnabled {
+            start()
+        }
+    }
+
+    static func reservedShortcutDescription(for shortcut: SuperShortcut) -> String? {
+        guard shortcut.modifiers == .option,
+              let action = WindowManagementAction.allCases.first(where: {
+                  $0.keyCode == shortcut.keyCode
+              }) else {
+            return nil
+        }
+
+        return action.shortcutDescription
     }
 
     private func start() {

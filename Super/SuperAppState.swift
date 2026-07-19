@@ -34,6 +34,7 @@ final class SuperAppState: ObservableObject {
     private var permissionState: RequiredPermissionState
     private var permissionRefreshTimer: Timer?
     private var noSleepLidCloseRefreshTimer: Timer?
+    private var settingsCancellables = Set<AnyCancellable>()
     private var noSleepLidCloseEnabledBySuper = false
     private var hasRequestedAccessibilityPermission = false
     private var hasRequestedInputMonitoringPermission = false
@@ -56,7 +57,7 @@ final class SuperAppState: ObservableObject {
 
     init(
         miniBrowserController: MiniBrowserController = MiniBrowserController(),
-        globalHotKeyController: SuperGlobalHotKeyController = SuperGlobalHotKeyController(),
+        globalHotKeyController: SuperGlobalHotKeyController = .shared,
         middleClickController: MiddleClickController = MiddleClickController(),
         stableMouseController: StableMouseController = StableMouseController(),
         windowManagementController: WindowManagementController = WindowManagementController(),
@@ -109,6 +110,9 @@ final class SuperAppState: ObservableObject {
         self.monitorCopyFolderPath = UserDefaults.standard.string(forKey: monitorCopyFolderPathDefaultsKey)
 
         self.globalHotKeyController.delegate = self
+        self.globalHotKeyController.onShortcutRecordingChanged = { [weak self] isRecording in
+            self?.windowManagementController.setShortcutRecordingActive(isRecording)
+        }
         self.miniBrowserController.onCloseShortcut = { [weak self] in
             self?.disableMiniBrowserFromWindow()
         }
@@ -124,6 +128,26 @@ final class SuperAppState: ObservableObject {
         self.noSleepLidCloseReminderController.onSnoozeRequested = { [weak self] in
             self?.snoozeNoSleepLidCloseReminder()
         }
+
+        let settings = SuperSettings.shared
+        self.brightScreenReminderController.setInitialReminderDelay(
+            settings.brightScreenReminderDelay.timeInterval
+        )
+        self.noSleepLidCloseReminderController.setInitialReminderDelay(
+            settings.noSleepLidCloseReminderDelay.timeInterval
+        )
+        settings.$brightScreenReminderDelay
+            .dropFirst()
+            .sink { [weak self] delay in
+                self?.brightScreenReminderController.setInitialReminderDelay(delay.timeInterval)
+            }
+            .store(in: &settingsCancellables)
+        settings.$noSleepLidCloseReminderDelay
+            .dropFirst()
+            .sink { [weak self] delay in
+                self?.noSleepLidCloseReminderController.setInitialReminderDelay(delay.timeInterval)
+            }
+            .store(in: &settingsCancellables)
 
         SuperLog.info(
             """

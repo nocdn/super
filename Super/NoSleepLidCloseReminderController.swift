@@ -9,14 +9,15 @@ final class NoSleepLidCloseReminderController: NSObject {
     private let userDefaults: UserDefaults
     private var noSleepEnabled: Bool?
     private var stateGeneration = 0
+    private var scheduleGeneration = 0
     private var authorizationRequestInFlight = false
+    private var initialReminderDelay: TimeInterval = 2 * 60 * 60
 
     private static let categoryIdentifier = "NO_SLEEP_LID_CLOSE_REMINDER"
     private static let disableActionIdentifier = "DISABLE_NO_SLEEP_LID_CLOSE"
     private static let snoozeActionIdentifier = "SNOOZE_NO_SLEEP_LID_CLOSE"
     private static let notificationIdentifier = "no-sleep-lid-close-reminder"
     private static let reminderScheduledDefaultsKey = "noSleepLidCloseReminderScheduled"
-    private static let initialReminderDelay: TimeInterval = 2 * 60 * 60
     private static let snoozeDelay: TimeInterval = 60 * 60
 
     init(
@@ -46,6 +47,18 @@ final class NoSleepLidCloseReminderController: NSObject {
         SuperNotificationCenterRouter.shared.register(category: category) { [weak self] response in
             self?.handleNotificationResponse(response) ?? false
         }
+    }
+
+    func setInitialReminderDelay(_ delay: TimeInterval) {
+        let delay = max(60, delay)
+        guard initialReminderDelay != delay else { return }
+
+        initialReminderDelay = delay
+        guard noSleepEnabled == true else { return }
+
+        SuperLog.info("no sleep lid close reminder delay changed; delaySeconds=\(Int(delay))")
+        clearReminder()
+        requestAuthorizationAndScheduleInitialReminder()
     }
 
     func setNoSleepEnabled(_ isEnabled: Bool) {
@@ -106,13 +119,15 @@ final class NoSleepLidCloseReminderController: NSObject {
                     return
                 }
 
-                self.scheduleReminder(after: Self.initialReminderDelay, reason: "initial")
+                self.scheduleReminder(after: self.initialReminderDelay, reason: "initial")
             }
         }
     }
 
     private func scheduleReminder(after delay: TimeInterval, reason: String) {
-        let generation = stateGeneration
+        scheduleGeneration += 1
+        let currentStateGeneration = stateGeneration
+        let currentScheduleGeneration = scheduleGeneration
         let content = UNMutableNotificationContent()
         content.title = "No sleep on lid close is still enabled"
         content.body = "It's been on for a while. Do you want to disable it?"
@@ -128,16 +143,16 @@ final class NoSleepLidCloseReminderController: NSObject {
 
         notificationCenter.removePendingNotificationRequests(withIdentifiers: [Self.notificationIdentifier])
         notificationCenter.removeDeliveredNotifications(withIdentifiers: [Self.notificationIdentifier])
+        userDefaults.removeObject(forKey: Self.reminderScheduledDefaultsKey)
         notificationCenter.add(request) { [weak self] error in
             DispatchQueue.main.async {
                 guard let self else {
                     return
                 }
 
-                guard self.noSleepEnabled == true, self.stateGeneration == generation else {
-                    self.notificationCenter.removePendingNotificationRequests(
-                        withIdentifiers: [Self.notificationIdentifier]
-                    )
+                guard self.noSleepEnabled == true,
+                      self.stateGeneration == currentStateGeneration,
+                      self.scheduleGeneration == currentScheduleGeneration else {
                     return
                 }
 
@@ -153,6 +168,7 @@ final class NoSleepLidCloseReminderController: NSObject {
     }
 
     private func clearReminder() {
+        scheduleGeneration += 1
         notificationCenter.removePendingNotificationRequests(withIdentifiers: [Self.notificationIdentifier])
         notificationCenter.removeDeliveredNotifications(withIdentifiers: [Self.notificationIdentifier])
         userDefaults.removeObject(forKey: Self.reminderScheduledDefaultsKey)

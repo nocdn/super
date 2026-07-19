@@ -9,15 +9,15 @@ final class BrightScreenReminderController: NSObject {
     private let userDefaults: UserDefaults
     private var brightScreenEnabled: Bool?
     private var stateGeneration = 0
+    private var scheduleGeneration = 0
     private var authorizationRequestInFlight = false
+    private var initialReminderDelay: TimeInterval = 60 * 60
 
     private static let categoryIdentifier = "BRIGHT_SCREEN_REMINDER"
     private static let disableActionIdentifier = "DISABLE_BRIGHT_SCREEN"
     private static let snoozeActionIdentifier = "SNOOZE_BRIGHT_SCREEN"
     private static let notificationIdentifier = "bright-screen-reminder"
     private static let reminderScheduledDefaultsKey = "brightScreenReminderScheduled"
-    /// First reminder after Bright Screen has been on continuously for one hour.
-    private static let initialReminderDelay: TimeInterval = 60 * 60
     private static let snoozeDelay: TimeInterval = 60 * 60
 
     init(
@@ -47,6 +47,18 @@ final class BrightScreenReminderController: NSObject {
         SuperNotificationCenterRouter.shared.register(category: category) { [weak self] response in
             self?.handleNotificationResponse(response) ?? false
         }
+    }
+
+    func setInitialReminderDelay(_ delay: TimeInterval) {
+        let delay = max(60, delay)
+        guard initialReminderDelay != delay else { return }
+
+        initialReminderDelay = delay
+        guard brightScreenEnabled == true else { return }
+
+        SuperLog.info("bright screen reminder delay changed; delaySeconds=\(Int(delay))")
+        clearReminder()
+        requestAuthorizationAndScheduleInitialReminder()
     }
 
     func setBrightScreenEnabled(_ isEnabled: Bool) {
@@ -107,13 +119,15 @@ final class BrightScreenReminderController: NSObject {
                     return
                 }
 
-                self.scheduleReminder(after: Self.initialReminderDelay, reason: "initial")
+                self.scheduleReminder(after: self.initialReminderDelay, reason: "initial")
             }
         }
     }
 
     private func scheduleReminder(after delay: TimeInterval, reason: String) {
-        let generation = stateGeneration
+        scheduleGeneration += 1
+        let currentStateGeneration = stateGeneration
+        let currentScheduleGeneration = scheduleGeneration
         let content = UNMutableNotificationContent()
         content.title = "Bright Screen is still enabled"
         content.body = "It's been on for a while. Do you want to disable it?"
@@ -129,16 +143,16 @@ final class BrightScreenReminderController: NSObject {
 
         notificationCenter.removePendingNotificationRequests(withIdentifiers: [Self.notificationIdentifier])
         notificationCenter.removeDeliveredNotifications(withIdentifiers: [Self.notificationIdentifier])
+        userDefaults.removeObject(forKey: Self.reminderScheduledDefaultsKey)
         notificationCenter.add(request) { [weak self] error in
             DispatchQueue.main.async {
                 guard let self else {
                     return
                 }
 
-                guard self.brightScreenEnabled == true, self.stateGeneration == generation else {
-                    self.notificationCenter.removePendingNotificationRequests(
-                        withIdentifiers: [Self.notificationIdentifier]
-                    )
+                guard self.brightScreenEnabled == true,
+                      self.stateGeneration == currentStateGeneration,
+                      self.scheduleGeneration == currentScheduleGeneration else {
                     return
                 }
 
@@ -154,6 +168,7 @@ final class BrightScreenReminderController: NSObject {
     }
 
     private func clearReminder() {
+        scheduleGeneration += 1
         notificationCenter.removePendingNotificationRequests(withIdentifiers: [Self.notificationIdentifier])
         notificationCenter.removeDeliveredNotifications(withIdentifiers: [Self.notificationIdentifier])
         userDefaults.removeObject(forKey: Self.reminderScheduledDefaultsKey)
