@@ -25,9 +25,9 @@ struct SuperApp: App {
         }
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
-        .windowToolbarStyle(.unified(showsTitle: false))
-        .defaultSize(width: 740, height: 420)
-        .windowResizability(.contentMinSize)
+        .windowToolbarStyle(.unified)
+        .defaultSize(width: 620, height: 420)
+        .windowResizability(.contentSize)
     }
 }
 
@@ -42,6 +42,60 @@ private struct SuperMenuBarContent: View {
             SettingsWindowPresenter.bringToFront()
         }
         .keyboardShortcut(",", modifiers: .command)
+
+        Divider()
+
+        Toggle(
+            "Mini browser",
+            isOn: Binding(
+                get: { appState.miniBrowserEnabled },
+                set: { appState.setMiniBrowserEnabled($0) }
+            )
+        )
+        .keyboardShortcut("b", modifiers: [.command, .option])
+        .disabled(!appState.featurePermissionsGranted)
+        .help("Shows a floating browser panel. You can also toggle it with Option-Command-B, and Command-W in the panel turns it off.")
+
+        Toggle(
+            "Middle click",
+            isOn: Binding(
+                get: { appState.middleClickEnabled },
+                set: { appState.setMiddleClickEnabled($0) }
+            )
+        )
+        .disabled(!appState.featurePermissionsGranted)
+        .help("Converts a quick three-finger trackpad tap into a middle mouse click using native input events.")
+
+        Toggle(
+            "Window management",
+            isOn: Binding(
+                get: { appState.windowManagementEnabled },
+                set: { appState.setWindowManagementEnabled($0) }
+            )
+        )
+        .disabled(!appState.featurePermissionsGranted)
+        .help("Enables Option-H/L/K/J/U/O/N/Comma, Option-Space, and Option-G window placement shortcuts.")
+
+        Toggle(
+            "Bright Screen",
+            isOn: Binding(
+                get: { appState.brightScreenEnabled },
+                set: { appState.setBrightScreenEnabled($0) }
+            )
+        )
+        .keyboardShortcut("b", modifiers: [.option])
+        .help("Boosts MacBook Pro XDR display brightness for non-HDR content using EDR engagement and gamma table scaling. Reminds you after one hour.")
+
+        Toggle(
+            appState.noSleepLidCloseEnabled ? "Not sleeping on close" : "No sleep on lid close",
+            isOn: Binding(
+                get: { appState.noSleepLidCloseEnabled },
+                set: { appState.setNoSleepLidCloseEnabled($0) }
+            )
+        )
+        .keyboardShortcut("s", modifiers: [.command, .option])
+        .disabled(appState.noSleepLidCloseIsBusy)
+        .help("Reflects the live lid-close sleep state. When enabled, keeps the Mac awake when the lid closes and reminds you after two hours. Shortcut: Option-Command-S.")
 
         Divider()
 

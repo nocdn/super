@@ -1,1 +1,1 @@
-After making any changes, please always rebuild the app, reset permissions (so the old version doesn't persist in settings and get in the way), and run the app for me so that I can test it here
+After every change you make for me, when you're done, make sure you kill any previous running instances, build the latest version, reset any permissions so the old versions aren't showing up in settings, and then launch the app for me to test - so use run.sh for that.

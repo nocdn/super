@@ -2,21 +2,17 @@ import AppKit
 import SwiftUI
 
 private enum SettingsLayout {
-    static let windowWidth: CGFloat = 740
+    static let windowWidth: CGFloat = 620
     static let windowHeight: CGFloat = 420
-    static let sidebarMinimumWidth: CGFloat = 180
-    static let sidebarIdealWidth: CGFloat = 200
-    static let sidebarMaximumWidth: CGFloat = 260
-    static let detailPadding: CGFloat = 24
+    static let sidebarWidth: CGFloat = 240
+    static let detailHorizontalPadding: CGFloat = 24
+    static let detailTopPadding: CGFloat = 12
+    static let detailBottomPadding: CGFloat = 24
+    static let rowSpacing: CGFloat = 16
     static let checkboxScale: CGFloat = 0.94
 }
 
-private enum SidebarFocus {
-    case features
-    case general
-}
-
-private enum SettingsDestination: String, CaseIterable, Identifiable {
+private enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
     case miniBrowser
     case middleClick
     case stableMouse
@@ -32,13 +28,13 @@ private enum SettingsDestination: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .miniBrowser: return "Mini browser"
-        case .middleClick: return "Middle click"
-        case .stableMouse: return "Stable mouse"
-        case .windowManagement: return "Window management"
+        case .miniBrowser: return "Mini Browser"
+        case .middleClick: return "Middle Click"
+        case .stableMouse: return "Stable Mouse"
+        case .windowManagement: return "Window Management"
         case .brightScreen: return "Bright Screen"
-        case .noSleepLidClose: return "No sleep"
-        case .folderMonitor: return "Folder monitor"
+        case .noSleepLidClose: return "No Sleep"
+        case .folderMonitor: return "Folder Monitor"
         case .general: return "General"
         }
     }
@@ -46,8 +42,8 @@ private enum SettingsDestination: String, CaseIterable, Identifiable {
     var systemImage: String {
         switch self {
         case .miniBrowser: return "globe"
-        case .middleClick: return "hand.tap"
-        case .stableMouse: return "computermouse"
+        case .middleClick: return "computermouse"
+        case .stableMouse: return "cursorarrow.motionlines"
         case .windowManagement: return "macwindow.on.rectangle"
         case .brightScreen: return "sun.max"
         case .noSleepLidClose: return "moon.zzz"
@@ -90,7 +86,6 @@ struct CheckboxSettingRow: View {
 
 struct SuperSettingsView: View {
     @State private var selectedDestination = SettingsDestination.miniBrowser
-    @FocusState private var sidebarFocus: SidebarFocus?
 
     private var listSelection: Binding<SettingsDestination?> {
         Binding(
@@ -104,64 +99,55 @@ struct SuperSettingsView: View {
     }
 
     var body: some View {
-        NavigationSplitView(columnVisibility: .constant(.all)) {
+        NavigationSplitView {
             sidebar
                 .navigationSplitViewColumnWidth(
-                    min: SettingsLayout.sidebarMinimumWidth,
-                    ideal: SettingsLayout.sidebarIdealWidth,
-                    max: SettingsLayout.sidebarMaximumWidth
+                    min: SettingsLayout.sidebarWidth,
+                    ideal: SettingsLayout.sidebarWidth,
+                    max: SettingsLayout.sidebarWidth
                 )
                 .toolbar(removing: .sidebarToggle)
+                .toolbar {
+                    ToolbarItem(placement: .navigation) {
+                        Button {
+                            // Decorative control matching the reference settings shell.
+                        } label: {
+                            Label("Settings", systemImage: "gearshape")
+                        }
+                    }
+                }
         } detail: {
             detail
         }
-        .navigationSplitViewStyle(.balanced)
-        .frame(
-            minWidth: SettingsLayout.windowWidth,
-            idealWidth: SettingsLayout.windowWidth,
-            minHeight: SettingsLayout.windowHeight,
-            idealHeight: SettingsLayout.windowHeight
-        )
+        .frame(width: SettingsLayout.windowWidth, height: SettingsLayout.windowHeight)
     }
 
     private var sidebar: some View {
         VStack(spacing: 0) {
             List(SettingsDestination.features, selection: listSelection) { destination in
-                Label(destination.title, systemImage: destination.systemImage)
+                sidebarLabel(for: destination)
                     .tag(destination)
             }
             .listStyle(.sidebar)
-            .focused($sidebarFocus, equals: .features)
-            .onMoveCommand { direction in
-                guard direction == .down, selectedDestination == .folderMonitor else { return }
-                selectedDestination = .general
-                sidebarFocus = .general
-            }
-
-            Divider()
+            .environment(\.font, .body.weight(.regular))
 
             List(selection: listSelection) {
-                Label(
-                    SettingsDestination.general.title,
-                    systemImage: SettingsDestination.general.systemImage
-                )
-                .tag(SettingsDestination.general)
+                sidebarLabel(for: .general)
+                    .tag(SettingsDestination.general)
             }
             .listStyle(.sidebar)
+            .environment(\.font, .body.weight(.regular))
             .scrollDisabled(true)
-            .focused($sidebarFocus, equals: .general)
-            .onMoveCommand { direction in
-                guard direction == .up else { return }
-                selectedDestination = .folderMonitor
-                sidebarFocus = .features
-            }
-            .frame(height: 48)
+            .frame(height: 40)
         }
-        .background {
-            NonCollapsibleSidebarConfiguration(
-                minimumWidth: SettingsLayout.sidebarMinimumWidth,
-                maximumWidth: SettingsLayout.sidebarMaximumWidth
-            )
+    }
+
+    private func sidebarLabel(for destination: SettingsDestination) -> some View {
+        Label {
+            Text(destination.title)
+                .fontWeight(.regular)
+        } icon: {
+            Image(systemName: destination.systemImage)
         }
     }
 
@@ -188,134 +174,24 @@ struct SuperSettingsView: View {
     }
 }
 
-private struct NonCollapsibleSidebarConfiguration: NSViewRepresentable {
-    let minimumWidth: CGFloat
-    let maximumWidth: CGFloat
-
-    func makeNSView(context: Context) -> NonCollapsibleSidebarConfigurationView {
-        NonCollapsibleSidebarConfigurationView(
-            minimumWidth: minimumWidth,
-            maximumWidth: maximumWidth
-        )
-    }
-
-    func updateNSView(
-        _ view: NonCollapsibleSidebarConfigurationView,
-        context: Context
-    ) {
-        view.minimumWidth = minimumWidth
-        view.maximumWidth = maximumWidth
-        view.configure()
-    }
-}
-
-private final class NonCollapsibleSidebarConfigurationView: NSView {
-    var minimumWidth: CGFloat
-    var maximumWidth: CGFloat
-
-    private var didLogConfiguration = false
-    private var didLogFailure = false
-
-    init(minimumWidth: CGFloat, maximumWidth: CGFloat) {
-        self.minimumWidth = minimumWidth
-        self.maximumWidth = maximumWidth
-        super.init(frame: .zero)
-    }
-
-    required init?(coder: NSCoder) {
-        nil
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        configure()
-    }
-
-    func configure(attempt: Int = 0) {
-        guard window != nil else { return }
-
-        if let sidebarItem = enclosingSplitViewController()?.splitViewItems.first {
-            sidebarItem.canCollapse = false
-            sidebarItem.minimumThickness = minimumWidth
-            sidebarItem.maximumThickness = maximumWidth
-
-            if !didLogConfiguration {
-                didLogConfiguration = true
-                SuperLog.info("settings sidebar configured as non-collapsible")
-            }
-            return
-        }
-
-        guard attempt < 10 else {
-            if !didLogFailure {
-                didLogFailure = true
-                SuperLog.warning("could not configure settings sidebar collapse behavior")
-            }
-            return
-        }
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-            self?.configure(attempt: attempt + 1)
-        }
-    }
-
-    private func enclosingSplitViewController() -> NSSplitViewController? {
-        var responder: NSResponder? = self
-
-        while let currentResponder = responder {
-            if let splitViewController = currentResponder as? NSSplitViewController {
-                return splitViewController
-            }
-
-            if let viewController = currentResponder as? NSViewController {
-                var parent = viewController.parent
-                while let currentParent = parent {
-                    if let splitViewController = currentParent as? NSSplitViewController {
-                        return splitViewController
-                    }
-                    parent = currentParent.parent
-                }
-            }
-
-            responder = currentResponder.nextResponder
-        }
-
-        return nil
-    }
-}
-
 private struct SettingsPage<Content: View>: View {
-    let title: String
-    let subtitle: String
     let content: Content
 
-    init(
-        title: String,
-        subtitle: String,
-        @ViewBuilder content: () -> Content
-    ) {
-        self.title = title
-        self.subtitle = subtitle
+    init(@ViewBuilder content: () -> Content) {
         self.content = content()
     }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(title)
-                        .font(.title2)
-                        .fontWeight(.semibold)
-                    Text(subtitle)
-                        .foregroundStyle(.secondary)
-                }
-
-                Divider()
+            VStack(alignment: .leading, spacing: SettingsLayout.rowSpacing) {
                 content
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(SettingsLayout.detailPadding)
+            .padding(.top, SettingsLayout.detailTopPadding)
+            .padding(.horizontal, SettingsLayout.detailHorizontalPadding)
+            .padding(.bottom, SettingsLayout.detailBottomPadding)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
 
@@ -323,23 +199,18 @@ private struct MiniBrowserSettingsView: View {
     @ObservedObject private var appState = SuperAppState.shared
 
     var body: some View {
-        SettingsPage(
-            title: "Mini browser",
-            subtitle: "Keep a floating browser above your other windows."
-        ) {
-            VStack(alignment: .leading, spacing: 16) {
-                CheckboxSettingRow(
-                    isOn: Binding(
-                        get: { appState.miniBrowserEnabled },
-                        set: { appState.setMiniBrowserEnabled($0) }
-                    ),
-                    title: "Show mini browser",
-                    subtitle: "Shows or hides the browser for this session."
-                )
-                .disabled(!appState.featurePermissionsGranted)
+        SettingsPage {
+            CheckboxSettingRow(
+                isOn: Binding(
+                    get: { appState.miniBrowserEnabled },
+                    set: { appState.setMiniBrowserEnabled($0) }
+                ),
+                title: "Show mini browser",
+                subtitle: "Shows or hides the browser for this session."
+            )
+            .disabled(!appState.featurePermissionsGranted)
 
-                KeyboardShortcutSettingRow(action: .toggleMiniBrowser)
-            }
+            KeyboardShortcutSettingRow(action: .toggleMiniBrowser)
         }
     }
 }
@@ -348,10 +219,7 @@ private struct MiddleClickSettingsView: View {
     @ObservedObject private var appState = SuperAppState.shared
 
     var body: some View {
-        SettingsPage(
-            title: "Middle click",
-            subtitle: "Use a trackpad gesture as a middle mouse click."
-        ) {
+        SettingsPage {
             CheckboxSettingRow(
                 isOn: Binding(
                     get: { appState.middleClickEnabled },
@@ -369,10 +237,7 @@ private struct StableMouseSettingsView: View {
     @ObservedObject private var appState = SuperAppState.shared
 
     var body: some View {
-        SettingsPage(
-            title: "Stable mouse",
-            subtitle: "Make external mouse movement and scrolling more consistent."
-        ) {
+        SettingsPage {
             CheckboxSettingRow(
                 isOn: Binding(
                     get: { appState.stableMouseEnabled },
@@ -390,10 +255,7 @@ private struct WindowManagementSettingsView: View {
     @ObservedObject private var appState = SuperAppState.shared
 
     var body: some View {
-        SettingsPage(
-            title: "Window management",
-            subtitle: "Move and resize windows with Option-key shortcuts."
-        ) {
+        SettingsPage {
             CheckboxSettingRow(
                 isOn: Binding(
                     get: { appState.windowManagementEnabled },
@@ -412,28 +274,23 @@ private struct BrightScreenSettingsView: View {
     @ObservedObject private var settings = SuperSettings.shared
 
     var body: some View {
-        SettingsPage(
-            title: "Bright Screen",
-            subtitle: "Boost the built-in XDR display for non-HDR content."
-        ) {
-            VStack(alignment: .leading, spacing: 16) {
-                CheckboxSettingRow(
-                    isOn: Binding(
-                        get: { appState.brightScreenEnabled },
-                        set: { appState.setBrightScreenEnabled($0) }
-                    ),
-                    title: "Enable Bright Screen",
-                    subtitle: "Increases the brightness of supported built-in displays."
-                )
+        SettingsPage {
+            CheckboxSettingRow(
+                isOn: Binding(
+                    get: { appState.brightScreenEnabled },
+                    set: { appState.setBrightScreenEnabled($0) }
+                ),
+                title: "Enable Bright Screen",
+                subtitle: "Increases the brightness of supported built-in displays."
+            )
 
-                ReminderDelaySettingRow(
-                    title: "Reminder",
-                    subtitle: "Reminds you after boosted brightness has stayed enabled.",
-                    selection: $settings.brightScreenReminderDelay
-                )
+            ReminderDelaySettingRow(
+                title: "Reminder",
+                subtitle: "Reminds you after boosted brightness has stayed enabled.",
+                selection: $settings.brightScreenReminderDelay
+            )
 
-                KeyboardShortcutSettingRow(action: .toggleBrightScreen)
-            }
+            KeyboardShortcutSettingRow(action: .toggleBrightScreen)
         }
     }
 }
@@ -443,29 +300,24 @@ private struct NoSleepSettingsView: View {
     @ObservedObject private var settings = SuperSettings.shared
 
     var body: some View {
-        SettingsPage(
-            title: "No sleep on lid close",
-            subtitle: "Keep your Mac awake while its lid is closed."
-        ) {
-            VStack(alignment: .leading, spacing: 16) {
-                CheckboxSettingRow(
-                    isOn: Binding(
-                        get: { appState.noSleepLidCloseEnabled },
-                        set: { appState.setNoSleepLidCloseEnabled($0) }
-                    ),
-                    title: "Prevent sleep when the lid closes",
-                    subtitle: "Requires administrator approval when the setting changes."
-                )
-                .disabled(appState.noSleepLidCloseIsBusy)
+        SettingsPage {
+            CheckboxSettingRow(
+                isOn: Binding(
+                    get: { appState.noSleepLidCloseEnabled },
+                    set: { appState.setNoSleepLidCloseEnabled($0) }
+                ),
+                title: "Prevent sleep when the lid closes",
+                subtitle: "Requires administrator approval when the setting changes."
+            )
+            .disabled(appState.noSleepLidCloseIsBusy)
 
-                ReminderDelaySettingRow(
-                    title: "Reminder",
-                    subtitle: "Reminds you after lid-close sleep has stayed disabled.",
-                    selection: $settings.noSleepLidCloseReminderDelay
-                )
+            ReminderDelaySettingRow(
+                title: "Reminder",
+                subtitle: "Reminds you after lid-close sleep has stayed disabled.",
+                selection: $settings.noSleepLidCloseReminderDelay
+            )
 
-                KeyboardShortcutSettingRow(action: .toggleNoSleepLidClose)
-            }
+            KeyboardShortcutSettingRow(action: .toggleNoSleepLidClose)
         }
     }
 }
@@ -474,43 +326,38 @@ private struct FolderMonitorSettingsView: View {
     @ObservedObject private var appState = SuperAppState.shared
 
     var body: some View {
-        SettingsPage(
-            title: "Folder monitor",
-            subtitle: "Automatically copy newly added files to the clipboard."
-        ) {
-            VStack(alignment: .leading, spacing: 16) {
-                CheckboxSettingRow(
-                    isOn: Binding(
-                        get: { appState.monitorCopyFolderEnabled },
-                        set: { appState.setMonitorCopyFolderEnabled($0) }
-                    ),
-                    title: "Monitor folder",
-                    subtitle: "Copies new files to the clipboard, then moves them to the Trash."
+        SettingsPage {
+            CheckboxSettingRow(
+                isOn: Binding(
+                    get: { appState.monitorCopyFolderEnabled },
+                    set: { appState.setMonitorCopyFolderEnabled($0) }
+                ),
+                title: "Monitor folder",
+                subtitle: "Copies new files to the clipboard, then moves them to the Trash."
+            )
+            .disabled(!appState.featurePermissionsGranted || !appState.hasMonitorCopyFolder)
+
+            HStack(spacing: 8) {
+                SettingLabel(
+                    title: "Folder to watch",
+                    subtitle: appState.monitorCopyFolderPath ?? "No folder selected."
                 )
-                .disabled(!appState.featurePermissionsGranted || !appState.hasMonitorCopyFolder)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: 280, alignment: .leading)
 
-                HStack(spacing: 8) {
-                    SettingLabel(
-                        title: "Folder to watch",
-                        subtitle: appState.monitorCopyFolderPath ?? "No folder selected."
-                    )
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: 280, alignment: .leading)
+                Spacer()
 
-                    Spacer()
-
-                    if appState.hasMonitorCopyFolder {
-                        Button("Clear") {
-                            appState.clearMonitorCopyFolder()
-                        }
+                if appState.hasMonitorCopyFolder {
+                    Button("Clear") {
+                        appState.clearMonitorCopyFolder()
                     }
-
-                    Button(appState.hasMonitorCopyFolder ? "Change…" : "Choose…") {
-                        appState.chooseMonitorCopyFolder()
-                    }
-                    .disabled(!appState.featurePermissionsGranted)
                 }
+
+                Button(appState.hasMonitorCopyFolder ? "Change…" : "Choose…") {
+                    appState.chooseMonitorCopyFolder()
+                }
+                .disabled(!appState.featurePermissionsGranted)
             }
         }
     }
@@ -520,29 +367,24 @@ private struct GeneralSettingsView: View {
     @ObservedObject private var appState = SuperAppState.shared
 
     var body: some View {
-        SettingsPage(
-            title: "General",
-            subtitle: "Configure how Super starts and accesses the system."
-        ) {
-            VStack(alignment: .leading, spacing: 16) {
-                CheckboxSettingRow(
-                    isOn: Binding(
-                        get: { appState.startsAtLogin },
-                        set: { appState.setStartsAtLogin($0) }
-                    ),
-                    title: "Start at login",
-                    subtitle: "Starts Super automatically after you sign in."
-                )
+        SettingsPage {
+            CheckboxSettingRow(
+                isOn: Binding(
+                    get: { appState.startsAtLogin },
+                    set: { appState.setStartsAtLogin($0) }
+                ),
+                title: "Start at login",
+                subtitle: "Starts Super automatically after you sign in."
+            )
 
-                HStack {
-                    SettingLabel(
-                        title: "Feature permissions",
-                        subtitle: "Required for shortcuts, input events, and window controls."
-                    )
-                    Spacer()
-                    Text(appState.featurePermissionStatusText)
-                        .foregroundStyle(.secondary)
-                }
+            HStack {
+                SettingLabel(
+                    title: "Feature permissions",
+                    subtitle: "Required for shortcuts, input events, and window controls."
+                )
+                Spacer()
+                Text(appState.featurePermissionStatusText)
+                    .foregroundStyle(.secondary)
             }
         }
     }
