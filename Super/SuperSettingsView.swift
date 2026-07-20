@@ -9,7 +9,6 @@ private enum SettingsLayout {
     static let detailTopPadding: CGFloat = 12
     static let detailBottomPadding: CGFloat = 24
     static let rowSpacing: CGFloat = 16
-    static let checkboxScale: CGFloat = 0.94
 }
 
 private enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
@@ -70,20 +69,28 @@ struct SettingLabel: View {
     }
 }
 
-struct CheckboxSettingRow: View {
+struct SwitchSettingRow: View {
     @Binding var isOn: Bool
     let title: String
     let subtitle: String
 
     var body: some View {
-        Toggle(isOn: $isOn) {
-            SettingLabel(title: title, subtitle: subtitle)
-                .scaleEffect(1 / SettingsLayout.checkboxScale, anchor: .leading)
-                .padding(.leading, 4 / SettingsLayout.checkboxScale)
+        HStack {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            Toggle(title, isOn: $isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .accessibilityLabel(title)
         }
-        .toggleStyle(.checkbox)
-        .controlSize(.regular)
-        .scaleEffect(SettingsLayout.checkboxScale, anchor: .leading)
+        .frame(maxWidth: .infinity)
     }
 }
 
@@ -205,7 +212,7 @@ private struct MiniBrowserSettingsView: View {
 
     var body: some View {
         SettingsPage {
-            CheckboxSettingRow(
+            SwitchSettingRow(
                 isOn: Binding(
                     get: { appState.miniBrowserEnabled },
                     set: { appState.setMiniBrowserEnabled($0) }
@@ -225,7 +232,7 @@ private struct MiddleClickSettingsView: View {
 
     var body: some View {
         SettingsPage {
-            CheckboxSettingRow(
+            SwitchSettingRow(
                 isOn: Binding(
                     get: { appState.middleClickEnabled },
                     set: { appState.setMiddleClickEnabled($0) }
@@ -243,7 +250,7 @@ private struct StableMouseSettingsView: View {
 
     var body: some View {
         SettingsPage {
-            CheckboxSettingRow(
+            SwitchSettingRow(
                 isOn: Binding(
                     get: { appState.stableMouseEnabled },
                     set: { appState.setStableMouseEnabled($0) }
@@ -261,7 +268,7 @@ private struct WindowManagementSettingsView: View {
 
     var body: some View {
         SettingsPage {
-            CheckboxSettingRow(
+            SwitchSettingRow(
                 isOn: Binding(
                     get: { appState.windowManagementEnabled },
                     set: { appState.setWindowManagementEnabled($0) }
@@ -280,7 +287,7 @@ private struct BrightScreenSettingsView: View {
 
     var body: some View {
         SettingsPage {
-            CheckboxSettingRow(
+            SwitchSettingRow(
                 isOn: Binding(
                     get: { appState.brightScreenEnabled },
                     set: { appState.setBrightScreenEnabled($0) }
@@ -306,7 +313,7 @@ private struct NoSleepSettingsView: View {
 
     var body: some View {
         SettingsPage {
-            CheckboxSettingRow(
+            SwitchSettingRow(
                 isOn: Binding(
                     get: { appState.noSleepLidCloseEnabled },
                     set: { appState.setNoSleepLidCloseEnabled($0) }
@@ -333,7 +340,7 @@ private struct PurePasteSettingsView: View {
 
     var body: some View {
         SettingsPage {
-            CheckboxSettingRow(
+            SwitchSettingRow(
                 isOn: Binding(
                     get: { appState.purePasteEnabled },
                     set: { appState.setPurePasteEnabled($0) }
@@ -343,14 +350,14 @@ private struct PurePasteSettingsView: View {
             )
             .disabled(!appState.featurePermissionsGranted)
 
-            CheckboxSettingRow(
+            SwitchSettingRow(
                 isOn: $settings.purePasteStripNewlines,
                 title: "Strip leading and trailing newlines",
                 subtitle: "Removes newline characters from the start and end of the pasted text."
             )
             .disabled(!appState.featurePermissionsGranted || !appState.purePasteEnabled)
 
-            CheckboxSettingRow(
+            SwitchSettingRow(
                 isOn: $settings.purePasteStripSpaces,
                 title: "Strip leading and trailing spaces",
                 subtitle: "Removes space characters from the start and end of the pasted text."
@@ -368,7 +375,7 @@ private struct FolderMonitorSettingsView: View {
 
     var body: some View {
         SettingsPage {
-            CheckboxSettingRow(
+            SwitchSettingRow(
                 isOn: Binding(
                     get: { appState.monitorCopyFolderEnabled },
                     set: { appState.setMonitorCopyFolderEnabled($0) }
@@ -409,7 +416,7 @@ private struct GeneralSettingsView: View {
 
     var body: some View {
         SettingsPage {
-            CheckboxSettingRow(
+            SwitchSettingRow(
                 isOn: Binding(
                     get: { appState.startsAtLogin },
                     set: { appState.setStartsAtLogin($0) }
