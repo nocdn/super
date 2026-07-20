@@ -16,6 +16,7 @@ final class SuperAppState: ObservableObject {
     /// Reflects the live kernel `SleepDisabled` flag (lid-close sleep suppressed when true).
     @Published private(set) var noSleepLidCloseEnabled: Bool
     @Published private(set) var noSleepLidCloseIsBusy: Bool
+    @Published private(set) var purePasteEnabled: Bool
     @Published private(set) var monitorCopyFolderEnabled: Bool
     @Published private(set) var monitorCopyFolderPath: String?
     @Published private(set) var featurePermissionsGranted: Bool
@@ -30,6 +31,7 @@ final class SuperAppState: ObservableObject {
     private let brightScreenReminderController: BrightScreenReminderController
     private let noSleepLidCloseController: NoSleepLidCloseController
     private let noSleepLidCloseReminderController: NoSleepLidCloseReminderController
+    private let purePasteController: PurePasteController
     private let folderCopyMonitorController: FolderCopyMonitorController
     private var permissionState: RequiredPermissionState
     private var permissionRefreshTimer: Timer?
@@ -44,6 +46,7 @@ final class SuperAppState: ObservableObject {
     private let stableMouseDefaultsKey = "stableMouseEnabled"
     private let windowManagementDefaultsKey = "windowManagementEnabled"
     private let brightScreenDefaultsKey = "brightScreenEnabled"
+    private let purePasteDefaultsKey = "purePasteEnabled"
     private let monitorCopyFolderDefaultsKey = "monitorCopyFolderEnabled"
     private let monitorCopyFolderPathDefaultsKey = "monitorCopyFolderPath"
 
@@ -65,6 +68,7 @@ final class SuperAppState: ObservableObject {
         brightScreenReminderController: BrightScreenReminderController = BrightScreenReminderController(),
         noSleepLidCloseController: NoSleepLidCloseController = NoSleepLidCloseController(),
         noSleepLidCloseReminderController: NoSleepLidCloseReminderController = NoSleepLidCloseReminderController(),
+        purePasteController: PurePasteController = PurePasteController(),
         folderCopyMonitorController: FolderCopyMonitorController = FolderCopyMonitorController()
     ) {
         let initialPermissionState = Self.currentRequiredPermissionState()
@@ -79,6 +83,7 @@ final class SuperAppState: ObservableObject {
         self.brightScreenReminderController = brightScreenReminderController
         self.noSleepLidCloseController = noSleepLidCloseController
         self.noSleepLidCloseReminderController = noSleepLidCloseReminderController
+        self.purePasteController = purePasteController
         self.folderCopyMonitorController = folderCopyMonitorController
         self.permissionState = initialPermissionState
         self.featurePermissionsGranted = initialPermissionState.allGranted
@@ -100,6 +105,13 @@ final class SuperAppState: ObservableObject {
         }
 
         self.brightScreenEnabled = UserDefaults.standard.bool(forKey: brightScreenDefaultsKey)
+
+        // Pure Paste defaults on so ⌘⇧V works after permissions are granted.
+        if UserDefaults.standard.object(forKey: purePasteDefaultsKey) == nil {
+            self.purePasteEnabled = true
+        } else {
+            self.purePasteEnabled = UserDefaults.standard.bool(forKey: purePasteDefaultsKey)
+        }
 
         // Read the live kernel state so manually applied pmset changes are reflected
         // as soon as the menu appears.
@@ -136,6 +148,8 @@ final class SuperAppState: ObservableObject {
         self.noSleepLidCloseReminderController.setInitialReminderDelay(
             settings.noSleepLidCloseReminderDelay.timeInterval
         )
+        self.purePasteController.setStripLeadingTrailingNewlines(settings.purePasteStripNewlines)
+        self.purePasteController.setStripLeadingTrailingSpaces(settings.purePasteStripSpaces)
         settings.$brightScreenReminderDelay
             .dropFirst()
             .sink { [weak self] delay in
@@ -148,10 +162,22 @@ final class SuperAppState: ObservableObject {
                 self?.noSleepLidCloseReminderController.setInitialReminderDelay(delay.timeInterval)
             }
             .store(in: &settingsCancellables)
+        settings.$purePasteStripNewlines
+            .dropFirst()
+            .sink { [weak self] strip in
+                self?.purePasteController.setStripLeadingTrailingNewlines(strip)
+            }
+            .store(in: &settingsCancellables)
+        settings.$purePasteStripSpaces
+            .dropFirst()
+            .sink { [weak self] strip in
+                self?.purePasteController.setStripLeadingTrailingSpaces(strip)
+            }
+            .store(in: &settingsCancellables)
 
         SuperLog.info(
             """
-            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); permissions=\(initialPermissionState.logDescription); miniBrowserEnabled=\(miniBrowserEnabled); middleClickEnabled=\(middleClickEnabled); stableMouseEnabled=\(stableMouseEnabled); windowManagementEnabled=\(windowManagementEnabled); brightScreenEnabled=\(brightScreenEnabled); noSleepLidCloseEnabled=\(noSleepLidCloseEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
+            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); permissions=\(initialPermissionState.logDescription); miniBrowserEnabled=\(miniBrowserEnabled); middleClickEnabled=\(middleClickEnabled); stableMouseEnabled=\(stableMouseEnabled); windowManagementEnabled=\(windowManagementEnabled); brightScreenEnabled=\(brightScreenEnabled); noSleepLidCloseEnabled=\(noSleepLidCloseEnabled); purePasteEnabled=\(purePasteEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
             """
         )
 
@@ -237,6 +263,19 @@ final class SuperAppState: ObservableObject {
         UserDefaults.standard.set(isEnabled, forKey: brightScreenDefaultsKey)
         brightScreenController.setEnabled(isEnabled)
         brightScreenReminderController.setBrightScreenEnabled(isEnabled)
+    }
+
+    func setPurePasteEnabled(_ isEnabled: Bool) {
+        guard canSetFeatureEnabled(isEnabled, featureName: "pure paste") else {
+            return
+        }
+
+        SuperLog.info("pure paste toggle requested; isEnabled=\(isEnabled)")
+        purePasteEnabled = isEnabled
+        UserDefaults.standard.set(isEnabled, forKey: purePasteDefaultsKey)
+        purePasteController.setEnabled(isEnabled)
+        // Register/unregister the paste-action hotkey with the feature toggle.
+        globalHotKeyController.shortcutsDidChange()
     }
 
     /// Toggles kernel lid-close sleep via `sudo pmset`. Menu state always re-syncs from
@@ -447,7 +486,9 @@ final class SuperAppState: ObservableObject {
             miniBrowserController.setVisible(false)
             middleClickController.setEnabled(false)
             windowManagementController.setEnabled(false)
+            purePasteController.setEnabled(false)
             folderCopyMonitorController.stopWatching()
+            globalHotKeyController.shortcutsDidChange()
             return
         }
 
@@ -455,6 +496,8 @@ final class SuperAppState: ObservableObject {
         miniBrowserController.setVisible(miniBrowserEnabled)
         middleClickController.setEnabled(middleClickEnabled)
         windowManagementController.setEnabled(windowManagementEnabled)
+        purePasteController.setEnabled(purePasteEnabled)
+        globalHotKeyController.shortcutsDidChange()
         restoreFolderCopyMonitorIfNeeded()
     }
 
@@ -683,6 +726,24 @@ extension SuperAppState: SuperGlobalHotKeyControllerDelegate {
     func toggleNoSleepLidCloseFromShortcut() {
         SuperLog.info("no sleep lid close shortcut requested toggle; currentlyEnabled=\(noSleepLidCloseEnabled)")
         setNoSleepLidCloseEnabled(!noSleepLidCloseEnabled)
+    }
+
+    func pastePlainTextFromShortcut() {
+        guard featurePermissionsGranted else {
+            SuperLog.info(
+                "pure paste shortcut ignored until required permissions are granted; permissions=\(permissionState.logDescription)"
+            )
+            requestRequiredPermissionsIfNeeded()
+            return
+        }
+
+        guard purePasteEnabled else {
+            SuperLog.info("pure paste shortcut ignored because feature is disabled")
+            return
+        }
+
+        SuperLog.info("pure paste shortcut requested")
+        purePasteController.performPlainTextPaste()
     }
 }
 

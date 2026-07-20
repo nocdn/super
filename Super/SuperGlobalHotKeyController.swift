@@ -100,6 +100,8 @@ final class SuperGlobalHotKeyController {
                 self.delegate?.toggleBrightScreenFromShortcut()
             case .toggleNoSleepLidClose:
                 self.delegate?.toggleNoSleepLidCloseFromShortcut()
+            case .pastePlainText:
+                self.delegate?.pastePlainTextFromShortcut()
             }
         }
 
@@ -111,6 +113,11 @@ final class SuperGlobalHotKeyController {
         installEventHandlerIfNeeded()
 
         for action in SuperShortcutAction.allCases {
+            // Pure Paste's shortcut is the paste *action*, not an enable toggle.
+            // Leave the combo free for other apps when the feature is off.
+            if action == .pastePlainText, !SuperAppState.shared.purePasteEnabled {
+                continue
+            }
             guard let shortcut = SuperSettings.shared.shortcut(for: action) else {
                 continue
             }
@@ -191,6 +198,7 @@ protocol SuperGlobalHotKeyControllerDelegate: AnyObject {
     func toggleMiniBrowserFromShortcut()
     func toggleBrightScreenFromShortcut()
     func toggleNoSleepLidCloseFromShortcut()
+    func pastePlainTextFromShortcut()
 }
 
 private let superGlobalHotKeyEventHandler: EventHandlerUPP = { _, event, userData in

@@ -1,11 +1,13 @@
 import AppKit
 import Carbon.HIToolbox
 import Foundation
+import SwiftUI
 
 nonisolated enum SuperShortcutAction: String, CaseIterable, Identifiable, Sendable {
     case toggleMiniBrowser
     case toggleBrightScreen
     case toggleNoSleepLidClose
+    case pastePlainText
 
     var id: String { rawValue }
 
@@ -17,6 +19,8 @@ nonisolated enum SuperShortcutAction: String, CaseIterable, Identifiable, Sendab
             return "Bright Screen"
         case .toggleNoSleepLidClose:
             return "No sleep on lid close"
+        case .pastePlainText:
+            return "Paste as plain text"
         }
     }
 
@@ -28,6 +32,8 @@ nonisolated enum SuperShortcutAction: String, CaseIterable, Identifiable, Sendab
             return "Keyboard shortcut to enable or disable boosted display brightness."
         case .toggleNoSleepLidClose:
             return "Keyboard shortcut to allow or prevent sleep when the lid closes."
+        case .pastePlainText:
+            return "Keyboard shortcut to paste the clipboard as plain text."
         }
     }
 
@@ -36,6 +42,7 @@ nonisolated enum SuperShortcutAction: String, CaseIterable, Identifiable, Sendab
         case .toggleMiniBrowser: return 1
         case .toggleBrightScreen: return 2
         case .toggleNoSleepLidClose: return 3
+        case .pastePlainText: return 4
         }
     }
 }
@@ -97,6 +104,49 @@ nonisolated struct SuperShortcut: Codable, Equatable, Sendable {
         modifiers: [.command, .option],
         keyLabel: "S"
     )
+    static let defaultPurePaste = SuperShortcut(
+        keyCode: UInt32(kVK_ANSI_V),
+        modifiers: [.command, .shift],
+        keyLabel: "V"
+    )
+
+    /// SwiftUI menu-bar keyboard shortcut key, when it can be represented cleanly.
+    var menuKeyEquivalent: KeyEquivalent? {
+        switch keyLabel {
+        case "Space":
+            return KeyEquivalent(" ")
+        case "↩":
+            return KeyEquivalent.return
+        case "⇥":
+            return KeyEquivalent.tab
+        case "⌫":
+            return KeyEquivalent.delete
+        case "←":
+            return KeyEquivalent.leftArrow
+        case "→":
+            return KeyEquivalent.rightArrow
+        case "↑":
+            return KeyEquivalent.upArrow
+        case "↓":
+            return KeyEquivalent.downArrow
+        case "⎋":
+            return KeyEquivalent.escape
+        default:
+            guard keyLabel.count == 1, let character = keyLabel.lowercased().first else {
+                return nil
+            }
+            return KeyEquivalent(character)
+        }
+    }
+
+    var menuModifiers: SwiftUI.EventModifiers {
+        var result: SwiftUI.EventModifiers = []
+        if modifiers.contains(.control) { result.insert(.control) }
+        if modifiers.contains(.option) { result.insert(.option) }
+        if modifiers.contains(.shift) { result.insert(.shift) }
+        if modifiers.contains(.command) { result.insert(.command) }
+        return result
+    }
 
     static func from(event: NSEvent) -> SuperShortcut? {
         let modifiers = event.modifierFlags

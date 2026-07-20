@@ -19,6 +19,7 @@ private enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
     case windowManagement
     case brightScreen
     case noSleepLidClose
+    case purePaste
     case folderMonitor
     case general
 
@@ -34,6 +35,7 @@ private enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
         case .windowManagement: return "Window Management"
         case .brightScreen: return "Bright Screen"
         case .noSleepLidClose: return "No Sleep"
+        case .purePaste: return "Pure Paste"
         case .folderMonitor: return "Folder Monitor"
         case .general: return "General"
         }
@@ -47,6 +49,7 @@ private enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
         case .windowManagement: return "macwindow.on.rectangle"
         case .brightScreen: return "sun.max"
         case .noSleepLidClose: return "moon.zzz"
+        case .purePaste: return "doc.on.clipboard"
         case .folderMonitor: return "folder"
         case .general: return "gearshape"
         }
@@ -166,6 +169,8 @@ struct SuperSettingsView: View {
             BrightScreenSettingsView()
         case .noSleepLidClose:
             NoSleepSettingsView()
+        case .purePaste:
+            PurePasteSettingsView()
         case .folderMonitor:
             FolderMonitorSettingsView()
         case .general:
@@ -318,6 +323,42 @@ private struct NoSleepSettingsView: View {
             )
 
             KeyboardShortcutSettingRow(action: .toggleNoSleepLidClose)
+        }
+    }
+}
+
+private struct PurePasteSettingsView: View {
+    @ObservedObject private var appState = SuperAppState.shared
+    @ObservedObject private var settings = SuperSettings.shared
+
+    var body: some View {
+        SettingsPage {
+            CheckboxSettingRow(
+                isOn: Binding(
+                    get: { appState.purePasteEnabled },
+                    set: { appState.setPurePasteEnabled($0) }
+                ),
+                title: "Enable Pure Paste",
+                subtitle: "Pastes the clipboard as plain text with the configured shortcut."
+            )
+            .disabled(!appState.featurePermissionsGranted)
+
+            CheckboxSettingRow(
+                isOn: $settings.purePasteStripNewlines,
+                title: "Strip leading and trailing newlines",
+                subtitle: "Removes newline characters from the start and end of the pasted text."
+            )
+            .disabled(!appState.featurePermissionsGranted || !appState.purePasteEnabled)
+
+            CheckboxSettingRow(
+                isOn: $settings.purePasteStripSpaces,
+                title: "Strip leading and trailing spaces",
+                subtitle: "Removes space characters from the start and end of the pasted text."
+            )
+            .disabled(!appState.featurePermissionsGranted || !appState.purePasteEnabled)
+
+            KeyboardShortcutSettingRow(action: .pastePlainText)
+                .disabled(!appState.featurePermissionsGranted || !appState.purePasteEnabled)
         }
     }
 }

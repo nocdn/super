@@ -4,9 +4,12 @@ import Foundation
 nonisolated enum SuperPreferenceKey {
     static let brightScreenReminderDelay = "super.reminders.bright-screen-delay"
     static let noSleepLidCloseReminderDelay = "super.reminders.no-sleep-lid-close-delay"
+    static let purePasteStripNewlines = "super.pure-paste.strip-newlines"
+    static let purePasteStripSpaces = "super.pure-paste.strip-spaces"
     static let miniBrowserShortcut = "super.shortcuts.mini-browser"
     static let brightScreenShortcut = "super.shortcuts.bright-screen"
     static let noSleepLidCloseShortcut = "super.shortcuts.no-sleep-lid-close"
+    static let purePasteShortcut = "super.shortcuts.pure-paste"
 }
 
 nonisolated enum ReminderDelay: Int, CaseIterable, Identifiable, Sendable {
@@ -54,6 +57,28 @@ final class SuperSettings: ObservableObject {
         }
     }
 
+    /// When enabled, Pure Paste removes leading and trailing newline characters
+    /// from the plain-text payload before pasting.
+    @Published var purePasteStripNewlines: Bool {
+        didSet {
+            defaults.set(
+                purePasteStripNewlines,
+                forKey: SuperPreferenceKey.purePasteStripNewlines
+            )
+        }
+    }
+
+    /// When enabled, Pure Paste removes leading and trailing space characters
+    /// (ASCII space / Unicode spaces, not newlines) before pasting.
+    @Published var purePasteStripSpaces: Bool {
+        didSet {
+            defaults.set(
+                purePasteStripSpaces,
+                forKey: SuperPreferenceKey.purePasteStripSpaces
+            )
+        }
+    }
+
     @Published var miniBrowserShortcut: SuperShortcut? {
         didSet {
             shortcutDidChange(miniBrowserShortcut, key: SuperPreferenceKey.miniBrowserShortcut)
@@ -75,6 +100,12 @@ final class SuperSettings: ObservableObject {
         }
     }
 
+    @Published var purePasteShortcut: SuperShortcut? {
+        didSet {
+            shortcutDidChange(purePasteShortcut, key: SuperPreferenceKey.purePasteShortcut)
+        }
+    }
+
     private let defaults: UserDefaults
 
     private init(defaults: UserDefaults = .standard) {
@@ -82,9 +113,12 @@ final class SuperSettings: ObservableObject {
         defaults.register(defaults: [
             SuperPreferenceKey.brightScreenReminderDelay: ReminderDelay.oneHour.rawValue,
             SuperPreferenceKey.noSleepLidCloseReminderDelay: ReminderDelay.twoHours.rawValue,
+            SuperPreferenceKey.purePasteStripNewlines: false,
+            SuperPreferenceKey.purePasteStripSpaces: true,
             SuperPreferenceKey.miniBrowserShortcut: Self.encodedShortcut(.defaultMiniBrowser),
             SuperPreferenceKey.brightScreenShortcut: Self.encodedShortcut(.defaultBrightScreen),
             SuperPreferenceKey.noSleepLidCloseShortcut: Self.encodedShortcut(.defaultNoSleepLidClose),
+            SuperPreferenceKey.purePasteShortcut: Self.encodedShortcut(.defaultPurePaste),
         ])
 
         brightScreenReminderDelay = ReminderDelay(
@@ -93,6 +127,10 @@ final class SuperSettings: ObservableObject {
         noSleepLidCloseReminderDelay = ReminderDelay(
             rawValue: defaults.integer(forKey: SuperPreferenceKey.noSleepLidCloseReminderDelay)
         ) ?? .twoHours
+        purePasteStripNewlines = defaults.object(forKey: SuperPreferenceKey.purePasteStripNewlines) as? Bool
+            ?? false
+        purePasteStripSpaces = defaults.object(forKey: SuperPreferenceKey.purePasteStripSpaces) as? Bool
+            ?? true
         miniBrowserShortcut = Self.decodedShortcut(
             from: defaults,
             key: SuperPreferenceKey.miniBrowserShortcut,
@@ -108,6 +146,11 @@ final class SuperSettings: ObservableObject {
             key: SuperPreferenceKey.noSleepLidCloseShortcut,
             fallback: .defaultNoSleepLidClose
         )
+        purePasteShortcut = Self.decodedShortcut(
+            from: defaults,
+            key: SuperPreferenceKey.purePasteShortcut,
+            fallback: .defaultPurePaste
+        )
     }
 
     func shortcut(for action: SuperShortcutAction) -> SuperShortcut? {
@@ -115,6 +158,7 @@ final class SuperSettings: ObservableObject {
         case .toggleMiniBrowser: return miniBrowserShortcut
         case .toggleBrightScreen: return brightScreenShortcut
         case .toggleNoSleepLidClose: return noSleepLidCloseShortcut
+        case .pastePlainText: return purePasteShortcut
         }
     }
 
@@ -123,6 +167,7 @@ final class SuperSettings: ObservableObject {
         case .toggleMiniBrowser: miniBrowserShortcut = shortcut
         case .toggleBrightScreen: brightScreenShortcut = shortcut
         case .toggleNoSleepLidClose: noSleepLidCloseShortcut = shortcut
+        case .pastePlainText: purePasteShortcut = shortcut
         }
     }
 

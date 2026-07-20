@@ -34,6 +34,7 @@ struct SuperApp: App {
 private struct SuperMenuBarContent: View {
     @Environment(\.openWindow) private var openWindow
     @ObservedObject private var appState = SuperAppState.shared
+    @ObservedObject private var settings = SuperSettings.shared
 
     var body: some View {
         Button("Settings…") {
@@ -97,6 +98,8 @@ private struct SuperMenuBarContent: View {
         .disabled(appState.noSleepLidCloseIsBusy)
         .help("Reflects the live lid-close sleep state. When enabled, keeps the Mac awake when the lid closes and reminds you after two hours. Shortcut: Option-Command-S.")
 
+        purePasteMenuToggle
+
         Divider()
 
         Menu("Logs") {
@@ -123,6 +126,31 @@ private struct SuperMenuBarContent: View {
             NSApplication.shared.terminate(nil)
         }
         .keyboardShortcut("q", modifiers: .command)
+    }
+
+    @ViewBuilder
+    private var purePasteMenuToggle: some View {
+        let toggle = Toggle(
+            "Paste as plain text",
+            isOn: Binding(
+                get: { appState.purePasteEnabled },
+                set: { appState.setPurePasteEnabled($0) }
+            )
+        )
+        .disabled(!appState.featurePermissionsGranted)
+        .help({
+            if let shortcut = settings.purePasteShortcut {
+                return "When enabled, \(shortcut.displayString) pastes the clipboard as plain text with no formatting."
+            }
+            return "When enabled, pastes the clipboard as plain text with no formatting. Assign a shortcut in Settings."
+        }())
+
+        if let shortcut = settings.purePasteShortcut,
+           let key = shortcut.menuKeyEquivalent {
+            toggle.keyboardShortcut(key, modifiers: shortcut.menuModifiers)
+        } else {
+            toggle
+        }
     }
 }
 
