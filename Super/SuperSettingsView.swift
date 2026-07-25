@@ -43,22 +43,6 @@ private enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
         case .general: return "General"
         }
     }
-
-    var systemImage: String {
-        switch self {
-        case .miniBrowser: return "globe"
-        case .middleClick: return "computermouse"
-        case .stableMouse: return "cursorarrow.motionlines"
-        case .windowManagement: return "macwindow.on.rectangle"
-        case .brightScreen: return "sun.max"
-        case .noSleepLidClose: return "moon.zzz"
-        case .clipboardJS: return "curlybraces"
-        case .purePaste: return "doc.on.clipboard"
-        case .folderMonitor: return "folder"
-        case .contextMenu: return "contextualmenu.and.cursorarrow"
-        case .general: return "gearshape"
-        }
-    }
 }
 
 struct SettingLabel: View {
@@ -159,14 +143,8 @@ struct SuperSettingsView: View {
     }
 
     private func sidebarLabel(for destination: SettingsDestination) -> some View {
-        Label {
-            Text(destination.title)
-                .fontWeight(.regular)
-        } icon: {
-            Image(systemName: destination.systemImage)
-                .font(.system(size: 12))
-                .imageScale(.medium)
-        }
+        Text(destination.title)
+            .fontWeight(.regular)
     }
 
     @ViewBuilder
