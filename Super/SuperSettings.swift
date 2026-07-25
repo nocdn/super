@@ -6,6 +6,10 @@ nonisolated enum SuperPreferenceKey {
     static let noSleepLidCloseReminderDelay = "super.reminders.no-sleep-lid-close-delay"
     static let purePasteStripNewlines = "super.pure-paste.strip-newlines"
     static let purePasteStripSpaces = "super.pure-paste.strip-spaces"
+    static let purePasteAutomaticallyPurify = "super.pure-paste.automatically-purify"
+    static let contextMenuAirDrop = ContextMenuPreferences.airDropEnabled
+    static let contextMenuDimensions = ContextMenuPreferences.dimensionsEnabled
+    static let clipboardJSScript = "super.clipboard-js.script"
     static let miniBrowserShortcut = "super.shortcuts.mini-browser"
     static let brightScreenShortcut = "super.shortcuts.bright-screen"
     static let noSleepLidCloseShortcut = "super.shortcuts.no-sleep-lid-close"
@@ -38,6 +42,7 @@ nonisolated enum ReminderDelay: Int, CaseIterable, Identifiable, Sendable {
 @MainActor
 final class SuperSettings: ObservableObject {
     static let shared = SuperSettings()
+    static let defaultClipboardJSScript = "input"
 
     @Published var brightScreenReminderDelay: ReminderDelay {
         didSet {
@@ -79,6 +84,48 @@ final class SuperSettings: ObservableObject {
         }
     }
 
+    /// When enabled, Pure Paste rewrites the clipboard on copy so a normal paste
+    /// already uses purified plain text. The dedicated paste shortcut is disabled.
+    @Published var purePasteAutomaticallyPurify: Bool {
+        didSet {
+            defaults.set(
+                purePasteAutomaticallyPurify,
+                forKey: SuperPreferenceKey.purePasteAutomaticallyPurify
+            )
+        }
+    }
+
+    /// When enabled, Finder’s file context menu includes an AirDrop action via Super’s Finder Sync extension.
+    @Published var contextMenuAirDropEnabled: Bool {
+        didSet {
+            defaults.set(
+                contextMenuAirDropEnabled,
+                forKey: SuperPreferenceKey.contextMenuAirDrop
+            )
+            ContextMenuPreferences.writeAirDropEnabled(contextMenuAirDropEnabled)
+        }
+    }
+
+    /// When enabled, Finder’s file context menu shows image/video dimensions and copies them on click.
+    @Published var contextMenuDimensionsEnabled: Bool {
+        didSet {
+            defaults.set(
+                contextMenuDimensionsEnabled,
+                forKey: SuperPreferenceKey.contextMenuDimensions
+            )
+            ContextMenuPreferences.writeDimensionsEnabled(contextMenuDimensionsEnabled)
+        }
+    }
+
+    @Published var clipboardJSScript: String {
+        didSet {
+            defaults.set(
+                clipboardJSScript,
+                forKey: SuperPreferenceKey.clipboardJSScript
+            )
+        }
+    }
+
     @Published var miniBrowserShortcut: SuperShortcut? {
         didSet {
             shortcutDidChange(miniBrowserShortcut, key: SuperPreferenceKey.miniBrowserShortcut)
@@ -115,6 +162,10 @@ final class SuperSettings: ObservableObject {
             SuperPreferenceKey.noSleepLidCloseReminderDelay: ReminderDelay.twoHours.rawValue,
             SuperPreferenceKey.purePasteStripNewlines: false,
             SuperPreferenceKey.purePasteStripSpaces: true,
+            SuperPreferenceKey.purePasteAutomaticallyPurify: false,
+            SuperPreferenceKey.contextMenuAirDrop: false,
+            SuperPreferenceKey.contextMenuDimensions: false,
+            SuperPreferenceKey.clipboardJSScript: Self.defaultClipboardJSScript,
             SuperPreferenceKey.miniBrowserShortcut: Self.encodedShortcut(.defaultMiniBrowser),
             SuperPreferenceKey.brightScreenShortcut: Self.encodedShortcut(.defaultBrightScreen),
             SuperPreferenceKey.noSleepLidCloseShortcut: Self.encodedShortcut(.defaultNoSleepLidClose),
@@ -131,6 +182,21 @@ final class SuperSettings: ObservableObject {
             ?? false
         purePasteStripSpaces = defaults.object(forKey: SuperPreferenceKey.purePasteStripSpaces) as? Bool
             ?? true
+        purePasteAutomaticallyPurify = defaults.object(
+            forKey: SuperPreferenceKey.purePasteAutomaticallyPurify
+        ) as? Bool ?? false
+        contextMenuAirDropEnabled = defaults.object(
+            forKey: SuperPreferenceKey.contextMenuAirDrop
+        ) as? Bool ?? ContextMenuPreferences.isAirDropEnabled()
+        contextMenuDimensionsEnabled = defaults.object(
+            forKey: SuperPreferenceKey.contextMenuDimensions
+        ) as? Bool ?? ContextMenuPreferences.isDimensionsEnabled()
+        clipboardJSScript = defaults.string(forKey: SuperPreferenceKey.clipboardJSScript)
+            ?? Self.defaultClipboardJSScript
+
+        // Seed the shared Application Support plist used by the Finder Sync extension.
+        ContextMenuPreferences.writeAirDropEnabled(contextMenuAirDropEnabled)
+        ContextMenuPreferences.writeDimensionsEnabled(contextMenuDimensionsEnabled)
         miniBrowserShortcut = Self.decodedShortcut(
             from: defaults,
             key: SuperPreferenceKey.miniBrowserShortcut,
@@ -176,12 +242,26 @@ final class SuperSettings: ObservableObject {
         excluding excludedAction: SuperShortcutAction
     ) -> String? {
         if let action = SuperShortcutAction.allCases.first(where: {
-            $0 != excludedAction && self.shortcut(for: $0) == shortcut
+            $0 != excludedAction
+                && self.shortcut(for: $0) == shortcut
+                && self.isShortcutActive(for: $0)
         }) {
             return action.title
         }
 
         return WindowManagementController.reservedShortcutDescription(for: shortcut)
+    }
+
+    /// Whether Super currently registers a global hotkey for this action.
+    /// Hidden/inactive shortcuts (e.g. Pure Paste while auto-purify is on) are excluded
+    /// from conflict checks so the combo can be reused elsewhere.
+    func isShortcutActive(for action: SuperShortcutAction) -> Bool {
+        switch action {
+        case .pastePlainText:
+            return !purePasteAutomaticallyPurify
+        case .toggleMiniBrowser, .toggleBrightScreen, .toggleNoSleepLidClose:
+            return true
+        }
     }
 
     private static func encodedShortcut(_ shortcut: SuperShortcut?) -> Data {

@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import SwiftUI
 
 @main
@@ -7,6 +8,10 @@ struct SuperApp: App {
     @StateObject private var appState: SuperAppState
 
     init() {
+        if ClipboardJavaScriptRunner.shouldRun {
+            exit(ClipboardJavaScriptRunner.runFromStandardInput())
+        }
+
         let appState = SuperAppState.shared
 
         _appState = StateObject(wrappedValue: appState)
@@ -98,6 +103,15 @@ private struct SuperMenuBarContent: View {
         .disabled(appState.noSleepLidCloseIsBusy)
         .help("Reflects the live lid-close sleep state. When enabled, keeps the Mac awake when the lid closes and reminds you after two hours. Shortcut: Option-Command-S.")
 
+        Toggle(
+            "Clipboard JS",
+            isOn: Binding(
+                get: { appState.clipboardJSEnabled },
+                set: { appState.setClipboardJSEnabled($0) }
+            )
+        )
+        .help("Transforms newly copied plain text with the JavaScript configured in Settings.")
+
         purePasteMenuToggle
 
         Divider()
@@ -130,8 +144,11 @@ private struct SuperMenuBarContent: View {
 
     @ViewBuilder
     private var purePasteMenuToggle: some View {
+        let title = settings.purePasteAutomaticallyPurify
+            ? "Pure Paste"
+            : "Paste as plain text"
         let toggle = Toggle(
-            "Paste as plain text",
+            title,
             isOn: Binding(
                 get: { appState.purePasteEnabled },
                 set: { appState.setPurePasteEnabled($0) }
@@ -139,13 +156,18 @@ private struct SuperMenuBarContent: View {
         )
         .disabled(!appState.featurePermissionsGranted)
         .help({
+            if settings.purePasteAutomaticallyPurify {
+                return "When enabled, newly copied text is cleaned automatically so a normal paste is already plain."
+            }
             if let shortcut = settings.purePasteShortcut {
                 return "When enabled, \(shortcut.displayString) pastes the clipboard as plain text with no formatting."
             }
             return "When enabled, pastes the clipboard as plain text with no formatting. Assign a shortcut in Settings."
         }())
 
-        if let shortcut = settings.purePasteShortcut,
+        // Only surface the paste shortcut on the menu when shortcut mode is active.
+        if !settings.purePasteAutomaticallyPurify,
+           let shortcut = settings.purePasteShortcut,
            let key = shortcut.menuKeyEquivalent {
             toggle.keyboardShortcut(key, modifiers: shortcut.menuModifiers)
         } else {

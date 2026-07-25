@@ -16,6 +16,7 @@ final class SuperAppState: ObservableObject {
     /// Reflects the live kernel `SleepDisabled` flag (lid-close sleep suppressed when true).
     @Published private(set) var noSleepLidCloseEnabled: Bool
     @Published private(set) var noSleepLidCloseIsBusy: Bool
+    @Published private(set) var clipboardJSEnabled: Bool
     @Published private(set) var purePasteEnabled: Bool
     @Published private(set) var monitorCopyFolderEnabled: Bool
     @Published private(set) var monitorCopyFolderPath: String?
@@ -31,6 +32,7 @@ final class SuperAppState: ObservableObject {
     private let brightScreenReminderController: BrightScreenReminderController
     private let noSleepLidCloseController: NoSleepLidCloseController
     private let noSleepLidCloseReminderController: NoSleepLidCloseReminderController
+    private let clipboardJSController: ClipboardJSController
     private let purePasteController: PurePasteController
     private let folderCopyMonitorController: FolderCopyMonitorController
     private var permissionState: RequiredPermissionState
@@ -46,6 +48,7 @@ final class SuperAppState: ObservableObject {
     private let stableMouseDefaultsKey = "stableMouseEnabled"
     private let windowManagementDefaultsKey = "windowManagementEnabled"
     private let brightScreenDefaultsKey = "brightScreenEnabled"
+    private let clipboardJSDefaultsKey = "clipboardJSEnabled"
     private let purePasteDefaultsKey = "purePasteEnabled"
     private let monitorCopyFolderDefaultsKey = "monitorCopyFolderEnabled"
     private let monitorCopyFolderPathDefaultsKey = "monitorCopyFolderPath"
@@ -68,6 +71,7 @@ final class SuperAppState: ObservableObject {
         brightScreenReminderController: BrightScreenReminderController = BrightScreenReminderController(),
         noSleepLidCloseController: NoSleepLidCloseController = NoSleepLidCloseController(),
         noSleepLidCloseReminderController: NoSleepLidCloseReminderController = NoSleepLidCloseReminderController(),
+        clipboardJSController: ClipboardJSController = ClipboardJSController(),
         purePasteController: PurePasteController = PurePasteController(),
         folderCopyMonitorController: FolderCopyMonitorController = FolderCopyMonitorController()
     ) {
@@ -83,6 +87,7 @@ final class SuperAppState: ObservableObject {
         self.brightScreenReminderController = brightScreenReminderController
         self.noSleepLidCloseController = noSleepLidCloseController
         self.noSleepLidCloseReminderController = noSleepLidCloseReminderController
+        self.clipboardJSController = clipboardJSController
         self.purePasteController = purePasteController
         self.folderCopyMonitorController = folderCopyMonitorController
         self.permissionState = initialPermissionState
@@ -118,6 +123,8 @@ final class SuperAppState: ObservableObject {
         self.noSleepLidCloseEnabled = initialNoSleepLidCloseEnabled
         self.noSleepLidCloseIsBusy = false
 
+        self.clipboardJSEnabled = UserDefaults.standard.bool(forKey: clipboardJSDefaultsKey)
+
         self.monitorCopyFolderEnabled = UserDefaults.standard.bool(forKey: monitorCopyFolderDefaultsKey)
         self.monitorCopyFolderPath = UserDefaults.standard.string(forKey: monitorCopyFolderPathDefaultsKey)
 
@@ -148,8 +155,10 @@ final class SuperAppState: ObservableObject {
         self.noSleepLidCloseReminderController.setInitialReminderDelay(
             settings.noSleepLidCloseReminderDelay.timeInterval
         )
+        self.clipboardJSController.setScript(settings.clipboardJSScript)
         self.purePasteController.setStripLeadingTrailingNewlines(settings.purePasteStripNewlines)
         self.purePasteController.setStripLeadingTrailingSpaces(settings.purePasteStripSpaces)
+        self.purePasteController.setAutomaticallyPurify(settings.purePasteAutomaticallyPurify)
         settings.$brightScreenReminderDelay
             .dropFirst()
             .sink { [weak self] delay in
@@ -160,6 +169,12 @@ final class SuperAppState: ObservableObject {
             .dropFirst()
             .sink { [weak self] delay in
                 self?.noSleepLidCloseReminderController.setInitialReminderDelay(delay.timeInterval)
+            }
+            .store(in: &settingsCancellables)
+        settings.$clipboardJSScript
+            .dropFirst()
+            .sink { [weak self] script in
+                self?.clipboardJSController.setScript(script)
             }
             .store(in: &settingsCancellables)
         settings.$purePasteStripNewlines
@@ -174,10 +189,18 @@ final class SuperAppState: ObservableObject {
                 self?.purePasteController.setStripLeadingTrailingSpaces(strip)
             }
             .store(in: &settingsCancellables)
+        settings.$purePasteAutomaticallyPurify
+            .dropFirst()
+            .sink { [weak self] automaticallyPurify in
+                self?.purePasteController.setAutomaticallyPurify(automaticallyPurify)
+                // Register/unregister the paste-action hotkey with auto-purify mode.
+                self?.globalHotKeyController.shortcutsDidChange()
+            }
+            .store(in: &settingsCancellables)
 
         SuperLog.info(
             """
-            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); permissions=\(initialPermissionState.logDescription); miniBrowserEnabled=\(miniBrowserEnabled); middleClickEnabled=\(middleClickEnabled); stableMouseEnabled=\(stableMouseEnabled); windowManagementEnabled=\(windowManagementEnabled); brightScreenEnabled=\(brightScreenEnabled); noSleepLidCloseEnabled=\(noSleepLidCloseEnabled); purePasteEnabled=\(purePasteEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
+            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); permissions=\(initialPermissionState.logDescription); miniBrowserEnabled=\(miniBrowserEnabled); middleClickEnabled=\(middleClickEnabled); stableMouseEnabled=\(stableMouseEnabled); windowManagementEnabled=\(windowManagementEnabled); brightScreenEnabled=\(brightScreenEnabled); noSleepLidCloseEnabled=\(noSleepLidCloseEnabled); clipboardJSEnabled=\(clipboardJSEnabled); purePasteEnabled=\(purePasteEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
             """
         )
 
@@ -191,6 +214,8 @@ final class SuperAppState: ObservableObject {
             self?.schedulePermissionRefresh()
             self?.refreshNoSleepLidCloseFromSystem(reason: "launch")
             self?.scheduleNoSleepLidCloseRefresh()
+            FinderSyncExtensionSupport.enableIfNeeded()
+            ContextMenuAirDropService.shared.start()
         }
     }
 
@@ -265,6 +290,25 @@ final class SuperAppState: ObservableObject {
         brightScreenReminderController.setBrightScreenEnabled(isEnabled)
     }
 
+    func setClipboardJSEnabled(_ isEnabled: Bool) {
+        SuperLog.info("Clipboard JS toggle requested; isEnabled=\(isEnabled)")
+        clipboardJSEnabled = isEnabled
+        UserDefaults.standard.set(isEnabled, forKey: clipboardJSDefaultsKey)
+        clipboardJSController.setEnabled(isEnabled)
+    }
+
+    func runClipboardJSTest(
+        script: String,
+        input: String,
+        completion: @escaping (Result<String, ClipboardJavaScriptError>) -> Void
+    ) {
+        clipboardJSController.runTest(
+            script: script,
+            input: input,
+            completion: completion
+        )
+    }
+
     func setPurePasteEnabled(_ isEnabled: Bool) {
         guard canSetFeatureEnabled(isEnabled, featureName: "pure paste") else {
             return
@@ -326,6 +370,7 @@ final class SuperAppState: ObservableObject {
 
     func prepareForTermination() {
         SuperLog.info("app preparing for termination")
+        clipboardJSController.setEnabled(false)
         stableMouseController.prepareForTermination()
         brightScreenController.prepareForTermination()
         // Restore normal lid sleep when credentials are still cached (no prompt on quit).
@@ -474,11 +519,12 @@ final class SuperAppState: ObservableObject {
     }
 
     private func applyFeatureActivation(reason: String) {
-        SuperLog.info("app state applying feature activation; reason=\(reason); permissionsGranted=\(featurePermissionsGranted); stableMouseEnabled=\(stableMouseEnabled); brightScreenEnabled=\(brightScreenEnabled)")
+        SuperLog.info("app state applying feature activation; reason=\(reason); permissionsGranted=\(featurePermissionsGranted); stableMouseEnabled=\(stableMouseEnabled); brightScreenEnabled=\(brightScreenEnabled); clipboardJSEnabled=\(clipboardJSEnabled)")
 
-        // Bright Screen does not require Accessibility / Input Monitoring.
+        // Bright Screen and Clipboard JS do not require Accessibility / Input Monitoring.
         brightScreenController.setEnabled(brightScreenEnabled)
         brightScreenReminderController.setBrightScreenEnabled(brightScreenEnabled)
+        clipboardJSController.setEnabled(clipboardJSEnabled)
 
         guard featurePermissionsGranted else {
             // Revoking permissions must also remove any live mouse profile immediately.
@@ -739,6 +785,11 @@ extension SuperAppState: SuperGlobalHotKeyControllerDelegate {
 
         guard purePasteEnabled else {
             SuperLog.info("pure paste shortcut ignored because feature is disabled")
+            return
+        }
+
+        guard !SuperSettings.shared.purePasteAutomaticallyPurify else {
+            SuperLog.info("pure paste shortcut ignored because automatic purify is enabled")
             return
         }
 

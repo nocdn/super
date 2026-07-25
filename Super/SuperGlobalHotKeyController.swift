@@ -114,9 +114,14 @@ final class SuperGlobalHotKeyController {
 
         for action in SuperShortcutAction.allCases {
             // Pure Paste's shortcut is the paste *action*, not an enable toggle.
-            // Leave the combo free for other apps when the feature is off.
-            if action == .pastePlainText, !SuperAppState.shared.purePasteEnabled {
-                continue
+            // Leave the combo free for other apps when the feature is off, or when
+            // automatic purify is on (normal paste already uses cleaned text).
+            if action == .pastePlainText {
+                let purePasteEnabled = SuperAppState.shared.purePasteEnabled
+                let automaticallyPurify = SuperSettings.shared.purePasteAutomaticallyPurify
+                if !purePasteEnabled || automaticallyPurify {
+                    continue
+                }
             }
             guard let shortcut = SuperSettings.shared.shortcut(for: action) else {
                 continue

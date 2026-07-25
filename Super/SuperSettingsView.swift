@@ -18,8 +18,10 @@ private enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
     case windowManagement
     case brightScreen
     case noSleepLidClose
+    case clipboardJS
     case purePaste
     case folderMonitor
+    case contextMenu
     case general
 
     static let features = allCases.filter { $0 != .general }
@@ -34,8 +36,10 @@ private enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
         case .windowManagement: return "Window Management"
         case .brightScreen: return "Bright Screen"
         case .noSleepLidClose: return "No Sleep"
+        case .clipboardJS: return "Clipboard JS"
         case .purePaste: return "Pure Paste"
         case .folderMonitor: return "Folder Monitor"
+        case .contextMenu: return "Context Menu"
         case .general: return "General"
         }
     }
@@ -48,8 +52,10 @@ private enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
         case .windowManagement: return "macwindow.on.rectangle"
         case .brightScreen: return "sun.max"
         case .noSleepLidClose: return "moon.zzz"
+        case .clipboardJS: return "curlybraces"
         case .purePaste: return "doc.on.clipboard"
         case .folderMonitor: return "folder"
+        case .contextMenu: return "contextualmenu.and.cursorarrow"
         case .general: return "gearshape"
         }
     }
@@ -158,6 +164,8 @@ struct SuperSettingsView: View {
                 .fontWeight(.regular)
         } icon: {
             Image(systemName: destination.systemImage)
+                .font(.system(size: 12))
+                .imageScale(.medium)
         }
     }
 
@@ -176,10 +184,14 @@ struct SuperSettingsView: View {
             BrightScreenSettingsView()
         case .noSleepLidClose:
             NoSleepSettingsView()
+        case .clipboardJS:
+            ClipboardJSSettingsView()
         case .purePaste:
             PurePasteSettingsView()
         case .folderMonitor:
             FolderMonitorSettingsView()
+        case .contextMenu:
+            ContextMenuSettingsView()
         case .general:
             GeneralSettingsView()
         }
@@ -334,6 +346,102 @@ private struct NoSleepSettingsView: View {
     }
 }
 
+private struct ClipboardJSSettingsView: View {
+    @ObservedObject private var appState = SuperAppState.shared
+    @ObservedObject private var settings = SuperSettings.shared
+    @State private var testInput = ""
+    @State private var testOutput = ""
+    @State private var isRunningTest = false
+
+    var body: some View {
+        SettingsPage {
+            SwitchSettingRow(
+                isOn: Binding(
+                    get: { appState.clipboardJSEnabled },
+                    set: { appState.setClipboardJSEnabled($0) }
+                ),
+                title: "Enable Clipboard JS",
+                subtitle: "Transforms newly copied plain text with your JavaScript."
+            )
+
+            VStack(alignment: .leading, spacing: 6) {
+                SettingLabel(
+                    title: "JavaScript",
+                    subtitle: "Use `input` or `$.text`, then return a value or end with an expression."
+                )
+
+                TextEditor(text: $settings.clipboardJSScript)
+                    .font(.system(.body, design: .monospaced))
+                    .frame(minHeight: 130)
+                    .padding(4)
+                    .background(.background)
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 5)
+                            .stroke(.separator)
+                    }
+                    .padding(.top, 6)
+                    .accessibilityLabel("Clipboard JavaScript")
+            }
+
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Input")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    TextField("", text: $testInput, axis: .vertical)
+                        .lineLimit(3...5)
+                        .accessibilityLabel("Input")
+                }
+                .frame(maxWidth: .infinity)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Output")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    TextField("", text: $testOutput, axis: .vertical)
+                        .lineLimit(3...5)
+                        .disabled(true)
+                        .accessibilityLabel("Output")
+                }
+                .frame(maxWidth: .infinity)
+            }
+
+            HStack {
+                SettingLabel(
+                    title: "Run test",
+                    subtitle: "Runs the JavaScript with Input and shows the result in Output."
+                )
+
+                Spacer()
+
+                Button(isRunningTest ? "Running…" : "Run") {
+                    runTest()
+                }
+                .disabled(isRunningTest)
+            }
+        }
+    }
+
+    private func runTest() {
+        isRunningTest = true
+        appState.runClipboardJSTest(
+            script: settings.clipboardJSScript,
+            input: testInput
+        ) { result in
+            isRunningTest = false
+            switch result {
+            case .success(let output):
+                testOutput = output
+            case .failure(let error):
+                testOutput = "Error: \(error.localizedDescription)"
+            }
+        }
+    }
+}
+
 private struct PurePasteSettingsView: View {
     @ObservedObject private var appState = SuperAppState.shared
     @ObservedObject private var settings = SuperSettings.shared
@@ -346,26 +454,37 @@ private struct PurePasteSettingsView: View {
                     set: { appState.setPurePasteEnabled($0) }
                 ),
                 title: "Enable Pure Paste",
-                subtitle: "Pastes the clipboard as plain text with the configured shortcut."
+                subtitle: settings.purePasteAutomaticallyPurify
+                    ? "Cleans newly copied text (never files or images) so a normal paste is already plain."
+                    : "Pastes copied text as plain text with the configured shortcut. File and image copies are ignored."
             )
             .disabled(!appState.featurePermissionsGranted)
 
             SwitchSettingRow(
                 isOn: $settings.purePasteStripNewlines,
                 title: "Strip leading and trailing newlines",
-                subtitle: "Removes newline characters from the start and end of the pasted text."
+                subtitle: "Removes newline characters from the start and end of the text."
             )
             .disabled(!appState.featurePermissionsGranted || !appState.purePasteEnabled)
 
             SwitchSettingRow(
                 isOn: $settings.purePasteStripSpaces,
                 title: "Strip leading and trailing spaces",
-                subtitle: "Removes space characters from the start and end of the pasted text."
+                subtitle: "Removes space characters from the start and end of the text."
             )
             .disabled(!appState.featurePermissionsGranted || !appState.purePasteEnabled)
 
-            KeyboardShortcutSettingRow(action: .pastePlainText)
-                .disabled(!appState.featurePermissionsGranted || !appState.purePasteEnabled)
+            SwitchSettingRow(
+                isOn: $settings.purePasteAutomaticallyPurify,
+                title: "Automatically paste purified text",
+                subtitle: "On copy of text (including rich text), replaces the clipboard with plain text. Skips file and image copies."
+            )
+            .disabled(!appState.featurePermissionsGranted || !appState.purePasteEnabled)
+
+            if !settings.purePasteAutomaticallyPurify {
+                KeyboardShortcutSettingRow(action: .pastePlainText)
+                    .disabled(!appState.featurePermissionsGranted || !appState.purePasteEnabled)
+            }
         }
     }
 }
@@ -407,6 +526,31 @@ private struct FolderMonitorSettingsView: View {
                 }
                 .disabled(!appState.featurePermissionsGranted)
             }
+        }
+    }
+}
+
+private struct ContextMenuSettingsView: View {
+    @ObservedObject private var settings = SuperSettings.shared
+
+    var body: some View {
+        SettingsPage {
+            SettingLabel(
+                title: "Finder context menu",
+                subtitle: "Adds actions to the right-click menu for files. Uses Super’s Finder Sync extension; enable it under System Settings → Login Items & Extensions → Finder Extensions if items do not appear."
+            )
+
+            SwitchSettingRow(
+                isOn: $settings.contextMenuAirDropEnabled,
+                title: "AirDrop",
+                subtitle: "Shows an AirDrop action that opens the AirDrop share sheet for the selected file(s)."
+            )
+
+            SwitchSettingRow(
+                isOn: $settings.contextMenuDimensionsEnabled,
+                title: "Dimensions",
+                subtitle: "Shows image or video pixel size (for example 2455 × 681). Choosing it copies the size to the clipboard."
+            )
         }
     }
 }

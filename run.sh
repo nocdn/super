@@ -104,12 +104,23 @@ EXECUTABLE_NAME="$(
 )"
 EXECUTABLE_PATH="${INSTALLED_APP}/Contents/MacOS/${EXECUTABLE_NAME}"
 
+FINDER_SYNC_ID="bartoszbak.org.Super.FinderSync"
+FINDER_SYNC_APPEX="${INSTALLED_APP}/Contents/PlugIns/SuperFinderSync.appex"
+echo "==> Registering and enabling Finder Sync extension ${FINDER_SYNC_ID}..."
+if [[ -d "${FINDER_SYNC_APPEX}" ]]; then
+  pluginkit -a "${FINDER_SYNC_APPEX}" >/dev/null 2>&1 || true
+fi
+pluginkit -e use -i "${FINDER_SYNC_ID}" >/dev/null 2>&1 || true
+# Nudge Finder so it reloads embedded extensions after install.
+killall Finder >/dev/null 2>&1 || true
+
 echo "==> Launching ${INSTALLED_APP}"
 open -n "${INSTALLED_APP}"
 for _ in {1..30}; do
   if pgrep -f -x "${EXECUTABLE_PATH}" >/dev/null 2>&1; then
     echo "==> Super is running from ${INSTALLED_APP}"
     echo "==> Grant Accessibility / Input Monitoring permission if prompted."
+    echo "==> If context-menu items are missing, enable Super Finder under System Settings → Login Items & Extensions → Finder Extensions."
     exit 0
   fi
   sleep 0.1
