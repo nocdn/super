@@ -3,6 +3,7 @@ import Foundation
 nonisolated enum QuickChatProvider: String, CaseIterable, Identifiable, Codable, Sendable {
     case fireworks
     case openAI = "openai"
+    case openCode = "opencode"
 
     var id: String { rawValue }
 
@@ -10,6 +11,7 @@ nonisolated enum QuickChatProvider: String, CaseIterable, Identifiable, Codable,
         switch self {
         case .fireworks: return "Fireworks"
         case .openAI: return "OpenAI"
+        case .openCode: return "OpenCode"
         }
     }
 
@@ -21,25 +23,43 @@ nonisolated enum QuickChatProvider: String, CaseIterable, Identifiable, Codable,
 nonisolated struct QuickChatModel: Identifiable, Hashable, Sendable {
     let id: String
     let displayName: String
+    let reasoningEfforts: [QuickChatReasoningEffort]
+    let supportsAttachments: Bool
+
+    init(
+        id: String,
+        displayName: String,
+        reasoningEfforts: [QuickChatReasoningEffort] = [],
+        supportsAttachments: Bool = true
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.reasoningEfforts = reasoningEfforts
+        self.supportsAttachments = supportsAttachments
+    }
 }
 
 nonisolated enum QuickChatReasoningEffort: String, CaseIterable, Identifiable, Codable, Sendable {
+    case automatic = "default"
     case max
     case xhigh
     case high
     case medium
     case low
+    case minimal
     case none
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
+        case .automatic: return "Default"
         case .max: return "Max"
         case .xhigh: return "XHigh"
         case .high: return "High"
         case .medium: return "Medium"
         case .low: return "Low"
+        case .minimal: return "Minimal"
         case .none: return "None"
         }
     }
@@ -61,11 +81,12 @@ nonisolated enum QuickChatProviderCatalog {
         switch provider {
         case .fireworks: return [fireworksKimiK3]
         case .openAI: return [openAIGPT56Sol]
+        case .openCode: return []
         }
     }
 
     static func defaultModelID(for provider: QuickChatProvider) -> String {
-        models(for: provider)[0].id
+        models(for: provider).first?.id ?? ""
     }
 
     static func reasoningEfforts(
@@ -78,6 +99,8 @@ nonisolated enum QuickChatProviderCatalog {
             return [.max, .high, .low]
         case (.openAI, openAIGPT56Sol.id):
             return [.max, .xhigh, .high, .medium, .low, .none]
+        case (.openCode, _):
+            return [.automatic]
         default:
             return reasoningEfforts(
                 for: provider,
@@ -93,6 +116,7 @@ nonisolated enum QuickChatProviderCatalog {
         switch provider {
         case .fireworks: return .max
         case .openAI: return .medium
+        case .openCode: return .automatic
         }
     }
 
@@ -125,4 +149,6 @@ nonisolated struct QuickChatConfiguration: Sendable {
     let apiKey: String
     let modelID: String
     let reasoningEffort: QuickChatReasoningEffort
+    let reasoningVariant: String?
+    let supportsAttachments: Bool
 }

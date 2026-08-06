@@ -97,6 +97,7 @@ final class ChatSession {
     private var streamTask: Task<Void, Never>?
     /// The assistant message currently receiving stream tokens (if any).
     private var activeAssistantID: UUID?
+    private var hasReasoningEffortOverride = false
 
     init() {
         reasoningEffort = QuickChatPreferences.shared.currentDefaultReasoningEffort
@@ -106,6 +107,29 @@ final class ChatSession {
         guard QuickChatPreferences.shared.currentSupportedReasoningEfforts.contains(effort) else {
             return
         }
+        hasReasoningEffortOverride = true
+        updateReasoningEffort(effort)
+    }
+
+    func resetReasoningEffort(_ effort: QuickChatReasoningEffort) {
+        guard QuickChatPreferences.shared.currentSupportedReasoningEfforts.contains(effort) else {
+            return
+        }
+        hasReasoningEffortOverride = false
+        updateReasoningEffort(effort)
+    }
+
+    func reconcileReasoningEffort(default effort: QuickChatReasoningEffort) {
+        let supported = QuickChatPreferences.shared.currentSupportedReasoningEfforts
+        if hasReasoningEffortOverride, supported.contains(reasoningEffort) {
+            return
+        }
+        guard supported.contains(effort) else { return }
+        hasReasoningEffortOverride = false
+        updateReasoningEffort(effort)
+    }
+
+    private func updateReasoningEffort(_ effort: QuickChatReasoningEffort) {
         guard reasoningEffort != effort else { return }
         reasoningEffort = effort
         HotkeyLogger.log("reasoning effort → \(effort.rawValue)")
@@ -118,6 +142,7 @@ final class ChatSession {
         conversationID = UUID()
         messages.removeAll()
         isGenerating = false
+        hasReasoningEffortOverride = false
         reasoningEffort = QuickChatPreferences.shared.currentDefaultReasoningEffort
         bumpScroll()
         HotkeyLogger.log("startNewChat() — transcript cleared")
@@ -295,6 +320,7 @@ final class ChatSession {
         bumpScroll()
 
         let conversationSnapshot = messages
+        let includeHistoricalImages = QuickChatPreferences.shared.provider != .openCode
         let userAttachmentCount = conversationSnapshot
             .last(where: { $0.role == .user })?
             .attachments.count ?? 0
@@ -305,7 +331,10 @@ final class ChatSession {
         streamTask = Task { [weak self] in
             let prepStart = Date()
             let history = await Task.detached(priority: .userInitiated) {
-                Self.apiMessages(from: conversationSnapshot)
+                Self.apiMessages(
+                    from: conversationSnapshot,
+                    includeHistoricalImages: includeHistoricalImages
+                )
             }.value
             let prepMs = HotkeyLogger.ms(since: prepStart)
             let imageCount = history.reduce(0) { $0 + $1.imageDataURLs.count }
@@ -333,11 +362,13 @@ final class ChatSession {
     }
 
     private nonisolated static func apiMessages(
-        from messages: [ChatMessage]
+        from messages: [ChatMessage],
+        includeHistoricalImages: Bool
     ) -> [QuickChatClient.Message] {
         var remainingImageCharacters = maximumImagePayloadCharacters
+        let lastUserIndex = messages.lastIndex(where: { $0.role == .user })
 
-        return messages.compactMap { message in
+        return messages.enumerated().compactMap { index, message in
             if message.role == .assistant, message.isStreaming, message.content.isEmpty {
                 return nil
             }
@@ -348,6 +379,7 @@ final class ChatSession {
 
             let payload = apiPayload(
                 for: message,
+                includeImages: includeHistoricalImages || index == lastUserIndex,
                 remainingImageCharacters: &remainingImageCharacters
             )
             return QuickChatClient.Message(
@@ -360,6 +392,7 @@ final class ChatSession {
 
     private nonisolated static func apiPayload(
         for message: ChatMessage,
+        includeImages: Bool,
         remainingImageCharacters: inout Int
     ) -> (text: String, imageDataURLs: [String]) {
         guard !message.attachments.isEmpty else {
@@ -374,6 +407,10 @@ final class ChatSession {
 
         for attachment in message.attachments {
             if attachment.isImage {
+                guard includeImages else {
+                    textParts.append("[Attached image: \(attachment.filename)]")
+                    continue
+                }
                 let encodeStart = Date()
                 guard let dataURL = attachment.modelImageDataURL() else {
                     HotkeyLogger.log(

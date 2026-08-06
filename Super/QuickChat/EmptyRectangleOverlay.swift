@@ -186,8 +186,19 @@ struct EmptyRectangleOverlay: View {
             startNewChatAfterInactivity()
         }
         .onChange(of: quickChatPreferences.provider) { _, _ in
-            chat.setReasoningEffort(
+            chat.resetReasoningEffort(
                 quickChatPreferences.currentDefaultReasoningEffort
+            )
+        }
+        .onChange(of: quickChatPreferences.currentModelID) { _, _ in
+            chat.resetReasoningEffort(
+                quickChatPreferences.currentDefaultReasoningEffort
+            )
+        }
+        .onChange(of: quickChatPreferences.openCodeModels) { _, _ in
+            guard quickChatPreferences.provider == .openCode else { return }
+            chat.reconcileReasoningEffort(
+                default: quickChatPreferences.currentDefaultReasoningEffort
             )
         }
         .onChange(of: composerFocus.dismissalGeneration) { _, _ in

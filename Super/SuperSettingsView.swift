@@ -274,16 +274,34 @@ private struct QuickChatSettingsView: View {
                 .frame(width: 160, alignment: .trailing)
             }
 
-            HStack {
-                SettingLabel(
-                    title: preferences.provider.apiKeyTitle,
-                    subtitle: "Saved automatically in Keychain."
-                )
-                Spacer()
-                SecureField("API key", text: apiKeyBinding)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 220)
-                    .accessibilityLabel(preferences.provider.apiKeyTitle)
+            if preferences.provider == .openCode {
+                HStack {
+                    SettingLabel(
+                        title: "Authenticated OpenCode models",
+                        subtitle: preferences.openCodeStatusText
+                    )
+                    Spacer()
+                    if preferences.isLoadingOpenCodeModels {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    Button("Refresh") {
+                        preferences.refreshOpenCodeModels(restartServer: true)
+                    }
+                    .disabled(preferences.isLoadingOpenCodeModels)
+                }
+            } else {
+                HStack {
+                    SettingLabel(
+                        title: preferences.provider.apiKeyTitle,
+                        subtitle: "Saved automatically in Keychain."
+                    )
+                    Spacer()
+                    SecureField("API key", text: apiKeyBinding)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 220)
+                        .accessibilityLabel(preferences.provider.apiKeyTitle)
+                }
             }
 
             HStack {
@@ -292,14 +310,24 @@ private struct QuickChatSettingsView: View {
                     subtitle: "The model used by this provider."
                 )
                 Spacer()
-                Picker("Model", selection: modelBinding) {
-                    ForEach(preferences.modelsForCurrentProvider) { model in
-                        Text(model.displayName).tag(model.id)
+                if preferences.provider == .openCode,
+                   preferences.modelsForCurrentProvider.isEmpty {
+                    Text(preferences.isLoadingOpenCodeModels ? "Loading..." : "Unavailable")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 220, alignment: .trailing)
+                } else {
+                    Picker("Model", selection: modelBinding) {
+                        ForEach(preferences.modelsForCurrentProvider) { model in
+                            Text(model.displayName).tag(model.id)
+                        }
                     }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .frame(
+                        width: preferences.provider == .openCode ? 220 : 160,
+                        alignment: .trailing
+                    )
                 }
-                .pickerStyle(.menu)
-                .labelsHidden()
-                .frame(width: 160, alignment: .trailing)
             }
 
             HStack {

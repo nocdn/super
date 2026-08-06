@@ -23,11 +23,17 @@ final class QuickChatController {
     }
 
     func setEnabled(_ enabled: Bool) {
+        if !enabled {
+            QuickChatPreferences.shared.stopOpenCode()
+        }
         guard isEnabled != enabled else { return }
         isEnabled = enabled
 
         if enabled {
             HotkeyLogger.log("Quick Chat enabled from Super")
+            if QuickChatPreferences.shared.provider == .openCode {
+                QuickChatPreferences.shared.refreshOpenCodeModels()
+            }
             monitor.start()
         } else {
             HotkeyLogger.log("Quick Chat disabled from Super")
@@ -48,5 +54,7 @@ final class QuickChatController {
         monitor.setOverlayVisible(false)
         monitor.stop()
         panel.hide()
+        QuickChatPreferences.shared.stopOpenCode()
+        OpenCodeServerManager.shared.stop(force: true)
     }
 }

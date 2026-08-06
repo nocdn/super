@@ -204,7 +204,7 @@ enum QuickChatClient {
                     "perf.agent.stream.start messages=\(messages.count) textChars=\(textChars) images=\(imageCount) provider=\(configuration.provider.rawValue) model=\(configuration.modelID) reasoning=\(configuration.reasoningEffort.rawValue)"
                 )
                 do {
-                    guard !configuration.apiKey.isEmpty else {
+                    guard configuration.provider == .openCode || !configuration.apiKey.isEmpty else {
                         throw StreamError(
                             message: "Add your \(configuration.provider.displayName) API key in Super Settings → Quick Chat."
                         )
@@ -227,30 +227,38 @@ enum QuickChatClient {
                             configuration: configuration,
                             emit: emit
                         )
+                    case .openCode:
+                        answer = try await OpenCodeClient.runChat(
+                            messages: messages,
+                            configuration: configuration,
+                            emit: emit
+                        )
                     }
                     let agentMs = HotkeyLogger.ms(since: agentStart)
                     HotkeyLogger.log(
                         "perf.agent.run.done ms=\(agentMs) answerChars=\(answer.count)"
                     )
 
-                    // Final answer is non-streaming from the API; chunk only for UI fade-in.
-                    let displayStart = Date()
-                    var chunkCount = 0
-                    var index = answer.startIndex
-                    while index < answer.endIndex {
-                        if Task.isCancelled { break }
-                        let next = answer.index(
-                            index,
-                            offsetBy: 24,
-                            limitedBy: answer.endIndex
-                        ) ?? answer.endIndex
-                        continuation.yield(.text(String(answer[index..<next])))
-                        chunkCount += 1
-                        index = next
+                    if configuration.provider != .openCode {
+                        // These providers assemble the final answer before display.
+                        let displayStart = Date()
+                        var chunkCount = 0
+                        var index = answer.startIndex
+                        while index < answer.endIndex {
+                            if Task.isCancelled { break }
+                            let next = answer.index(
+                                index,
+                                offsetBy: 24,
+                                limitedBy: answer.endIndex
+                            ) ?? answer.endIndex
+                            continuation.yield(.text(String(answer[index..<next])))
+                            chunkCount += 1
+                            index = next
+                        }
+                        HotkeyLogger.log(
+                            "perf.agent.display.chunk ms=\(HotkeyLogger.ms(since: displayStart)) chunks=\(chunkCount) answerChars=\(answer.count)"
+                        )
                     }
-                    HotkeyLogger.log(
-                        "perf.agent.display.chunk ms=\(HotkeyLogger.ms(since: displayStart)) chunks=\(chunkCount) answerChars=\(answer.count)"
-                    )
                     HotkeyLogger.log(
                         "perf.agent.stream.done ms=\(HotkeyLogger.ms(since: streamStart)) agentMs=\(agentMs) ok=true"
                     )
