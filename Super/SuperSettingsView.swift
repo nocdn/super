@@ -13,6 +13,7 @@ private enum SettingsLayout {
 
 private enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
     case miniBrowser
+    case quickChat
     case middleClick
     case stableMouse
     case windowManagement
@@ -31,6 +32,7 @@ private enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
     var title: String {
         switch self {
         case .miniBrowser: return "Mini Browser"
+        case .quickChat: return "Quick Chat"
         case .middleClick: return "Middle Click"
         case .stableMouse: return "Stable Mouse"
         case .windowManagement: return "Window Management"
@@ -152,6 +154,8 @@ struct SuperSettingsView: View {
         switch selectedDestination {
         case .miniBrowser:
             MiniBrowserSettingsView()
+        case .quickChat:
+            QuickChatSettingsView()
         case .middleClick:
             MiddleClickSettingsView()
         case .stableMouse:
@@ -213,6 +217,106 @@ private struct MiniBrowserSettingsView: View {
             .disabled(!appState.featurePermissionsGranted)
 
             KeyboardShortcutSettingRow(action: .toggleMiniBrowser)
+        }
+    }
+}
+
+private struct QuickChatSettingsView: View {
+    @ObservedObject private var appState = SuperAppState.shared
+    @ObservedObject private var preferences = QuickChatPreferences.shared
+
+    private var apiKeyBinding: Binding<String> {
+        Binding(
+            get: { preferences.apiKey(for: preferences.provider) },
+            set: { preferences.setAPIKey($0, for: preferences.provider) }
+        )
+    }
+
+    private var modelBinding: Binding<String> {
+        Binding(
+            get: { preferences.currentModelID },
+            set: { preferences.setModelID($0, for: preferences.provider) }
+        )
+    }
+
+    private var reasoningEffortBinding: Binding<QuickChatReasoningEffort> {
+        Binding(
+            get: { preferences.currentDefaultReasoningEffort },
+            set: { preferences.setReasoningEffort($0, for: preferences.provider) }
+        )
+    }
+
+    var body: some View {
+        SettingsPage {
+            SwitchSettingRow(
+                isOn: Binding(
+                    get: { appState.quickChatEnabled },
+                    set: { appState.setQuickChatEnabled($0) }
+                ),
+                title: "Enable Quick Chat",
+                subtitle: "Shows or hides the chat with left Command + right Command."
+            )
+            .disabled(!appState.featurePermissionsGranted)
+
+            HStack {
+                SettingLabel(
+                    title: "Provider",
+                    subtitle: "The LLM provider used for new messages."
+                )
+                Spacer()
+                Picker("Provider", selection: $preferences.provider) {
+                    ForEach(QuickChatProvider.allCases) { provider in
+                        Text(provider.displayName).tag(provider)
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .frame(width: 160, alignment: .trailing)
+            }
+
+            HStack {
+                SettingLabel(
+                    title: preferences.provider.apiKeyTitle,
+                    subtitle: "Saved automatically in Keychain."
+                )
+                Spacer()
+                SecureField("API key", text: apiKeyBinding)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 220)
+                    .accessibilityLabel(preferences.provider.apiKeyTitle)
+            }
+
+            HStack {
+                SettingLabel(
+                    title: "Model",
+                    subtitle: "The model used by this provider."
+                )
+                Spacer()
+                Picker("Model", selection: modelBinding) {
+                    ForEach(preferences.modelsForCurrentProvider) { model in
+                        Text(model.displayName).tag(model.id)
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .frame(width: 160, alignment: .trailing)
+            }
+
+            HStack {
+                SettingLabel(
+                    title: "Default reasoning effort",
+                    subtitle: "Initial effort for new chats with this model."
+                )
+                Spacer()
+                Picker("Default reasoning effort", selection: reasoningEffortBinding) {
+                    ForEach(preferences.currentSupportedReasoningEfforts) { effort in
+                        Text(effort.title).tag(effort)
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .frame(width: 160, alignment: .trailing)
+            }
         }
     }
 }

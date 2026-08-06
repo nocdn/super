@@ -1,0 +1,3053 @@
+//
+//  EmptyRectangleOverlay.swift
+//  testing-chat
+//
+//  Floating chat panel + Liquid Glass composer + provider streaming chat.
+//
+
+import AppKit
+import Observation
+import SwiftUI
+import Textual
+import UniformTypeIdentifiers
+
+/// Bumps whenever the floating panel is shown so the composer can re-focus.
+@MainActor
+@Observable
+final class OverlayComposerFocus {
+    /// How long the panel can stay closed before reopening starts a fresh chat.
+    static let inactivityNewChatThreshold: TimeInterval = 60 * 60
+
+    private(set) var generation: Int = 0
+    private(set) var dismissalGeneration: Int = 0
+    /// Bumped when the panel is shown after long inactivity so the chat can reset.
+    private(set) var inactivityNewChatGeneration: Int = 0
+
+    private var lastHiddenAt: Date?
+
+    func requestFocus() {
+        if let lastHiddenAt,
+           Date().timeIntervalSince(lastHiddenAt) >= Self.inactivityNewChatThreshold {
+            let hiddenSeconds = Int(Date().timeIntervalSince(lastHiddenAt))
+            inactivityNewChatGeneration &+= 1
+            HotkeyLogger.log(
+                "inactivity new chat armed (panel hidden for \(hiddenSeconds)s, threshold=\(Int(Self.inactivityNewChatThreshold))s)"
+            )
+        }
+        generation &+= 1
+    }
+
+    func prepareForPanelHide() {
+        lastHiddenAt = Date()
+        dismissalGeneration &+= 1
+    }
+}
+
+private struct PendingHistoryDeletion {
+    let token: UUID
+    let deletion: ChatHistoryStore.DeletedConversation
+}
+
+/// Floating chat surface with a bottom-anchored Liquid Glass message field.
+struct EmptyRectangleOverlay: View {
+    static let size = CGSize(width: 600, height: 480)
+    /// Moderate continuous corner radius — a bit softer than a standard card.
+    static let cornerRadius: CGFloat = 28
+
+    private static let userBubbleBackground = Color(
+        red: 246.0 / 255.0,
+        green: 246.0 / 255.0,
+        blue: 246.0 / 255.0
+    )
+    private static let userBubbleText = Color.black.opacity(0.88)
+    private static let sendButtonBlue = Color.blue.opacity(0.9)
+    private static let sendButtonIconWhite = Color.white
+
+    /// Continuous / squircle-style corner radius for user bubbles (macOS).
+    private static let bubbleCornerRadius: CGFloat = 18
+    /// Slightly larger than the native macOS body size, shared across chat text.
+    private static let chatBodyFont = Font.system(size: 14)
+
+    var composerFocus: OverlayComposerFocus
+    var onRequestDismiss: () -> Void
+
+    @State private var chat = ChatSession()
+    @State private var historyStore = ChatHistoryStore()
+    @ObservedObject private var quickChatPreferences = QuickChatPreferences.shared
+    @State private var draftMessage = ""
+    @State private var draftAttachments: [ChatAttachment] = []
+    @State private var revealedDraftAttachmentIDs: Set<UUID> = []
+    /// Attachments currently being converted (e.g. HEIC → JPEG).
+    @State private var convertingAttachmentIDs: Set<UUID> = []
+    /// In-flight conversion work, cancelled when the attachment is removed/cleared.
+    @State private var conversionTasks: [UUID: Task<Void, Never>] = [:]
+    @State private var promptHistory: [String] = []
+    @State private var promptHistoryIndex: Int?
+    @State private var draftBeforeHistoryNavigation = ""
+    @State private var hoveredAssistantMessageID: UUID?
+    @State private var hoveredUserMessageID: UUID?
+    @State private var presentedSourcesMessageID: UUID?
+    @State private var isShowingHistory = false
+    @State private var historySearch = ""
+    @State private var selectedHistoryID: UUID?
+    @State private var pendingHistoryDeletion: PendingHistoryDeletion?
+    /// Armed while generating: current draft will send when the model finishes,
+    /// unless the draft is edited or Escape is pressed.
+    @State private var isSendQueued = false
+    /// When true, content-size growth should keep the transcript at the bottom.
+    /// Cleared when the user scrolls away; re-armed near the bottom / on send.
+    @State private var isPinnedToBottom = true
+    /// Bumped for intentional one-shot sticks (send / re-pin). Streaming does not bump this.
+    @State private var forceStickGeneration = 0
+    /// Coalesces rare force sticks to the next run-loop turn.
+    @State private var isForceStickScheduled = false
+    @FocusState private var isInputFocused: Bool
+    @FocusState private var isHistorySearchFocused: Bool
+
+    /// Stable bottom sentinel for intentional `scrollTo` (send / load / re-pin).
+    private static let transcriptBottomID = "transcript-bottom-anchor"
+    /// Distance from bottom (pt) that re-arms pin after the user scrolled away.
+    private static let transcriptRepinThreshold: CGFloat = 24
+
+    /// Matches snap’s play↔pause icon motion (`MotionSpec.videoPlaybackIcon` = 0.30).
+    private static let sendIconSpring = Animation.spring(duration: 0.30, bounce: 0)
+
+    private var trimmedDraft: String {
+        draftMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var hasComposerContent: Bool {
+        !trimmedDraft.isEmpty || !draftAttachments.isEmpty
+    }
+
+    private var isPreparingAttachments: Bool {
+        !convertingAttachmentIDs.isEmpty
+    }
+
+    /// Primary control mode for the trailing composer button.
+    private var sendButtonMode: SendButtonMode {
+        if isSendQueued {
+            return .queued
+        }
+        if chat.isGenerating {
+            // Text in the field takes priority over stop → queue send.
+            return hasComposerContent ? .send : .stop
+        }
+        return .send
+    }
+
+    private var sendButtonEnabled: Bool {
+        switch sendButtonMode {
+        case .stop:
+            return true
+        case .queued:
+            return true
+        case .send:
+            // Block send until HEIC→JPEG (and similar) conversions finish.
+            return hasComposerContent && !isPreparingAttachments
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
+                .fill(Color(nsColor: .windowBackgroundColor))
+
+            if isShowingHistory {
+                historyScreen
+            } else {
+                VStack(spacing: 0) {
+                    chatTranscript
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    chatComposer
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 12)
+                        .padding(.top, 8)
+                }
+            }
+
+            // Hidden shortcut targets (panel has no menu chrome).
+            shortcutButtons
+        }
+        .frame(width: Self.size.width, height: Self.size.height)
+        .overlay {
+            RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.03), lineWidth: 1)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
+        .onAppear {
+            focusActiveSurface()
+        }
+        .onChange(of: composerFocus.generation) { _, _ in
+            focusActiveSurface()
+        }
+        .onChange(of: composerFocus.inactivityNewChatGeneration) { _, _ in
+            startNewChatAfterInactivity()
+        }
+        .onChange(of: quickChatPreferences.provider) { _, _ in
+            chat.setReasoningEffort(
+                quickChatPreferences.currentDefaultReasoningEffort
+            )
+        }
+        .onChange(of: composerFocus.dismissalGeneration) { _, _ in
+            presentedSourcesMessageID = nil
+        }
+        .onChange(of: draftMessage) { _, _ in
+            // Any edit while queued cancels the pending send.
+            if isSendQueued {
+                isSendQueued = false
+                HotkeyLogger.log("queued send cancelled (draft edited)")
+            }
+        }
+        // Cancel a queued send only when the set of attachments changes
+        // (add/remove). In-place HEIC→JPEG replacement keeps the same IDs and
+        // must not cancel an intentional queue.
+        .onChange(of: draftAttachments.map(\.id)) { oldIDs, newIDs in
+            if isSendQueued, oldIDs != newIDs {
+                isSendQueued = false
+                HotkeyLogger.log("queued send cancelled (attachments edited)")
+            }
+        }
+        .onChange(of: chat.isGenerating) { _, generating in
+            guard !generating else { return }
+            persistCurrentConversation()
+            // Flush the queue as soon as the model becomes free.
+            if isSendQueued {
+                flushQueuedSend()
+            }
+        }
+        .onKeyPress(.escape) {
+            if isShowingHistory {
+                closeHistory(reason: "Escape")
+                return .handled
+            }
+            HotkeyLogger.log("Escape pressed — hiding overlay")
+            dismissOverlay()
+            return .handled
+        }
+    }
+
+    /// Global shortcuts for the focused floating panel.
+    private var shortcutButtons: some View {
+        Group {
+            Button("New Chat") {
+                startNewChat()
+            }
+            .keyboardShortcut("n", modifiers: .command)
+
+            Button("History") {
+                toggleHistory()
+            }
+            .keyboardShortcut("h", modifiers: .command)
+
+            if isShowingHistory, pendingHistoryDeletion != nil {
+                Button("Undo History Delete") {
+                    undoHistoryDeletion()
+                }
+                .keyboardShortcut("z", modifiers: .command)
+            }
+
+            Button("Paste") {
+                handlePasteShortcut()
+            }
+            .keyboardShortcut("v", modifiers: .command)
+        }
+        .opacity(0)
+        .frame(width: 0, height: 0)
+        .accessibilityHidden(true)
+        .allowsHitTesting(false)
+    }
+
+    // MARK: - History
+
+    private var filteredHistory: [ChatHistoryStore.Conversation] {
+        historyStore.conversations.filter { $0.matches(historySearch) }
+    }
+
+    private var historyScreen: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(.secondary)
+
+                TextField("Search chats…", text: $historySearch)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 16))
+                    .focused($isHistorySearchFocused)
+                    .onSubmit {
+                        openSelectedHistory()
+                    }
+                    .onKeyPress(.upArrow) {
+                        moveHistorySelection(by: -1)
+                    }
+                    .onKeyPress(.downArrow) {
+                        moveHistorySelection(by: 1)
+                    }
+            }
+            .padding(.horizontal, 24)
+            .padding(.top, 20)
+            .padding(.bottom, 14)
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    if filteredHistory.isEmpty {
+                        Text(
+                            historySearch.isEmpty
+                                ? "No chat history yet"
+                                : "No matching chats"
+                        )
+                        .font(.system(size: 14))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 48)
+                    } else {
+                        LazyVStack(spacing: 3) {
+                            ForEach(filteredHistory) { conversation in
+                                historyRow(conversation)
+                                    .id(conversation.id)
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                    }
+                }
+                .scrollIndicators(.automatic)
+                .verticalScrollFade()
+                .onChange(of: selectedHistoryID) { _, selectedID in
+                    guard let selectedID else { return }
+                    withAnimation(.easeOut(duration: 0.12)) {
+                        proxy.scrollTo(selectedID, anchor: .center)
+                    }
+                }
+            }
+        }
+        .onChange(of: historySearch) { _, _ in
+            ensureValidHistorySelection()
+        }
+        .background {
+            HistoryBackspaceCapture(
+                isEnabled: historySearch.isEmpty && selectedHistoryID != nil,
+                action: {
+                    _ = deleteSelectedHistory()
+                }
+            )
+        }
+    }
+
+    private func historyRow(
+        _ conversation: ChatHistoryStore.Conversation
+    ) -> some View {
+        let isSelected = selectedHistoryID == conversation.id
+
+        return VStack(alignment: .leading, spacing: 5) {
+            Text(conversation.title)
+                .font(.system(size: 15.5, weight: .regular))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+
+            Text(historySubtitle(for: conversation))
+                .font(.system(size: 13.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            if isSelected {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.primary.opacity(0.095))
+            }
+        }
+        .contentShape(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .onTapGesture(count: 2) {
+            loadHistoryConversation(conversation)
+        }
+        .onTapGesture {
+            selectedHistoryID = conversation.id
+            isHistorySearchFocused = true
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(
+            "\(conversation.title), \(historySubtitle(for: conversation))"
+        )
+    }
+
+    private func historySubtitle(
+        for conversation: ChatHistoryStore.Conversation
+    ) -> String {
+        let turnLabel = conversation.turnCount == 1
+            ? "1 turn"
+            : "\(conversation.turnCount) turns"
+        return "\(startedDescription(conversation.startedAt)) · \(turnLabel)"
+    }
+
+    private func startedDescription(_ date: Date) -> String {
+        let calendar = Calendar.current
+        if calendar.isDateInToday(date) {
+            return "Started today"
+        }
+        if calendar.isDateInYesterday(date) {
+            return "Started yesterday"
+        }
+
+        let start = calendar.startOfDay(for: date)
+        let today = calendar.startOfDay(for: Date())
+        let days = calendar.dateComponents([.day], from: start, to: today).day ?? 0
+        if days > 1, days < 14 {
+            return "Started \(days) days ago"
+        }
+
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .full
+        return "Started \(formatter.localizedString(for: date, relativeTo: Date()))"
+    }
+
+    private func toggleHistory() {
+        if isShowingHistory {
+            closeHistory(reason: "⌘H")
+            return
+        }
+
+        persistCurrentConversation()
+        presentedSourcesMessageID = nil
+        historySearch = ""
+        isShowingHistory = true
+        selectedHistoryID = filteredHistory.first?.id
+        HotkeyLogger.log(
+            "history opened conversations=\(historyStore.conversations.count)"
+        )
+        focusHistorySearch()
+    }
+
+    private func closeHistory(reason: String) {
+        isShowingHistory = false
+        HotkeyLogger.log("history closed via \(reason)")
+        focusComposer()
+        pinTranscriptToBottom()
+        DispatchQueue.main.async {
+            chat.requestScrollToBottom()
+        }
+    }
+
+    private func moveHistorySelection(by offset: Int) -> KeyPress.Result {
+        let conversations = filteredHistory
+        guard !conversations.isEmpty else { return .handled }
+
+        if let selectedHistoryID,
+           let currentIndex = conversations.firstIndex(
+               where: { $0.id == selectedHistoryID }
+           ) {
+            let nextIndex = min(
+                conversations.count - 1,
+                max(0, currentIndex + offset)
+            )
+            self.selectedHistoryID = conversations[nextIndex].id
+        } else {
+            selectedHistoryID = offset < 0
+                ? conversations.last?.id
+                : conversations.first?.id
+        }
+        return .handled
+    }
+
+    private func ensureValidHistorySelection() {
+        let visibleIDs = Set(filteredHistory.map(\.id))
+        if let selectedHistoryID, visibleIDs.contains(selectedHistoryID) {
+            return
+        }
+        selectedHistoryID = filteredHistory.first?.id
+    }
+
+    private func openSelectedHistory() {
+        guard
+            let selectedHistoryID,
+            let conversation = historyStore.conversation(id: selectedHistoryID)
+        else {
+            return
+        }
+        loadHistoryConversation(conversation)
+    }
+
+    private func loadHistoryConversation(
+        _ conversation: ChatHistoryStore.Conversation
+    ) {
+        persistCurrentConversation()
+        isSendQueued = false
+        pendingHistoryDeletion = nil
+        presentedSourcesMessageID = nil
+        resetPromptHistoryNavigation()
+        draftMessage = ""
+        draftAttachments = []
+        revealedDraftAttachmentIDs = []
+        cancelAllAttachmentConversions()
+        chat.loadConversation(
+            id: conversation.id,
+            messages: conversation.messages
+        )
+        isShowingHistory = false
+        pinTranscriptToBottom()
+        HotkeyLogger.log("history selected id=\(conversation.id)")
+        DispatchQueue.main.async {
+            chat.requestScrollToBottom()
+            focusComposer()
+        }
+    }
+
+    private func deleteSelectedHistory() -> KeyPress.Result {
+        let visibleBeforeDelete = filteredHistory
+        guard
+            let selectedHistoryID,
+            let visibleIndex = visibleBeforeDelete.firstIndex(
+                where: { $0.id == selectedHistoryID }
+            ),
+            let deletion = historyStore.delete(id: selectedHistoryID)
+        else {
+            return .handled
+        }
+
+        if chat.conversationID == selectedHistoryID {
+            chat.startNewChat()
+        }
+
+        let token = UUID()
+        pendingHistoryDeletion = PendingHistoryDeletion(
+            token: token,
+            deletion: deletion
+        )
+        let visibleAfterDelete = filteredHistory
+        if visibleAfterDelete.isEmpty {
+            self.selectedHistoryID = nil
+        } else {
+            self.selectedHistoryID = visibleAfterDelete[
+                min(visibleIndex, visibleAfterDelete.count - 1)
+            ].id
+        }
+        HotkeyLogger.log("history deleted id=\(selectedHistoryID)")
+
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(5))
+            guard pendingHistoryDeletion?.token == token else { return }
+            pendingHistoryDeletion = nil
+            HotkeyLogger.log("history undo expired id=\(selectedHistoryID)")
+        }
+        return .handled
+    }
+
+    private func undoHistoryDeletion() {
+        guard let pendingHistoryDeletion else { return }
+        historyStore.restore(pendingHistoryDeletion.deletion)
+        self.pendingHistoryDeletion = nil
+        selectedHistoryID = pendingHistoryDeletion.deletion.conversation.id
+        HotkeyLogger.log(
+            "history deletion undone id=\(pendingHistoryDeletion.deletion.conversation.id)"
+        )
+    }
+
+    private func persistCurrentConversation() {
+        historyStore.upsert(
+            id: chat.conversationID,
+            messages: chat.historySnapshot()
+        )
+    }
+
+    private func focusActiveSurface() {
+        if isShowingHistory {
+            focusHistorySearch()
+        } else {
+            focusComposer()
+        }
+    }
+
+    private func focusHistorySearch() {
+        isInputFocused = false
+        isHistorySearchFocused = false
+        DispatchQueue.main.async {
+            isHistorySearchFocused = true
+        }
+    }
+
+    // MARK: - Transcript
+
+    private var chatTranscript: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 22) {
+                    ForEach(chat.messages) { message in
+                        messageRow(message)
+                            .id(message.id)
+                    }
+
+                    // Sentinel for rare force sticks (send / load / re-pin).
+                    // Streaming follow uses defaultScrollAnchor(.bottom, for: .sizeChange)
+                    // so we do not spam scrollTo on every token (that felt bad on 120Hz).
+                    Color.clear
+                        .frame(height: 1)
+                        .id(Self.transcriptBottomID)
+                }
+                .padding(.horizontal, 22)
+                .padding(.top, 22)
+                .padding(.bottom, 16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .scrollIndicators(.automatic)
+            // System keeps the bottom stable when content grows *and* the user is
+            // already at the bottom — smooth on high refresh, no per-token scrollTo.
+            // Always registered; the system only holds the bottom when the user
+            // is already there. Do not toggle this with pin state — swapping
+            // ScrollView modifiers at the edge causes hitching.
+            .defaultScrollAnchor(.bottom, for: .sizeChanges)
+            .verticalScrollFade()
+            // Discrete pin region only — continuous CGFloat distances fire every
+            // pixel and are unnecessary for free-scroll smoothness.
+            .onScrollGeometryChange(for: TranscriptPinRegion.self) { geometry in
+                transcriptPinRegion(in: geometry)
+            } action: { _, region in
+                handleTranscriptPinRegion(region)
+            }
+            .onChange(of: forceStickGeneration) { _, _ in
+                scheduleForceStickToBottom(proxy: proxy)
+            }
+            .onChange(of: chat.scrollTick) { _, _ in
+                // Load / new-chat / explicit requestScrollToBottom while idle.
+                // Never while streaming — defaultScrollAnchor owns that path.
+                guard isPinnedToBottom, !chat.isGenerating else { return }
+                scheduleForceStickToBottom(proxy: proxy)
+            }
+        }
+    }
+
+    /// Coarse pin regions so geometry callbacks stay rare during free scroll.
+    private enum TranscriptPinRegion: Equatable {
+        /// Within re-pin distance of the bottom (including rubber-band past end).
+        case nearBottom
+        /// Anywhere else in the scrollable range.
+        case awayFromBottom
+    }
+
+    private func transcriptPinRegion(in geometry: ScrollGeometry) -> TranscriptPinRegion {
+        let normalizedOffset = max(
+            0,
+            geometry.contentOffset.y + geometry.contentInsets.top
+        )
+        let maximumOffset = max(
+            0,
+            geometry.contentSize.height
+                + geometry.contentInsets.top
+                + geometry.contentInsets.bottom
+                - geometry.containerSize.height
+        )
+        // Short content, or at/past the end — treat as bottom.
+        guard maximumOffset > 1 else { return .nearBottom }
+        let distance = max(0, maximumOffset - normalizedOffset)
+        // Use unclamped distance so overscroll past the bottom stays "near".
+        // (Clamping made rubber-band samples flap around the threshold.)
+        return distance <= Self.transcriptRepinThreshold ? .nearBottom : .awayFromBottom
+    }
+
+    /// Pin bookkeeping only — no scrollTo, no logging on the scroll hot path.
+    private func handleTranscriptPinRegion(_ region: TranscriptPinRegion) {
+        switch region {
+        case .awayFromBottom:
+            if isPinnedToBottom {
+                isPinnedToBottom = false
+            }
+        case .nearBottom:
+            if !isPinnedToBottom {
+                isPinnedToBottom = true
+            }
+        }
+    }
+
+    /// One-shot stick for send / load / re-pin — not the streaming hot path.
+    private func scheduleForceStickToBottom(proxy: ScrollViewProxy) {
+        guard isPinnedToBottom else { return }
+        guard !isForceStickScheduled else { return }
+        isForceStickScheduled = true
+        DispatchQueue.main.async {
+            isForceStickScheduled = false
+            guard isPinnedToBottom, !isShowingHistory else { return }
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            transaction.animation = nil
+            withTransaction(transaction) {
+                proxy.scrollTo(Self.transcriptBottomID, anchor: .bottom)
+            }
+        }
+    }
+
+    /// Jump to latest content (send / load / new chat) without re-entering the
+    /// per-token scroll path.
+    private func pinTranscriptToBottom() {
+        isPinnedToBottom = true
+        forceStickGeneration &+= 1
+    }
+
+    @ViewBuilder
+    private func messageRow(_ message: ChatMessage) -> some View {
+        switch message.role {
+        case .user:
+            HStack {
+                Spacer(minLength: 48)
+                VStack(alignment: .trailing, spacing: 7) {
+                    if !message.attachments.isEmpty {
+                        sentAttachmentStrip(message.attachments)
+                    }
+
+                    if !message.content.isEmpty {
+                        // Copy control sits inline to the left of the bubble
+                        // (not under it), animating like the assistant timestamp.
+                        HStack(alignment: .center, spacing: 12) {
+                            let showsCopy = hoveredUserMessageID == message.id
+                            Button {
+                                chat.copyMessage(message.id)
+                            } label: {
+                                AssistantActionIconView(icon: .copy)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Copy")
+                            .accessibilityLabel("Copy message")
+                            .opacity(showsCopy ? 1 : 0)
+                            .blur(radius: showsCopy ? 0 : 1.2)
+                            .scaleEffect(showsCopy ? 1 : 0.98)
+                            .animation(
+                                .easeOut(duration: 0.12),
+                                value: showsCopy
+                            )
+                            .allowsHitTesting(showsCopy)
+
+                            Text(message.content)
+                                .font(Self.chatBodyFont)
+                                .foregroundStyle(Self.userBubbleText)
+                                .multilineTextAlignment(.leading)
+                                .textSelection(.enabled)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background {
+                                    RoundedRectangle(
+                                        cornerRadius: Self.bubbleCornerRadius,
+                                        style: .continuous
+                                    )
+                                    .fill(Self.userBubbleBackground)
+                                }
+                        }
+                    }
+                }
+                .frame(maxWidth: 400, alignment: .trailing)
+                .contentShape(Rectangle())
+                .onHover { isHovering in
+                    if isHovering {
+                        hoveredUserMessageID = message.id
+                    } else if hoveredUserMessageID == message.id {
+                        hoveredUserMessageID = nil
+                    }
+                }
+            }
+
+        case .assistant:
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top) {
+                    assistantBody(message)
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                    Spacer(minLength: 24)
+                }
+                .padding(.trailing, 12)
+
+                // Message actions only appear after the reply has fully finished.
+                if !message.isStreaming, !message.content.isEmpty {
+                    AssistantActionBar(
+                        timestamp: message.timestamp,
+                        showsTimestamp: hoveredAssistantMessageID == message.id,
+                        onCopy: { chat.copyMessage(message.id) },
+                        onBranch: {
+                            HotkeyLogger.log("branch action tapped id=\(message.id) (not wired)")
+                        },
+                        onSearch: {
+                            HotkeyLogger.log(
+                                "search action tapped id=\(message.id) sources=\(message.sources.count)"
+                            )
+                        },
+                        sourcesPresented: Binding(
+                            get: {
+                                presentedSourcesMessageID == message.id
+                            },
+                            set: { isPresented in
+                                if isPresented {
+                                    presentedSourcesMessageID = message.id
+                                } else if presentedSourcesMessageID == message.id {
+                                    presentedSourcesMessageID = nil
+                                }
+                            }
+                        ),
+                        sources: message.sources,
+                        onOpenSource: openSourceLink,
+                        onRedo: {
+                            pinTranscriptToBottom()
+                            chat.regenerateMessage(message.id)
+                        }
+                    )
+                }
+            }
+            // One continuous hover target across text, gap, and action row.
+            .contentShape(Rectangle())
+            .onHover { isHovering in
+                if isHovering {
+                    hoveredAssistantMessageID = message.id
+                } else if hoveredAssistantMessageID == message.id {
+                    hoveredAssistantMessageID = nil
+                }
+            }
+
+        case .system:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder
+    private func assistantBody(_ message: ChatMessage) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            AgentActivityPanel(
+                activities: message.agentActivities,
+                workStartedAt: message.agentWorkStartedAt ?? message.timestamp,
+                workEndedAt: message.agentWorkEndedAt,
+                hasResponse: message.isError || !message.content.isEmpty,
+                onOpenLink: openSourceLink
+            )
+
+            if message.isError {
+                Text(message.content)
+                    .font(Self.chatBodyFont)
+                    .foregroundStyle(.red.opacity(0.9))
+                    .textSelection(.enabled)
+            } else if !message.content.isEmpty {
+                markdownResponse(message.content)
+            }
+        }
+    }
+
+    private func markdownResponse(_ markdown: String) -> some View {
+        StructuredText(markdown: markdown)
+            .font(Self.chatBodyFont)
+            .foregroundStyle(.primary)
+            .textual.structuredTextStyle(.gitHub)
+            .textual.tableStyle(.overflow(relativeWidth: 1.8))
+            .textual.overflowMode(.scroll)
+            .textual.textSelection(.enabled)
+            .environment(\.openURL, OpenURLAction { url in
+                openExternalLink(url, source: "markdown")
+                return .handled
+            })
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    private func sentAttachmentStrip(
+        _ attachments: [ChatAttachment]
+    ) -> some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 9) {
+                ForEach(attachments) { attachment in
+                    AttachmentTile(
+                        attachment: attachment,
+                        size: 88,
+                        presentation: .sent,
+                        onRemove: nil
+                    )
+                }
+            }
+            .frame(minWidth: 400, alignment: .trailing)
+        }
+        .scrollIndicators(.never)
+        .frame(maxWidth: 400, alignment: .trailing)
+        .horizontalScrollFade()
+    }
+
+    // MARK: - Composer
+
+    /// Full-width input that grows vertically when files are attached.
+    /// Slightly shorter chrome; text field keeps `.body` font size.
+    /// See: https://developer.apple.com/documentation/swiftui/view/glasseffect(_:in:)
+    private var chatComposer: some View {
+        VStack(alignment: .leading, spacing: draftAttachments.isEmpty ? 0 : 8) {
+            if !draftAttachments.isEmpty {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 2) {
+                        ForEach(draftAttachments) { attachment in
+                            AttachmentTile(
+                                attachment: attachment,
+                                size: 88,
+                                presentation: .composer,
+                                isConverting: convertingAttachmentIDs.contains(
+                                    attachment.id
+                                ),
+                                onRemove: {
+                                    removeAttachment(attachment.id)
+                                }
+                            )
+                            .opacity(
+                                revealedDraftAttachmentIDs.contains(attachment.id)
+                                    ? 1
+                                    : 0
+                            )
+                            .blur(
+                                radius: revealedDraftAttachmentIDs.contains(attachment.id)
+                                    ? 0
+                                    : StaggeredEntranceStyle.hiddenBlur
+                            )
+                            .scaleEffect(
+                                revealedDraftAttachmentIDs.contains(attachment.id)
+                                    ? 1
+                                    : StaggeredEntranceStyle.hiddenScale
+                            )
+                            .allowsHitTesting(
+                                revealedDraftAttachmentIDs.contains(attachment.id)
+                            )
+                        }
+                    }
+                    .padding(.top, 2)
+                    .padding(.leading, 6)
+                    .padding(.trailing, 2)
+                }
+                .scrollIndicators(.never)
+                .horizontalScrollFade()
+            }
+
+            HStack(alignment: .center, spacing: 7) {
+                Button(action: attachTapped) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 26)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("Add files")
+                .accessibilityLabel("Add files")
+
+                TextField("Message", text: $draftMessage)
+                    .textFieldStyle(.plain)
+                    .font(Self.chatBodyFont)
+                    .lineLimit(1)
+                    .frame(height: 26)
+                    .focused($isInputFocused)
+                    // Always typeable — generation never locks the field.
+                    .onSubmit {
+                        handlePrimarySendAction()
+                    }
+                    .onKeyPress(.upArrow) {
+                        recallPreviousPrompt()
+                    }
+                    .onKeyPress(.downArrow) {
+                        recallNextPrompt()
+                    }
+
+                // A bit more space than the leading + inset so Max sits farther from send.
+                HStack(alignment: .center, spacing: 12) {
+                    reasoningEffortMenu
+
+                    Button(action: handlePrimarySendAction) {
+                        sendButtonLabel
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!sendButtonEnabled)
+                    .help(sendButtonHelp)
+                    .accessibilityLabel(sendButtonHelp)
+                }
+            }
+        }
+        .padding(.leading, 6)
+        .padding(.trailing, 7)
+        .padding(.top, draftAttachments.isEmpty ? 6 : 0)
+        .padding(.bottom, 6)
+        .glassEffect(
+            .regular.interactive(),
+            in: RoundedRectangle(cornerRadius: 22, style: .continuous)
+        )
+        .onPasteCommand(of: [.fileURL, .image]) { _ in
+            pasteAttachments()
+        }
+    }
+
+    private var sendButtonHelp: String {
+        switch sendButtonMode {
+        case .send:
+            if isPreparingAttachments {
+                return "Converting attachments…"
+            }
+            return "Send"
+        case .stop: return "Stop"
+        case .queued: return "Queued — edit or Esc to cancel"
+        }
+    }
+
+    /// Native menu using only the selected provider/model's supported efforts.
+    /// Plain button chrome so we own label size/color (borderless Menu overrides both).
+    /// Softer than body text, but not as washed out as placeholder/tertiary.
+    private static let reasoningEffortLabelColor = Color.primary.opacity(0.42)
+    /// Darker on hover only (not press) so the control stays readable.
+    private static let reasoningEffortLabelHoverColor = Color.primary.opacity(0.78)
+
+    private var reasoningEffortMenu: some View {
+        Menu {
+            ForEach(quickChatPreferences.currentSupportedReasoningEfforts) { effort in
+                Button {
+                    chat.setReasoningEffort(effort)
+                } label: {
+                    if effort == chat.reasoningEffort {
+                        Label(effort.title, systemImage: "checkmark")
+                    } else {
+                        Text(effort.title)
+                    }
+                }
+            }
+        } label: {
+            ReasoningEffortMenuLabel(
+                title: chat.reasoningEffort.title,
+                idleColor: Self.reasoningEffortLabelColor,
+                hoverColor: Self.reasoningEffortLabelHoverColor
+            )
+        }
+        .buttonStyle(ReasoningEffortMenuButtonStyle())
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Reasoning effort")
+        .accessibilityLabel("Reasoning effort, \(chat.reasoningEffort.title)")
+    }
+
+    /// Plain menu trigger that does not fade the label while pressed.
+    private struct ReasoningEffortMenuButtonStyle: ButtonStyle {
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label
+                .opacity(1)
+        }
+    }
+
+    /// Label that darkens only on hover (press/open leave idle color alone).
+    private struct ReasoningEffortMenuLabel: View {
+        let title: String
+        let idleColor: Color
+        let hoverColor: Color
+
+        @State private var isHovered = false
+
+        var body: some View {
+            HStack(spacing: 5) {
+                Text(title)
+                    .font(EmptyRectangleOverlay.chatBodyFont)
+                    .foregroundStyle(isHovered ? hoverColor : idleColor)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(isHovered ? hoverColor : idleColor)
+            }
+            .contentShape(Rectangle())
+            .onHover { hovering in
+                isHovered = hovering
+            }
+        }
+    }
+
+    private static let sendCircleSize: CGFloat = 25
+
+    /// Fixed blue circle; only the inner glyph animates (snap play↔pause motion).
+    private var sendButtonLabel: some View {
+        ZStack {
+            // Stable chrome — never resizes or moves with icon transitions.
+            // Inactive is only slightly softer than full bubble blue (not aggressive).
+            Circle()
+                .fill(
+                    (hasComposerContent && !isPreparingAttachments)
+                        || sendButtonMode != .send
+                        ? Self.sendButtonBlue
+                        : Self.sendButtonBlue.opacity(0.78)
+                )
+
+            // Icons only — same spring + opacity/scale/blur as snap VideoPlaybackIcon.
+            ZStack {
+                switch sendButtonMode {
+                case .send:
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(Self.sendButtonIconWhite)
+                        .transition(.sendButtonIcon)
+                case .stop:
+                    // Small rounded square stop glyph inside the same circle.
+                    Image(systemName: "stop.fill")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(Self.sendButtonIconWhite)
+                        .transition(.sendButtonIcon)
+                case .queued:
+                    // Compact dark spinner that stays inside the fixed blue circle.
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.9)
+                        .transition(.sendButtonIcon)
+                }
+            }
+            .animation(Self.sendIconSpring, value: sendButtonMode)
+        }
+        .frame(width: Self.sendCircleSize, height: Self.sendCircleSize)
+        .contentShape(Circle())
+    }
+
+    // MARK: - Actions
+
+    private func focusComposer() {
+        isHistorySearchFocused = false
+        isInputFocused = false
+        DispatchQueue.main.async {
+            isInputFocused = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                isInputFocused = true
+            }
+        }
+    }
+
+    private func attachTapped() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.prompt = "Attach"
+
+        guard panel.runModal() == .OK else {
+            focusComposer()
+            return
+        }
+        addFileURLs(panel.urls)
+        focusComposer()
+    }
+
+    private func handlePasteShortcut() {
+        guard pasteAttachments() else {
+            // Preserve ordinary text pasting by forwarding the standard action
+            // to the focused field through AppKit's responder chain.
+            NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil)
+            return
+        }
+        focusComposer()
+    }
+
+    @discardableResult
+    private func pasteAttachments() -> Bool {
+        let pasteboard = NSPasteboard.general
+        let options: [NSPasteboard.ReadingOptionKey: Any] = [
+            .urlReadingFileURLsOnly: true,
+        ]
+        let fileURLs = (pasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: options
+        ) ?? []).compactMap { object -> URL? in
+            if let url = object as? URL {
+                return url
+            }
+            if let url = object as? NSURL {
+                return url as URL
+            }
+            return nil
+        }
+
+        if !fileURLs.isEmpty {
+            HotkeyLogger.log(
+                "attachment.paste files count=\(fileURLs.count) paths=\(fileURLs.map(\.lastPathComponent).joined(separator: ","))"
+            )
+            addFileURLs(fileURLs)
+            return true
+        }
+
+        if let image = NSImage(pasteboard: pasteboard) {
+            let attachment = ChatAttachment(pastedImage: image)
+            HotkeyLogger.log(
+                "attachment.paste image-data \(attachment.runtimeLogSummary)"
+            )
+            appendDraftAttachments([attachment])
+            return true
+        }
+        return false
+    }
+
+    private func addFileURLs(_ urls: [URL]) {
+        // Dedupe against both live file URLs and original paths kept after
+        // HEIC→JPEG (converted drafts clear `url` but keep `sourceFileURL`).
+        let existingURLs = Set(draftAttachments.compactMap(\.dedupeFileURL))
+        let candidates = urls.filter(\.isFileURL).map(ChatAttachment.init(fileURL:))
+        var accepted: [ChatAttachment] = []
+        var skippedDuplicates: [String] = []
+
+        for attachment in candidates {
+            if let url = attachment.dedupeFileURL, existingURLs.contains(url) {
+                skippedDuplicates.append(url.lastPathComponent)
+                continue
+            }
+            if let url = attachment.dedupeFileURL {
+                // Prevent duplicates within this same batch too.
+                if accepted.contains(where: { $0.dedupeFileURL == url }) {
+                    skippedDuplicates.append(url.lastPathComponent)
+                    continue
+                }
+            }
+            accepted.append(attachment)
+        }
+
+        if !skippedDuplicates.isEmpty {
+            HotkeyLogger.log(
+                "attachment.dedupe skipped=\(skippedDuplicates.joined(separator: ","))"
+            )
+        }
+
+        appendDraftAttachments(accepted)
+        HotkeyLogger.log(
+            "attachment.add count=\(accepted.count) draftTotal=\(draftAttachments.count) converting=\(convertingAttachmentIDs.count)"
+        )
+        for attachment in accepted {
+            HotkeyLogger.log("attachment.add.item \(attachment.runtimeLogSummary)")
+        }
+    }
+
+    private func appendDraftAttachments(_ attachments: [ChatAttachment]) {
+        guard !attachments.isEmpty else { return }
+        draftAttachments.append(contentsOf: attachments)
+
+        for (index, attachment) in attachments.enumerated() {
+            DispatchQueue.main.asyncAfter(
+                deadline: .now()
+                    + StaggeredEntranceStyle.stagger * Double(index)
+            ) {
+                guard draftAttachments.contains(where: { $0.id == attachment.id }) else {
+                    return
+                }
+                withAnimation(StaggeredEntranceStyle.animation) {
+                    _ = revealedDraftAttachmentIDs.insert(attachment.id)
+                }
+            }
+
+            if attachment.requiresJPEGConversion {
+                startJPEGConversion(for: attachment)
+                // Build a cheap HEIC tile preview under the spinner while the
+                // full-resolution JPEG conversion continues off-main.
+                if attachment.previewThumbnailData == nil {
+                    ensurePreviewThumbnail(for: attachment.id)
+                }
+            } else {
+                HotkeyLogger.log(
+                    "attachment.ready \(attachment.runtimeLogSummary)"
+                )
+                // Non-HEIC images still need a small UI preview baked off-main
+                // so scrolling the composer never re-decodes full files.
+                if attachment.isImage, attachment.previewThumbnailData == nil {
+                    ensurePreviewThumbnail(for: attachment.id)
+                }
+            }
+        }
+    }
+
+    /// Generates `previewThumbnailData` off the main actor and merges it onto
+    /// the **current** draft row (same id). Never replaces `url` / `imageData` /
+    /// filename from a stale snapshot — that would clobber HEIC→JPEG results.
+    private func ensurePreviewThumbnail(for attachmentID: UUID) {
+        guard
+            let attachment = draftAttachments.first(where: { $0.id == attachmentID }),
+            attachment.isImage,
+            attachment.previewThumbnailData == nil
+        else {
+            return
+        }
+
+        HotkeyLogger.log(
+            "preview.generate.start id=\(attachmentID.uuidString.prefix(8)) name=\(attachment.filename)"
+        )
+        Task {
+            let prepared = await Task.detached(priority: .userInitiated) {
+                attachment.withGeneratedPreviewThumbnail()
+            }.value
+
+            await MainActor.run {
+                guard
+                    let index = draftAttachments.firstIndex(where: {
+                        $0.id == attachmentID
+                    })
+                else {
+                    HotkeyLogger.log(
+                        "preview.generate.orphaned id=\(attachmentID.uuidString.prefix(8))"
+                    )
+                    return
+                }
+
+                let current = draftAttachments[index]
+                // Another path already supplied a preview (e.g. conversion).
+                if current.previewThumbnailData != nil {
+                    HotkeyLogger.log(
+                        "preview.generate.skipped id=\(attachmentID.uuidString.prefix(8)) reason=already-has-preview"
+                    )
+                    return
+                }
+                guard let preview = prepared.previewThumbnailData else {
+                    HotkeyLogger.log(
+                        "preview.generate.failed id=\(attachmentID.uuidString.prefix(8)) name=\(current.filename)"
+                    )
+                    return
+                }
+
+                // Merge preview only — keep whatever payload/filename is current
+                // (may already be the converted JPEG while this HEIC task finishes).
+                let merged = ChatAttachment(
+                    id: current.id,
+                    url: current.url,
+                    imageData: current.imageData,
+                    filename: current.filename,
+                    isImage: current.isImage,
+                    sourceFileURL: current.sourceFileURL,
+                    previewThumbnailData: preview
+                )
+                draftAttachments[index] = merged
+                if let image = NSImage(data: preview) {
+                    AttachmentPreviewCache.store(
+                        image,
+                        forKey: merged.previewCacheKey
+                    )
+                }
+                HotkeyLogger.log(
+                    "preview.generate.done \(merged.runtimeLogSummary) previewBytes=\(preview.count)"
+                )
+            }
+        }
+    }
+
+    /// Converts HEIC/HEIF drafts to full-resolution JPEG off the main thread,
+    /// preserving metadata. The tile stays interactive (remove / middle-click)
+    /// while a spinner overlays the thumbnail.
+    private func startJPEGConversion(for attachment: ChatAttachment) {
+        let attachmentID = attachment.id
+        conversionTasks[attachmentID]?.cancel()
+        convertingAttachmentIDs.insert(attachmentID)
+        let inputBytes = attachment.payloadByteCount ?? -1
+        HotkeyLogger.log(
+            "conversion.start \(attachment.runtimeLogSummary) convertingCount=\(convertingAttachmentIDs.count)"
+        )
+
+        let startedAt = Date()
+        let task = Task { @MainActor in
+            let result: Result<(ChatAttachment, String), Error> = await Task.detached(
+                priority: .userInitiated
+            ) {
+                Result {
+                    let converted = try attachment.convertedToJPEGPreservingMetadata()
+                    // Detailed ImageIO diagnostics stay off the main actor.
+                    let detail = converted.runtimeLogSummaryDetailed()
+                    return (converted, detail)
+                }
+            }.value
+
+            let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
+
+            // Cancelled via remove/clear — do not mutate draft state.
+            if Task.isCancelled {
+                HotkeyLogger.log(
+                    "conversion.cancelled id=\(attachmentID.uuidString.prefix(8)) name=\(attachment.filename) elapsedMs=\(elapsedMs)"
+                )
+                return
+            }
+
+            conversionTasks[attachmentID] = nil
+
+            // Dropped while converting — nothing left to update.
+            guard draftAttachments.contains(where: { $0.id == attachmentID }) else {
+                convertingAttachmentIDs.remove(attachmentID)
+                HotkeyLogger.log(
+                    "conversion.orphaned id=\(attachmentID.uuidString.prefix(8)) name=\(attachment.filename) elapsedMs=\(elapsedMs) (draft no longer has attachment)"
+                )
+                return
+            }
+
+            switch result {
+            case .success(let (converted, detail)):
+                if let index = draftAttachments.firstIndex(where: {
+                    $0.id == attachmentID
+                }) {
+                    draftAttachments[index] = converted
+                    if let preview = converted.previewThumbnailData,
+                       let image = NSImage(data: preview) {
+                        AttachmentPreviewCache.store(
+                            image,
+                            forKey: converted.previewCacheKey
+                        )
+                    }
+                    let outBytes = converted.payloadByteCount ?? -1
+                    HotkeyLogger.log(
+                        "conversion.success \(detail) inBytes=\(inputBytes) outBytes=\(outBytes) elapsedMs=\(elapsedMs) hasPreview=\(converted.previewThumbnailData != nil) convertingRemaining=\(max(0, convertingAttachmentIDs.count - 1))"
+                    )
+                }
+                convertingAttachmentIDs.remove(attachmentID)
+
+            case .failure(let error):
+                // Failed conversion must not leave a raw HEIC in the draft as
+                // if it were ready. Drop the tile so the user can re-attach.
+                HotkeyLogger.log(
+                    "conversion.failed id=\(attachmentID.uuidString.prefix(8)) name=\(attachment.filename) elapsedMs=\(elapsedMs) error=\(error.localizedDescription)"
+                )
+                if let index = draftAttachments.firstIndex(where: {
+                    $0.id == attachmentID
+                }) {
+                    draftAttachments.remove(at: index)
+                }
+                revealedDraftAttachmentIDs.remove(attachmentID)
+                convertingAttachmentIDs.remove(attachmentID)
+            }
+
+            // Defensive: if a queue is still armed and nothing is preparing,
+            // flush once generation is idle. (Attaching normally cancels the
+            // queue via ID changes; this covers completion after generation.)
+            if isSendQueued, !isPreparingAttachments, !chat.isGenerating {
+                flushQueuedSend()
+            }
+        }
+        conversionTasks[attachmentID] = task
+    }
+
+    private func cancelAllAttachmentConversions() {
+        let cancelledIDs = conversionTasks.keys.map { String($0.uuidString.prefix(8)) }
+        if !cancelledIDs.isEmpty {
+            HotkeyLogger.log(
+                "conversion.cancelAll count=\(cancelledIDs.count) ids=\(cancelledIDs.joined(separator: ","))"
+            )
+        }
+        for (_, task) in conversionTasks {
+            task.cancel()
+        }
+        conversionTasks.removeAll()
+        convertingAttachmentIDs.removeAll()
+    }
+
+    private func removeAttachment(_ id: UUID) {
+        guard let index = draftAttachments.firstIndex(where: { $0.id == id }) else {
+            return
+        }
+        let attachment = draftAttachments[index]
+        let wasConverting = convertingAttachmentIDs.contains(id)
+        draftAttachments.remove(at: index)
+        revealedDraftAttachmentIDs.remove(id)
+        conversionTasks.removeValue(forKey: id)?.cancel()
+        convertingAttachmentIDs.remove(id)
+        HotkeyLogger.log(
+            "attachment.remove \(attachment.runtimeLogSummary) wasConverting=\(wasConverting) draftRemaining=\(draftAttachments.count)"
+        )
+        focusComposer()
+    }
+
+    /// Shared by source pills and the sources popover so Command-click and
+    /// panel dismissal always behave identically.
+    private func openSourceLink(_ url: URL) {
+        let keepsPanelOpen = NSEvent.modifierFlags.contains(.command)
+        presentedSourcesMessageID = nil
+
+        // Let AppKit tear down the native popover child window before opening
+        // the browser or hiding its parent panel.
+        DispatchQueue.main.async {
+            openExternalLink(
+                url,
+                source: "source",
+                keepsPanelOpen: keepsPanelOpen
+            )
+        }
+    }
+
+    private func openExternalLink(
+        _ url: URL,
+        source: String,
+        keepsPanelOpen overrideKeepsPanelOpen: Bool? = nil
+    ) {
+        let keepsPanelOpen = overrideKeepsPanelOpen
+            ?? NSEvent.modifierFlags.contains(.command)
+        guard NSWorkspace.shared.open(url) else {
+            HotkeyLogger.log("failed to open \(source) link host=\(url.host() ?? "?")")
+            return
+        }
+
+        HotkeyLogger.log(
+            "opened \(source) link host=\(url.host() ?? "?") keepPanel=\(keepsPanelOpen)"
+        )
+        if !keepsPanelOpen {
+            dismissOverlay()
+        }
+    }
+
+    private func dismissOverlay() {
+        presentedSourcesMessageID = nil
+        onRequestDismiss()
+    }
+
+    private func startNewChat(reason: String = "⌘N") {
+        persistCurrentConversation()
+        isSendQueued = false
+        presentedSourcesMessageID = nil
+        pendingHistoryDeletion = nil
+        isShowingHistory = false
+        resetPromptHistoryNavigation()
+        draftMessage = ""
+        draftAttachments = []
+        revealedDraftAttachmentIDs = []
+        cancelAllAttachmentConversions()
+        pinTranscriptToBottom()
+        chat.startNewChat()
+        focusComposer()
+        HotkeyLogger.log("\(reason) new chat")
+    }
+
+    /// Starts a fresh chat when the panel is reopened after long inactivity.
+    private func startNewChatAfterInactivity() {
+        let needsReset = !chat.messages.isEmpty
+            || hasComposerContent
+            || isShowingHistory
+            || isSendQueued
+        guard needsReset else {
+            HotkeyLogger.log("auto inactivity new chat skipped (already empty)")
+            return
+        }
+        startNewChat(reason: "auto inactivity")
+    }
+
+    private func handlePrimarySendAction() {
+        switch sendButtonMode {
+        case .stop:
+            chat.stopGeneration()
+            focusComposer()
+        case .queued:
+            // Already queued — no-op (edit/Esc cancel).
+            break
+        case .send:
+            // Conversion gates immediate send; queue is only for "model busy".
+            guard hasComposerContent, !isPreparingAttachments else { return }
+            if chat.isGenerating {
+                isSendQueued = true
+                HotkeyLogger.log("send queued while generating")
+            } else {
+                dispatchSend(trimmedDraft, attachments: draftAttachments)
+            }
+        }
+    }
+
+    private func flushQueuedSend() {
+        guard isSendQueued else { return }
+        // Rare: conversion still running when generation ends (e.g. re-attached
+        // and re-queued after an earlier conversion). Keep the queue armed.
+        guard !isPreparingAttachments else {
+            HotkeyLogger.log("queued send waiting for attachment conversion")
+            return
+        }
+        isSendQueued = false
+        let text = trimmedDraft
+        let attachments = draftAttachments
+        guard !text.isEmpty || !attachments.isEmpty else {
+            HotkeyLogger.log("queued send flushed but composer empty")
+            return
+        }
+        HotkeyLogger.log("flushing queued send")
+        dispatchSend(text, attachments: attachments)
+    }
+
+    private func dispatchSend(
+        _ text: String,
+        attachments: [ChatAttachment]
+    ) {
+        // Sending always re-pins so the user sees their message and the reply.
+        pinTranscriptToBottom()
+        let imageCount = attachments.filter(\.isImage).count
+        let fileCount = attachments.count - imageCount
+        HotkeyLogger.log(
+            "composer.send textChars=\(text.count) attachments=\(attachments.count) images=\(imageCount) files=\(fileCount) converting=\(convertingAttachmentIDs.count)"
+        )
+        for attachment in attachments {
+            HotkeyLogger.log("composer.send.attachment \(attachment.runtimeLogSummary)")
+        }
+
+        if !text.isEmpty {
+            promptHistory.append(text)
+        }
+        resetPromptHistoryNavigation()
+        draftMessage = ""
+        draftAttachments = []
+        revealedDraftAttachmentIDs = []
+        cancelAllAttachmentConversions()
+        // Clearing draft would cancel a queue via onChange — queue already cleared.
+        chat.sendUserMessage(text, attachments: attachments)
+        focusComposer()
+    }
+
+    /// Shell-style history: first Up snapshots the current draft, then walks older.
+    private func recallPreviousPrompt() -> KeyPress.Result {
+        guard !promptHistory.isEmpty else { return .ignored }
+
+        if let currentIndex = promptHistoryIndex {
+            promptHistoryIndex = max(0, currentIndex - 1)
+        } else {
+            draftBeforeHistoryNavigation = draftMessage
+            promptHistoryIndex = promptHistory.count - 1
+        }
+
+        guard let promptHistoryIndex else { return .ignored }
+        draftMessage = promptHistory[promptHistoryIndex]
+        return .handled
+    }
+
+    /// Down walks newer; moving past newest restores the pre-navigation draft.
+    private func recallNextPrompt() -> KeyPress.Result {
+        guard let currentIndex = promptHistoryIndex else { return .ignored }
+
+        if currentIndex < promptHistory.count - 1 {
+            promptHistoryIndex = currentIndex + 1
+            if let promptHistoryIndex {
+                draftMessage = promptHistory[promptHistoryIndex]
+            }
+        } else {
+            promptHistoryIndex = nil
+            draftMessage = draftBeforeHistoryNavigation
+            draftBeforeHistoryNavigation = ""
+        }
+        return .handled
+    }
+
+    private func resetPromptHistoryNavigation() {
+        promptHistoryIndex = nil
+        draftBeforeHistoryNavigation = ""
+    }
+}
+
+private struct HistoryBackspaceCapture: NSViewRepresentable {
+    let isEnabled: Bool
+    let action: () -> Void
+
+    func makeNSView(context: Context) -> HistoryBackspaceCaptureView {
+        let view = HistoryBackspaceCaptureView()
+        view.isEnabled = isEnabled
+        view.action = action
+        return view
+    }
+
+    func updateNSView(
+        _ nsView: HistoryBackspaceCaptureView,
+        context: Context
+    ) {
+        nsView.isEnabled = isEnabled
+        nsView.action = action
+    }
+
+    static func dismantleNSView(
+        _ nsView: HistoryBackspaceCaptureView,
+        coordinator: ()
+    ) {
+        nsView.stopMonitoring()
+    }
+}
+
+private final class HistoryBackspaceCaptureView: NSView {
+    var isEnabled = false
+    var action: () -> Void = {}
+    private var eventMonitor: Any?
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow !== window {
+            stopMonitoring()
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil else { return }
+        startMonitoring()
+    }
+
+    func stopMonitoring() {
+        guard let eventMonitor else { return }
+        NSEvent.removeMonitor(eventMonitor)
+        self.eventMonitor = nil
+    }
+
+    private func startMonitoring() {
+        guard eventMonitor == nil else { return }
+
+        eventMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: .keyDown
+        ) { [weak self] event in
+            guard
+                let self,
+                self.isEnabled,
+                event.keyCode == 51,
+                event.window === self.window,
+                self.window?.isVisible == true,
+                !self.isHidden,
+                event.modifierFlags.intersection(
+                    [.command, .control, .option]
+                ).isEmpty
+            else {
+                return event
+            }
+
+            HotkeyLogger.log("history Backspace captured for selected chat")
+            self.action()
+            return nil
+        }
+    }
+}
+
+// MARK: - Attachments
+
+private enum AttachmentTilePresentation {
+    case composer
+    case sent
+}
+
+private struct AttachmentTile: View {
+    private static let removeButtonSize: CGFloat = 18
+    private static let removeButtonOutset: CGFloat = 10
+    private static let tileCornerRadius: CGFloat = 12
+
+    let attachment: ChatAttachment
+    let size: CGFloat
+    let presentation: AttachmentTilePresentation
+    var isConverting: Bool = false
+    let onRemove: (() -> Void)?
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isHovered = false
+    /// Resolved once per `previewCacheKey` so scroll/hover never re-decodes.
+    @State private var resolvedPreview: NSImage?
+    /// True when off-main generation could not produce a tile image.
+    @State private var previewLoadFailed = false
+
+    var body: some View {
+        let removeButtonOutset = onRemove == nil
+            ? 0
+            : Self.removeButtonOutset
+
+        ZStack(alignment: .topLeading) {
+            attachmentBody
+                .frame(width: size, height: size)
+                .clipShape(tileShape)
+                .overlay {
+                    if isConverting {
+                        conversionOverlay
+                    }
+                }
+                .offset(y: removeButtonOutset)
+
+            // Remove stays available during conversion (hover X + middle-click).
+            if isHovered, let onRemove {
+                Button(action: onRemove) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(removeButtonForeground)
+                        .frame(
+                            width: Self.removeButtonSize,
+                            height: Self.removeButtonSize
+                        )
+                        .background {
+                            Circle()
+                                .fill(removeButtonBackground)
+                        }
+                }
+                .buttonStyle(.plain)
+                .help("Remove \(attachment.filename)")
+                .accessibilityLabel("Remove \(attachment.filename)")
+                .offset(
+                    x: size - Self.removeButtonSize / 2 - 2,
+                    y: Self.removeButtonOutset + 2
+                        - Self.removeButtonSize / 2
+                )
+            }
+        }
+        .frame(
+            width: size + removeButtonOutset,
+            height: size + removeButtonOutset,
+            alignment: .topLeading
+        )
+        .background {
+            if let onRemove {
+                AttachmentMiddleClickCapture(action: onRemove)
+            }
+        }
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .help(
+            isConverting
+                ? "Converting \(attachment.filename)…"
+                : attachment.filename
+        )
+        .accessibilityValue(isConverting ? "Converting" : "")
+        .task(id: attachment.previewCacheKey) {
+            await resolvePreviewIfNeeded()
+        }
+    }
+
+    private var tileShape: RoundedRectangle {
+        RoundedRectangle(
+            cornerRadius: Self.tileCornerRadius,
+            style: .continuous
+        )
+    }
+
+    private var conversionOverlay: some View {
+        ZStack {
+            Color.black.opacity(0.48)
+            ProgressView()
+                .controlSize(.regular)
+                .tint(.white)
+        }
+        .clipShape(tileShape)
+        .allowsHitTesting(false)
+        .accessibilityLabel("Converting image")
+    }
+
+    private var removeButtonBackground: Color {
+        colorScheme == .dark ? .white : .black
+    }
+
+    private var removeButtonForeground: Color {
+        colorScheme == .dark ? .black : .white
+    }
+
+    @ViewBuilder
+    private var attachmentBody: some View {
+        if attachment.isImage {
+            if let resolvedPreview {
+                Image(nsImage: resolvedPreview)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                // Lightweight placeholder while the off-main preview is built.
+                // Never call ImageIO / full-file decode from `body`.
+                RoundedRectangle(
+                    cornerRadius: Self.tileCornerRadius,
+                    style: .continuous
+                )
+                .fill(genericFileBackground)
+                .overlay {
+                    if previewLoadFailed {
+                        Image(systemName: "photo")
+                            .font(.system(size: size >= 80 ? 22 : 16, weight: .medium))
+                            .foregroundStyle(.secondary.opacity(0.7))
+                    } else if !isConverting {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                }
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(attachment.displayName)
+                    .font(.system(size: size >= 80 ? 11.5 : 10.5, weight: .medium))
+                    .foregroundStyle(.primary.opacity(0.88))
+                    .lineLimit(size >= 80 ? 3 : 2)
+                    .multilineTextAlignment(.leading)
+
+                Spacer(minLength: 0)
+
+                Text(attachment.displayExtension)
+                    .font(.system(size: size >= 80 ? 10 : 9, weight: .semibold))
+                    .foregroundStyle(.secondary.opacity(0.72))
+                    .lineLimit(1)
+            }
+            .padding(size >= 80 ? 10 : 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(genericFileBackground)
+        }
+    }
+
+    private var genericFileBackground: Color {
+        switch presentation {
+        case .composer:
+            // Light mode: match sent-tile gray (#F3F3F3) so chips read against
+            // the glass/white composer chrome. Dark keeps the control fill.
+            if colorScheme == .light {
+                return Color(
+                    red: 243.0 / 255.0,
+                    green: 243.0 / 255.0,
+                    blue: 243.0 / 255.0
+                )
+            }
+            return Color(nsColor: .controlBackgroundColor).opacity(0.78)
+        case .sent:
+            return Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.055)
+        }
+    }
+
+    @MainActor
+    private func resolvePreviewIfNeeded() async {
+        previewLoadFailed = false
+        guard attachment.isImage else {
+            resolvedPreview = nil
+            return
+        }
+
+        let key = attachment.previewCacheKey
+        if let cached = AttachmentPreviewCache.image(forKey: key) {
+            resolvedPreview = cached
+            return
+        }
+
+        // Fast path: already-baked small JPEG on the model (no ImageIO).
+        if let data = attachment.previewThumbnailData,
+           let image = NSImage(data: data) {
+            AttachmentPreviewCache.store(image, forKey: key)
+            resolvedPreview = image
+            return
+        }
+
+        // History / legacy attachments without a baked preview: decode once
+        // off the main actor, then cache for the rest of the process lifetime.
+        let snapshot = attachment
+        let generated = await Task.detached(priority: .utility) {
+            snapshot.withGeneratedPreviewThumbnail()
+        }.value
+
+        guard !Task.isCancelled else { return }
+
+        if let data = generated.previewThumbnailData,
+           let image = NSImage(data: data) {
+            AttachmentPreviewCache.store(image, forKey: key)
+            // Also cache under the generated key if payload identity differs.
+            AttachmentPreviewCache.store(image, forKey: generated.previewCacheKey)
+            resolvedPreview = image
+            previewLoadFailed = false
+        } else {
+            resolvedPreview = nil
+            previewLoadFailed = true
+        }
+    }
+}
+
+private struct AttachmentMiddleClickCapture: NSViewRepresentable {
+    let action: () -> Void
+
+    func makeNSView(context: Context) -> AttachmentMiddleClickView {
+        let view = AttachmentMiddleClickView()
+        view.action = action
+        return view
+    }
+
+    func updateNSView(
+        _ nsView: AttachmentMiddleClickView,
+        context: Context
+    ) {
+        nsView.action = action
+    }
+
+    static func dismantleNSView(
+        _ nsView: AttachmentMiddleClickView,
+        coordinator: ()
+    ) {
+        nsView.stopMonitoring()
+    }
+}
+
+private final class AttachmentMiddleClickView: NSView {
+    var action: () -> Void = {}
+    private var eventMonitor: Any?
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow !== window {
+            stopMonitoring()
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil else { return }
+        startMonitoring()
+    }
+
+    func stopMonitoring() {
+        guard let eventMonitor else { return }
+        NSEvent.removeMonitor(eventMonitor)
+        self.eventMonitor = nil
+    }
+
+    private func startMonitoring() {
+        guard eventMonitor == nil else { return }
+
+        eventMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: .otherMouseDown
+        ) { [weak self] event in
+            guard
+                let self,
+                event.buttonNumber == 2,
+                event.window === self.window,
+                self.window?.isVisible == true,
+                !self.isHidden
+            else {
+                return event
+            }
+
+            let location = self.convert(event.locationInWindow, from: nil)
+            guard
+                self.bounds.contains(location),
+                self.visibleRect.contains(location)
+            else {
+                return event
+            }
+
+            HotkeyLogger.log("middle-click captured inside composer attachment")
+            self.action()
+            return nil
+        }
+    }
+}
+
+// MARK: - Scroll fade
+
+/// Native SwiftUI counterpart to shadcn's `scroll-fade` utility.
+///
+/// The edge masks grow over the first/last 96 points of scroll and use the
+/// same default fade depth as shadcn: the smaller of 12% or 40 points.
+///
+/// Mask progress is frozen while the native scroll view is moving. Rebuilding
+/// a SwiftUI mask during AppKit's rubber-band animation makes both edges hitch,
+/// especially at 120Hz. We sample the settled geometry once scrolling becomes
+/// idle instead, leaving the entire gesture and spring-back on the native path.
+private struct VerticalScrollFadeModifier: ViewModifier {
+    private static let revealDistance: CGFloat = 96
+
+    @State private var progress = VerticalScrollFadeProgress()
+    @State private var isScrollActive = false
+
+    func body(content: Content) -> some View {
+        content
+            .onScrollGeometryChange(for: VerticalScrollFadeProgress.self) { geometry in
+                // A constant transform value also suppresses the geometry action
+                // itself while tracking, decelerating, and springing at an edge.
+                guard !isScrollActive else { return progress }
+                return Self.fadeProgress(in: geometry)
+            } action: { oldProgress, newProgress in
+                guard !isScrollActive, oldProgress != newProgress else { return }
+                progress = newProgress
+            }
+            .onScrollPhaseChange { oldPhase, newPhase, context in
+                let wasActive = oldPhase.isScrolling
+                let isActive = newPhase.isScrolling
+                guard wasActive != isActive else { return }
+
+                isScrollActive = isActive
+                guard !isActive else { return }
+
+                let settledProgress = Self.fadeProgress(in: context.geometry)
+                guard progress != settledProgress else { return }
+                progress = settledProgress
+            }
+            .mask {
+                VerticalScrollFadeMask(progress: progress)
+            }
+    }
+
+    private static func fadeProgress(in geometry: ScrollGeometry) -> VerticalScrollFadeProgress {
+        let normalizedOffset = geometry.contentOffset.y + geometry.contentInsets.top
+        let maximumOffset =
+            geometry.contentSize.height
+            + geometry.contentInsets.top
+            + geometry.contentInsets.bottom
+            - geometry.containerSize.height
+
+        guard maximumOffset > 1 else {
+            return VerticalScrollFadeProgress()
+        }
+
+        return VerticalScrollFadeProgress(
+            top: min(1, max(0, normalizedOffset / revealDistance)),
+            bottom: min(
+                1,
+                max(0, (maximumOffset - normalizedOffset) / revealDistance)
+            )
+        )
+    }
+}
+
+private struct VerticalScrollFadeProgress: Equatable {
+    var top: CGFloat = 0
+    var bottom: CGFloat = 0
+}
+
+private struct VerticalScrollFadeMask: View {
+    let progress: VerticalScrollFadeProgress
+
+    var body: some View {
+        GeometryReader { geometry in
+            let fadeDepth = min(40, geometry.size.height * 0.12)
+
+            VStack(spacing: 0) {
+                LinearGradient(
+                    stops: [
+                        .init(color: .black.opacity(1 - progress.top), location: 0),
+                        .init(color: .black, location: 1),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: fadeDepth)
+
+                Rectangle()
+                    .fill(.black)
+
+                LinearGradient(
+                    stops: [
+                        .init(color: .black, location: 0),
+                        .init(color: .black.opacity(1 - progress.bottom), location: 1),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: fadeDepth)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+private extension View {
+    func verticalScrollFade() -> some View {
+        modifier(VerticalScrollFadeModifier())
+    }
+
+    func horizontalScrollFade() -> some View {
+        modifier(HorizontalScrollFadeModifier())
+    }
+}
+
+/// Horizontal counterpart used by attachment strips. Each edge fades only
+/// while more content remains hidden in that direction.
+private struct HorizontalScrollFadeModifier: ViewModifier {
+    private static let revealDistance: CGFloat = 96
+    private static let progressSteps: CGFloat = 20
+
+    @State private var progress = HorizontalScrollFadeProgress()
+
+    func body(content: Content) -> some View {
+        content
+            .onScrollGeometryChange(for: HorizontalScrollFadeProgress.self) { geometry in
+                let normalizedOffset =
+                    geometry.contentOffset.x + geometry.contentInsets.leading
+                let maximumOffset =
+                    geometry.contentSize.width
+                    + geometry.contentInsets.leading
+                    + geometry.contentInsets.trailing
+                    - geometry.containerSize.width
+
+                guard maximumOffset > 1 else {
+                    return HorizontalScrollFadeProgress()
+                }
+
+                let leadingRaw = min(
+                    1,
+                    max(0, normalizedOffset / Self.revealDistance)
+                )
+                let trailingRaw = min(
+                    1,
+                    max(0, (maximumOffset - normalizedOffset) / Self.revealDistance)
+                )
+                return HorizontalScrollFadeProgress(
+                    leading: quantizeFadeProgress(leadingRaw),
+                    trailing: quantizeFadeProgress(trailingRaw)
+                )
+            } action: { oldProgress, newProgress in
+                guard oldProgress != newProgress else { return }
+                progress = newProgress
+            }
+            .mask(alignment: .center) {
+                HorizontalScrollFadeMask(progress: progress)
+            }
+    }
+
+    private func quantizeFadeProgress(_ value: CGFloat) -> CGFloat {
+        (value * Self.progressSteps).rounded() / Self.progressSteps
+    }
+}
+
+private struct HorizontalScrollFadeProgress: Equatable {
+    var leading: CGFloat = 0
+    var trailing: CGFloat = 0
+}
+
+private struct HorizontalScrollFadeMask: View {
+    let progress: HorizontalScrollFadeProgress
+
+    var body: some View {
+        GeometryReader { geometry in
+            let fadeDepth = min(40, geometry.size.width * 0.12)
+
+            HStack(spacing: 0) {
+                LinearGradient(
+                    stops: [
+                        .init(
+                            color: .black.opacity(1 - progress.leading),
+                            location: 0
+                        ),
+                        .init(color: .black, location: 1),
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(width: fadeDepth)
+
+                Rectangle()
+                    .fill(.black)
+
+                LinearGradient(
+                    stops: [
+                        .init(color: .black, location: 0),
+                        .init(
+                            color: .black.opacity(1 - progress.trailing),
+                            location: 1
+                        ),
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(width: fadeDepth)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+// MARK: - Agent activity
+
+/// Header verb for the live work timer (`Reasoning for 2s`, `Searching for 2s`, …).
+private enum AgentWorkPhase: Equatable {
+    case preparing
+    case reasoning
+    case searching
+    case reading
+
+    var progressiveLabel: String {
+        switch self {
+        case .preparing: return "Preparing"
+        case .reasoning: return "Reasoning"
+        case .searching: return "Searching"
+        case .reading: return "Reading"
+        }
+    }
+
+    var pastLabel: String {
+        switch self {
+        case .preparing: return "Prepared"
+        case .reasoning: return "Reasoned"
+        case .searching: return "Searched"
+        case .reading: return "Read"
+        }
+    }
+
+    static func current(
+        activities: [QuickChatClient.AgentActivity]
+    ) -> AgentWorkPhase {
+        if let active = activities.last(where: { $0.status == .active }) {
+            return phase(for: active.kind)
+        }
+        if let last = activities.last {
+            return phase(for: last.kind)
+        }
+        return .preparing
+    }
+
+    private static func phase(
+        for kind: QuickChatClient.ActivityKind
+    ) -> AgentWorkPhase {
+        switch kind {
+        case .reasoning: return .reasoning
+        case .search: return .searching
+        case .readPages: return .reading
+        }
+    }
+}
+
+/// Step-by-step agent activity: tools + streamed model chain-of-thought.
+private struct AgentActivityPanel: View {
+    let activities: [QuickChatClient.AgentActivity]
+    let workStartedAt: Date
+    let workEndedAt: Date?
+    let hasResponse: Bool
+    let onOpenLink: (URL) -> Void
+
+    @State private var isExpanded: Bool
+
+    init(
+        activities: [QuickChatClient.AgentActivity],
+        workStartedAt: Date,
+        workEndedAt: Date?,
+        hasResponse: Bool,
+        onOpenLink: @escaping (URL) -> Void
+    ) {
+        self.activities = activities
+        self.workStartedAt = workStartedAt
+        self.workEndedAt = workEndedAt
+        self.hasResponse = hasResponse
+        self.onOpenLink = onOpenLink
+        _isExpanded = State(initialValue: workEndedAt == nil)
+    }
+
+    private var workPhase: AgentWorkPhase {
+        AgentWorkPhase.current(activities: activities)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            activityHeader
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 0) {
+                    if activities.isEmpty {
+                        AgentActivityPlaceholder(isStreaming: workEndedAt == nil)
+                    } else {
+                        ForEach(Array(activities.enumerated()), id: \.element.id) { index, activity in
+                            AgentActivityStep(
+                                activity: activity,
+                                showsConnector: index < activities.count - 1,
+                                onOpenLink: onOpenLink
+                            )
+                        }
+                    }
+                }
+                .padding(.top, 12)
+                // Tool/CoT row inserts stay non-animated; header verb animates itself.
+                .transaction { transaction in
+                    if !activities.isEmpty {
+                        transaction.disablesAnimations = true
+                        transaction.animation = nil
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .padding(.bottom, hasResponse ? 16 : 0)
+        .onChange(of: workEndedAt) { oldValue, newValue in
+            guard oldValue == nil, newValue != nil else { return }
+            setExpanded(false)
+        }
+    }
+
+    @ViewBuilder
+    private var activityHeader: some View {
+        if let workEndedAt {
+            activityHeaderButton(
+                phase: workPhase,
+                finished: true,
+                seconds: elapsedSeconds(at: workEndedAt)
+            )
+        } else {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                activityHeaderButton(
+                    phase: workPhase,
+                    finished: false,
+                    seconds: elapsedSeconds(at: context.date)
+                )
+            }
+        }
+    }
+
+    private func activityHeaderButton(
+        phase: AgentWorkPhase,
+        finished: Bool,
+        seconds: Int
+    ) -> some View {
+        let verb = finished ? phase.pastLabel : phase.progressiveLabel
+        let accessibilityTitle = "\(verb) for \(seconds)s"
+
+        return Button {
+            setExpanded(!isExpanded)
+        } label: {
+            HStack(spacing: 7) {
+                HStack(spacing: 0) {
+                    Text("\(verb) for ")
+                        .contentTransition(.numericText())
+                        .animation(.easeOut(duration: 0.22), value: verb)
+                    Text("\(seconds)")
+                        .monospacedDigit()
+                        .contentTransition(.numericText(value: Double(seconds)))
+                        .animation(.easeOut(duration: 0.22), value: seconds)
+                    Text("s")
+                }
+                ZStack {
+                    Image(systemName: "chevron.down")
+                        .opacity(isExpanded ? 1 : 0)
+                    Image(systemName: "chevron.right")
+                        .opacity(isExpanded ? 0 : 1)
+                }
+                .font(.system(size: 10, weight: .semibold))
+                .frame(width: 12, height: 18)
+                .offset(y: isExpanded ? 1 : 0.25)
+            }
+            .font(.system(size: 13.5))
+            .foregroundStyle(Color.secondary.opacity(0.72))
+            .frame(height: 18)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(accessibilityTitle)
+        .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
+    }
+
+    private func elapsedSeconds(at date: Date) -> Int {
+        Int(max(0, date.timeIntervalSince(workStartedAt)).rounded(.down))
+    }
+
+    private func setExpanded(_ expanded: Bool) {
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        transaction.scrollContentOffsetAdjustmentBehavior = .disabled
+        withTransaction(transaction) {
+            isExpanded = expanded
+        }
+    }
+}
+
+private struct AgentActivityPlaceholder: View {
+    let isStreaming: Bool
+
+    var body: some View {
+        HStack(spacing: 9) {
+            if isStreaming {
+                ProgressView()
+                    .controlSize(.mini)
+                    .scaleEffect(1.4)
+                    .frame(width: 18, height: 18)
+            } else {
+                Image(systemName: "checkmark.circle")
+                    .font(.system(size: 14, weight: .regular))
+                    .frame(width: 18, height: 18)
+            }
+
+            Text(isStreaming ? "Preparing" : "Response prepared")
+                .font(.system(size: 13.5))
+        }
+        .foregroundStyle(.secondary)
+    }
+}
+
+private struct AgentActivityStep: View {
+    let activity: QuickChatClient.AgentActivity
+    let showsConnector: Bool
+    let onOpenLink: (URL) -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 9) {
+            Image(systemName: iconName)
+                .font(.system(size: 14, weight: .regular))
+                .foregroundStyle(iconColor)
+                .frame(width: 18, height: 18)
+
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Text(activity.title)
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+
+                    if activity.status == .active {
+                        ProgressView()
+                            .controlSize(.mini)
+                    }
+                }
+
+                if activity.kind == .reasoning, !activity.content.isEmpty {
+                    Text(activity.content)
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(.secondary.opacity(0.92))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                if !activity.details.isEmpty {
+                    AgentActivityFlowLayout(spacing: 6) {
+                        ForEach(Array(activity.details.enumerated()), id: \.offset) { _, detail in
+                            detailBadge(detail)
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.bottom, showsConnector ? 22 : 0)
+        .overlay(alignment: .topLeading) {
+            if showsConnector {
+                GeometryReader { geometry in
+                    Rectangle()
+                        .fill(Color.secondary.opacity(0.22))
+                        .frame(
+                            width: 1,
+                            height: max(0, geometry.size.height - 38)
+                        )
+                        // Ten-point gaps below this icon and above the next.
+                        .offset(x: 8.5, y: 28)
+                }
+                .allowsHitTesting(false)
+            }
+        }
+    }
+
+    private var iconName: String {
+        if activity.status == .failed {
+            return "exclamationmark.triangle"
+        }
+        switch activity.kind {
+        case .search:
+            return "magnifyingglass"
+        case .readPages:
+            return "doc.text.magnifyingglass"
+        case .reasoning:
+            return "brain"
+        }
+    }
+
+    private var iconColor: Color {
+        activity.status == .failed ? .red.opacity(0.78) : .secondary
+    }
+
+    @ViewBuilder
+    private func detailBadge(_ detail: String) -> some View {
+        if let url = webURL(detail) {
+            Button {
+                onOpenLink(url)
+            } label: {
+                detailBadgeLabel(detailLabel(detail))
+            }
+            .buttonStyle(.plain)
+            .help(url.absoluteString)
+            .accessibilityLabel("Open \(detailLabel(detail))")
+        } else {
+            detailBadgeLabel(detail)
+                .help(detail)
+        }
+    }
+
+    private func detailBadgeLabel(_ label: String) -> some View {
+        Text(label)
+            .font(.system(size: 12.25, weight: .medium))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background {
+                Capsule()
+                    .fill(Color.primary.opacity(0.055))
+            }
+            .contentShape(Capsule())
+    }
+
+    private func webURL(_ detail: String) -> URL? {
+        guard
+            let url = URL(string: detail),
+            let scheme = url.scheme?.lowercased(),
+            scheme == "http" || scheme == "https",
+            url.host() != nil
+        else {
+            return nil
+        }
+        return url
+    }
+
+    private func detailLabel(_ detail: String) -> String {
+        guard
+            let url = URL(string: detail),
+            let host = url.host(),
+            !host.isEmpty
+        else {
+            return detail
+        }
+        return host
+    }
+}
+
+/// Small wrapping layout for query and source badges.
+private struct AgentActivityFlowLayout: Layout {
+    let spacing: CGFloat
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        let maximumWidth = proposal.width ?? .infinity
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > 0, currentX + size.width > maximumWidth {
+                currentX = 0
+                currentY += rowHeight + spacing
+                rowHeight = 0
+            }
+            currentX += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+
+        let width = maximumWidth.isFinite
+            ? maximumWidth
+            : max(0, currentX - spacing)
+        return CGSize(width: width, height: currentY + rowHeight)
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        var currentX = bounds.minX
+        var currentY = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > bounds.minX, currentX + size.width > bounds.maxX {
+                currentX = bounds.minX
+                currentY += rowHeight + spacing
+                rowHeight = 0
+            }
+            subview.place(
+                at: CGPoint(x: currentX, y: currentY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(size)
+            )
+            currentX += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+    }
+}
+
+// MARK: - Send button modes / transitions
+
+private enum SendButtonMode: Equatable {
+    case send
+    case stop
+    case queued
+}
+
+/// Snap `VideoPlaybackIconTransition`: fade + scale 0.25 + blur 4.
+private struct SendButtonIconTransition: ViewModifier {
+    let isVisible: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(isVisible ? 1 : 0)
+            .scaleEffect(isVisible ? 1 : 0.25)
+            .blur(radius: isVisible ? 0 : 4)
+    }
+}
+
+private extension AnyTransition {
+    static var sendButtonIcon: AnyTransition {
+        .modifier(
+            active: SendButtonIconTransition(isVisible: false),
+            identity: SendButtonIconTransition(isVisible: true)
+        )
+    }
+}
+
+// MARK: - Panel
+
+/// Borderless panels are not keyable by default; override so the TextField can focus.
+private final class KeyablePanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+/// Borderless floating panel that sits above other apps, with no traffic lights.
+@MainActor
+final class OverlayPanelController {
+    private var panel: NSPanel?
+    private let composerFocus = OverlayComposerFocus()
+    var onRequestDismiss: (() -> Void)?
+
+    var isVisible: Bool {
+        panel?.isVisible == true
+    }
+
+    func show() {
+        HotkeyLogger.log("OverlayPanelController.show()")
+        let panel = makePanelIfNeeded()
+        positionCentered(panel)
+        NSApp.activate(ignoringOtherApps: true)
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        panel.level = .floating
+        panel.orderFrontRegardless()
+        panel.makeKeyAndOrderFront(nil)
+        composerFocus.requestFocus()
+        HotkeyLogger.log(
+            "Panel ordered front. isVisible=\(panel.isVisible) frame=\(NSStringFromRect(panel.frame)) level=\(panel.level.rawValue) focusGen=\(composerFocus.generation)"
+        )
+    }
+
+    func hide() {
+        HotkeyLogger.log("OverlayPanelController.hide() isVisible=\(panel?.isVisible == true)")
+        composerFocus.prepareForPanelHide()
+        panel?.childWindows?.forEach { $0.orderOut(nil) }
+        panel?.orderOut(nil)
+    }
+
+    func setVisible(_ visible: Bool) {
+        HotkeyLogger.log("OverlayPanelController.setVisible(\(visible))")
+        if visible {
+            show()
+        } else {
+            hide()
+        }
+    }
+
+    private func makePanelIfNeeded() -> NSPanel {
+        if let panel {
+            HotkeyLogger.log("Reusing existing NSPanel")
+            return panel
+        }
+
+        HotkeyLogger.log("Creating KeyablePanel")
+        let hosting = NSHostingController(
+            rootView: EmptyRectangleOverlay(
+                composerFocus: composerFocus,
+                onRequestDismiss: { [weak self] in
+                    self?.onRequestDismiss?()
+                }
+            )
+        )
+        hosting.view.frame = NSRect(origin: .zero, size: EmptyRectangleOverlay.size)
+        hosting.view.wantsLayer = true
+        hosting.view.layer?.backgroundColor = NSColor.clear.cgColor
+
+        let panel = KeyablePanel(
+            contentRect: hosting.view.frame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.contentViewController = hosting
+        panel.isFloatingPanel = true
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        panel.isMovableByWindowBackground = false
+        panel.hidesOnDeactivate = false
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.becomesKeyOnlyIfNeeded = false
+        panel.titleVisibility = .hidden
+        panel.titlebarAppearsTransparent = true
+        panel.isReleasedWhenClosed = false
+        panel.worksWhenModal = true
+
+        if let contentView = panel.contentView {
+            contentView.wantsLayer = true
+            contentView.layer?.backgroundColor = NSColor.clear.cgColor
+            contentView.layer?.cornerRadius = EmptyRectangleOverlay.cornerRadius
+            contentView.layer?.masksToBounds = true
+            contentView.layer?.cornerCurve = .continuous
+        }
+
+        self.panel = panel
+        return panel
+    }
+
+    private func positionCentered(_ panel: NSPanel) {
+        guard let screen = NSScreen.main else {
+            panel.center()
+            HotkeyLogger.log("Centered via panel.center() (no main screen)")
+            return
+        }
+
+        let visible = screen.visibleFrame
+        let size = EmptyRectangleOverlay.size
+        let origin = NSPoint(
+            x: visible.midX - size.width / 2,
+            y: visible.midY - size.height / 2
+        )
+        panel.setFrame(NSRect(origin: origin, size: size), display: true)
+        HotkeyLogger.log("Centered on \(screen.localizedName) visible=\(NSStringFromRect(visible))")
+    }
+}
+
+// MARK: - Assistant actions
+
+private enum StaggeredEntranceStyle {
+    static let duration = 0.18
+    static let stagger = 0.05
+    static let hiddenBlur: CGFloat = 1.2
+    static let hiddenScale: CGFloat = 0.98
+
+    static var animation: Animation {
+        .easeOut(duration: duration)
+    }
+
+    static func animation(index: Int) -> Animation {
+        animation.delay(stagger * Double(index))
+    }
+}
+
+private enum AssistantActionStyle {
+    /// Uniformly scales the hand-tuned 12 / 11 / 14 pt visual gaps.
+    static let spacingScale: CGFloat = 0.60
+    static let gray = Color(
+        red: 0x99 / 255,
+        green: 0x99 / 255,
+        blue: 0x99 / 255
+    )
+}
+
+/// Copy, branch, search, and regenerate controls under a finished assistant reply.
+/// Uses the supplied SVG geometry, hand-tuned spacing, and staggered entrance.
+private struct AssistantActionBar: View {
+    var timestamp: Date
+    var showsTimestamp: Bool
+    var onCopy: () -> Void
+    var onBranch: () -> Void
+    var onSearch: () -> Void
+    @Binding var sourcesPresented: Bool
+    var sources: [ParallelWebClient.Source]
+    var onOpenSource: (URL) -> Void
+    var onRedo: () -> Void
+
+    @State private var copyVisible = false
+    @State private var branchVisible = false
+    @State private var searchVisible = false
+    @State private var redoVisible = false
+
+    var body: some View {
+        HStack(spacing: 0) {
+            actionButton(
+                icon: .copy,
+                visible: copyVisible,
+                action: onCopy
+            )
+            Spacer()
+                .frame(width: 12 * AssistantActionStyle.spacingScale)
+            actionButton(
+                icon: .branch,
+                visible: branchVisible,
+                action: onBranch
+            )
+            Spacer()
+                .frame(width: 11 * AssistantActionStyle.spacingScale)
+            sourceButton
+            Spacer()
+                .frame(width: 14 * AssistantActionStyle.spacingScale)
+            actionButton(
+                icon: .regenerate,
+                visible: redoVisible,
+                action: onRedo
+            )
+            Spacer()
+                .frame(width: 16 * AssistantActionStyle.spacingScale)
+            HStack(spacing: 4) {
+                Text("·")
+                    .accessibilityHidden(true)
+                    .opacity(showsTimestamp ? 1 : 0)
+                    .blur(radius: showsTimestamp ? 0 : 1.2)
+                    .scaleEffect(showsTimestamp ? 1 : 0.98)
+                    .animation(.easeOut(duration: 0.12), value: showsTimestamp)
+                Text(timestampText)
+                    .monospacedDigit()
+                    .accessibilityLabel("Sent at \(timestampText)")
+                    .opacity(showsTimestamp ? 1 : 0)
+                    .blur(radius: showsTimestamp ? 0 : 1.2)
+                    .scaleEffect(showsTimestamp ? 1 : 0.98)
+                    .animation(
+                        .easeOut(duration: 0.12).delay(0.035),
+                        value: showsTimestamp
+                    )
+            }
+            .font(.system(size: 12.75, weight: .medium, design: .rounded))
+            .foregroundStyle(AssistantActionStyle.gray)
+            Spacer(minLength: 0)
+        }
+        .padding(.top, 2)
+        .onAppear {
+            // Preserve the existing quick fade/blur, staggered left to right.
+            withAnimation(StaggeredEntranceStyle.animation(index: 0)) {
+                copyVisible = true
+            }
+            withAnimation(StaggeredEntranceStyle.animation(index: 1)) {
+                branchVisible = true
+            }
+            withAnimation(StaggeredEntranceStyle.animation(index: 2)) {
+                searchVisible = true
+            }
+            withAnimation(StaggeredEntranceStyle.animation(index: 3)) {
+                redoVisible = true
+            }
+        }
+    }
+
+    private var timestampText: String {
+        let components = Calendar.current.dateComponents([.hour, .minute], from: timestamp)
+        return String(
+            format: "%02d:%02d",
+            components.hour ?? 0,
+            components.minute ?? 0
+        )
+    }
+
+    private var sourceButton: some View {
+        actionButton(
+            icon: .search,
+            visible: searchVisible,
+            action: {
+                onSearch()
+                sourcesPresented.toggle()
+            }
+        )
+        .popover(
+            isPresented: $sourcesPresented,
+            attachmentAnchor: .rect(.bounds),
+            arrowEdge: .bottom
+        ) {
+            AssistantSourcesPopover(
+                sources: sources,
+                onOpenSource: onOpenSource
+            )
+        }
+    }
+
+    private func actionButton(
+        icon: AssistantActionIcon,
+        visible: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            AssistantActionIconView(icon: icon)
+        }
+        .buttonStyle(.plain)
+        .help(icon.help)
+        .accessibilityLabel(icon.help)
+        // Subtle entrance: quick fade + very light blur that clears as it settles.
+        .opacity(visible ? 1 : 0)
+        .blur(radius: visible ? 0 : StaggeredEntranceStyle.hiddenBlur)
+        .scaleEffect(visible ? 1 : StaggeredEntranceStyle.hiddenScale)
+        .allowsHitTesting(visible)
+    }
+}
+
+/// Native macOS popover listing the public links consulted for one response.
+private struct AssistantSourcesPopover: View {
+    let sources: [ParallelWebClient.Source]
+    let onOpenSource: (URL) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Sources")
+                .font(.headline.weight(.medium))
+
+            if sources.isEmpty {
+                Text("No web sources were used for this response.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(sources, id: \.url.absoluteString) { source in
+                            Button {
+                                onOpenSource(source.url)
+                            } label: {
+                                Text(source.displayTitle)
+                                    .font(.callout)
+                                    .foregroundStyle(.blue)
+                                    .multilineTextAlignment(.leading)
+                                    .lineLimit(2)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help(source.url.absoluteString)
+                            .accessibilityLabel("Open source \(source.displayTitle)")
+                        }
+                    }
+                }
+                .scrollIndicators(.automatic)
+                .verticalScrollFade()
+                .frame(maxHeight: 240)
+            }
+        }
+        .padding(16)
+        .frame(width: 380, alignment: .leading)
+    }
+}
+
+private enum AssistantActionIcon {
+    case copy
+    case branch
+    case search
+    case regenerate
+
+    var assetName: String {
+        switch self {
+        case .copy: "AssistantCopy"
+        case .branch: "AssistantBranch"
+        case .search: "AssistantSearch"
+        case .regenerate: "AssistantRotateLeft"
+        }
+    }
+
+    var help: String {
+        switch self {
+        case .copy: "Copy"
+        case .branch: "Branch"
+        case .search: "Search"
+        case .regenerate: "Regenerate"
+        }
+    }
+
+    var size: CGSize {
+        switch self {
+        case .copy: CGSize(width: 27, height: 26)
+        case .branch: CGSize(width: 32, height: 32)
+        case .search: CGSize(width: 27, height: 27)
+        case .regenerate: CGSize(width: 28, height: 28)
+        }
+    }
+
+    var scale: CGFloat {
+        switch self {
+        case .branch: 0.97
+        case .search: 1.055
+        case .copy, .regenerate: 1
+        }
+    }
+
+    var rotation: Angle {
+        switch self {
+        case .branch: .degrees(90)
+        case .regenerate: .degrees(-70)
+        case .copy, .search: .zero
+        }
+    }
+}
+
+private struct AssistantActionIconView: View {
+    let icon: AssistantActionIcon
+
+    private static let presentationScale: CGFloat = 0.55
+
+    var body: some View {
+        Image(icon.assetName)
+            .resizable()
+            .renderingMode(.template)
+            .aspectRatio(contentMode: .fit)
+            .foregroundStyle(AssistantActionStyle.gray)
+            .frame(width: icon.size.width, height: icon.size.height)
+            // Scale the rendered result so SVG non-scaling strokes shrink too.
+            .scaleEffect(icon.scale * Self.presentationScale)
+            .rotationEffect(icon.rotation)
+            .frame(
+                width: icon.size.width * Self.presentationScale,
+                height: icon.size.height * Self.presentationScale
+            )
+            .contentShape(Rectangle())
+    }
+}
+
+#Preview {
+    EmptyRectangleOverlay(
+        composerFocus: OverlayComposerFocus(),
+        onRequestDismiss: {}
+    )
+}

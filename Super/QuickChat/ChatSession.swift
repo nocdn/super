@@ -1,0 +1,741 @@
+//
+//  ChatSession.swift
+//  testing-chat
+//
+//  Conversation state + provider streaming for the floating chat panel.
+//
+
+import AppKit
+import Foundation
+import Observation
+import SwiftUI
+
+enum ChatRole: String, Codable, Sendable {
+    case user
+    case assistant
+    case system
+}
+
+/// A single streamed text fragment used for quick fade-in.
+struct ChatToken: Identifiable, Codable, Sendable {
+    let id: UUID
+    let text: String
+    var opacity: Double
+
+    init(id: UUID = UUID(), text: String, opacity: Double = 0) {
+        self.id = id
+        self.text = text
+        self.opacity = opacity
+    }
+}
+
+struct ChatMessage: Identifiable, Codable, Sendable {
+    let id: UUID
+    let role: ChatRole
+    /// Stable display time for the message action row.
+    var timestamp: Date
+    /// Full plain text (updated live while streaming).
+    var content: String
+    /// Local files included with a user turn.
+    var attachments: [ChatAttachment]
+    /// Per-token pieces for fade-in while this message is streaming.
+    var tokens: [ChatToken]
+    /// Public tool activity (search queries and pages read), kept with the reply.
+    var agentActivities: [QuickChatClient.AgentActivity]
+    /// Deduplicated public web sources consulted for this assistant turn.
+    var sources: [ParallelWebClient.Source]
+    /// Visible activity timer, ending when final-answer text starts.
+    var agentWorkStartedAt: Date?
+    var agentWorkEndedAt: Date?
+    var isStreaming: Bool
+    var isError: Bool
+
+    init(
+        id: UUID = UUID(),
+        role: ChatRole,
+        timestamp: Date = Date(),
+        content: String = "",
+        attachments: [ChatAttachment] = [],
+        tokens: [ChatToken] = [],
+        agentActivities: [QuickChatClient.AgentActivity] = [],
+        sources: [ParallelWebClient.Source] = [],
+        agentWorkStartedAt: Date? = nil,
+        agentWorkEndedAt: Date? = nil,
+        isStreaming: Bool = false,
+        isError: Bool = false
+    ) {
+        self.id = id
+        self.role = role
+        self.timestamp = timestamp
+        self.content = content
+        self.attachments = attachments
+        self.tokens = tokens
+        self.agentActivities = agentActivities
+        self.sources = sources
+        self.agentWorkStartedAt = agentWorkStartedAt
+        self.agentWorkEndedAt = agentWorkEndedAt
+        self.isStreaming = isStreaming
+        self.isError = isError
+    }
+}
+
+@MainActor
+@Observable
+final class ChatSession {
+    /// Keep the original conservative aggregate image budget used by testing-chat.
+    private nonisolated static let maximumImagePayloadCharacters = 9_000_000
+
+    private(set) var messages: [ChatMessage] = []
+    private(set) var isGenerating = false
+    private(set) var conversationID = UUID()
+    /// Per-chat override initialized from the selected provider's saved default.
+    private(set) var reasoningEffort: QuickChatReasoningEffort
+
+    /// Bumped when the transcript should scroll to the latest message.
+    private(set) var scrollTick: Int = 0
+
+    private var streamTask: Task<Void, Never>?
+    /// The assistant message currently receiving stream tokens (if any).
+    private var activeAssistantID: UUID?
+
+    init() {
+        reasoningEffort = QuickChatPreferences.shared.currentDefaultReasoningEffort
+    }
+
+    func setReasoningEffort(_ effort: QuickChatReasoningEffort) {
+        guard QuickChatPreferences.shared.currentSupportedReasoningEfforts.contains(effort) else {
+            return
+        }
+        guard reasoningEffort != effort else { return }
+        reasoningEffort = effort
+        HotkeyLogger.log("reasoning effort → \(effort.rawValue)")
+    }
+
+    /// Clears the transcript and cancels any in-flight generation (⌘N).
+    func startNewChat() {
+        cancelStreamTask()
+        activeAssistantID = nil
+        conversationID = UUID()
+        messages.removeAll()
+        isGenerating = false
+        reasoningEffort = QuickChatPreferences.shared.currentDefaultReasoningEffort
+        bumpScroll()
+        HotkeyLogger.log("startNewChat() — transcript cleared")
+    }
+
+    func loadConversation(id: UUID, messages: [ChatMessage]) {
+        cancelStreamTask()
+        activeAssistantID = nil
+        conversationID = id
+        self.messages = messages.map { message in
+            var restored = message
+            restored.tokens = []
+            restored.isStreaming = false
+            return restored
+        }
+        isGenerating = false
+        bumpScroll()
+        HotkeyLogger.log(
+            "loaded conversation id=\(id) messages=\(messages.count)"
+        )
+    }
+
+    func requestScrollToBottom() {
+        bumpScroll()
+    }
+
+    func historySnapshot() -> [ChatMessage] {
+        messages.compactMap { message in
+            if message.role == .assistant,
+               message.isStreaming,
+               message.content.isEmpty {
+                return nil
+            }
+            var snapshot = message
+            snapshot.tokens = []
+            snapshot.isStreaming = false
+            return snapshot
+        }
+    }
+
+    func sendUserMessage(
+        _ raw: String,
+        attachments: [ChatAttachment] = []
+    ) {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty || !attachments.isEmpty else { return }
+        guard !isGenerating else {
+            HotkeyLogger.log("sendUserMessage ignored — still generating (queue at UI layer)")
+            return
+        }
+
+        let heicRemaining = attachments.filter(\.requiresJPEGConversion).count
+        HotkeyLogger.log(
+            "chat.sendUserMessage textChars=\(text.count) attachments=\(attachments.count) stillNeedsJPEG=\(heicRemaining) conversation=\(conversationID.uuidString.prefix(8))"
+        )
+        for attachment in attachments {
+            // Cheap summary on the main actor; avoid ImageIO during send setup.
+            HotkeyLogger.log(
+                "chat.sendUserMessage.attachment \(attachment.runtimeLogSummary)"
+            )
+        }
+        if heicRemaining > 0 {
+            HotkeyLogger.log(
+                "chat.sendUserMessage.warning sending \(heicRemaining) attachment(s) that still require JPEG conversion"
+            )
+        }
+
+        messages.append(
+            ChatMessage(
+                role: .user,
+                content: text,
+                attachments: attachments
+            )
+        )
+        startAssistantStream()
+    }
+
+    /// Interrupts the in-flight model response; keeps any tokens already received.
+    func stopGeneration() {
+        guard isGenerating else { return }
+        HotkeyLogger.log("stopGeneration()")
+        cancelStreamTask()
+
+        if let id = activeAssistantID,
+           let index = messages.firstIndex(where: { $0.id == id }) {
+            var message = messages[index]
+            message.isStreaming = false
+            message.timestamp = Date()
+            message.tokens = []
+            cancelActiveActivities(in: &message)
+            message.agentWorkEndedAt = message.agentWorkEndedAt ?? Date()
+            if message.content.isEmpty, message.agentActivities.isEmpty {
+                messages.remove(at: index)
+            } else {
+                messages[index] = message
+            }
+        } else if let index = messages.firstIndex(where: { $0.isStreaming }) {
+            var message = messages[index]
+            message.isStreaming = false
+            message.timestamp = Date()
+            message.tokens = []
+            cancelActiveActivities(in: &message)
+            message.agentWorkEndedAt = message.agentWorkEndedAt ?? Date()
+            if message.content.isEmpty, message.agentActivities.isEmpty {
+                messages.remove(at: index)
+            } else {
+                messages[index] = message
+            }
+        }
+
+        activeAssistantID = nil
+        isGenerating = false
+        bumpScroll()
+    }
+
+    private func cancelActiveActivities(in message: inout ChatMessage) {
+        for index in message.agentActivities.indices
+        where message.agentActivities[index].status == .active {
+            message.agentActivities[index].status = .cancelled
+        }
+    }
+
+    /// Copies a user or finished assistant message to the pasteboard.
+    func copyMessage(_ messageID: UUID) {
+        guard let message = messages.first(where: { $0.id == messageID }),
+              !message.content.isEmpty
+        else { return }
+        // Don't copy a still-streaming assistant reply mid-generation.
+        if message.role == .assistant, message.isStreaming {
+            return
+        }
+
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(message.content, forType: .string)
+        HotkeyLogger.log(
+            "copied \(message.role.rawValue) message id=\(messageID) length=\(message.content.count)"
+        )
+    }
+
+    /// Regenerates a finished assistant reply (drops that turn and any later ones).
+    func regenerateMessage(_ messageID: UUID) {
+        guard let assistantIndex = messages.firstIndex(where: {
+            $0.id == messageID && $0.role == .assistant && !$0.isStreaming
+        }) else { return }
+        guard assistantIndex > 0, messages[assistantIndex - 1].role == .user else { return }
+
+        if isGenerating {
+            HotkeyLogger.log("regenerate cancelling active generation")
+            cancelStreamTask()
+            activeAssistantID = nil
+            isGenerating = false
+        }
+
+        messages.removeSubrange(assistantIndex...)
+        HotkeyLogger.log("regenerate from index=\(assistantIndex)")
+        startAssistantStream()
+    }
+
+    private func startAssistantStream() {
+        let assistantID = UUID()
+        let e2eStart = Date()
+        activeAssistantID = assistantID
+        messages.append(
+            ChatMessage(
+                id: assistantID,
+                role: .assistant,
+                content: "",
+                tokens: [],
+                agentWorkStartedAt: e2eStart,
+                isStreaming: true
+            )
+        )
+        isGenerating = true
+        bumpScroll()
+
+        let conversationSnapshot = messages
+        let userAttachmentCount = conversationSnapshot
+            .last(where: { $0.role == .user })?
+            .attachments.count ?? 0
+        HotkeyLogger.log(
+            "perf.e2e.start assistant=\(assistantID.uuidString.prefix(8)) conversation=\(conversationID.uuidString.prefix(8)) historyMessages=\(conversationSnapshot.count) lastUserAttachments=\(userAttachmentCount)"
+        )
+        cancelStreamTask()
+        streamTask = Task { [weak self] in
+            let prepStart = Date()
+            let history = await Task.detached(priority: .userInitiated) {
+                Self.apiMessages(from: conversationSnapshot)
+            }.value
+            let prepMs = HotkeyLogger.ms(since: prepStart)
+            let imageCount = history.reduce(0) { $0 + $1.imageDataURLs.count }
+            let textChars = history.reduce(0) { $0 + $1.text.count }
+            HotkeyLogger.log(
+                "perf.e2e.prepare.done assistant=\(assistantID.uuidString.prefix(8)) ms=\(prepMs) apiMessages=\(history.count) textChars=\(textChars) images=\(imageCount) e2eMs=\(HotkeyLogger.ms(since: e2eStart))"
+            )
+            guard !Task.isCancelled else {
+                HotkeyLogger.log(
+                    "perf.e2e.cancelled assistant=\(assistantID.uuidString.prefix(8)) phase=after_prepare e2eMs=\(HotkeyLogger.ms(since: e2eStart))"
+                )
+                return
+            }
+            await self?.runStream(
+                assistantID: assistantID,
+                history: history,
+                e2eStart: e2eStart
+            )
+        }
+    }
+
+    private func cancelStreamTask() {
+        streamTask?.cancel()
+        streamTask = nil
+    }
+
+    private nonisolated static func apiMessages(
+        from messages: [ChatMessage]
+    ) -> [QuickChatClient.Message] {
+        var remainingImageCharacters = maximumImagePayloadCharacters
+
+        return messages.compactMap { message in
+            if message.role == .assistant, message.isStreaming, message.content.isEmpty {
+                return nil
+            }
+            guard message.role == .user || message.role == .assistant else { return nil }
+            guard !message.content.isEmpty
+                || (message.role == .user && !message.attachments.isEmpty)
+            else { return nil }
+
+            let payload = apiPayload(
+                for: message,
+                remainingImageCharacters: &remainingImageCharacters
+            )
+            return QuickChatClient.Message(
+                role: message.role.rawValue,
+                text: payload.text,
+                imageDataURLs: payload.imageDataURLs
+            )
+        }
+    }
+
+    private nonisolated static func apiPayload(
+        for message: ChatMessage,
+        remainingImageCharacters: inout Int
+    ) -> (text: String, imageDataURLs: [String]) {
+        guard !message.attachments.isEmpty else {
+            return (message.content, [])
+        }
+
+        var textParts: [String] = []
+        var imageDataURLs: [String] = []
+        if !message.content.isEmpty {
+            textParts.append(message.content)
+        }
+
+        for attachment in message.attachments {
+            if attachment.isImage {
+                let encodeStart = Date()
+                guard let dataURL = attachment.modelImageDataURL() else {
+                    HotkeyLogger.log(
+                        "api.image.encode.failed \(attachment.runtimeLogSummary) ms=\(HotkeyLogger.ms(since: encodeStart))"
+                    )
+                    textParts.append(
+                        "[Attached image \(attachment.filename) could not be decoded.]"
+                    )
+                    continue
+                }
+                let encodeMs = HotkeyLogger.ms(since: encodeStart)
+                guard dataURL.count <= remainingImageCharacters else {
+                    HotkeyLogger.log(
+                        "api.image.encode.omitted \(attachment.runtimeLogSummary) dataURLChars=\(dataURL.count) remainingBudget=\(remainingImageCharacters) ms=\(encodeMs)"
+                    )
+                    textParts.append(
+                        "[Attached image \(attachment.filename) was omitted because the conversation reached Quick Chat's image-size limit.]"
+                    )
+                    continue
+                }
+
+                remainingImageCharacters -= dataURL.count
+                imageDataURLs.append(dataURL)
+                textParts.append("[Attached image: \(attachment.filename)]")
+                HotkeyLogger.log(
+                    "api.image.encode.ok \(attachment.runtimeLogSummary) dataURLChars=\(dataURL.count) remainingBudget=\(remainingImageCharacters) ms=\(encodeMs)"
+                )
+                continue
+            }
+
+            let extractStart = Date()
+            if let fileContents = attachment.modelTextContent() {
+                HotkeyLogger.log(
+                    "api.file.extract.ok \(attachment.runtimeLogSummary) extractedChars=\(fileContents.count) ms=\(HotkeyLogger.ms(since: extractStart))"
+                )
+                textParts.append(
+                    """
+                    [BEGIN ATTACHED FILE: \(attachment.filename)]
+                    \(fileContents)
+                    [END ATTACHED FILE: \(attachment.filename)]
+                    """
+                )
+            } else {
+                HotkeyLogger.log(
+                    "api.file.extract.failed \(attachment.runtimeLogSummary) ms=\(HotkeyLogger.ms(since: extractStart))"
+                )
+                textParts.append(
+                    "[Attached binary file: \(attachment.filename). Its contents could not be converted to model-readable text.]"
+                )
+            }
+        }
+
+        return (textParts.joined(separator: "\n\n"), imageDataURLs)
+    }
+
+    private func runStream(
+        assistantID: UUID,
+        history: [QuickChatClient.Message],
+        e2eStart: Date
+    ) async {
+        let streamStart = Date()
+        var firstActivityAt: Date?
+        var firstTextAt: Date?
+        var activityStarts: [String: Date] = [:]
+        var activityCount = 0
+        var textChunks = 0
+        var textChars = 0
+
+        do {
+            HotkeyLogger.log(
+                "perf.e2e.stream.begin assistant=\(assistantID.uuidString.prefix(8)) e2eMs=\(HotkeyLogger.ms(since: e2eStart))"
+            )
+            let configuration = QuickChatPreferences.shared.configuration(
+                reasoningEffortOverride: reasoningEffort
+            )
+            let stream = QuickChatClient.streamChat(
+                messages: history,
+                configuration: configuration
+            )
+            for try await event in stream {
+                if Task.isCancelled { break }
+                switch event {
+                case .reasoningDelta(let piece):
+                    let isFirst = appendReasoningDelta(piece, to: assistantID)
+                    if isFirst {
+                        HotkeyLogger.log(
+                            "perf.e2e.first_reasoning assistant=\(assistantID.uuidString.prefix(8)) e2eMs=\(HotkeyLogger.ms(since: e2eStart)) streamMs=\(HotkeyLogger.ms(since: streamStart))"
+                        )
+                    }
+                case .activityStarted(let activity):
+                    // Tools interrupt an open CoT segment.
+                    finishActiveReasoningActivities(in: assistantID)
+                    if firstActivityAt == nil {
+                        firstActivityAt = Date()
+                        HotkeyLogger.log(
+                            "perf.e2e.first_activity assistant=\(assistantID.uuidString.prefix(8)) kind=\(activity.kind) e2eMs=\(HotkeyLogger.ms(since: e2eStart)) streamMs=\(HotkeyLogger.ms(since: streamStart))"
+                        )
+                    }
+                    activityStarts[activity.id] = Date()
+                    activityCount += 1
+                    HotkeyLogger.log(
+                        "perf.activity.start assistant=\(assistantID.uuidString.prefix(8)) id=\(activity.id) kind=\(activity.kind) title=\(activity.title) details=\(activity.details.count)"
+                    )
+                    appendActivity(activity, to: assistantID)
+                case .activityFinished(let id, let status):
+                    let durationMs: Int = {
+                        guard let started = activityStarts.removeValue(forKey: id) else {
+                            return -1
+                        }
+                        return HotkeyLogger.ms(since: started)
+                    }()
+                    HotkeyLogger.log(
+                        "perf.activity.done assistant=\(assistantID.uuidString.prefix(8)) id=\(id) status=\(status) ms=\(durationMs)"
+                    )
+                    finishActivity(id, status: status, in: assistantID)
+                case .sourcesDiscovered(let sources):
+                    HotkeyLogger.log(
+                        "perf.sources.discovered assistant=\(assistantID.uuidString.prefix(8)) count=\(sources.count) e2eMs=\(HotkeyLogger.ms(since: e2eStart))"
+                    )
+                    appendSources(sources, to: assistantID)
+                case .text(let piece):
+                    if firstTextAt == nil {
+                        firstTextAt = Date()
+                        HotkeyLogger.log(
+                            "perf.e2e.first_text assistant=\(assistantID.uuidString.prefix(8)) e2eMs=\(HotkeyLogger.ms(since: e2eStart)) streamMs=\(HotkeyLogger.ms(since: streamStart)) chunkChars=\(piece.count)"
+                        )
+                    }
+                    textChunks += 1
+                    textChars += piece.count
+                    finishActiveReasoningActivities(in: assistantID)
+                    finishAgentWorkIfNeeded(in: assistantID)
+                    appendToken(piece, to: assistantID)
+                }
+            }
+            if Task.isCancelled {
+                HotkeyLogger.log(
+                    "perf.e2e.cancelled assistant=\(assistantID.uuidString.prefix(8)) phase=stream e2eMs=\(HotkeyLogger.ms(since: e2eStart)) streamMs=\(HotkeyLogger.ms(since: streamStart)) activities=\(activityCount) textChunks=\(textChunks)"
+                )
+                // stopGeneration() already finalized UI state.
+                return
+            }
+            finishStreaming(
+                assistantID: assistantID,
+                e2eStart: e2eStart,
+                streamStart: streamStart,
+                firstTextAt: firstTextAt,
+                activityCount: activityCount,
+                textChunks: textChunks,
+                textChars: textChars
+            )
+        } catch {
+            if Task.isCancelled { return }
+            HotkeyLogger.log(
+                "perf.e2e.failed assistant=\(assistantID.uuidString.prefix(8)) e2eMs=\(HotkeyLogger.ms(since: e2eStart)) streamMs=\(HotkeyLogger.ms(since: streamStart)) error=\(error.localizedDescription)"
+            )
+            failStreaming(assistantID: assistantID, message: error.localizedDescription)
+        }
+    }
+
+    private func appendToken(_ piece: String, to assistantID: UUID) {
+        guard let index = messages.firstIndex(where: { $0.id == assistantID }) else { return }
+
+        // Content only — per-token fade arrays are unused by the UI and caused
+        // extra animated invalidations on every stream chunk (scroll stutter).
+        var message = messages[index]
+        message.content += piece
+        messages[index] = message
+        bumpScroll()
+    }
+
+    private func finishAgentWorkIfNeeded(in assistantID: UUID) {
+        guard let index = messages.firstIndex(where: { $0.id == assistantID }) else { return }
+        guard messages[index].agentWorkEndedAt == nil else { return }
+        var message = messages[index]
+        message.agentWorkEndedAt = Date()
+        messages[index] = message
+        bumpScroll()
+    }
+
+    /// Appends streamed CoT text. Starts a new reasoning step when none is active
+    /// (e.g. after tools finish and the model thinks again). Returns whether this
+    /// created a new reasoning activity.
+    @discardableResult
+    private func appendReasoningDelta(
+        _ piece: String,
+        to assistantID: UUID
+    ) -> Bool {
+        guard let index = messages.firstIndex(where: { $0.id == assistantID }) else {
+            return false
+        }
+        var message = messages[index]
+        if let activityIndex = message.agentActivities.firstIndex(where: {
+            $0.kind == .reasoning && $0.status == .active
+        }) {
+            message.agentActivities[activityIndex].content += piece
+            messages[index] = message
+            bumpScroll()
+            return false
+        }
+
+        let activity = QuickChatClient.AgentActivity(
+            id: "reasoning-\(UUID().uuidString)",
+            kind: .reasoning,
+            title: "Reasoning",
+            details: [],
+            content: piece,
+            status: .active
+        )
+        message.agentActivities.append(activity)
+        messages[index] = message
+        bumpScroll()
+        return true
+    }
+
+    private func finishActiveReasoningActivities(in assistantID: UUID) {
+        guard let index = messages.firstIndex(where: { $0.id == assistantID }) else { return }
+        var message = messages[index]
+        var changed = false
+        for activityIndex in message.agentActivities.indices
+        where message.agentActivities[activityIndex].kind == .reasoning
+            && message.agentActivities[activityIndex].status == .active
+        {
+            message.agentActivities[activityIndex].status = .completed
+            changed = true
+        }
+        guard changed else { return }
+        messages[index] = message
+        bumpScroll()
+    }
+
+    private func appendActivity(
+        _ activity: QuickChatClient.AgentActivity,
+        to assistantID: UUID
+    ) {
+        guard let index = messages.firstIndex(where: { $0.id == assistantID }) else { return }
+        var message = messages[index]
+        if let activityIndex = message.agentActivities.firstIndex(where: { $0.id == activity.id }) {
+            message.agentActivities[activityIndex] = activity
+        } else {
+            message.agentActivities.append(activity)
+        }
+        messages[index] = message
+        bumpScroll()
+    }
+
+    private func finishActivity(
+        _ activityID: String,
+        status: QuickChatClient.ActivityStatus,
+        in assistantID: UUID
+    ) {
+        guard
+            let messageIndex = messages.firstIndex(where: { $0.id == assistantID }),
+            let activityIndex = messages[messageIndex].agentActivities.firstIndex(
+                where: { $0.id == activityID }
+            )
+        else { return }
+
+        var message = messages[messageIndex]
+        message.agentActivities[activityIndex].status = status
+        messages[messageIndex] = message
+        bumpScroll()
+    }
+
+    private func appendSources(
+        _ discoveredSources: [ParallelWebClient.Source],
+        to assistantID: UUID
+    ) {
+        guard let messageIndex = messages.firstIndex(where: { $0.id == assistantID }) else {
+            return
+        }
+
+        var message = messages[messageIndex]
+        var indexByURL = Dictionary(
+            uniqueKeysWithValues: message.sources.enumerated().map {
+                ($0.element.url.absoluteString, $0.offset)
+            }
+        )
+        for source in discoveredSources {
+            let key = source.url.absoluteString
+            if let index = indexByURL[key] {
+                if message.sources[index].title?.isEmpty != false,
+                   source.title?.isEmpty == false {
+                    message.sources[index].title = source.title
+                }
+            } else {
+                indexByURL[key] = message.sources.count
+                message.sources.append(source)
+            }
+        }
+        messages[messageIndex] = message
+        bumpScroll()
+    }
+
+    private func finishStreaming(
+        assistantID: UUID,
+        e2eStart: Date,
+        streamStart: Date,
+        firstTextAt: Date?,
+        activityCount: Int,
+        textChunks: Int,
+        textChars: Int
+    ) {
+        guard activeAssistantID == assistantID || messages.contains(where: { $0.id == assistantID && $0.isStreaming }) else {
+            return
+        }
+        var agentWorkMs = -1
+        if let index = messages.firstIndex(where: { $0.id == assistantID }) {
+            var message = messages[index]
+            message.isStreaming = false
+            message.timestamp = Date()
+            message.agentWorkEndedAt = message.agentWorkEndedAt ?? Date()
+            for activityIndex in message.agentActivities.indices
+            where message.agentActivities[activityIndex].status == .active {
+                message.agentActivities[activityIndex].status = .completed
+            }
+            if let started = message.agentWorkStartedAt,
+               let ended = message.agentWorkEndedAt {
+                agentWorkMs = max(0, Int(ended.timeIntervalSince(started) * 1000))
+            }
+            if !message.content.isEmpty {
+                message.tokens = []
+            }
+            messages[index] = message
+        }
+        if activeAssistantID == assistantID {
+            activeAssistantID = nil
+        }
+        isGenerating = false
+        streamTask = nil
+        bumpScroll()
+        let timeToFirstText = firstTextAt.map { HotkeyLogger.ms(since: e2eStart, until: $0) } ?? -1
+        HotkeyLogger.log("assistant finished id=\(assistantID)")
+        HotkeyLogger.log(
+            "perf.e2e.done assistant=\(assistantID.uuidString.prefix(8)) e2eMs=\(HotkeyLogger.ms(since: e2eStart)) streamMs=\(HotkeyLogger.ms(since: streamStart)) agentWorkMs=\(agentWorkMs) timeToFirstTextMs=\(timeToFirstText) activities=\(activityCount) textChunks=\(textChunks) textChars=\(textChars)"
+        )
+    }
+
+    private func failStreaming(assistantID: UUID, message: String) {
+        if let index = messages.firstIndex(where: { $0.id == assistantID }) {
+            var msg = messages[index]
+            msg.isStreaming = false
+            msg.timestamp = Date()
+            msg.agentWorkEndedAt = msg.agentWorkEndedAt ?? Date()
+            for activityIndex in msg.agentActivities.indices
+            where msg.agentActivities[activityIndex].status == .active {
+                msg.agentActivities[activityIndex].status = .cancelled
+            }
+            msg.isError = true
+            msg.content = message.isEmpty ? "Something went wrong." : message
+            msg.tokens = []
+            messages[index] = msg
+        }
+        if activeAssistantID == assistantID {
+            activeAssistantID = nil
+        }
+        isGenerating = false
+        streamTask = nil
+        bumpScroll()
+        HotkeyLogger.log("assistant failed id=\(assistantID) err=\(message)")
+    }
+
+    private func bumpScroll() {
+        scrollTick &+= 1
+    }
+}

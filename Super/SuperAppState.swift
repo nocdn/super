@@ -9,6 +9,7 @@ final class SuperAppState: ObservableObject {
 
     @Published private var loginItemStatus: SMAppService.Status
     @Published private(set) var miniBrowserEnabled: Bool
+    @Published private(set) var quickChatEnabled: Bool
     @Published private(set) var middleClickEnabled: Bool
     @Published private(set) var stableMouseEnabled: Bool
     @Published private(set) var windowManagementEnabled: Bool
@@ -24,6 +25,7 @@ final class SuperAppState: ObservableObject {
     @Published private(set) var featurePermissionStatusText: String
 
     private let miniBrowserController: MiniBrowserController
+    private let quickChatController: QuickChatController
     private let globalHotKeyController: SuperGlobalHotKeyController
     private let middleClickController: MiddleClickController
     private let stableMouseController: StableMouseController
@@ -44,6 +46,7 @@ final class SuperAppState: ObservableObject {
     private var hasRequestedInputMonitoringPermission = false
     private var isRelaunchingForPermissionTransition = false
     private let miniBrowserDefaultsKey = "miniBrowserEnabled"
+    private let quickChatDefaultsKey = "quickChatEnabled"
     private let middleClickDefaultsKey = "middleClickEnabled"
     private let stableMouseDefaultsKey = "stableMouseEnabled"
     private let windowManagementDefaultsKey = "windowManagementEnabled"
@@ -63,6 +66,7 @@ final class SuperAppState: ObservableObject {
 
     init(
         miniBrowserController: MiniBrowserController = MiniBrowserController(),
+        quickChatController: QuickChatController? = nil,
         globalHotKeyController: SuperGlobalHotKeyController = .shared,
         middleClickController: MiddleClickController = MiddleClickController(),
         stableMouseController: StableMouseController = StableMouseController(),
@@ -79,6 +83,7 @@ final class SuperAppState: ObservableObject {
         let initialNoSleepLidCloseEnabled = noSleepLidCloseController.isSleepDisabled()
 
         self.miniBrowserController = miniBrowserController
+        self.quickChatController = quickChatController ?? QuickChatController()
         self.globalHotKeyController = globalHotKeyController
         self.middleClickController = middleClickController
         self.stableMouseController = stableMouseController
@@ -99,6 +104,14 @@ final class SuperAppState: ObservableObject {
         // auto-opens after Super restarts or login. Hotkey/menu still toggle it during the session.
         self.miniBrowserEnabled = false
         UserDefaults.standard.set(false, forKey: miniBrowserDefaultsKey)
+
+        // Quick Chat is available immediately after integration; its panel still
+        // opens only on left Command + right Command and requires an API key to send.
+        if UserDefaults.standard.object(forKey: quickChatDefaultsKey) == nil {
+            self.quickChatEnabled = true
+        } else {
+            self.quickChatEnabled = UserDefaults.standard.bool(forKey: quickChatDefaultsKey)
+        }
 
         self.middleClickEnabled = UserDefaults.standard.bool(forKey: middleClickDefaultsKey)
         self.stableMouseEnabled = UserDefaults.standard.bool(forKey: stableMouseDefaultsKey)
@@ -200,7 +213,7 @@ final class SuperAppState: ObservableObject {
 
         SuperLog.info(
             """
-            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); permissions=\(initialPermissionState.logDescription); miniBrowserEnabled=\(miniBrowserEnabled); middleClickEnabled=\(middleClickEnabled); stableMouseEnabled=\(stableMouseEnabled); windowManagementEnabled=\(windowManagementEnabled); brightScreenEnabled=\(brightScreenEnabled); noSleepLidCloseEnabled=\(noSleepLidCloseEnabled); clipboardJSEnabled=\(clipboardJSEnabled); purePasteEnabled=\(purePasteEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
+            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); permissions=\(initialPermissionState.logDescription); miniBrowserEnabled=\(miniBrowserEnabled); quickChatEnabled=\(quickChatEnabled); middleClickEnabled=\(middleClickEnabled); stableMouseEnabled=\(stableMouseEnabled); windowManagementEnabled=\(windowManagementEnabled); brightScreenEnabled=\(brightScreenEnabled); noSleepLidCloseEnabled=\(noSleepLidCloseEnabled); clipboardJSEnabled=\(clipboardJSEnabled); purePasteEnabled=\(purePasteEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
             """
         )
 
@@ -245,6 +258,17 @@ final class SuperAppState: ObservableObject {
         miniBrowserEnabled = isEnabled
         UserDefaults.standard.set(isEnabled, forKey: miniBrowserDefaultsKey)
         miniBrowserController.setVisible(isEnabled)
+    }
+
+    func setQuickChatEnabled(_ isEnabled: Bool) {
+        guard canSetFeatureEnabled(isEnabled, featureName: "Quick Chat") else {
+            return
+        }
+
+        SuperLog.info("Quick Chat toggle requested; isEnabled=\(isEnabled)")
+        quickChatEnabled = isEnabled
+        UserDefaults.standard.set(isEnabled, forKey: quickChatDefaultsKey)
+        quickChatController.setEnabled(isEnabled)
     }
 
     func setMiddleClickEnabled(_ isEnabled: Bool) {
@@ -370,6 +394,7 @@ final class SuperAppState: ObservableObject {
 
     func prepareForTermination() {
         SuperLog.info("app preparing for termination")
+        quickChatController.prepareForTermination()
         clipboardJSController.setEnabled(false)
         stableMouseController.prepareForTermination()
         brightScreenController.prepareForTermination()
@@ -530,6 +555,7 @@ final class SuperAppState: ObservableObject {
             // Revoking permissions must also remove any live mouse profile immediately.
             stableMouseController.setEnabled(false)
             miniBrowserController.setVisible(false)
+            quickChatController.setEnabled(false)
             middleClickController.setEnabled(false)
             windowManagementController.setEnabled(false)
             purePasteController.setEnabled(false)
@@ -540,11 +566,16 @@ final class SuperAppState: ObservableObject {
 
         stableMouseController.setEnabled(stableMouseEnabled)
         miniBrowserController.setVisible(miniBrowserEnabled)
+        quickChatController.setEnabled(quickChatEnabled)
         middleClickController.setEnabled(middleClickEnabled)
         windowManagementController.setEnabled(windowManagementEnabled)
         purePasteController.setEnabled(purePasteEnabled)
         globalHotKeyController.shortcutsDidChange()
         restoreFolderCopyMonitorIfNeeded()
+    }
+
+    func applicationDidResignActive() {
+        quickChatController.applicationDidResignActive()
     }
 
     private func disableMiniBrowserFromWindow() {

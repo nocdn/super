@@ -63,6 +63,16 @@ private struct SuperMenuBarContent: View {
         .help("Shows a floating browser panel. You can also toggle it with Option-Command-B, and Command-W in the panel turns it off.")
 
         Toggle(
+            "Quick Chat",
+            isOn: Binding(
+                get: { appState.quickChatEnabled },
+                set: { appState.setQuickChatEnabled($0) }
+            )
+        )
+        .disabled(!appState.featurePermissionsGranted)
+        .help("Shows the imported LLM chat when left Command and right Command are pressed together.")
+
+        Toggle(
             "Middle click",
             isOn: Binding(
                 get: { appState.middleClickEnabled },
@@ -202,6 +212,10 @@ private enum SettingsWindowPresenter {
 
 /// Restores display color state when Super quits so a Bright Screen boost cannot stick.
 final class SuperAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidResignActive(_ notification: Notification) {
+        SuperAppState.shared.applicationDidResignActive()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         SuperAppState.shared.prepareForTermination()
     }
