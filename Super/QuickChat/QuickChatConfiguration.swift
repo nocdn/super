@@ -20,6 +20,27 @@ nonisolated enum QuickChatProvider: String, CaseIterable, Identifiable, Codable,
     }
 }
 
+nonisolated enum QuickChatSearchProvider: String, CaseIterable, Identifiable, Codable, Sendable {
+    case firecrawl
+
+    var id: Self { self }
+
+    var displayName: String {
+        switch self {
+        case .firecrawl: return "Firecrawl"
+        }
+    }
+
+    var apiKeyTitle: String {
+        "\(displayName) API Key"
+    }
+}
+
+nonisolated struct QuickChatSearchConfiguration: Sendable {
+    let provider: QuickChatSearchProvider
+    let apiKey: String
+}
+
 nonisolated struct QuickChatModel: Identifiable, Hashable, Sendable {
     let id: String
     let displayName: String
@@ -151,4 +172,5 @@ nonisolated struct QuickChatConfiguration: Sendable {
     let reasoningEffort: QuickChatReasoningEffort
     let reasoningVariant: String?
     let supportsAttachments: Bool
+    let searchTool: QuickChatSearchConfiguration?
 }

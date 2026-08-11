@@ -84,7 +84,6 @@ struct EmptyRectangleOverlay: View {
     @State private var promptHistory: [String] = []
     @State private var promptHistoryIndex: Int?
     @State private var draftBeforeHistoryNavigation = ""
-    @State private var hoveredAssistantMessageID: UUID?
     @State private var hoveredUserMessageID: UUID?
     @State private var presentedSourcesMessageID: UUID?
     @State private var isShowingHistory = false
@@ -263,6 +262,12 @@ struct EmptyRectangleOverlay: View {
                 handlePasteShortcut()
             }
             .keyboardShortcut("v", modifiers: .command)
+
+            Button("Settings") {
+                dismissOverlay()
+                SettingsNavigation.shared.open(.quickChat)
+            }
+            .keyboardShortcut(",", modifiers: .command)
         }
         .opacity(0)
         .frame(width: 0, height: 0)
@@ -772,7 +777,9 @@ struct EmptyRectangleOverlay: View {
                 if !message.isStreaming, !message.content.isEmpty {
                     AssistantActionBar(
                         timestamp: message.timestamp,
-                        showsTimestamp: hoveredAssistantMessageID == message.id,
+                        showsSearch: message.agentActivities.contains {
+                            $0.kind == .search || $0.kind == .readPages
+                        },
                         onCopy: { chat.copyMessage(message.id) },
                         onBranch: {
                             HotkeyLogger.log("branch action tapped id=\(message.id) (not wired)")
@@ -803,15 +810,6 @@ struct EmptyRectangleOverlay: View {
                     )
                 }
             }
-            // One continuous hover target across text, gap, and action row.
-            .contentShape(Rectangle())
-            .onHover { isHovering in
-                if isHovering {
-                    hoveredAssistantMessageID = message.id
-                } else if hoveredAssistantMessageID == message.id {
-                    hoveredAssistantMessageID = nil
-                }
-            }
 
         case .system:
             EmptyView()
@@ -825,6 +823,7 @@ struct EmptyRectangleOverlay: View {
                 activities: message.agentActivities,
                 workStartedAt: message.agentWorkStartedAt ?? message.timestamp,
                 workEndedAt: message.agentWorkEndedAt,
+                isPreparingOpenCode: message.isPreparingOpenCode == true,
                 hasResponse: message.isError || !message.content.isEmpty,
                 onOpenLink: openSourceLink
             )
@@ -2227,6 +2226,7 @@ private struct HorizontalScrollFadeMask: View {
 
 /// Header verb for the live work timer (`Reasoning for 2s`, `Searching for 2s`, …).
 private enum AgentWorkPhase: Equatable {
+    case preparingOpenCode
     case preparing
     case reasoning
     case searching
@@ -2234,6 +2234,7 @@ private enum AgentWorkPhase: Equatable {
 
     var progressiveLabel: String {
         switch self {
+        case .preparingOpenCode: return "Preparing"
         case .preparing: return "Preparing"
         case .reasoning: return "Reasoning"
         case .searching: return "Searching"
@@ -2243,6 +2244,7 @@ private enum AgentWorkPhase: Equatable {
 
     var pastLabel: String {
         switch self {
+        case .preparingOpenCode: return "Prepared"
         case .preparing: return "Prepared"
         case .reasoning: return "Reasoned"
         case .searching: return "Searched"
@@ -2251,7 +2253,8 @@ private enum AgentWorkPhase: Equatable {
     }
 
     static func current(
-        activities: [QuickChatClient.AgentActivity]
+        activities: [QuickChatClient.AgentActivity],
+        isPreparingOpenCode: Bool
     ) -> AgentWorkPhase {
         if let active = activities.last(where: { $0.status == .active }) {
             return phase(for: active.kind)
@@ -2259,7 +2262,7 @@ private enum AgentWorkPhase: Equatable {
         if let last = activities.last {
             return phase(for: last.kind)
         }
-        return .preparing
+        return isPreparingOpenCode ? .preparingOpenCode : .preparing
     }
 
     private static func phase(
@@ -2278,6 +2281,7 @@ private struct AgentActivityPanel: View {
     let activities: [QuickChatClient.AgentActivity]
     let workStartedAt: Date
     let workEndedAt: Date?
+    let isPreparingOpenCode: Bool
     let hasResponse: Bool
     let onOpenLink: (URL) -> Void
 
@@ -2287,19 +2291,24 @@ private struct AgentActivityPanel: View {
         activities: [QuickChatClient.AgentActivity],
         workStartedAt: Date,
         workEndedAt: Date?,
+        isPreparingOpenCode: Bool,
         hasResponse: Bool,
         onOpenLink: @escaping (URL) -> Void
     ) {
         self.activities = activities
         self.workStartedAt = workStartedAt
         self.workEndedAt = workEndedAt
+        self.isPreparingOpenCode = isPreparingOpenCode
         self.hasResponse = hasResponse
         self.onOpenLink = onOpenLink
         _isExpanded = State(initialValue: workEndedAt == nil)
     }
 
     private var workPhase: AgentWorkPhase {
-        AgentWorkPhase.current(activities: activities)
+        AgentWorkPhase.current(
+            activities: activities,
+            isPreparingOpenCode: isPreparingOpenCode && workEndedAt == nil
+        )
     }
 
     var body: some View {
@@ -2309,7 +2318,10 @@ private struct AgentActivityPanel: View {
             if isExpanded {
                 VStack(alignment: .leading, spacing: 0) {
                     if activities.isEmpty {
-                        AgentActivityPlaceholder(isStreaming: workEndedAt == nil)
+                        AgentActivityPlaceholder(
+                            isStreaming: workEndedAt == nil,
+                            isPreparingOpenCode: isPreparingOpenCode
+                        )
                     } else {
                         ForEach(Array(activities.enumerated()), id: \.element.id) { index, activity in
                             AgentActivityStep(
@@ -2415,6 +2427,12 @@ private struct AgentActivityPanel: View {
 
 private struct AgentActivityPlaceholder: View {
     let isStreaming: Bool
+    let isPreparingOpenCode: Bool
+
+    private var label: String {
+        guard isStreaming else { return "Response prepared" }
+        return "Preparing"
+    }
 
     var body: some View {
         HStack(spacing: 9) {
@@ -2429,8 +2447,10 @@ private struct AgentActivityPlaceholder: View {
                     .frame(width: 18, height: 18)
             }
 
-            Text(isStreaming ? "Preparing" : "Response prepared")
+            Text(label)
                 .font(.system(size: 13.5))
+                .contentTransition(.numericText())
+                .animation(.easeOut(duration: 0.22), value: label)
         }
         .foregroundStyle(.secondary)
     }
@@ -2805,16 +2825,16 @@ private enum AssistantActionStyle {
     )
 }
 
-/// Copy, branch, search, and regenerate controls under a finished assistant reply.
+/// Actions under a finished assistant reply.
 /// Uses the supplied SVG geometry, hand-tuned spacing, and staggered entrance.
 private struct AssistantActionBar: View {
     var timestamp: Date
-    var showsTimestamp: Bool
+    var showsSearch: Bool
     var onCopy: () -> Void
     var onBranch: () -> Void
     var onSearch: () -> Void
     @Binding var sourcesPresented: Bool
-    var sources: [ParallelWebClient.Source]
+    var sources: [QuickChatWebSource]
     var onOpenSource: (URL) -> Void
     var onRedo: () -> Void
 
@@ -2822,6 +2842,8 @@ private struct AssistantActionBar: View {
     @State private var branchVisible = false
     @State private var searchVisible = false
     @State private var redoVisible = false
+    @State private var infoVisible = false
+    @State private var infoPresented = false
 
     var body: some View {
         HStack(spacing: 0) {
@@ -2839,36 +2861,19 @@ private struct AssistantActionBar: View {
             )
             Spacer()
                 .frame(width: 11 * AssistantActionStyle.spacingScale)
-            sourceButton
-            Spacer()
-                .frame(width: 14 * AssistantActionStyle.spacingScale)
+            if showsSearch {
+                sourceButton
+                Spacer()
+                    .frame(width: 14 * AssistantActionStyle.spacingScale)
+            }
             actionButton(
                 icon: .regenerate,
                 visible: redoVisible,
                 action: onRedo
             )
             Spacer()
-                .frame(width: 16 * AssistantActionStyle.spacingScale)
-            HStack(spacing: 4) {
-                Text("·")
-                    .accessibilityHidden(true)
-                    .opacity(showsTimestamp ? 1 : 0)
-                    .blur(radius: showsTimestamp ? 0 : 1.2)
-                    .scaleEffect(showsTimestamp ? 1 : 0.98)
-                    .animation(.easeOut(duration: 0.12), value: showsTimestamp)
-                Text(timestampText)
-                    .monospacedDigit()
-                    .accessibilityLabel("Sent at \(timestampText)")
-                    .opacity(showsTimestamp ? 1 : 0)
-                    .blur(radius: showsTimestamp ? 0 : 1.2)
-                    .scaleEffect(showsTimestamp ? 1 : 0.98)
-                    .animation(
-                        .easeOut(duration: 0.12).delay(0.035),
-                        value: showsTimestamp
-                    )
-            }
-            .font(.system(size: 12.75, weight: .medium, design: .rounded))
-            .foregroundStyle(AssistantActionStyle.gray)
+                .frame(width: 14 * AssistantActionStyle.spacingScale)
+            infoButton
             Spacer(minLength: 0)
         }
         .padding(.top, 2)
@@ -2885,6 +2890,9 @@ private struct AssistantActionBar: View {
             }
             withAnimation(StaggeredEntranceStyle.animation(index: 3)) {
                 redoVisible = true
+            }
+            withAnimation(StaggeredEntranceStyle.animation(index: 4)) {
+                infoVisible = true
             }
         }
     }
@@ -2919,6 +2927,22 @@ private struct AssistantActionBar: View {
         }
     }
 
+    private var infoButton: some View {
+        actionButton(
+            icon: .info,
+            visible: infoVisible,
+            action: { infoPresented.toggle() }
+        )
+        .popover(
+            isPresented: $infoPresented,
+            attachmentAnchor: .rect(.bounds),
+            arrowEdge: .bottom
+        ) {
+            Text(timestampText)
+                .padding()
+        }
+    }
+
     private func actionButton(
         icon: AssistantActionIcon,
         visible: Bool,
@@ -2940,7 +2964,7 @@ private struct AssistantActionBar: View {
 
 /// Native macOS popover listing the public links consulted for one response.
 private struct AssistantSourcesPopover: View {
-    let sources: [ParallelWebClient.Source]
+    let sources: [QuickChatWebSource]
     let onOpenSource: (URL) -> Void
 
     var body: some View {
@@ -2988,6 +3012,7 @@ private enum AssistantActionIcon {
     case branch
     case search
     case regenerate
+    case info
 
     var assetName: String {
         switch self {
@@ -2995,6 +3020,7 @@ private enum AssistantActionIcon {
         case .branch: "AssistantBranch"
         case .search: "AssistantSearch"
         case .regenerate: "AssistantRotateLeft"
+        case .info: "AssistantInfo"
         }
     }
 
@@ -3004,6 +3030,7 @@ private enum AssistantActionIcon {
         case .branch: "Branch"
         case .search: "Search"
         case .regenerate: "Regenerate"
+        case .info: "Message info"
         }
     }
 
@@ -3013,6 +3040,7 @@ private enum AssistantActionIcon {
         case .branch: CGSize(width: 32, height: 32)
         case .search: CGSize(width: 27, height: 27)
         case .regenerate: CGSize(width: 28, height: 28)
+        case .info: CGSize(width: 28, height: 28)
         }
     }
 
@@ -3020,15 +3048,15 @@ private enum AssistantActionIcon {
         switch self {
         case .branch: 0.97
         case .search: 1.055
-        case .copy, .regenerate: 1
+        case .regenerate: 1.08
+        case .copy, .info: 1
         }
     }
 
     var rotation: Angle {
         switch self {
         case .branch: .degrees(90)
-        case .regenerate: .degrees(-70)
-        case .copy, .search: .zero
+        case .copy, .search, .regenerate, .info: .zero
         }
     }
 }

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 private enum SettingsLayout {
@@ -11,7 +12,7 @@ private enum SettingsLayout {
     static let rowSpacing: CGFloat = 16
 }
 
-private enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
+enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
     case miniBrowser
     case quickChat
     case middleClick
@@ -44,6 +45,21 @@ private enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
         case .contextMenu: return "Context Menu"
         case .general: return "General"
         }
+    }
+}
+
+@MainActor
+final class SettingsNavigation: ObservableObject {
+    static let shared = SettingsNavigation()
+
+    @Published var selectedDestination = SettingsDestination.miniBrowser
+    @Published private(set) var openRequestID = UUID()
+
+    func open(_ destination: SettingsDestination? = nil) {
+        if let destination {
+            selectedDestination = destination
+        }
+        openRequestID = UUID()
     }
 }
 
@@ -87,14 +103,14 @@ struct SwitchSettingRow: View {
 }
 
 struct SuperSettingsView: View {
-    @State private var selectedDestination = SettingsDestination.miniBrowser
+    @ObservedObject private var navigation = SettingsNavigation.shared
 
     private var listSelection: Binding<SettingsDestination?> {
         Binding(
-            get: { selectedDestination },
+            get: { navigation.selectedDestination },
             set: { destination in
                 if let destination {
-                    selectedDestination = destination
+                    navigation.selectedDestination = destination
                 }
             }
         )
@@ -151,7 +167,7 @@ struct SuperSettingsView: View {
 
     @ViewBuilder
     private var detail: some View {
-        switch selectedDestination {
+        switch navigation.selectedDestination {
         case .miniBrowser:
             MiniBrowserSettingsView()
         case .quickChat:
@@ -246,6 +262,13 @@ private struct QuickChatSettingsView: View {
         )
     }
 
+    private var searchAPIKeyBinding: Binding<String> {
+        Binding(
+            get: { preferences.searchAPIKey(for: preferences.searchProvider) },
+            set: { preferences.setSearchAPIKey($0, for: preferences.searchProvider) }
+        )
+    }
+
     var body: some View {
         SettingsPage {
             SwitchSettingRow(
@@ -330,20 +353,60 @@ private struct QuickChatSettingsView: View {
                 }
             }
 
-            HStack {
-                SettingLabel(
-                    title: "Default reasoning effort",
-                    subtitle: "Initial effort for new chats with this model."
-                )
-                Spacer()
-                Picker("Default reasoning effort", selection: reasoningEffortBinding) {
-                    ForEach(preferences.currentSupportedReasoningEfforts) { effort in
-                        Text(effort.title).tag(effort)
+            if preferences.modelsForCurrentProvider.contains(where: {
+                $0.id == preferences.currentModelID
+            }) {
+                HStack {
+                    SettingLabel(
+                        title: "Default reasoning effort",
+                        subtitle: "Initial effort for new chats with this model."
+                    )
+                    Spacer()
+                    Picker("Default reasoning effort", selection: reasoningEffortBinding) {
+                        ForEach(preferences.currentSupportedReasoningEfforts) { effort in
+                            Text(effort.title).tag(effort)
+                        }
                     }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .frame(width: 160, alignment: .trailing)
                 }
-                .pickerStyle(.menu)
-                .labelsHidden()
-                .frame(width: 160, alignment: .trailing)
+            }
+
+            SwitchSettingRow(
+                isOn: $preferences.isSearchToolEnabled,
+                title: "Search tool",
+                subtitle: "Allows the model to search and read the live web."
+            )
+
+            if preferences.isSearchToolEnabled {
+                HStack {
+                    SettingLabel(
+                        title: "Search provider",
+                        subtitle: "The service used for web searches and page reading."
+                    )
+                    Spacer()
+                    Picker("Search provider", selection: $preferences.searchProvider) {
+                        ForEach(QuickChatSearchProvider.allCases) { provider in
+                            Text(provider.displayName).tag(provider)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .frame(width: 160, alignment: .trailing)
+                }
+
+                HStack {
+                    SettingLabel(
+                        title: preferences.searchProvider.apiKeyTitle,
+                        subtitle: "Saved automatically in Keychain."
+                    )
+                    Spacer()
+                    SecureField("API key", text: searchAPIKeyBinding)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 220)
+                        .accessibilityLabel(preferences.searchProvider.apiKeyTitle)
+                }
             }
         }
     }

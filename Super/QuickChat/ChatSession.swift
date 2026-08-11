@@ -43,10 +43,12 @@ struct ChatMessage: Identifiable, Codable, Sendable {
     /// Public tool activity (search queries and pages read), kept with the reply.
     var agentActivities: [QuickChatClient.AgentActivity]
     /// Deduplicated public web sources consulted for this assistant turn.
-    var sources: [ParallelWebClient.Source]
+    var sources: [QuickChatWebSource]
     /// Visible activity timer, ending when final-answer text starts.
     var agentWorkStartedAt: Date?
     var agentWorkEndedAt: Date?
+    /// Transient startup phase for the local OpenCode server/session.
+    var isPreparingOpenCode: Bool?
     var isStreaming: Bool
     var isError: Bool
 
@@ -58,9 +60,10 @@ struct ChatMessage: Identifiable, Codable, Sendable {
         attachments: [ChatAttachment] = [],
         tokens: [ChatToken] = [],
         agentActivities: [QuickChatClient.AgentActivity] = [],
-        sources: [ParallelWebClient.Source] = [],
+        sources: [QuickChatWebSource] = [],
         agentWorkStartedAt: Date? = nil,
         agentWorkEndedAt: Date? = nil,
+        isPreparingOpenCode: Bool? = nil,
         isStreaming: Bool = false,
         isError: Bool = false
     ) {
@@ -74,6 +77,7 @@ struct ChatMessage: Identifiable, Codable, Sendable {
         self.sources = sources
         self.agentWorkStartedAt = agentWorkStartedAt
         self.agentWorkEndedAt = agentWorkEndedAt
+        self.isPreparingOpenCode = isPreparingOpenCode
         self.isStreaming = isStreaming
         self.isError = isError
     }
@@ -155,6 +159,7 @@ final class ChatSession {
         self.messages = messages.map { message in
             var restored = message
             restored.tokens = []
+            restored.isPreparingOpenCode = false
             restored.isStreaming = false
             return restored
         }
@@ -178,6 +183,7 @@ final class ChatSession {
             }
             var snapshot = message
             snapshot.tokens = []
+            snapshot.isPreparingOpenCode = false
             snapshot.isStreaming = false
             return snapshot
         }
@@ -232,6 +238,7 @@ final class ChatSession {
             message.isStreaming = false
             message.timestamp = Date()
             message.tokens = []
+            message.isPreparingOpenCode = false
             cancelActiveActivities(in: &message)
             message.agentWorkEndedAt = message.agentWorkEndedAt ?? Date()
             if message.content.isEmpty, message.agentActivities.isEmpty {
@@ -244,6 +251,7 @@ final class ChatSession {
             message.isStreaming = false
             message.timestamp = Date()
             message.tokens = []
+            message.isPreparingOpenCode = false
             cancelActiveActivities(in: &message)
             message.agentWorkEndedAt = message.agentWorkEndedAt ?? Date()
             if message.content.isEmpty, message.agentActivities.isEmpty {
@@ -313,6 +321,7 @@ final class ChatSession {
                 content: "",
                 tokens: [],
                 agentWorkStartedAt: e2eStart,
+                isPreparingOpenCode: QuickChatPreferences.shared.provider == .openCode,
                 isStreaming: true
             )
         )
@@ -493,6 +502,8 @@ final class ChatSession {
             for try await event in stream {
                 if Task.isCancelled { break }
                 switch event {
+                case .openCodePrepared:
+                    finishOpenCodePreparation(in: assistantID)
                 case .reasoningDelta(let piece):
                     let isFirst = appendReasoningDelta(piece, to: assistantID)
                     if isFirst {
@@ -590,6 +601,17 @@ final class ChatSession {
         bumpScroll()
     }
 
+    private func finishOpenCodePreparation(in assistantID: UUID) {
+        guard let index = messages.firstIndex(where: { $0.id == assistantID }),
+              messages[index].isPreparingOpenCode == true else {
+            return
+        }
+        var message = messages[index]
+        message.isPreparingOpenCode = false
+        messages[index] = message
+        bumpScroll()
+    }
+
     /// Appends streamed CoT text. Starts a new reasoning step when none is active
     /// (e.g. after tools finish and the model thinks again). Returns whether this
     /// created a new reasoning activity.
@@ -675,7 +697,7 @@ final class ChatSession {
     }
 
     private func appendSources(
-        _ discoveredSources: [ParallelWebClient.Source],
+        _ discoveredSources: [QuickChatWebSource],
         to assistantID: UUID
     ) {
         guard let messageIndex = messages.firstIndex(where: { $0.id == assistantID }) else {
@@ -720,6 +742,7 @@ final class ChatSession {
         if let index = messages.firstIndex(where: { $0.id == assistantID }) {
             var message = messages[index]
             message.isStreaming = false
+            message.isPreparingOpenCode = false
             message.timestamp = Date()
             message.agentWorkEndedAt = message.agentWorkEndedAt ?? Date()
             for activityIndex in message.agentActivities.indices
@@ -752,6 +775,7 @@ final class ChatSession {
         if let index = messages.firstIndex(where: { $0.id == assistantID }) {
             var msg = messages[index]
             msg.isStreaming = false
+            msg.isPreparingOpenCode = false
             msg.timestamp = Date()
             msg.agentWorkEndedAt = msg.agentWorkEndedAt ?? Date()
             for activityIndex in msg.agentActivities.indices

@@ -38,6 +38,22 @@ final class QuickChatPreferences: ObservableObject {
     @Published private(set) var openCodeModelsError: String?
     @Published private(set) var openCodeConnectedProviderCount = 0
 
+    @Published var isSearchToolEnabled: Bool {
+        didSet {
+            defaults.set(isSearchToolEnabled, forKey: PreferenceKey.searchToolEnabled)
+            updateOpenCodeSearchAPIKey()
+        }
+    }
+    @Published var searchProvider: QuickChatSearchProvider {
+        didSet { defaults.set(searchProvider.rawValue, forKey: PreferenceKey.searchProvider) }
+    }
+    @Published private(set) var firecrawlAPIKey: String {
+        didSet {
+            keyStore.setAPIKey(firecrawlAPIKey, for: .firecrawl)
+            updateOpenCodeSearchAPIKey()
+        }
+    }
+
     @Published private(set) var fireworksReasoningEffort: QuickChatReasoningEffort {
         didSet {
             defaults.set(
@@ -89,6 +105,10 @@ final class QuickChatPreferences: ObservableObject {
         fireworksModelID = loadedFireworksModelID
         openAIModelID = loadedOpenAIModelID
         openCodeModelID = defaults.string(forKey: PreferenceKey.openCodeModel) ?? ""
+        isSearchToolEnabled = defaults.bool(forKey: PreferenceKey.searchToolEnabled)
+        searchProvider = QuickChatSearchProvider(
+            rawValue: defaults.string(forKey: PreferenceKey.searchProvider) ?? ""
+        ) ?? .firecrawl
 
         fireworksReasoningEffort = Self.loadReasoningEffort(
             defaults: defaults,
@@ -108,6 +128,8 @@ final class QuickChatPreferences: ObservableObject {
 
         fireworksAPIKey = keyStore.apiKey(for: .fireworks)
         openAIAPIKey = keyStore.apiKey(for: .openAI)
+        firecrawlAPIKey = keyStore.apiKey(for: .firecrawl)
+        updateOpenCodeSearchAPIKey()
 
         if provider == .openCode {
             refreshOpenCodeModels()
@@ -167,6 +189,24 @@ final class QuickChatPreferences: ObservableObject {
         case .openAI: openAIAPIKey = key
         case .openCode: break
         }
+    }
+
+    func searchAPIKey(for provider: QuickChatSearchProvider) -> String {
+        switch provider {
+        case .firecrawl: return firecrawlAPIKey
+        }
+    }
+
+    func setSearchAPIKey(_ key: String, for provider: QuickChatSearchProvider) {
+        switch provider {
+        case .firecrawl: firecrawlAPIKey = key
+        }
+    }
+
+    private func updateOpenCodeSearchAPIKey() {
+        OpenCodeServerManager.shared.updateSearchAPIKey(
+            isSearchToolEnabled ? firecrawlAPIKey : ""
+        )
     }
 
     func modelID(for provider: QuickChatProvider) -> String {
@@ -232,6 +272,9 @@ final class QuickChatPreferences: ObservableObject {
     }
 
     func refreshOpenCodeModels(restartServer: Bool = false) {
+        if !restartServer, openCodeModelsTask != nil {
+            return
+        }
         openCodeModelsGeneration &+= 1
         let generation = openCodeModelsGeneration
         let previousTask = openCodeModelsTask
@@ -264,6 +307,7 @@ final class QuickChatPreferences: ObservableObject {
         defer {
             if generation == openCodeModelsGeneration {
                 isLoadingOpenCodeModels = false
+                openCodeModelsTask = nil
             }
         }
 
@@ -329,7 +373,14 @@ final class QuickChatPreferences: ObservableObject {
             modelID: usableModelID,
             reasoningEffort: effort,
             reasoningVariant: reasoningVariant,
-            supportsAttachments: selectedModel?.supportsAttachments ?? (provider != .openCode)
+            supportsAttachments: selectedModel?.supportsAttachments ?? (provider != .openCode),
+            searchTool: isSearchToolEnabled
+                ? QuickChatSearchConfiguration(
+                    provider: searchProvider,
+                    apiKey: searchAPIKey(for: searchProvider)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                )
+                : nil
         )
     }
 
@@ -391,6 +442,8 @@ final class QuickChatPreferences: ObservableObject {
         static let fireworksReasoningEffort = "super.quick-chat.fireworks.reasoning-effort"
         static let openAIReasoningEffort = "super.quick-chat.openai.reasoning-effort"
         static let openCodeReasoningEffort = "super.quick-chat.opencode.reasoning-effort"
+        static let searchToolEnabled = "super.quick-chat.search.enabled"
+        static let searchProvider = "super.quick-chat.search.provider"
     }
 
     private struct OpenCodeModelError: LocalizedError {

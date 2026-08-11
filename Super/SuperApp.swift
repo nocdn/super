@@ -20,8 +20,10 @@ struct SuperApp: App {
     }
 
     var body: some Scene {
-        MenuBarExtra("Super", systemImage: "app.shadow") {
+        MenuBarExtra {
             SuperMenuBarContent()
+        } label: {
+            SettingsRequestHandler()
         }
         .menuBarExtraStyle(.menu)
 
@@ -37,15 +39,12 @@ struct SuperApp: App {
 }
 
 private struct SuperMenuBarContent: View {
-    @Environment(\.openWindow) private var openWindow
     @ObservedObject private var appState = SuperAppState.shared
     @ObservedObject private var settings = SuperSettings.shared
 
     var body: some View {
         Button("Settings…") {
-            NSApp.activate(ignoringOtherApps: true)
-            openWindow(id: "settings")
-            SettingsWindowPresenter.bringToFront()
+            SettingsNavigation.shared.open()
         }
         .keyboardShortcut(",", modifiers: .command)
 
@@ -183,6 +182,20 @@ private struct SuperMenuBarContent: View {
         } else {
             toggle
         }
+    }
+}
+
+private struct SettingsRequestHandler: View {
+    @Environment(\.openWindow) private var openWindow
+    @ObservedObject private var navigation = SettingsNavigation.shared
+
+    var body: some View {
+        Label("Super", systemImage: "app.shadow")
+            .onChange(of: navigation.openRequestID) { _, _ in
+                NSApp.activate(ignoringOtherApps: true)
+                openWindow(id: "settings")
+                SettingsWindowPresenter.bringToFront()
+            }
     }
 }
 
