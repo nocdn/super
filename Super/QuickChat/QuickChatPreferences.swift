@@ -38,6 +38,24 @@ final class QuickChatPreferences: ObservableObject {
     @Published private(set) var openCodeModelsError: String?
     @Published private(set) var openCodeConnectedProviderCount = 0
 
+    @Published var newChatTimeoutSeconds: Int {
+        didSet {
+            if newChatTimeoutSeconds < 1 {
+                newChatTimeoutSeconds = 1
+            }
+            defaults.set(newChatTimeoutSeconds, forKey: PreferenceKey.newChatTimeoutSeconds)
+        }
+    }
+
+    @Published var automaticallyCollapsesAgentWork: Bool {
+        didSet {
+            defaults.set(
+                automaticallyCollapsesAgentWork,
+                forKey: PreferenceKey.automaticallyCollapsesAgentWork
+            )
+        }
+    }
+
     @Published var isSearchToolEnabled: Bool {
         didSet {
             defaults.set(isSearchToolEnabled, forKey: PreferenceKey.searchToolEnabled)
@@ -105,6 +123,14 @@ final class QuickChatPreferences: ObservableObject {
         fireworksModelID = loadedFireworksModelID
         openAIModelID = loadedOpenAIModelID
         openCodeModelID = defaults.string(forKey: PreferenceKey.openCodeModel) ?? ""
+        newChatTimeoutSeconds = max(
+            1,
+            (defaults.object(forKey: PreferenceKey.newChatTimeoutSeconds) as? NSNumber)?.intValue
+                ?? 1800
+        )
+        automaticallyCollapsesAgentWork = defaults.object(
+            forKey: PreferenceKey.automaticallyCollapsesAgentWork
+        ) == nil || defaults.bool(forKey: PreferenceKey.automaticallyCollapsesAgentWork)
         isSearchToolEnabled = defaults.bool(forKey: PreferenceKey.searchToolEnabled)
         searchProvider = QuickChatSearchProvider(
             rawValue: defaults.string(forKey: PreferenceKey.searchProvider) ?? ""
@@ -442,6 +468,9 @@ final class QuickChatPreferences: ObservableObject {
         static let fireworksReasoningEffort = "super.quick-chat.fireworks.reasoning-effort"
         static let openAIReasoningEffort = "super.quick-chat.openai.reasoning-effort"
         static let openCodeReasoningEffort = "super.quick-chat.opencode.reasoning-effort"
+        static let newChatTimeoutSeconds = "super.quick-chat.new-chat-timeout-seconds"
+        static let automaticallyCollapsesAgentWork =
+            "super.quick-chat.automatically-collapses-agent-work"
         static let searchToolEnabled = "super.quick-chat.search.enabled"
         static let searchProvider = "super.quick-chat.search.provider"
     }

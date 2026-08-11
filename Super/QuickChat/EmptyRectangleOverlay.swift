@@ -15,9 +15,6 @@ import UniformTypeIdentifiers
 @MainActor
 @Observable
 final class OverlayComposerFocus {
-    /// How long the panel can stay closed before reopening starts a fresh chat.
-    static let inactivityNewChatThreshold: TimeInterval = 60 * 60
-
     private(set) var generation: Int = 0
     private(set) var dismissalGeneration: Int = 0
     /// Bumped when the panel is shown after long inactivity so the chat can reset.
@@ -26,12 +23,15 @@ final class OverlayComposerFocus {
     private var lastHiddenAt: Date?
 
     func requestFocus() {
+        let inactivityNewChatThreshold = TimeInterval(
+            QuickChatPreferences.shared.newChatTimeoutSeconds
+        )
         if let lastHiddenAt,
-           Date().timeIntervalSince(lastHiddenAt) >= Self.inactivityNewChatThreshold {
+           Date().timeIntervalSince(lastHiddenAt) >= inactivityNewChatThreshold {
             let hiddenSeconds = Int(Date().timeIntervalSince(lastHiddenAt))
             inactivityNewChatGeneration &+= 1
             HotkeyLogger.log(
-                "inactivity new chat armed (panel hidden for \(hiddenSeconds)s, threshold=\(Int(Self.inactivityNewChatThreshold))s)"
+                "inactivity new chat armed (panel hidden for \(hiddenSeconds)s, threshold=\(Int(inactivityNewChatThreshold))s)"
             )
         }
         generation &+= 1
@@ -123,6 +123,11 @@ struct EmptyRectangleOverlay: View {
         !convertingAttachmentIDs.isEmpty
     }
 
+    private var isProviderInitializing: Bool {
+        quickChatPreferences.provider == .openCode
+            && quickChatPreferences.isLoadingOpenCodeModels
+    }
+
     /// Primary control mode for the trailing composer button.
     private var sendButtonMode: SendButtonMode {
         if isSendQueued {
@@ -136,6 +141,7 @@ struct EmptyRectangleOverlay: View {
     }
 
     private var sendButtonEnabled: Bool {
+        guard !isProviderInitializing else { return false }
         switch sendButtonMode {
         case .stop:
             return true
@@ -593,6 +599,38 @@ struct EmptyRectangleOverlay: View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
+                    if chat.messages.isEmpty {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(AssistantActionStyle.gray)
+                            Text(
+                                "\(quickChatPreferences.provider.displayName) is still initialising"
+                            )
+                                .font(Self.chatBodyFont)
+                        }
+                        .foregroundStyle(AssistantActionStyle.gray)
+                        .opacity(isProviderInitializing ? 1 : 0)
+                        .blur(
+                            radius: isProviderInitializing
+                                ? 0
+                                : StaggeredEntranceStyle.hiddenBlur
+                        )
+                        .scaleEffect(
+                            isProviderInitializing
+                                ? 1
+                                : StaggeredEntranceStyle.hiddenScale,
+                            anchor: .leading
+                        )
+                        .frame(height: isProviderInitializing ? 34 : 0, alignment: .center)
+                        .clipped()
+                        .allowsHitTesting(false)
+                        .animation(
+                            StaggeredEntranceStyle.animation,
+                            value: isProviderInitializing
+                        )
+                    }
+
                     ForEach(chat.messages) { message in
                         messageRow(message)
                             .id(message.id)
@@ -824,6 +862,7 @@ struct EmptyRectangleOverlay: View {
                 workStartedAt: message.agentWorkStartedAt ?? message.timestamp,
                 workEndedAt: message.agentWorkEndedAt,
                 isPreparingOpenCode: message.isPreparingOpenCode == true,
+                automaticallyCollapses: quickChatPreferences.automaticallyCollapsesAgentWork,
                 hasResponse: message.isError || !message.content.isEmpty,
                 onOpenLink: openSourceLink
             )
@@ -1519,6 +1558,7 @@ struct EmptyRectangleOverlay: View {
     }
 
     private func handlePrimarySendAction() {
+        guard !isProviderInitializing else { return }
         switch sendButtonMode {
         case .stop:
             chat.stopGeneration()
@@ -1681,6 +1721,9 @@ private final class HistoryBackspaceCaptureView: NSView {
         eventMonitor = NSEvent.addLocalMonitorForEvents(
             matching: .keyDown
         ) { [weak self] event in
+            let deletionModifiers = event.modifierFlags.intersection(
+                [.command, .control, .option]
+            )
             guard
                 let self,
                 self.isEnabled,
@@ -1688,9 +1731,7 @@ private final class HistoryBackspaceCaptureView: NSView {
                 event.window === self.window,
                 self.window?.isVisible == true,
                 !self.isHidden,
-                event.modifierFlags.intersection(
-                    [.command, .control, .option]
-                ).isEmpty
+                deletionModifiers.isEmpty || deletionModifiers == .command
             else {
                 return event
             }
@@ -2282,6 +2323,7 @@ private struct AgentActivityPanel: View {
     let workStartedAt: Date
     let workEndedAt: Date?
     let isPreparingOpenCode: Bool
+    let automaticallyCollapses: Bool
     let hasResponse: Bool
     let onOpenLink: (URL) -> Void
 
@@ -2292,6 +2334,7 @@ private struct AgentActivityPanel: View {
         workStartedAt: Date,
         workEndedAt: Date?,
         isPreparingOpenCode: Bool,
+        automaticallyCollapses: Bool,
         hasResponse: Bool,
         onOpenLink: @escaping (URL) -> Void
     ) {
@@ -2299,9 +2342,10 @@ private struct AgentActivityPanel: View {
         self.workStartedAt = workStartedAt
         self.workEndedAt = workEndedAt
         self.isPreparingOpenCode = isPreparingOpenCode
+        self.automaticallyCollapses = automaticallyCollapses
         self.hasResponse = hasResponse
         self.onOpenLink = onOpenLink
-        _isExpanded = State(initialValue: workEndedAt == nil)
+        _isExpanded = State(initialValue: workEndedAt == nil || !automaticallyCollapses)
     }
 
     private var workPhase: AgentWorkPhase {
@@ -2345,7 +2389,9 @@ private struct AgentActivityPanel: View {
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .padding(.bottom, hasResponse ? 16 : 0)
         .onChange(of: workEndedAt) { oldValue, newValue in
-            guard oldValue == nil, newValue != nil else { return }
+            guard automaticallyCollapses,
+                  oldValue == nil,
+                  newValue != nil else { return }
             setExpanded(false)
         }
     }

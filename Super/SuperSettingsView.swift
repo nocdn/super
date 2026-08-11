@@ -3,7 +3,7 @@ import Combine
 import SwiftUI
 
 private enum SettingsLayout {
-    static let windowWidth: CGFloat = 620
+    static let windowWidth: CGFloat = 720
     static let windowHeight: CGFloat = 420
     static let sidebarWidth: CGFloat = 240
     static let detailHorizontalPadding: CGFloat = 24
@@ -280,6 +280,29 @@ private struct QuickChatSettingsView: View {
                 subtitle: "Shows or hides the chat with left Command + right Command."
             )
             .disabled(!appState.featurePermissionsGranted)
+
+            HStack {
+                SettingLabel(
+                    title: "New chat timeout",
+                    subtitle: "Starts a new chat when reopening after this many seconds."
+                )
+                Spacer()
+                TextField(
+                    "Seconds",
+                    value: $preferences.newChatTimeoutSeconds,
+                    format: .number
+                )
+                .textFieldStyle(.roundedBorder)
+                .multilineTextAlignment(.trailing)
+                .frame(width: 100)
+                .accessibilityLabel("New chat timeout in seconds")
+            }
+
+            SwitchSettingRow(
+                isOn: $preferences.automaticallyCollapsesAgentWork,
+                title: "Automatically collapse model work",
+                subtitle: "Collapses reasoning and tool activity when a response finishes."
+            )
 
             HStack {
                 SettingLabel(
