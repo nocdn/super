@@ -1,1 +1,3 @@
-After every change you make for me, when you're done, make sure you kill any previous running instances, build the latest version, reset any permissions so the old versions aren't showing up in settings, and then launch the app for me to test - so use run.sh for that.
+After every change you make for me, when you're done, make sure you kill any previous running instances, build the latest version, and launch the app for me to test — use `./run.sh` for that.
+
+`./run.sh` installs to a fixed path with a stable Team ID signing identity so TCC permissions stick across rebuilds and Privacy settings does not fill up with old copies. Do **not** pass `--reset` unless I ask for a clean permission prompt, or System Settings is stuck showing broken/old Super entries (`./run.sh --reset`).

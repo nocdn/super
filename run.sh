@@ -1,31 +1,227 @@
 #!/usr/bin/env bash
-# Kill running copies, build, install, reset permissions, and launch Super.
+# Kill running copies, build with a stable code-signing identity, install to a
+# fixed path, clean up stale Launch Services registrations, and launch Super.
+#
+# TCC grants stick across rebuilds when Team ID + designated requirement stay
+# the same. We only wipe TCC when:
+#   ./run.sh --reset
+# or the signing identity changed vs the last successful install (e.g. ad-hoc →
+# Apple Development), which otherwise leaves System Settings showing Super as
+# "enabled" for a dead code identity while the live binary still cannot use
+# Accessibility / Input Monitoring / etc.
+#
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 
 BUNDLE_ID="bartoszbak.org.Super"
+FINDER_EXTENSION_ID="bartoszbak.org.Super.FinderSync"
+FINDER_EXTENSION_NAME="SuperFinderSync.appex"
 SCHEME="Super"
 CONFIG="${CONFIG:-Debug}"
 INSTALL_DIR="${INSTALL_DIR:-/Applications}"
+# Matches Super.xcodeproj DEVELOPMENT_TEAM — stable Team ID keeps TCC grants.
+DEVELOPMENT_TEAM="${DEVELOPMENT_TEAM:-7CAU3XFRLQ}"
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+IDENTITY_STATE_DIR="${HOME}/Library/Application Support/${BUNDLE_ID}"
+IDENTITY_STATE_FILE="${IDENTITY_STATE_DIR}/dev-tcc-identity"
+RESET_PERMISSIONS=0
+RESET_REASON=""
+
+usage() {
+  cat <<'EOF'
+Usage: ./run.sh [--reset]
+
+  Build Super, install to /Applications (or $INSTALL_DIR), unregister stale
+  copies so Privacy settings points at the installed app, and launch.
+
+  --reset   Wipe TCC permissions for the app and Finder Sync extension
+            (Accessibility, Input Monitoring, Screen Recording, etc.) so
+            system prompts appear again. Also runs automatically when the
+            code-signing identity changes between installs (avoids an
+            "enabled but wrong binary" Settings row).
+
+Environment:
+  CONFIG            Xcode configuration (default: Debug)
+  INSTALL_DIR       Install directory (default: /Applications)
+  DEVELOPMENT_TEAM  Apple Team ID (default: 7CAU3XFRLQ). If no usable signing
+                    identity is found, falls back to ad-hoc signing.
+EOF
+}
+
+for arg in "$@"; do
+  case "${arg}" in
+    --reset)
+      RESET_PERMISSIONS=1
+      RESET_REASON="--reset"
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "error: unknown argument: ${arg}" >&2
+      echo "Try './run.sh --help'." >&2
+      exit 1
+      ;;
+  esac
+done
+
 BUILD_ARGS=(
   -project "${ROOT}/Super.xcodeproj"
   -scheme "${SCHEME}"
   -configuration "${CONFIG}"
   -destination 'platform=macOS'
 )
-# A local run should not depend on a development certificate from another Mac.
-SIGNING_ARGS=(
-  CODE_SIGN_STYLE=Manual
-  "CODE_SIGN_IDENTITY=-"
-  "DEVELOPMENT_TEAM="
-)
+
+# Prefer a real Apple identity so TCC keys grants to Team ID + bundle ID.
+# Ad-hoc (-) changes identity every binary rewrite and forces re-prompts.
+choose_signing_args() {
+  local identities
+  identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+
+  if printf '%s\n' "${identities}" | grep -Eq 'Apple Development:|Developer ID Application:|Mac Developer:|Apple Distribution:'; then
+    SIGNING_ARGS=(
+      CODE_SIGN_STYLE=Automatic
+      "DEVELOPMENT_TEAM=${DEVELOPMENT_TEAM}"
+    )
+    SIGNING_DESC="Automatic / team ${DEVELOPMENT_TEAM}"
+    return
+  fi
+
+  SIGNING_ARGS=(
+    CODE_SIGN_STYLE=Manual
+    "CODE_SIGN_IDENTITY=-"
+    "DEVELOPMENT_TEAM="
+  )
+  SIGNING_DESC="ad-hoc (no Apple Development / Developer ID identity found)"
+}
+
+# Snapshot of what TCC binds grants to (not the CDHash).
+# CDHash changes every rebuild; Team + designated requirement should not.
+app_identity_fingerprint() {
+  local app="$1"
+  local team authority requirement
+  team="$(codesign -dv --verbose=2 "${app}" 2>&1 | awk -F= '/^TeamIdentifier=/{print $2; exit}')"
+  authority="$(codesign -dv --verbose=2 "${app}" 2>&1 | awk -F= '/^Authority=/{print $2; exit}')"
+  requirement="$(codesign -d -r- "${app}" 2>&1 | awk '/designated =>/{print; exit}')"
+  printf 'team=%s\nauthority=%s\nrequirement=%s\n' \
+    "${team:-adhoc}" \
+    "${authority:-adhoc}" \
+    "${requirement:-unknown}"
+}
+
+maybe_flag_identity_change_reset() {
+  local app="$1"
+  local current previous
+  current="$(app_identity_fingerprint "${app}")"
+
+  if [[ ! -f "${IDENTITY_STATE_FILE}" ]]; then
+    printf '%s' "${current}" >"${IDENTITY_STATE_FILE}.new"
+    return 0
+  fi
+
+  previous="$(cat "${IDENTITY_STATE_FILE}")"
+  if [[ "${previous}" != "${current}" ]]; then
+    RESET_PERMISSIONS=1
+    RESET_REASON="signing identity changed"
+    echo "==> Signing identity changed since last install — will reset TCC so"
+    echo "    System Settings does not keep a grant for the old binary identity."
+    echo "    previous:"
+    echo "${previous}" | sed 's/^/      /'
+    echo "    current:"
+    echo "${current}" | sed 's/^/      /'
+  fi
+  printf '%s' "${current}" >"${IDENTITY_STATE_FILE}.new"
+}
+
+commit_identity_state() {
+  mkdir -p "${IDENTITY_STATE_DIR}"
+  if [[ -f "${IDENTITY_STATE_FILE}.new" ]]; then
+    mv "${IDENTITY_STATE_FILE}.new" "${IDENTITY_STATE_FILE}"
+  fi
+}
+
+# Drop Launch Services references to every on-disk copy except the install path
+# we launch from (stops Privacy UI listing DerivedData / old names).
+unregister_stale_app_copies() {
+  local keep_path="$1"
+  local path
+  local found=0
+
+  echo "==> Unregistering stale ${BUNDLE_ID} copies (keeping ${keep_path})..."
+
+  while IFS= read -r path; do
+    [[ -z "${path}" ]] && continue
+    if [[ "${path}" == "${keep_path}" ]]; then
+      continue
+    fi
+    found=1
+    echo "    -u ${path}"
+    "${LSREGISTER}" -u "${path}" >/dev/null 2>&1 || true
+  done < <(mdfind "kMDItemCFBundleIdentifier == '${BUNDLE_ID}'" 2>/dev/null || true)
+
+  local candidate
+  for candidate in \
+    "${HOME}/Applications/Super.app"
+  do
+    if [[ -d "${candidate}" && "${candidate}" != "${keep_path}" ]]; then
+      found=1
+      echo "    -u ${candidate}"
+      "${LSREGISTER}" -u "${candidate}" >/dev/null 2>&1 || true
+    fi
+  done
+
+  if [[ "${found}" -eq 0 ]]; then
+    echo "    (no other copies found)"
+  fi
+}
+
+reset_tcc() {
+  echo "==> Resetting TCC permissions for ${BUNDLE_ID} (${RESET_REASON})..."
+  # Super uses Accessibility + Input Monitoring heavily; ScreenCapture less so,
+  # but reset the same families the old script wiped so Settings is clean.
+  tccutil reset ScreenCapture "${BUNDLE_ID}" 2>/dev/null || true
+  tccutil reset Accessibility "${BUNDLE_ID}" 2>/dev/null || true
+  tccutil reset ListenEvent "${BUNDLE_ID}" 2>/dev/null || true
+  tccutil reset All "${BUNDLE_ID}" 2>/dev/null || true
+  tccutil reset All "${FINDER_EXTENSION_ID}" 2>/dev/null || true
+  if [[ -d "${INSTALLED_APP:-}" ]]; then
+    "${LSREGISTER}" -u "${INSTALLED_APP}" >/dev/null 2>&1 || true
+    "${LSREGISTER}" -f "${INSTALLED_APP}" >/dev/null 2>&1 || true
+  fi
+}
+
+# Install by updating the existing bundle in place when possible. Delete+replace
+# of the whole .app tends to leave System Settings bound to a dead code identity
+# while still showing Super as enabled. Use rsync --delete so stale sealed
+# resources from older builds cannot invalidate the new signature.
+install_app() {
+  local built="$1"
+  local installed="$2"
+
+  if [[ -d "${installed}" ]]; then
+    local old_finder="${installed}/Contents/PlugIns/${FINDER_EXTENSION_NAME}"
+    if [[ -d "${old_finder}" ]]; then
+      /usr/bin/pluginkit -r "${old_finder}" >/dev/null 2>&1 || true
+    fi
+    echo "==> Updating in place: ${installed}"
+    rsync -a --delete "${built}/" "${installed}/"
+  else
+    echo "==> Installing ${installed}"
+    ditto "${built}" "${installed}"
+  fi
+  codesign --verify --deep --strict "${installed}"
+}
+
+choose_signing_args
 
 echo "==> Stopping previous Super instances..."
 pkill -x Super 2>/dev/null || true
+pkill -x SuperFinderSync 2>/dev/null || true
 pkill -f "Super.app/Contents/MacOS/Super" 2>/dev/null || true
+pkill -f "SuperFinderSync.appex" 2>/dev/null || true
 
 for _ in {1..20}; do
   if ! pgrep -x Super >/dev/null 2>&1; then
@@ -39,7 +235,7 @@ if pgrep -x Super >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "==> Clean building ${CONFIG} with local ad-hoc signing..."
+echo "==> Clean building ${CONFIG} with ${SIGNING_DESC}..."
 xcodebuild \
   "${BUILD_ARGS[@]}" \
   -quiet \
@@ -61,6 +257,8 @@ if [[ -z "${BUILT_APP}" || ! -d "${BUILT_APP}" ]]; then
   exit 1
 fi
 codesign --verify --deep --strict "${BUILT_APP}"
+echo "==> codesign identity:"
+codesign -dv --verbose=2 "${BUILT_APP}" 2>&1 | grep -E '^(Authority|TeamIdentifier|Identifier|Signature)=' || true
 
 if [[ ! -d "${INSTALL_DIR}" || ! -w "${INSTALL_DIR}" ]]; then
   echo "error: install directory is not writable: ${INSTALL_DIR}" >&2
@@ -75,51 +273,54 @@ if [[ "${APP_NAME}" != *.app ]]; then
 fi
 
 INSTALLED_APP="${INSTALL_DIR}/${APP_NAME}"
-STAGED_APP="${INSTALL_DIR}/.${APP_NAME%.app}.installing.$$.app"
-cleanup() {
-  rm -rf "${STAGED_APP}"
-}
-trap cleanup EXIT
 
-echo "==> Installing ${INSTALLED_APP}..."
-ditto "${BUILT_APP}" "${STAGED_APP}"
-codesign --verify --deep --strict "${STAGED_APP}"
-if [[ -d "${INSTALLED_APP}" ]]; then
-  "${LSREGISTER}" -u "${INSTALLED_APP}" >/dev/null 2>&1 || true
-  rm -rf "${INSTALLED_APP}"
-fi
-mv "${STAGED_APP}" "${INSTALLED_APP}"
-trap - EXIT
-codesign --verify --deep --strict "${INSTALLED_APP}"
+install_app "${BUILT_APP}" "${INSTALLED_APP}"
+
+mkdir -p "${IDENTITY_STATE_DIR}"
+maybe_flag_identity_change_reset "${INSTALLED_APP}"
+
+# Single source of truth for Launch Services / Privacy UI.
+unregister_stale_app_copies "${INSTALLED_APP}"
 "${LSREGISTER}" -f "${INSTALLED_APP}" >/dev/null
 
-echo "==> Resetting TCC permissions for ${BUNDLE_ID}..."
-tccutil reset ScreenCapture "${BUNDLE_ID}" 2>/dev/null || true
-tccutil reset Accessibility "${BUNDLE_ID}" 2>/dev/null || true
-tccutil reset ListenEvent "${BUNDLE_ID}" 2>/dev/null || true
-tccutil reset All "${BUNDLE_ID}" 2>/dev/null || true
+FINDER_EXTENSION="${INSTALLED_APP}/Contents/PlugIns/${FINDER_EXTENSION_NAME}"
+echo "==> Registering and enabling Finder Sync extension ${FINDER_EXTENSION_ID}..."
+if [[ -d "${FINDER_EXTENSION}" ]]; then
+  /usr/bin/pluginkit -a "${FINDER_EXTENSION}" >/dev/null 2>&1 || true
+else
+  echo "    warning: Finder Sync appex not found at ${FINDER_EXTENSION}"
+fi
+/usr/bin/pluginkit -e use -i "${FINDER_EXTENSION_ID}" >/dev/null 2>&1 || true
+# Nudge Finder so it reloads embedded extensions after install.
+/usr/bin/killall Finder >/dev/null 2>&1 || true
+
+if [[ "${RESET_PERMISSIONS}" -eq 1 ]]; then
+  reset_tcc
+else
+  echo "==> Keeping existing TCC permissions (pass --reset if Settings shows Super enabled but features still fail)."
+fi
+
+commit_identity_state
 
 EXECUTABLE_NAME="$(
   plutil -extract CFBundleExecutable raw -o - "${INSTALLED_APP}/Contents/Info.plist"
 )"
 EXECUTABLE_PATH="${INSTALLED_APP}/Contents/MacOS/${EXECUTABLE_NAME}"
 
-FINDER_SYNC_ID="bartoszbak.org.Super.FinderSync"
-FINDER_SYNC_APPEX="${INSTALLED_APP}/Contents/PlugIns/SuperFinderSync.appex"
-echo "==> Registering and enabling Finder Sync extension ${FINDER_SYNC_ID}..."
-if [[ -d "${FINDER_SYNC_APPEX}" ]]; then
-  pluginkit -a "${FINDER_SYNC_APPEX}" >/dev/null 2>&1 || true
-fi
-pluginkit -e use -i "${FINDER_SYNC_ID}" >/dev/null 2>&1 || true
-# Nudge Finder so it reloads embedded extensions after install.
-killall Finder >/dev/null 2>&1 || true
-
 echo "==> Launching ${INSTALLED_APP}"
 open -n "${INSTALLED_APP}"
 for _ in {1..30}; do
   if pgrep -f -x "${EXECUTABLE_PATH}" >/dev/null 2>&1; then
     echo "==> Super is running from ${INSTALLED_APP}"
-    echo "==> Grant Accessibility / Input Monitoring permission if prompted."
+    if [[ "${RESET_PERMISSIONS}" -eq 1 ]]; then
+      echo ""
+      echo "==> Permissions were reset (${RESET_REASON})."
+      echo "    1. Grant Accessibility / Input Monitoring when prompted."
+      echo "    2. If Super is listed and ON but features still fail, turn the"
+      echo "       toggle OFF then ON again (binds the grant to this binary)."
+      echo "    3. Fully quit Super and reopen if needed — some TCC grants only"
+      echo "       apply after relaunch."
+    fi
     echo "==> If context-menu items are missing, enable Super Finder under System Settings → Login Items & Extensions → Finder Extensions."
     exit 0
   fi
