@@ -277,17 +277,20 @@ nonisolated enum QuickChatPromptTemplate {
 nonisolated struct QuickChatModel: Identifiable, Hashable, Sendable {
     let id: String
     let displayName: String
+    let pickerDisplayName: String
     let reasoningEfforts: [QuickChatReasoningEffort]
     let supportsAttachments: Bool
 
     init(
         id: String,
         displayName: String,
+        pickerDisplayName: String? = nil,
         reasoningEfforts: [QuickChatReasoningEffort] = [],
         supportsAttachments: Bool = true
     ) {
         self.id = id
         self.displayName = displayName
+        self.pickerDisplayName = pickerDisplayName ?? displayName
         self.reasoningEfforts = reasoningEfforts
         self.supportsAttachments = supportsAttachments
     }

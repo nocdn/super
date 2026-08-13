@@ -659,6 +659,7 @@ enum OpenCodeClient {
                 models.append(QuickChatModel(
                     id: fullID,
                     displayName: "\(model.name) (\(provider.name))",
+                    pickerDisplayName: model.name,
                     reasoningEfforts: [.automatic] + variants,
                     supportsAttachments: model.capabilities.input.image
                 ))
@@ -1051,16 +1052,27 @@ enum OpenCodeClient {
             )
         }
 
-        if answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let finalText = try await finalAssistantText(
+        let finalResponse: FinalAssistantResponse?
+        do {
+            finalResponse = try await finalAssistantResponse(
                 connection: connection,
                 sessionID: sessionID
             )
-            guard !finalText.isEmpty else {
+        } catch {
+            finalResponse = nil
+            HotkeyLogger.log(
+                "OpenCode final response metadata unavailable: \(error.localizedDescription)"
+            )
+        }
+        if answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard let finalText = finalResponse?.text, !finalText.isEmpty else {
                 throw QuickChatClient.StreamError(message: "OpenCode returned an empty response.")
             }
             answer = finalText
             emit(.text(finalText))
+        }
+        if let metrics = finalResponse?.metrics {
+            emit(.responseMetrics(metrics))
         }
         return answer
     }
@@ -1148,17 +1160,22 @@ enum OpenCodeClient {
         return permissions
     }
 
-    private static func finalAssistantText(
+    private struct FinalAssistantResponse {
+        let text: String
+        let metrics: QuickChatResponseMetrics?
+    }
+
+    private static func finalAssistantResponse(
         connection: OpenCodeServerManager.Connection,
         sessionID: String
-    ) async throws -> String {
+    ) async throws -> FinalAssistantResponse? {
         let data = try await requestData(
             connection: connection,
             path: "/session/\(sessionID)/message",
             timeout: 10
         )
         guard let messages = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-            return ""
+            return nil
         }
         for message in messages.reversed() {
             guard let info = message["info"] as? [String: Any],
@@ -1166,11 +1183,69 @@ enum OpenCodeClient {
                   let parts = message["parts"] as? [[String: Any]] else {
                 continue
             }
-            return parts.compactMap { part in
+            let textParts = parts.filter { $0["type"] as? String == "text" }
+            let text = textParts.compactMap { part in
                 part["type"] as? String == "text" ? part["text"] as? String : nil
             }.joined()
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                continue
+            }
+
+            let tokens = info["tokens"] as? [String: Any]
+            let outputTokenCount = jsonInteger(tokens?["output"])
+            let duration = textGenerationDuration(from: textParts)
+                ?? messageGenerationDuration(from: info)
+            return FinalAssistantResponse(
+                text: text,
+                metrics: QuickChatResponseMetrics(
+                    outputTokenCount: outputTokenCount,
+                    generationDuration: duration
+                )
+            )
         }
-        return ""
+        return nil
+    }
+
+    private static func textGenerationDuration(
+        from parts: [[String: Any]]
+    ) -> TimeInterval? {
+        let intervals = parts.compactMap { part -> (Double, Double)? in
+            guard let time = part["time"] as? [String: Any],
+                  let start = jsonDouble(time["start"]),
+                  let end = jsonDouble(time["end"]),
+                  end > start else {
+                return nil
+            }
+            return (start, end)
+        }
+        guard let start = intervals.map(\.0).min(),
+              let end = intervals.map(\.1).max(),
+              end > start else {
+            return nil
+        }
+        return (end - start) / 1_000
+    }
+
+    private static func messageGenerationDuration(
+        from info: [String: Any]
+    ) -> TimeInterval? {
+        guard let time = info["time"] as? [String: Any],
+              let created = jsonDouble(time["created"]),
+              let completed = jsonDouble(time["completed"]),
+              completed > created else {
+            return nil
+        }
+        return (completed - created) / 1_000
+    }
+
+    private static func jsonInteger(_ value: Any?) -> Int? {
+        if let value = value as? Int { return value }
+        return (value as? NSNumber)?.intValue
+    }
+
+    private static func jsonDouble(_ value: Any?) -> Double? {
+        if let value = value as? Double { return value }
+        return (value as? NSNumber)?.doubleValue
     }
 
     private static func abortSession(

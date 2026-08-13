@@ -47,6 +47,8 @@ struct ChatMessage: Identifiable, Codable, Sendable {
     /// Visible activity timer, ending when final-answer text starts.
     var agentWorkStartedAt: Date?
     var agentWorkEndedAt: Date?
+    /// Provider-reported final-answer tokens and measured generation duration.
+    var responseMetrics: QuickChatResponseMetrics?
     /// Transient startup phase for the local OpenCode server/session.
     var isPreparingOpenCode: Bool?
     var isStreaming: Bool
@@ -63,6 +65,7 @@ struct ChatMessage: Identifiable, Codable, Sendable {
         sources: [QuickChatWebSource] = [],
         agentWorkStartedAt: Date? = nil,
         agentWorkEndedAt: Date? = nil,
+        responseMetrics: QuickChatResponseMetrics? = nil,
         isPreparingOpenCode: Bool? = nil,
         isStreaming: Bool = false,
         isError: Bool = false
@@ -77,6 +80,7 @@ struct ChatMessage: Identifiable, Codable, Sendable {
         self.sources = sources
         self.agentWorkStartedAt = agentWorkStartedAt
         self.agentWorkEndedAt = agentWorkEndedAt
+        self.responseMetrics = responseMetrics
         self.isPreparingOpenCode = isPreparingOpenCode
         self.isStreaming = isStreaming
         self.isError = isError
@@ -624,6 +628,8 @@ final class ChatSession {
                     finishActiveReasoningActivities(in: assistantID)
                     finishAgentWorkIfNeeded(in: assistantID)
                     appendToken(piece, to: assistantID)
+                case .responseMetrics(let metrics):
+                    setResponseMetrics(metrics, in: assistantID)
                 }
             }
             if Task.isCancelled {
@@ -660,6 +666,16 @@ final class ChatSession {
         message.content += piece
         messages[index] = message
         bumpScroll()
+    }
+
+    private func setResponseMetrics(
+        _ metrics: QuickChatResponseMetrics,
+        in assistantID: UUID
+    ) {
+        guard let index = messages.firstIndex(where: { $0.id == assistantID }) else { return }
+        var message = messages[index]
+        message.responseMetrics = metrics
+        messages[index] = message
     }
 
     private func finishAgentWorkIfNeeded(in assistantID: UUID) {

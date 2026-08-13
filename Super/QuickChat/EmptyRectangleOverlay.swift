@@ -106,6 +106,8 @@ struct EmptyRectangleOverlay: View {
     @State private var editingUserBubbleMinimumSize = CGSize.zero
     @State private var userBubbleSizes: [UUID: CGSize] = [:]
     @State private var presentedSourcesMessageID: UUID?
+    @State private var isComposerModelPopoverPresented = false
+    @State private var isHoveringComposerModelButton = false
     @State private var isShowingHistory = false
     @State private var historySearch = ""
     @State private var selectedHistoryID: UUID?
@@ -230,6 +232,7 @@ struct EmptyRectangleOverlay: View {
         }
         .onChange(of: composerFocus.dismissalGeneration) { _, _ in
             presentedSourcesMessageID = nil
+            isComposerModelPopoverPresented = false
         }
         .onChange(of: draftMessage) { _, _ in
             // Any edit while queued cancels the pending send.
@@ -828,6 +831,7 @@ struct EmptyRectangleOverlay: View {
                 if !message.isStreaming, !message.content.isEmpty {
                     AssistantActionBar(
                         timestamp: message.timestamp,
+                        responseMetrics: message.responseMetrics,
                         showsSearch: message.agentActivities.contains {
                             $0.kind == .search || $0.kind == .readPages
                         },
@@ -1206,7 +1210,7 @@ struct EmptyRectangleOverlay: View {
 
                 // A bit more space than the leading + inset so Max sits farther from send.
                 HStack(alignment: .center, spacing: 12) {
-                    reasoningEffortMenu
+                    composerModelButton
 
                     Button(action: handlePrimarySendAction) {
                         sendButtonLabel
@@ -1243,125 +1247,113 @@ struct EmptyRectangleOverlay: View {
         }
     }
 
-    /// Native menu using only the selected provider/model's supported efforts.
-    /// Plain button chrome so we own label size/color (borderless Menu overrides both).
     /// Softer than body text, but not as washed out as placeholder/tertiary.
     private static let reasoningEffortLabelColor = Color.primary.opacity(0.42)
-    /// Darker on hover only (not press) so the control stays readable.
-    private static let reasoningEffortLabelHoverColor = Color.primary.opacity(0.78)
 
-    private var reasoningEffortMenu: some View {
-        let supportedEfforts = quickChatPreferences.currentSupportedReasoningEfforts
-
-        return ReasoningEffortMenuLabel(
-            title: chat.reasoningEffort.title,
-            idleColor: Self.reasoningEffortLabelColor,
-            hoverColor: Self.reasoningEffortLabelHoverColor
-        )
-        .overlay {
-            ReasoningEffortPopUpButton(
-                efforts: supportedEfforts,
-                selectedEffort: chat.reasoningEffort,
-                onSelect: chat.setReasoningEffort
-            )
+    private var composerModelButton: some View {
+        Button {
+            isComposerModelPopoverPresented.toggle()
+        } label: {
+            Text(chat.reasoningEffort.title)
+                .font(Self.chatBodyFont)
+                .contentTransition(.numericText())
+                .animation(.easeOut(duration: 0.22), value: chat.reasoningEffort)
+                .foregroundStyle(
+                    isHoveringComposerModelButton
+                        ? Color.primary
+                        : Self.reasoningEffortLabelColor
+                )
+                .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
         .fixedSize()
-        .help("Reasoning effort")
-        .accessibilityLabel("Reasoning effort, \(chat.reasoningEffort.title)")
-    }
-
-    private struct ReasoningEffortPopUpButton: NSViewRepresentable {
-        let efforts: [QuickChatReasoningEffort]
-        let selectedEffort: QuickChatReasoningEffort
-        let onSelect: (QuickChatReasoningEffort) -> Void
-
-        func makeCoordinator() -> Coordinator {
-            Coordinator(onSelect: onSelect)
+        .onHover { hovering in
+            isHoveringComposerModelButton = hovering
         }
-
-        func makeNSView(context: Context) -> TransparentPopUpButton {
-            let button = TransparentPopUpButton(
-                frame: .zero,
-                pullsDown: false
-            )
-            button.isBordered = false
-            button.focusRingType = .none
-            button.target = context.coordinator
-            button.action = #selector(Coordinator.selectionChanged(_:))
-            return button
-        }
-
-        func updateNSView(
-            _ button: TransparentPopUpButton,
-            context: Context
+        .popover(
+            isPresented: $isComposerModelPopoverPresented,
+            attachmentAnchor: .rect(.bounds),
+            arrowEdge: .bottom
         ) {
-            context.coordinator.onSelect = onSelect
-            context.coordinator.effortsByRawValue = Dictionary(
-                uniqueKeysWithValues: efforts.map { ($0.rawValue, $0) }
+            ComposerModelPopover(
+                preferences: quickChatPreferences,
+                reasoningEffort: Binding(
+                    get: { chat.reasoningEffort },
+                    set: { chat.setReasoningEffort($0) }
+                )
             )
-
-            let currentRawValues = button.itemArray.compactMap {
-                $0.representedObject as? String
-            }
-            let newRawValues = efforts.map(\.rawValue)
-            if currentRawValues != newRawValues {
-                button.removeAllItems()
-                for effort in efforts {
-                    button.addItem(withTitle: effort.title)
-                    button.lastItem?.representedObject = effort.rawValue
-                }
-            }
-
-            button.menu?.minimumWidth = 116
-            button.select(button.itemArray.first(where: {
-                ($0.representedObject as? String) == selectedEffort.rawValue
-            }))
-            for item in button.itemArray {
-                item.state = (item.representedObject as? String)
-                    == selectedEffort.rawValue ? .on : .off
-            }
         }
-
-        final class Coordinator: NSObject {
-            var onSelect: (QuickChatReasoningEffort) -> Void
-            var effortsByRawValue: [String: QuickChatReasoningEffort] = [:]
-
-            init(onSelect: @escaping (QuickChatReasoningEffort) -> Void) {
-                self.onSelect = onSelect
-            }
-
-            @objc func selectionChanged(_ sender: NSPopUpButton) {
-                guard let rawValue = sender.selectedItem?.representedObject as? String,
-                      let effort = effortsByRawValue[rawValue] else { return }
-                onSelect(effort)
-            }
-        }
+        .help("Provider, model, and reasoning effort")
+        .accessibilityLabel(
+            "Chat model settings, reasoning effort \(chat.reasoningEffort.title)"
+        )
     }
 
-    private final class TransparentPopUpButton: NSPopUpButton {
-        override func draw(_ dirtyRect: NSRect) {}
-    }
+    private struct ComposerModelPopover: View {
+        @ObservedObject var preferences: QuickChatPreferences
+        @Binding var reasoningEffort: QuickChatReasoningEffort
 
-    /// Label that darkens only on hover (press/open leave idle color alone).
-    private struct ReasoningEffortMenuLabel: View {
-        let title: String
-        let idleColor: Color
-        let hoverColor: Color
-
-        @State private var isHovered = false
+        private var modelBinding: Binding<String> {
+            Binding(
+                get: { preferences.currentModelID },
+                set: { preferences.setModelID($0, for: preferences.provider) }
+            )
+        }
 
         var body: some View {
-            HStack(spacing: 5) {
-                Text(title)
-                    .font(EmptyRectangleOverlay.chatBodyFont)
-                    .foregroundStyle(isHovered ? hoverColor : idleColor)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(isHovered ? hoverColor : idleColor)
+            VStack(spacing: 8) {
+                settingRow("Provider") {
+                    Picker("Provider", selection: $preferences.provider) {
+                        ForEach(QuickChatProvider.allCases) { provider in
+                            Text(provider.displayName).tag(provider)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .frame(width: 220, alignment: .trailing)
+                }
+
+                settingRow("Model") {
+                    if preferences.modelsForCurrentProvider.isEmpty {
+                        Text(preferences.isLoadingOpenCodeModels ? "Loading…" : "Unavailable")
+                            .foregroundStyle(.secondary)
+                            .frame(width: 220, alignment: .trailing)
+                    } else {
+                        Picker("Model", selection: modelBinding) {
+                            ForEach(preferences.modelsForCurrentProvider) { model in
+                                Text(model.pickerDisplayName).tag(model.id)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .frame(width: 220, alignment: .trailing)
+                    }
+                }
+
+                settingRow("Effort") {
+                    Picker("Effort", selection: $reasoningEffort) {
+                        ForEach(preferences.currentSupportedReasoningEfforts) { effort in
+                            Text(effort.title).tag(effort)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .frame(width: 220, alignment: .trailing)
+                }
             }
-            .contentShape(Rectangle())
-            .onHover { hovering in
-                isHovered = hovering
+            .padding(14)
+            .frame(width: 340)
+        }
+
+        private func settingRow<Content: View>(
+            _ label: String,
+            @ViewBuilder content: () -> Content
+        ) -> some View {
+            HStack(spacing: 20) {
+                Text(label)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                content()
             }
         }
     }
@@ -3448,6 +3440,7 @@ private enum AssistantActionStyle {
 /// Uses the supplied SVG geometry, hand-tuned spacing, and staggered entrance.
 private struct AssistantActionBar: View {
     var timestamp: Date
+    var responseMetrics: QuickChatResponseMetrics?
     var showsSearch: Bool
     var onCopy: () -> Void
     var onBranch: () -> Void
@@ -3557,8 +3550,10 @@ private struct AssistantActionBar: View {
             attachmentAnchor: .rect(.bounds),
             arrowEdge: .bottom
         ) {
-            Text(timestampText)
-                .padding()
+            AssistantMessageDetailsPopover(
+                timestamp: timestampText,
+                metrics: responseMetrics
+            )
         }
     }
 
@@ -3578,6 +3573,40 @@ private struct AssistantActionBar: View {
         .blur(radius: visible ? 0 : StaggeredEntranceStyle.hiddenBlur)
         .scaleEffect(visible ? 1 : StaggeredEntranceStyle.hiddenScale)
         .allowsHitTesting(visible)
+    }
+}
+
+private struct AssistantMessageDetailsPopover: View {
+    let timestamp: String
+    let metrics: QuickChatResponseMetrics?
+
+    private var tokenCount: String {
+        metrics.map { String($0.outputTokenCount) } ?? "—"
+    }
+
+    private var tokensPerSecond: String {
+        guard let value = metrics?.tokensPerSecond, value.isFinite else { return "—" }
+        return String(Int(value.rounded()))
+    }
+
+    var body: some View {
+        VStack(spacing: 8) {
+            detailRow("Timestamp", value: timestamp)
+            detailRow("Tokens", value: tokenCount)
+            detailRow("Tok/s", value: tokensPerSecond)
+        }
+        .padding(14)
+        .frame(width: 190)
+    }
+
+    private func detailRow(_ label: String, value: String) -> some View {
+        HStack(spacing: 20) {
+            Text(label)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Text(value)
+                .frame(minWidth: 56, alignment: .trailing)
+        }
     }
 }
 

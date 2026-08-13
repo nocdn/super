@@ -5,7 +5,29 @@
 //  Provider-neutral bounded web-search agent loop for Quick Chat.
 //
 
+import Dispatch
 import Foundation
+
+struct QuickChatResponseMetrics: Codable, Sendable, Equatable {
+    let outputTokenCount: Int
+    let generationDuration: TimeInterval?
+
+    init?(
+        outputTokenCount: Int?,
+        generationDuration: TimeInterval?
+    ) {
+        guard let outputTokenCount, outputTokenCount > 0 else { return nil }
+        self.outputTokenCount = outputTokenCount
+        self.generationDuration = generationDuration.flatMap {
+            $0.isFinite && $0 > 0 ? $0 : nil
+        }
+    }
+
+    var tokensPerSecond: Double? {
+        guard let generationDuration else { return nil }
+        return Double(outputTokenCount) / generationDuration
+    }
+}
 
 enum QuickChatClient {
     private static let fireworksEndpoint = URL(
@@ -131,6 +153,7 @@ enum QuickChatClient {
         /// Streamed reasoning/thinking delta (may fire many times per turn).
         case reasoningDelta(String)
         case text(String)
+        case responseMetrics(QuickChatResponseMetrics)
     }
 
     struct StreamError: LocalizedError {
@@ -159,15 +182,28 @@ enum QuickChatClient {
         let content: String
         let toolCalls: [ToolCall]
         let outputItems: [[String: Any]]
+        let outputTokenCount: Int?
+        let generationDuration: TimeInterval?
 
         init(
             content: String,
             toolCalls: [ToolCall],
-            outputItems: [[String: Any]] = []
+            outputItems: [[String: Any]] = [],
+            outputTokenCount: Int? = nil,
+            generationDuration: TimeInterval? = nil
         ) {
             self.content = content
             self.toolCalls = toolCalls
             self.outputItems = outputItems
+            self.outputTokenCount = outputTokenCount
+            self.generationDuration = generationDuration
+        }
+
+        var responseMetrics: QuickChatResponseMetrics? {
+            QuickChatResponseMetrics(
+                outputTokenCount: outputTokenCount,
+                generationDuration: generationDuration
+            )
         }
 
         var fireworksAssistantMessage: [String: Any] {
@@ -343,6 +379,9 @@ enum QuickChatClient {
                 guard !finalText.isEmpty else {
                     throw StreamError(message: "The model returned an empty response.")
                 }
+                if let metrics = completion.responseMetrics {
+                    emit(.responseMetrics(metrics))
+                }
                 HotkeyLogger.log(
                     "perf.agent.round.done round=\(round) kind=final_answer modelMs=\(modelMs) contentChars=\(finalText.count) roundMs=\(HotkeyLogger.ms(since: roundStart)) agentMsSoFar=\(HotkeyLogger.ms(since: agentStart))"
                 )
@@ -452,6 +491,9 @@ enum QuickChatClient {
                 )
                 guard !finalText.isEmpty else {
                     throw StreamError(message: "The model returned an empty response.")
+                }
+                if let metrics = completion.responseMetrics {
+                    emit(.responseMetrics(metrics))
                 }
                 HotkeyLogger.log(
                     "perf.agent.round.done provider=openai round=\(round) kind=final_answer modelMs=\(modelMs) contentChars=\(finalText.count) roundMs=\(HotkeyLogger.ms(since: roundStart))"
@@ -634,6 +676,9 @@ enum QuickChatClient {
         var emittedReasoningCharacters = 0
         var responseBytes = 0
         var lineBuffer = Data()
+        var usage: [String: Any]?
+        var firstOutputAt: UInt64?
+        var outputCompletedAt: UInt64?
 
         func consumeSSELine(_ rawLine: String) throws {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -654,6 +699,9 @@ enum QuickChatClient {
                 }
             case "response.output_text.delta":
                 if let delta = event["delta"] as? String {
+                    if !delta.isEmpty, firstOutputAt == nil {
+                        firstOutputAt = DispatchTime.now().uptimeNanoseconds
+                    }
                     content += delta
                 }
             case "response.completed":
@@ -661,6 +709,8 @@ enum QuickChatClient {
                     throw StreamError(message: "OpenAI returned a malformed completed response.")
                 }
                 outputItems = completedResponse["output"] as? [[String: Any]] ?? []
+                usage = completedResponse["usage"] as? [String: Any]
+                outputCompletedAt = DispatchTime.now().uptimeNanoseconds
                 didComplete = true
             case "response.failed", "response.incomplete":
                 let response = event["response"] as? [String: Any]
@@ -710,13 +760,21 @@ enum QuickChatClient {
         }
         let toolCalls = openAIToolCalls(from: outputItems)
         HotkeyLogger.log(
-            "perf.openai.request.done round=\(round) status=\(http.statusCode) networkMs=\(HotkeyLogger.ms(since: networkStart)) totalMs=\(HotkeyLogger.ms(since: totalStart)) requestBytes=\(bodyData.count) responseBytes=\(responseBytes) contentChars=\(content.count) reasoningChars=\(emittedReasoningCharacters) toolCalls=\(toolCalls.count) outputItems=\(outputItems.count)"
+            "perf.openai.request.done round=\(round) status=\(http.statusCode) networkMs=\(HotkeyLogger.ms(since: networkStart)) totalMs=\(HotkeyLogger.ms(since: totalStart)) requestBytes=\(bodyData.count) responseBytes=\(responseBytes) contentChars=\(content.count) reasoningChars=\(emittedReasoningCharacters) toolCalls=\(toolCalls.count) outputItems=\(outputItems.count)\(usageLogFragment(usage: usage))"
         )
 
         return Completion(
             content: content,
             toolCalls: toolCalls,
-            outputItems: outputItems
+            outputItems: outputItems,
+            outputTokenCount: visibleOutputTokenCount(
+                from: usage,
+                requiresReasoningBreakdown: configuration.reasoningEffort != .none
+            ),
+            generationDuration: measuredGenerationDuration(
+                startedAt: firstOutputAt,
+                endedAt: outputCompletedAt
+            )
         )
     }
 
@@ -784,6 +842,7 @@ enum QuickChatClient {
             "model": configuration.modelID,
             "messages": messages,
             "stream": true,
+            "stream_options": ["include_usage": true],
             "reasoning_effort": configuration.reasoningEffort.rawValue,
             "temperature": 0.1,
             "max_completion_tokens": 4_096,
@@ -843,6 +902,9 @@ enum QuickChatClient {
         var toolBuilders: [Int: StreamingToolCallBuilder] = [:]
         var lineBuffer = Data()
         var responseBytes = 0
+        var usage: [String: Any]?
+        var firstOutputAt: UInt64?
+        var outputCompletedAt: UInt64?
 
         func consumeSSELine(_ rawLine: String) throws {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -857,10 +919,16 @@ enum QuickChatClient {
                 return
             }
 
+            if let reportedUsage = object["usage"] as? [String: Any] {
+                usage = reportedUsage
+            }
+
             if let choices = object["choices"] as? [[String: Any]],
                let choice = choices.first {
+                var didFinishChoice = false
                 if let reason = choice["finish_reason"] as? String, !reason.isEmpty {
                     finishReason = reason
+                    didFinishChoice = true
                 }
 
                 // Streaming deltas (OpenAI / Fireworks style).
@@ -872,6 +940,9 @@ enum QuickChatClient {
                         emit: emit
                     )
                     if let piece = delta["content"] as? String, !piece.isEmpty {
+                        if firstOutputAt == nil {
+                            firstOutputAt = DispatchTime.now().uptimeNanoseconds
+                        }
                         content += piece
                     }
                     if let toolDeltas = delta["tool_calls"] as? [[String: Any]] {
@@ -888,6 +959,9 @@ enum QuickChatClient {
                         emit: emit
                     )
                     if let fullContent = message["content"] as? String, !fullContent.isEmpty {
+                        if firstOutputAt == nil {
+                            firstOutputAt = DispatchTime.now().uptimeNanoseconds
+                        }
                         content = fullContent
                     }
                     if let rawCalls = message["tool_calls"] as? [[String: Any]] {
@@ -898,6 +972,9 @@ enum QuickChatClient {
                             )
                         }
                     }
+                }
+                if didFinishChoice {
+                    outputCompletedAt = DispatchTime.now().uptimeNanoseconds
                 }
             }
         }
@@ -925,11 +1002,25 @@ enum QuickChatClient {
         let parseMs = HotkeyLogger.ms(since: parseStart)
         let networkMs = HotkeyLogger.ms(since: networkStart)
         let totalMs = HotkeyLogger.ms(since: totalStart)
+        if outputCompletedAt == nil, firstOutputAt != nil {
+            outputCompletedAt = DispatchTime.now().uptimeNanoseconds
+        }
         HotkeyLogger.log(
-            "perf.fireworks.request.done round=\(round) status=\(http.statusCode) buildMs=\(buildMs) serializeMs=\(serializeMs) networkMs=\(networkMs) parseMs=\(parseMs) totalMs=\(totalMs) requestBytes=\(bodyData.count) responseBytes=\(responseBytes) contentChars=\(content.count) reasoningChars=\(reasoningChars) toolCalls=\(toolCalls.count) finish=\(finishReason ?? "?") firstReasoning=\(didEmitReasoningStarted)"
+            "perf.fireworks.request.done round=\(round) status=\(http.statusCode) buildMs=\(buildMs) serializeMs=\(serializeMs) networkMs=\(networkMs) parseMs=\(parseMs) totalMs=\(totalMs) requestBytes=\(bodyData.count) responseBytes=\(responseBytes) contentChars=\(content.count) reasoningChars=\(reasoningChars) toolCalls=\(toolCalls.count) finish=\(finishReason ?? "?") firstReasoning=\(didEmitReasoningStarted)\(usageLogFragment(usage: usage))"
         )
 
-        return Completion(content: content, toolCalls: toolCalls)
+        return Completion(
+            content: content,
+            toolCalls: toolCalls,
+            outputTokenCount: visibleOutputTokenCount(
+                from: usage,
+                requiresReasoningBreakdown: reasoningChars > 0
+            ),
+            generationDuration: measuredGenerationDuration(
+                startedAt: firstOutputAt,
+                endedAt: outputCompletedAt
+            )
+        )
     }
 
     private static func applyReasoningDelta(
@@ -992,21 +1083,60 @@ enum QuickChatClient {
         }
     }
 
-    private static func usageLogFragment(from object: [String: Any]) -> String {
-        guard let usage = object["usage"] as? [String: Any] else {
+    private static func visibleOutputTokenCount(
+        from usage: [String: Any]?,
+        requiresReasoningBreakdown: Bool
+    ) -> Int? {
+        guard let usage,
+              let reportedOutput = integer(usage["completion_tokens"])
+                ?? integer(usage["output_tokens"]),
+              reportedOutput > 0 else {
+            return nil
+        }
+        let reportedReasoning = reasoningTokenCount(from: usage)
+        guard !requiresReasoningBreakdown || reportedReasoning != nil else {
+            return nil
+        }
+        let reasoning = reportedReasoning ?? 0
+        return max(0, reportedOutput - min(reportedOutput, max(0, reasoning)))
+    }
+
+    private static func reasoningTokenCount(
+        from usage: [String: Any]
+    ) -> Int? {
+        let details = usage["completion_tokens_details"] as? [String: Any]
+            ?? usage["output_tokens_details"] as? [String: Any]
+        return integer(details?["reasoning_tokens"])
+            ?? integer(usage["reasoning_tokens"])
+    }
+
+    private static func integer(_ value: Any?) -> Int? {
+        if let value = value as? Int { return value }
+        return (value as? NSNumber)?.intValue
+    }
+
+    private static func measuredGenerationDuration(
+        startedAt: UInt64?,
+        endedAt: UInt64?
+    ) -> TimeInterval? {
+        guard let startedAt, let endedAt, endedAt > startedAt else { return nil }
+        return TimeInterval(endedAt - startedAt) / 1_000_000_000
+    }
+
+    private static func usageLogFragment(usage: [String: Any]?) -> String {
+        guard let usage else {
             return " usage=none"
         }
-        let prompt = usage["prompt_tokens"] as? Int
-            ?? usage["input_tokens"] as? Int
-        let completion = usage["completion_tokens"] as? Int
-            ?? usage["output_tokens"] as? Int
-        let total = usage["total_tokens"] as? Int
+        let prompt = integer(usage["prompt_tokens"])
+            ?? integer(usage["input_tokens"])
+        let completion = integer(usage["completion_tokens"])
+            ?? integer(usage["output_tokens"])
+        let total = integer(usage["total_tokens"])
         var parts: [String] = []
         if let prompt { parts.append("promptTokens=\(prompt)") }
         if let completion { parts.append("completionTokens=\(completion)") }
         if let total { parts.append("totalTokens=\(total)") }
-        // Fireworks sometimes reports reasoning token counts separately.
-        if let reasoning = usage["reasoning_tokens"] as? Int {
+        if let reasoning = reasoningTokenCount(from: usage) {
             parts.append("reasoningTokens=\(reasoning)")
         }
         return parts.isEmpty ? " usage=present" : " " + parts.joined(separator: " ")
