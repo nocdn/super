@@ -102,9 +102,15 @@ final class ChatSession {
     /// The assistant message currently receiving stream tokens (if any).
     private var activeAssistantID: UUID?
     private var hasReasoningEffortOverride = false
+    private var capturedPromptContext = QuickChatCapturedPromptContext.empty
+    private var chatStartedAt: Date?
 
     init() {
         reasoningEffort = QuickChatPreferences.shared.currentDefaultReasoningEffort
+    }
+
+    func updateCapturedPromptContext(_ context: QuickChatCapturedPromptContext) {
+        capturedPromptContext = context
     }
 
     func setReasoningEffort(_ effort: QuickChatReasoningEffort) {
@@ -148,6 +154,7 @@ final class ChatSession {
         isGenerating = false
         hasReasoningEffortOverride = false
         reasoningEffort = QuickChatPreferences.shared.currentDefaultReasoningEffort
+        chatStartedAt = nil
         bumpScroll()
         HotkeyLogger.log("startNewChat() — transcript cleared")
     }
@@ -156,6 +163,7 @@ final class ChatSession {
         cancelStreamTask()
         activeAssistantID = nil
         conversationID = id
+        chatStartedAt = messages.first?.timestamp
         self.messages = messages.map { message in
             var restored = message
             restored.tokens = []
@@ -214,6 +222,10 @@ final class ChatSession {
             HotkeyLogger.log(
                 "chat.sendUserMessage.warning sending \(heicRemaining) attachment(s) that still require JPEG conversion"
             )
+        }
+
+        if messages.isEmpty {
+            chatStartedAt = Date()
         }
 
         messages.append(
@@ -291,6 +303,41 @@ final class ChatSession {
         )
     }
 
+    /// Replaces a user turn, drops the old response and later turns, then regenerates.
+    @discardableResult
+    func editUserMessage(
+        _ messageID: UUID,
+        content raw: String,
+        attachments: [ChatAttachment]
+    ) -> Bool {
+        guard let userIndex = messages.firstIndex(where: {
+            $0.id == messageID && $0.role == .user
+        }) else { return false }
+
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty || !attachments.isEmpty else {
+            return false
+        }
+
+        if isGenerating {
+            HotkeyLogger.log("edit user message cancelling active generation")
+            cancelStreamTask()
+            activeAssistantID = nil
+            isGenerating = false
+        }
+
+        messages[userIndex].content = text
+        messages[userIndex].attachments = attachments
+        if userIndex + 1 < messages.count {
+            messages.removeSubrange((userIndex + 1)...)
+        }
+        HotkeyLogger.log(
+            "edited user message id=\(messageID) index=\(userIndex) length=\(text.count)"
+        )
+        startAssistantStream()
+        return true
+    }
+
     /// Regenerates a finished assistant reply (drops that turn and any later ones).
     func regenerateMessage(_ messageID: UUID) {
         guard let assistantIndex = messages.firstIndex(where: {
@@ -329,6 +376,26 @@ final class ChatSession {
         bumpScroll()
 
         let conversationSnapshot = messages
+        let latestAttachments = conversationSnapshot
+            .last(where: { $0.role == .user })?
+            .attachments ?? []
+        var attachmentNames = latestAttachments.prefix(100).map {
+            String($0.filename.prefix(255))
+        }
+        if latestAttachments.count > attachmentNames.count {
+            attachmentNames.append(
+                "and \(latestAttachments.count - attachmentNames.count) more"
+            )
+        }
+        let promptContext = QuickChatPromptRuntimeContext(
+            captured: capturedPromptContext,
+            clipboard: QuickChatPromptTemplate.boundedExternalText(
+                NSPasteboard.general.string(forType: .string)
+            ),
+            attachmentCount: latestAttachments.count,
+            attachmentNames: attachmentNames,
+            chatStartedAt: chatStartedAt ?? e2eStart
+        )
         let includeHistoricalImages = QuickChatPreferences.shared.provider != .openCode
         let userAttachmentCount = conversationSnapshot
             .last(where: { $0.role == .user })?
@@ -360,7 +427,8 @@ final class ChatSession {
             await self?.runStream(
                 assistantID: assistantID,
                 history: history,
-                e2eStart: e2eStart
+                e2eStart: e2eStart,
+                promptContext: promptContext
             )
         }
     }
@@ -478,7 +546,8 @@ final class ChatSession {
     private func runStream(
         assistantID: UUID,
         history: [QuickChatClient.Message],
-        e2eStart: Date
+        e2eStart: Date,
+        promptContext: QuickChatPromptRuntimeContext
     ) async {
         let streamStart = Date()
         var firstActivityAt: Date?
@@ -493,6 +562,7 @@ final class ChatSession {
                 "perf.e2e.stream.begin assistant=\(assistantID.uuidString.prefix(8)) e2eMs=\(HotkeyLogger.ms(since: e2eStart))"
             )
             let configuration = QuickChatPreferences.shared.configuration(
+                promptContext: promptContext,
                 reasoningEffortOverride: reasoningEffort
             )
             let stream = QuickChatClient.streamChat(

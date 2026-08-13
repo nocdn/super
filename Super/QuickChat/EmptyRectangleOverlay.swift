@@ -19,10 +19,12 @@ final class OverlayComposerFocus {
     private(set) var dismissalGeneration: Int = 0
     /// Bumped when the panel is shown after long inactivity so the chat can reset.
     private(set) var inactivityNewChatGeneration: Int = 0
+    private(set) var promptContext = QuickChatCapturedPromptContext.empty
 
     private var lastHiddenAt: Date?
 
-    func requestFocus() {
+    func requestFocus(promptContext: QuickChatCapturedPromptContext) {
+        self.promptContext = promptContext
         let inactivityNewChatThreshold = TimeInterval(
             QuickChatPreferences.shared.newChatTimeoutSeconds
         )
@@ -67,6 +69,14 @@ struct EmptyRectangleOverlay: View {
     private static let bubbleCornerRadius: CGFloat = 18
     /// Slightly larger than the native macOS body size, shared across chat text.
     private static let chatBodyFont = Font.system(size: 14)
+    private static let userBubbleFontSize: CGFloat = 14
+    private static let userBubbleHorizontalPadding: CGFloat = 12
+    /// Leaves room in the 400 pt user row for two actions and their gaps.
+    private static let maximumUserBubbleWidth: CGFloat = 350
+    private static let editedAttachmentLayoutAnimation = Animation.smooth(
+        duration: 0.30,
+        extraBounce: 0
+    )
 
     var composerFocus: OverlayComposerFocus
     var onRequestDismiss: () -> Void
@@ -85,6 +95,16 @@ struct EmptyRectangleOverlay: View {
     @State private var promptHistoryIndex: Int?
     @State private var draftBeforeHistoryNavigation = ""
     @State private var hoveredUserMessageID: UUID?
+    @State private var editingUserMessageID: UUID?
+    @State private var originalUserMessage = ""
+    @State private var originalUserAttachments: [ChatAttachment] = []
+    @State private var editedUserMessage = ""
+    @State private var editedUserAttachments: [ChatAttachment] = []
+    @State private var revealedEditedAttachmentIDs: Set<UUID> = []
+    @State private var convertingEditedAttachmentIDs: Set<UUID> = []
+    @State private var editedAttachmentTasks: [UUID: Task<Void, Never>] = [:]
+    @State private var editingUserBubbleMinimumSize = CGSize.zero
+    @State private var userBubbleSizes: [UUID: CGSize] = [:]
     @State private var presentedSourcesMessageID: UUID?
     @State private var isShowingHistory = false
     @State private var historySearch = ""
@@ -182,9 +202,11 @@ struct EmptyRectangleOverlay: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
         .onAppear {
+            chat.updateCapturedPromptContext(composerFocus.promptContext)
             focusActiveSurface()
         }
         .onChange(of: composerFocus.generation) { _, _ in
+            chat.updateCapturedPromptContext(composerFocus.promptContext)
             focusActiveSurface()
         }
         .onChange(of: composerFocus.inactivityNewChatGeneration) { _, _ in
@@ -234,6 +256,10 @@ struct EmptyRectangleOverlay: View {
             }
         }
         .onKeyPress(.escape) {
+            if editingUserMessageID != nil {
+                discardUserMessageEdit()
+                return .handled
+            }
             if isShowingHistory {
                 closeHistory(reason: "Escape")
                 return .handled
@@ -498,6 +524,9 @@ struct EmptyRectangleOverlay: View {
     private func loadHistoryConversation(
         _ conversation: ChatHistoryStore.Conversation
     ) {
+        if editingUserMessageID != nil {
+            discardUserMessageEdit()
+        }
         persistCurrentConversation()
         isSendQueued = false
         pendingHistoryDeletion = nil
@@ -647,6 +676,14 @@ struct EmptyRectangleOverlay: View {
                 .padding(.top, 22)
                 .padding(.bottom, 16)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .animation(
+                    Self.editedAttachmentLayoutAnimation,
+                    value: editingUserMessageID
+                )
+                .animation(
+                    Self.editedAttachmentLayoutAnimation,
+                    value: editedUserAttachments.map(\.id)
+                )
             }
             .scrollIndicators(.automatic)
             // System keeps the bottom stable when content grows *and* the user is
@@ -748,47 +785,23 @@ struct EmptyRectangleOverlay: View {
             HStack {
                 Spacer(minLength: 48)
                 VStack(alignment: .trailing, spacing: 7) {
-                    if !message.attachments.isEmpty {
-                        sentAttachmentStrip(message.attachments)
-                    }
+                    let isEditing = editingUserMessageID == message.id
+                    let attachments = isEditing
+                        ? editedUserAttachments
+                        : message.attachments
+                    userMessageAttachmentStrip(
+                        attachments,
+                        isEditing: isEditing
+                    )
 
-                    if !message.content.isEmpty {
-                        // Copy control sits inline to the left of the bubble
-                        // (not under it), animating like the assistant timestamp.
+                    if !message.content.isEmpty || editingUserMessageID == message.id {
                         HStack(alignment: .center, spacing: 12) {
-                            let showsCopy = hoveredUserMessageID == message.id
-                            Button {
-                                chat.copyMessage(message.id)
-                            } label: {
-                                AssistantActionIconView(icon: .copy)
-                            }
-                            .buttonStyle(.plain)
-                            .help("Copy")
-                            .accessibilityLabel("Copy message")
-                            .opacity(showsCopy ? 1 : 0)
-                            .blur(radius: showsCopy ? 0 : 1.2)
-                            .scaleEffect(showsCopy ? 1 : 0.98)
-                            .animation(
-                                .easeOut(duration: 0.12),
-                                value: showsCopy
-                            )
-                            .allowsHitTesting(showsCopy)
-
-                            Text(message.content)
-                                .font(Self.chatBodyFont)
-                                .foregroundStyle(Self.userBubbleText)
-                                .multilineTextAlignment(.leading)
-                                .textSelection(.enabled)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background {
-                                    RoundedRectangle(
-                                        cornerRadius: Self.bubbleCornerRadius,
-                                        style: .continuous
-                                    )
-                                    .fill(Self.userBubbleBackground)
-                                }
+                            userMessageActions(message)
+                            userMessageBubble(message)
                         }
+                    } else if !attachments.isEmpty {
+                        // Attachment-only turns still need an edit affordance.
+                        userMessageActions(message)
                     }
                 }
                 .frame(maxWidth: 400, alignment: .trailing)
@@ -855,6 +868,258 @@ struct EmptyRectangleOverlay: View {
     }
 
     @ViewBuilder
+    private func userMessageAttachmentStrip(
+        _ attachments: [ChatAttachment],
+        isEditing: Bool
+    ) -> some View {
+        if !attachments.isEmpty {
+            let convertingIDs: Set<UUID> = isEditing
+                ? convertingEditedAttachmentIDs
+                : []
+            let revealedIDs: Set<UUID> = isEditing
+                ? revealedEditedAttachmentIDs
+                : Set(attachments.map(\.id))
+            let removeAction: ((UUID) -> Void)? = isEditing
+                ? { id in removeEditedAttachment(id) }
+                : nil
+
+            AttachmentStrip(
+                attachments: attachments,
+                convertingIDs: convertingIDs,
+                revealedIDs: revealedIDs,
+                placement: .message,
+                onRemove: removeAction
+            )
+            .transition(.opacity)
+        }
+    }
+
+    @ViewBuilder
+    private func userMessageActions(_ message: ChatMessage) -> some View {
+        if editingUserMessageID == message.id {
+            HStack(spacing: 12 * AssistantActionStyle.spacingScale) {
+                Button {
+                    submitUserMessageEdit(message.id)
+                } label: {
+                    UserMessageSystemActionIcon(systemName: "checkmark")
+                }
+                .buttonStyle(.plain)
+                .disabled(
+                    isProviderInitializing
+                        || !convertingEditedAttachmentIDs.isEmpty
+                )
+                .help("Submit edit")
+                .accessibilityLabel("Submit edited message")
+                .opacity(hasUserMessageEditChanges ? 1 : 0)
+                .allowsHitTesting(hasUserMessageEditChanges)
+                .accessibilityHidden(!hasUserMessageEditChanges)
+
+                Button {
+                    discardUserMessageEdit()
+                } label: {
+                    UserMessageSystemActionIcon(systemName: "xmark")
+                }
+                .buttonStyle(.plain)
+                .help("Discard edit")
+                .accessibilityLabel("Discard message changes")
+            }
+        } else {
+            let showsActions = hoveredUserMessageID == message.id
+            let showsCopy = showsActions && !message.content.isEmpty
+            HStack(spacing: 12 * AssistantActionStyle.spacingScale) {
+                Button {
+                    beginEditingUserMessage(message)
+                } label: {
+                    UserMessageSystemActionIcon(systemName: "pencil")
+                }
+                .buttonStyle(.plain)
+                .help("Edit")
+                .accessibilityLabel("Edit message")
+                .opacity(showsActions ? 1 : 0)
+                .blur(
+                    radius: showsActions ? 0 : StaggeredEntranceStyle.hiddenBlur
+                )
+                .scaleEffect(
+                    showsActions ? 1 : StaggeredEntranceStyle.hiddenScale
+                )
+                .animation(
+                    StaggeredEntranceStyle.animation(index: 0),
+                    value: showsActions
+                )
+                .allowsHitTesting(showsActions)
+
+                Button {
+                    chat.copyMessage(message.id)
+                } label: {
+                    AssistantActionIconView(icon: .copy)
+                }
+                .buttonStyle(.plain)
+                .help("Copy")
+                .accessibilityLabel("Copy message")
+                .opacity(showsCopy ? 1 : 0)
+                .blur(
+                    radius: showsCopy ? 0 : StaggeredEntranceStyle.hiddenBlur
+                )
+                .scaleEffect(
+                    showsCopy ? 1 : StaggeredEntranceStyle.hiddenScale
+                )
+                .animation(
+                    StaggeredEntranceStyle.animation(index: 1),
+                    value: showsCopy
+                )
+                .allowsHitTesting(showsCopy)
+                .accessibilityHidden(!showsCopy)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func userMessageBubble(_ message: ChatMessage) -> some View {
+        if editingUserMessageID == message.id {
+            InlineMessageEditor(
+                text: $editedUserMessage,
+                onPasteAttachments: pasteEditedMessageAttachments,
+                onSubmit: { submitUserMessageEdit(message.id) },
+                onCancel: discardUserMessageEdit
+            )
+                .frame(
+                    width: editingUserBubbleWidth,
+                    height: editingUserBubbleHeight,
+                    alignment: .topLeading
+                )
+                .accessibilityLabel("Edit message")
+                .clipped()
+                .background {
+                    RoundedRectangle(
+                        cornerRadius: Self.bubbleCornerRadius,
+                        style: .continuous
+                    )
+                    .fill(Self.userBubbleBackground)
+                }
+        } else {
+            Text(message.content)
+                .font(Self.chatBodyFont)
+                .foregroundStyle(Self.userBubbleText)
+                .multilineTextAlignment(.leading)
+                .textSelection(.enabled)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background {
+                    RoundedRectangle(
+                        cornerRadius: Self.bubbleCornerRadius,
+                        style: .continuous
+                    )
+                    .fill(Self.userBubbleBackground)
+                }
+                .background {
+                    GeometryReader { geometry in
+                        Color.clear
+                            .onAppear {
+                                userBubbleSizes[message.id] = geometry.size
+                            }
+                            .onChange(of: geometry.size) { _, size in
+                                userBubbleSizes[message.id] = size
+                            }
+                    }
+                }
+        }
+    }
+
+    private func beginEditingUserMessage(_ message: ChatMessage) {
+        cancelEditedAttachmentTasks()
+        withAnimation(Self.editedAttachmentLayoutAnimation) {
+            editingUserMessageID = message.id
+            originalUserMessage = message.content
+            originalUserAttachments = message.attachments
+            editedUserMessage = message.content
+            editedUserAttachments = message.attachments
+            revealedEditedAttachmentIDs = Set(message.attachments.map(\.id))
+            editingUserBubbleMinimumSize = userBubbleSizes[message.id] ?? .zero
+        }
+    }
+
+    private func submitUserMessageEdit(_ messageID: UUID) {
+        guard hasUserMessageEditChanges,
+              !isProviderInitializing,
+              convertingEditedAttachmentIDs.isEmpty else {
+            return
+        }
+        cancelEditedAttachmentTasks()
+        withAnimation(Self.editedAttachmentLayoutAnimation) {
+            guard chat.editUserMessage(
+                messageID,
+                content: editedUserMessage,
+                attachments: editedUserAttachments
+            ) else { return }
+            resetUserMessageEditState()
+            pinTranscriptToBottom()
+        }
+    }
+
+    private var hasUserMessageEditChanges: Bool {
+        editedUserMessage != originalUserMessage
+            || editedUserAttachments.map(\.id)
+                != originalUserAttachments.map(\.id)
+    }
+
+    private var editingUserBubbleWidth: CGFloat {
+        let text = editedUserMessage.isEmpty ? " " : editedUserMessage
+        let bounds = (text as NSString).boundingRect(
+            with: CGSize(
+                width: CGFloat.greatestFiniteMagnitude,
+                height: CGFloat.greatestFiniteMagnitude
+            ),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [
+                .font: NSFont.systemFont(ofSize: Self.userBubbleFontSize)
+            ]
+        )
+        let contentWidth = ceil(bounds.width)
+            + 2 * Self.userBubbleHorizontalPadding
+        return max(
+            editingUserBubbleMinimumSize.width,
+            min(Self.maximumUserBubbleWidth, contentWidth)
+        )
+    }
+
+    private var editingUserBubbleHeight: CGFloat {
+        let text = editedUserMessage.isEmpty ? " " : editedUserMessage
+        let contentWidth = max(
+            1,
+            editingUserBubbleWidth - 2 * Self.userBubbleHorizontalPadding
+        )
+        let bounds = (text as NSString).boundingRect(
+            with: CGSize(
+                width: contentWidth,
+                height: CGFloat.greatestFiniteMagnitude
+            ),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [
+                .font: NSFont.systemFont(ofSize: Self.userBubbleFontSize)
+            ]
+        )
+        let contentHeight = ceil(bounds.height) + 16
+        return max(editingUserBubbleMinimumSize.height, contentHeight)
+    }
+
+    private func discardUserMessageEdit() {
+        cancelEditedAttachmentTasks()
+        withAnimation(Self.editedAttachmentLayoutAnimation) {
+            resetUserMessageEditState()
+        }
+    }
+
+    private func resetUserMessageEditState() {
+        editingUserMessageID = nil
+        originalUserMessage = ""
+        originalUserAttachments = []
+        editedUserMessage = ""
+        editedUserAttachments = []
+        revealedEditedAttachmentIDs = []
+        editingUserBubbleMinimumSize = .zero
+    }
+
+    @ViewBuilder
     private func assistantBody(_ message: ChatMessage) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             AgentActivityPanel(
@@ -893,27 +1158,6 @@ struct EmptyRectangleOverlay: View {
             .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 
-    private func sentAttachmentStrip(
-        _ attachments: [ChatAttachment]
-    ) -> some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: 9) {
-                ForEach(attachments) { attachment in
-                    AttachmentTile(
-                        attachment: attachment,
-                        size: 88,
-                        presentation: .sent,
-                        onRemove: nil
-                    )
-                }
-            }
-            .frame(minWidth: 400, alignment: .trailing)
-        }
-        .scrollIndicators(.never)
-        .frame(maxWidth: 400, alignment: .trailing)
-        .horizontalScrollFade()
-    }
-
     // MARK: - Composer
 
     /// Full-width input that grows vertically when files are attached.
@@ -922,46 +1166,13 @@ struct EmptyRectangleOverlay: View {
     private var chatComposer: some View {
         VStack(alignment: .leading, spacing: draftAttachments.isEmpty ? 0 : 8) {
             if !draftAttachments.isEmpty {
-                ScrollView(.horizontal) {
-                    HStack(spacing: 2) {
-                        ForEach(draftAttachments) { attachment in
-                            AttachmentTile(
-                                attachment: attachment,
-                                size: 88,
-                                presentation: .composer,
-                                isConverting: convertingAttachmentIDs.contains(
-                                    attachment.id
-                                ),
-                                onRemove: {
-                                    removeAttachment(attachment.id)
-                                }
-                            )
-                            .opacity(
-                                revealedDraftAttachmentIDs.contains(attachment.id)
-                                    ? 1
-                                    : 0
-                            )
-                            .blur(
-                                radius: revealedDraftAttachmentIDs.contains(attachment.id)
-                                    ? 0
-                                    : StaggeredEntranceStyle.hiddenBlur
-                            )
-                            .scaleEffect(
-                                revealedDraftAttachmentIDs.contains(attachment.id)
-                                    ? 1
-                                    : StaggeredEntranceStyle.hiddenScale
-                            )
-                            .allowsHitTesting(
-                                revealedDraftAttachmentIDs.contains(attachment.id)
-                            )
-                        }
-                    }
-                    .padding(.top, 2)
-                    .padding(.leading, 6)
-                    .padding(.trailing, 2)
-                }
-                .scrollIndicators(.never)
-                .horizontalScrollFade()
+                AttachmentStrip(
+                    attachments: draftAttachments,
+                    convertingIDs: convertingAttachmentIDs,
+                    revealedIDs: revealedDraftAttachmentIDs,
+                    placement: .composer,
+                    onRemove: removeAttachment
+                )
             }
 
             HStack(alignment: .center, spacing: 7) {
@@ -1040,38 +1251,95 @@ struct EmptyRectangleOverlay: View {
     private static let reasoningEffortLabelHoverColor = Color.primary.opacity(0.78)
 
     private var reasoningEffortMenu: some View {
-        Menu {
-            ForEach(quickChatPreferences.currentSupportedReasoningEfforts) { effort in
-                Button {
-                    chat.setReasoningEffort(effort)
-                } label: {
-                    if effort == chat.reasoningEffort {
-                        Label(effort.title, systemImage: "checkmark")
-                    } else {
-                        Text(effort.title)
-                    }
-                }
-            }
-        } label: {
-            ReasoningEffortMenuLabel(
-                title: chat.reasoningEffort.title,
-                idleColor: Self.reasoningEffortLabelColor,
-                hoverColor: Self.reasoningEffortLabelHoverColor
+        let supportedEfforts = quickChatPreferences.currentSupportedReasoningEfforts
+
+        return ReasoningEffortMenuLabel(
+            title: chat.reasoningEffort.title,
+            idleColor: Self.reasoningEffortLabelColor,
+            hoverColor: Self.reasoningEffortLabelHoverColor
+        )
+        .overlay {
+            ReasoningEffortPopUpButton(
+                efforts: supportedEfforts,
+                selectedEffort: chat.reasoningEffort,
+                onSelect: chat.setReasoningEffort
             )
         }
-        .buttonStyle(ReasoningEffortMenuButtonStyle())
-        .menuIndicator(.hidden)
         .fixedSize()
         .help("Reasoning effort")
         .accessibilityLabel("Reasoning effort, \(chat.reasoningEffort.title)")
     }
 
-    /// Plain menu trigger that does not fade the label while pressed.
-    private struct ReasoningEffortMenuButtonStyle: ButtonStyle {
-        func makeBody(configuration: Configuration) -> some View {
-            configuration.label
-                .opacity(1)
+    private struct ReasoningEffortPopUpButton: NSViewRepresentable {
+        let efforts: [QuickChatReasoningEffort]
+        let selectedEffort: QuickChatReasoningEffort
+        let onSelect: (QuickChatReasoningEffort) -> Void
+
+        func makeCoordinator() -> Coordinator {
+            Coordinator(onSelect: onSelect)
         }
+
+        func makeNSView(context: Context) -> TransparentPopUpButton {
+            let button = TransparentPopUpButton(
+                frame: .zero,
+                pullsDown: false
+            )
+            button.isBordered = false
+            button.focusRingType = .none
+            button.target = context.coordinator
+            button.action = #selector(Coordinator.selectionChanged(_:))
+            return button
+        }
+
+        func updateNSView(
+            _ button: TransparentPopUpButton,
+            context: Context
+        ) {
+            context.coordinator.onSelect = onSelect
+            context.coordinator.effortsByRawValue = Dictionary(
+                uniqueKeysWithValues: efforts.map { ($0.rawValue, $0) }
+            )
+
+            let currentRawValues = button.itemArray.compactMap {
+                $0.representedObject as? String
+            }
+            let newRawValues = efforts.map(\.rawValue)
+            if currentRawValues != newRawValues {
+                button.removeAllItems()
+                for effort in efforts {
+                    button.addItem(withTitle: effort.title)
+                    button.lastItem?.representedObject = effort.rawValue
+                }
+            }
+
+            button.menu?.minimumWidth = 116
+            button.select(button.itemArray.first(where: {
+                ($0.representedObject as? String) == selectedEffort.rawValue
+            }))
+            for item in button.itemArray {
+                item.state = (item.representedObject as? String)
+                    == selectedEffort.rawValue ? .on : .off
+            }
+        }
+
+        final class Coordinator: NSObject {
+            var onSelect: (QuickChatReasoningEffort) -> Void
+            var effortsByRawValue: [String: QuickChatReasoningEffort] = [:]
+
+            init(onSelect: @escaping (QuickChatReasoningEffort) -> Void) {
+                self.onSelect = onSelect
+            }
+
+            @objc func selectionChanged(_ sender: NSPopUpButton) {
+                guard let rawValue = sender.selectedItem?.representedObject as? String,
+                      let effort = effortsByRawValue[rawValue] else { return }
+                onSelect(effort)
+            }
+        }
+    }
+
+    private final class TransparentPopUpButton: NSPopUpButton {
+        override func draw(_ dirtyRect: NSRect) {}
     }
 
     /// Label that darkens only on hover (press/open leave idle color alone).
@@ -1170,6 +1438,14 @@ struct EmptyRectangleOverlay: View {
     }
 
     private func handlePasteShortcut() {
+        if editingUserMessageID != nil {
+            guard pasteEditedMessageAttachments() else {
+                NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil)
+                return
+            }
+            return
+        }
+
         guard pasteAttachments() else {
             // Preserve ordinary text pasting by forwarding the standard action
             // to the focused field through AppKit's responder chain.
@@ -1181,68 +1457,63 @@ struct EmptyRectangleOverlay: View {
 
     @discardableResult
     private func pasteAttachments() -> Bool {
-        let pasteboard = NSPasteboard.general
-        let options: [NSPasteboard.ReadingOptionKey: Any] = [
-            .urlReadingFileURLsOnly: true,
-        ]
-        let fileURLs = (pasteboard.readObjects(
-            forClasses: [NSURL.self],
-            options: options
-        ) ?? []).compactMap { object -> URL? in
-            if let url = object as? URL {
-                return url
-            }
-            if let url = object as? NSURL {
-                return url as URL
-            }
-            return nil
+        guard let payload = AttachmentPasteboardPayload.read() else {
+            return false
         }
 
-        if !fileURLs.isEmpty {
+        switch payload {
+        case .files(let fileURLs):
             HotkeyLogger.log(
                 "attachment.paste files count=\(fileURLs.count) paths=\(fileURLs.map(\.lastPathComponent).joined(separator: ","))"
             )
             addFileURLs(fileURLs)
             return true
-        }
 
-        if let image = NSImage(pasteboard: pasteboard) {
-            let attachment = ChatAttachment(pastedImage: image)
+        case .image(let attachment):
             HotkeyLogger.log(
                 "attachment.paste image-data \(attachment.runtimeLogSummary)"
             )
             appendDraftAttachments([attachment])
             return true
         }
-        return false
     }
 
-    private func addFileURLs(_ urls: [URL]) {
-        // Dedupe against both live file URLs and original paths kept after
-        // HEIC→JPEG (converted drafts clear `url` but keep `sourceFileURL`).
-        let existingURLs = Set(draftAttachments.compactMap(\.dedupeFileURL))
-        let candidates = urls.filter(\.isFileURL).map(ChatAttachment.init(fileURL:))
+    private func deduplicatedFileAttachments(
+        _ urls: [URL],
+        excluding existingAttachments: [ChatAttachment]
+    ) -> (attachments: [ChatAttachment], skippedDuplicates: [String]) {
+        // `dedupeFileURL` survives HEIC→JPEG conversion, unlike `url`.
+        let existingURLs = Set(
+            existingAttachments.compactMap(\.dedupeFileURL)
+        )
+        let candidates = urls.filter(\.isFileURL).map(
+            ChatAttachment.init(fileURL:)
+        )
         var accepted: [ChatAttachment] = []
         var skippedDuplicates: [String] = []
 
         for attachment in candidates {
-            if let url = attachment.dedupeFileURL, existingURLs.contains(url) {
+            if let url = attachment.dedupeFileURL,
+               existingURLs.contains(url)
+                || accepted.contains(where: { $0.dedupeFileURL == url }) {
                 skippedDuplicates.append(url.lastPathComponent)
                 continue
             }
-            if let url = attachment.dedupeFileURL {
-                // Prevent duplicates within this same batch too.
-                if accepted.contains(where: { $0.dedupeFileURL == url }) {
-                    skippedDuplicates.append(url.lastPathComponent)
-                    continue
-                }
-            }
             accepted.append(attachment)
         }
+        return (accepted, skippedDuplicates)
+    }
 
-        if !skippedDuplicates.isEmpty {
+    private func addFileURLs(_ urls: [URL]) {
+        let result = deduplicatedFileAttachments(
+            urls,
+            excluding: draftAttachments
+        )
+        let accepted = result.attachments
+
+        if !result.skippedDuplicates.isEmpty {
             HotkeyLogger.log(
-                "attachment.dedupe skipped=\(skippedDuplicates.joined(separator: ","))"
+                "attachment.dedupe skipped=\(result.skippedDuplicates.joined(separator: ","))"
             )
         }
 
@@ -1253,6 +1524,137 @@ struct EmptyRectangleOverlay: View {
         for attachment in accepted {
             HotkeyLogger.log("attachment.add.item \(attachment.runtimeLogSummary)")
         }
+    }
+
+    @discardableResult
+    private func pasteEditedMessageAttachments() -> Bool {
+        guard editingUserMessageID != nil,
+              let payload = AttachmentPasteboardPayload.read() else {
+            return false
+        }
+
+        switch payload {
+        case .files(let urls):
+            let result = deduplicatedFileAttachments(
+                urls,
+                excluding: editedUserAttachments
+            )
+            if !result.skippedDuplicates.isEmpty {
+                HotkeyLogger.log(
+                    "edit.attachment.dedupe skipped=\(result.skippedDuplicates.joined(separator: ","))"
+                )
+            }
+            appendEditedAttachments(result.attachments)
+
+        case .image(let attachment):
+            appendEditedAttachments([attachment])
+        }
+        return true
+    }
+
+    private func appendEditedAttachments(_ attachments: [ChatAttachment]) {
+        guard !attachments.isEmpty else { return }
+        withAnimation(Self.editedAttachmentLayoutAnimation) {
+            editedUserAttachments.append(contentsOf: attachments)
+        }
+
+        for (index, attachment) in attachments.enumerated() {
+            DispatchQueue.main.asyncAfter(
+                deadline: .now()
+                    + StaggeredEntranceStyle.stagger * Double(index)
+            ) {
+                guard editedUserAttachments.contains(where: {
+                    $0.id == attachment.id
+                }) else { return }
+                withAnimation(StaggeredEntranceStyle.animation) {
+                    _ = revealedEditedAttachmentIDs.insert(attachment.id)
+                }
+            }
+
+            if attachment.requiresJPEGConversion {
+                startEditedAttachmentConversion(attachment)
+            }
+            HotkeyLogger.log(
+                "edit.attachment.add \(attachment.runtimeLogSummary)"
+            )
+        }
+    }
+
+    private func startEditedAttachmentConversion(_ attachment: ChatAttachment) {
+        let attachmentID = attachment.id
+        editedAttachmentTasks[attachmentID]?.cancel()
+        convertingEditedAttachmentIDs.insert(attachmentID)
+
+        let task = Task { @MainActor in
+            let result: Result<ChatAttachment, Error> = await Task.detached(
+                priority: .userInitiated
+            ) {
+                Result {
+                    try attachment.convertedToJPEGPreservingMetadata()
+                }
+            }.value
+
+            guard !Task.isCancelled else { return }
+            editedAttachmentTasks[attachmentID] = nil
+
+            guard let attachmentIndex = editedUserAttachments.firstIndex(
+                where: { $0.id == attachmentID }
+            ) else {
+                convertingEditedAttachmentIDs.remove(attachmentID)
+                return
+            }
+
+            switch result {
+            case .success(let converted):
+                editedUserAttachments[attachmentIndex] = converted
+                if let preview = converted.previewThumbnailData,
+                   let image = NSImage(data: preview) {
+                    AttachmentPreviewCache.store(
+                        image,
+                        forKey: converted.previewCacheKey
+                    )
+                }
+                convertingEditedAttachmentIDs.remove(attachmentID)
+                HotkeyLogger.log(
+                    "edit.attachment.conversion.success \(converted.runtimeLogSummary)"
+                )
+
+            case .failure(let error):
+                withAnimation(Self.editedAttachmentLayoutAnimation) {
+                    editedUserAttachments.remove(at: attachmentIndex)
+                    revealedEditedAttachmentIDs.remove(attachmentID)
+                }
+                convertingEditedAttachmentIDs.remove(attachmentID)
+                HotkeyLogger.log(
+                    "edit.attachment.conversion.failed id=\(attachmentID.uuidString.prefix(8)) error=\(error.localizedDescription)"
+                )
+            }
+        }
+        editedAttachmentTasks[attachmentID] = task
+    }
+
+    private func removeEditedAttachment(_ id: UUID) {
+        guard let index = editedUserAttachments.firstIndex(where: {
+            $0.id == id
+        }) else { return }
+        let attachment = editedUserAttachments[index]
+        editedAttachmentTasks.removeValue(forKey: id)?.cancel()
+        convertingEditedAttachmentIDs.remove(id)
+        withAnimation(Self.editedAttachmentLayoutAnimation) {
+            editedUserAttachments.remove(at: index)
+            revealedEditedAttachmentIDs.remove(id)
+        }
+        HotkeyLogger.log(
+            "edit.attachment.remove \(attachment.runtimeLogSummary) remaining=\(editedUserAttachments.count)"
+        )
+    }
+
+    private func cancelEditedAttachmentTasks() {
+        for task in editedAttachmentTasks.values {
+            task.cancel()
+        }
+        editedAttachmentTasks.removeAll()
+        convertingEditedAttachmentIDs.removeAll()
     }
 
     private func appendDraftAttachments(_ attachments: [ChatAttachment]) {
@@ -1528,6 +1930,9 @@ struct EmptyRectangleOverlay: View {
     }
 
     private func startNewChat(reason: String = "⌘N") {
+        if editingUserMessageID != nil {
+            discardUserMessageEdit()
+        }
         persistCurrentConversation()
         isSendQueued = false
         presentedSourcesMessageID = nil
@@ -1745,9 +2150,101 @@ private final class HistoryBackspaceCaptureView: NSView {
 
 // MARK: - Attachments
 
+private enum AttachmentPasteboardPayload {
+    case files([URL])
+    case image(ChatAttachment)
+
+    static func read(
+        from pasteboard: NSPasteboard = .general
+    ) -> AttachmentPasteboardPayload? {
+        let options: [NSPasteboard.ReadingOptionKey: Any] = [
+            .urlReadingFileURLsOnly: true,
+        ]
+        let fileURLs = (pasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: options
+        ) ?? []).compactMap { object -> URL? in
+            if let url = object as? URL {
+                return url
+            }
+            if let url = object as? NSURL {
+                return url as URL
+            }
+            return nil
+        }
+        if !fileURLs.isEmpty {
+            return .files(fileURLs)
+        }
+        guard let image = NSImage(pasteboard: pasteboard) else {
+            return nil
+        }
+        return .image(ChatAttachment(pastedImage: image))
+    }
+}
+
 private enum AttachmentTilePresentation {
     case composer
     case sent
+}
+
+private enum EditableAttachmentStripPlacement: Equatable {
+    case composer
+    case message
+}
+
+private struct AttachmentStrip: View {
+    let attachments: [ChatAttachment]
+    let convertingIDs: Set<UUID>
+    let revealedIDs: Set<UUID>
+    let placement: EditableAttachmentStripPlacement
+    let onRemove: ((UUID) -> Void)?
+
+    var body: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: placement == .message ? 9 : 2) {
+                ForEach(attachments) { attachment in
+                    AttachmentTile(
+                        attachment: attachment,
+                        size: 88,
+                        presentation: placement == .composer
+                            ? .composer
+                            : .sent,
+                        isConverting: convertingIDs.contains(attachment.id),
+                        reservesRemovalOutset: placement == .composer,
+                        onRemove: onRemove.map { remove in
+                            { remove(attachment.id) }
+                        }
+                    )
+                    .opacity(revealedIDs.contains(attachment.id) ? 1 : 0)
+                    .blur(
+                        radius: revealedIDs.contains(attachment.id)
+                            ? 0
+                            : StaggeredEntranceStyle.hiddenBlur
+                    )
+                    .scaleEffect(
+                        revealedIDs.contains(attachment.id)
+                            ? 1
+                            : StaggeredEntranceStyle.hiddenScale
+                    )
+                    .allowsHitTesting(revealedIDs.contains(attachment.id))
+                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                }
+            }
+            .frame(
+                minWidth: placement == .message ? 400 : nil,
+                alignment: placement == .message ? .trailing : .leading
+            )
+            .padding(.top, placement == .composer ? 2 : 0)
+            .padding(.leading, placement == .composer ? 6 : 0)
+            .padding(.trailing, placement == .composer ? 2 : 0)
+        }
+        .scrollIndicators(.never)
+        .frame(
+            maxWidth: placement == .message ? 400 : nil,
+            alignment: .trailing
+        )
+        .horizontalScrollFade()
+    }
 }
 
 private struct AttachmentTile: View {
@@ -1759,6 +2256,7 @@ private struct AttachmentTile: View {
     let size: CGFloat
     let presentation: AttachmentTilePresentation
     var isConverting: Bool = false
+    var reservesRemovalOutset = true
     let onRemove: (() -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
@@ -1769,9 +2267,9 @@ private struct AttachmentTile: View {
     @State private var previewLoadFailed = false
 
     var body: some View {
-        let removeButtonOutset = onRemove == nil
-            ? 0
-            : Self.removeButtonOutset
+        let removeButtonOutset = onRemove != nil && reservesRemovalOutset
+            ? Self.removeButtonOutset
+            : 0
 
         ZStack(alignment: .topLeading) {
             attachmentBody
@@ -1781,6 +2279,11 @@ private struct AttachmentTile: View {
                     if isConverting {
                         conversionOverlay
                     }
+                }
+                .overlay {
+                    tileShape
+                        .strokeBorder(Color.black.opacity(0.10), lineWidth: 1)
+                        .allowsHitTesting(false)
                 }
                 .offset(y: removeButtonOutset)
 
@@ -1803,9 +2306,13 @@ private struct AttachmentTile: View {
                 .help("Remove \(attachment.filename)")
                 .accessibilityLabel("Remove \(attachment.filename)")
                 .offset(
-                    x: size - Self.removeButtonSize / 2 - 2,
-                    y: Self.removeButtonOutset + 2
-                        - Self.removeButtonSize / 2
+                    x: reservesRemovalOutset
+                        ? size - Self.removeButtonSize / 2 - 2
+                        : size - Self.removeButtonSize - 4,
+                    y: reservesRemovalOutset
+                        ? Self.removeButtonOutset + 2
+                            - Self.removeButtonSize / 2
+                        : 4
                 )
             }
         }
@@ -2042,7 +2549,7 @@ private final class AttachmentMiddleClickView: NSView {
                 return event
             }
 
-            HotkeyLogger.log("middle-click captured inside composer attachment")
+            HotkeyLogger.log("middle-click captured inside editable attachment")
             self.action()
             return nil
         }
@@ -2737,6 +3244,7 @@ private final class KeyablePanel: NSPanel {
 final class OverlayPanelController {
     private var panel: NSPanel?
     private let composerFocus = OverlayComposerFocus()
+    private var lastForeignPromptContext = QuickChatCapturedPromptContext.empty
     var onRequestDismiss: (() -> Void)?
 
     var isVisible: Bool {
@@ -2745,6 +3253,9 @@ final class OverlayPanelController {
 
     func show() {
         HotkeyLogger.log("OverlayPanelController.show()")
+        if let capturedContext = QuickChatPromptContextCapture.capture() {
+            lastForeignPromptContext = capturedContext
+        }
         let panel = makePanelIfNeeded()
         positionCentered(panel)
         NSApp.activate(ignoringOtherApps: true)
@@ -2752,7 +3263,7 @@ final class OverlayPanelController {
         panel.level = .floating
         panel.orderFrontRegardless()
         panel.makeKeyAndOrderFront(nil)
-        composerFocus.requestFocus()
+        composerFocus.requestFocus(promptContext: lastForeignPromptContext)
         HotkeyLogger.log(
             "Panel ordered front. isVisible=\(panel.isVisible) frame=\(NSStringFromRect(panel.frame)) level=\(panel.level.rawValue) focusGen=\(composerFocus.generation)"
         )
@@ -2841,6 +3352,68 @@ final class OverlayPanelController {
         )
         panel.setFrame(NSRect(origin: origin, size: size), display: true)
         HotkeyLogger.log("Centered on \(screen.localizedName) visible=\(NSStringFromRect(visible))")
+    }
+}
+
+@MainActor
+private enum QuickChatPromptContextCapture {
+    static func capture() -> QuickChatCapturedPromptContext? {
+        guard let application = NSWorkspace.shared.frontmostApplication,
+              application.processIdentifier != ProcessInfo.processInfo.processIdentifier
+        else { return nil }
+
+        let appElement = AXUIElementCreateApplication(application.processIdentifier)
+        let window = elementAttribute(
+            kAXFocusedWindowAttribute as CFString,
+            from: appElement
+        ) ?? elementAttribute(
+            kAXMainWindowAttribute as CFString,
+            from: appElement
+        )
+        let focusedElement = elementAttribute(
+            kAXFocusedUIElementAttribute as CFString,
+            from: appElement
+        ) ?? elementAttribute(
+            kAXFocusedUIElementAttribute as CFString,
+            from: AXUIElementCreateSystemWide()
+        )
+        let selectedText = focusedElement.flatMap {
+            stringAttribute(kAXSelectedTextAttribute as CFString, from: $0)
+        }
+
+        return QuickChatCapturedPromptContext(
+            app: application.localizedName
+                ?? application.bundleIdentifier
+                ?? "Unavailable",
+            window: window.flatMap {
+                stringAttribute(kAXTitleAttribute as CFString, from: $0)
+            } ?? "",
+            selectedText: QuickChatPromptTemplate.boundedExternalText(selectedText)
+        )
+    }
+
+    private static func elementAttribute(
+        _ attribute: CFString,
+        from element: AXUIElement
+    ) -> AXUIElement? {
+        var value: CFTypeRef?
+        let result = AXUIElementCopyAttributeValue(element, attribute, &value)
+        guard result == .success,
+              let value,
+              CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return (value as! AXUIElement)
+    }
+
+    private static func stringAttribute(
+        _ attribute: CFString,
+        from element: AXUIElement
+    ) -> String? {
+        var value: CFTypeRef?
+        let result = AXUIElementCopyAttributeValue(element, attribute, &value)
+        guard result == .success,
+              let string = value as? String,
+              !string.isEmpty else { return nil }
+        return string
     }
 }
 
@@ -3127,6 +3700,106 @@ private struct AssistantActionIconView: View {
                 height: icon.size.height * Self.presentationScale
             )
             .contentShape(Rectangle())
+    }
+}
+
+private struct UserMessageSystemActionIcon: View {
+    let systemName: String
+
+    var body: some View {
+        Image(systemName: systemName)
+            .font(.system(size: 12.5, weight: .medium))
+            .foregroundStyle(AssistantActionStyle.gray)
+            .frame(width: 15.4, height: 15.4)
+            .contentShape(Rectangle())
+    }
+}
+
+private struct InlineMessageEditor: NSViewRepresentable {
+    @Binding var text: String
+    var onPasteAttachments: () -> Bool
+    var onSubmit: () -> Void
+    var onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(text: $text)
+    }
+
+    func makeNSView(context: Context) -> InlineMessageTextView {
+        let textView = InlineMessageTextView()
+        textView.delegate = context.coordinator
+        textView.string = text
+        textView.font = .systemFont(ofSize: 14)
+        textView.textColor = NSColor.black.withAlphaComponent(0.88)
+        textView.drawsBackground = false
+        textView.isRichText = false
+        textView.allowsUndo = true
+        textView.isHorizontallyResizable = false
+        textView.isVerticallyResizable = false
+        textView.textContainerInset = NSSize(width: 12, height: 8)
+        textView.textContainer?.lineFragmentPadding = 0
+        textView.textContainer?.widthTracksTextView = true
+        textView.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
+        textView.onPasteAttachments = onPasteAttachments
+        textView.onSubmit = onSubmit
+        textView.onCancel = onCancel
+        return textView
+    }
+
+    func updateNSView(_ textView: InlineMessageTextView, context: Context) {
+        if textView.string != text {
+            textView.string = text
+        }
+        textView.onPasteAttachments = onPasteAttachments
+        textView.onSubmit = onSubmit
+        textView.onCancel = onCancel
+
+        guard !context.coordinator.didRequestFocus else { return }
+        context.coordinator.didRequestFocus = true
+        DispatchQueue.main.async {
+            textView.window?.makeFirstResponder(textView)
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        @Binding private var text: String
+        var didRequestFocus = false
+
+        init(text: Binding<String>) {
+            _text = text
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard let textView = notification.object as? NSTextView,
+                  text != textView.string else { return }
+            text = textView.string
+        }
+    }
+}
+
+private final class InlineMessageTextView: NSTextView {
+    var onPasteAttachments: (() -> Bool)?
+    var onSubmit: (() -> Void)?
+    var onCancel: (() -> Void)?
+
+    override func keyDown(with event: NSEvent) {
+        switch event.keyCode {
+        case 36, 76:
+            if event.modifierFlags.contains(.shift) {
+                super.keyDown(with: event)
+            } else {
+                onSubmit?()
+            }
+        case 53:
+            onCancel?()
+        default:
+            super.keyDown(with: event)
+        }
+    }
+
+    override func paste(_ sender: Any?) {
+        guard onPasteAttachments?() != true else { return }
+        super.paste(sender)
     }
 }
 

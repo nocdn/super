@@ -4,6 +4,12 @@ import Foundation
 @MainActor
 final class QuickChatPreferences: ObservableObject {
     static let shared = QuickChatPreferences()
+    static let defaultSystemPrompt = """
+    You are a helpful chat assistant. Answer the user's request directly and conversationally. Use Markdown when helpful.
+    """
+    static let defaultSearchToolPrompt = """
+    Use live web search when the user's question depends on current, uncertain, niche, or externally verifiable information. Use fewer searches, or none, when searching would not improve the answer. Read selected source pages when search excerpts do not provide enough evidence. In the final answer, distinguish sourced facts from inference and include the most useful source URLs.
+    """
 
     @Published var provider: QuickChatProvider {
         didSet {
@@ -54,6 +60,13 @@ final class QuickChatPreferences: ObservableObject {
                 forKey: PreferenceKey.automaticallyCollapsesAgentWork
             )
         }
+    }
+
+    @Published var systemPrompt: String {
+        didSet { defaults.set(systemPrompt, forKey: PreferenceKey.systemPrompt) }
+    }
+    @Published var searchToolPrompt: String {
+        didSet { defaults.set(searchToolPrompt, forKey: PreferenceKey.searchToolPrompt) }
     }
 
     @Published var isSearchToolEnabled: Bool {
@@ -131,6 +144,10 @@ final class QuickChatPreferences: ObservableObject {
         automaticallyCollapsesAgentWork = defaults.object(
             forKey: PreferenceKey.automaticallyCollapsesAgentWork
         ) == nil || defaults.bool(forKey: PreferenceKey.automaticallyCollapsesAgentWork)
+        systemPrompt = defaults.string(forKey: PreferenceKey.systemPrompt)
+            ?? Self.defaultSystemPrompt
+        searchToolPrompt = defaults.string(forKey: PreferenceKey.searchToolPrompt)
+            ?? Self.defaultSearchToolPrompt
         isSearchToolEnabled = defaults.bool(forKey: PreferenceKey.searchToolEnabled)
         searchProvider = QuickChatSearchProvider(
             rawValue: defaults.string(forKey: PreferenceKey.searchProvider) ?? ""
@@ -378,6 +395,7 @@ final class QuickChatPreferences: ObservableObject {
     }
 
     func configuration(
+        promptContext runtimePromptContext: QuickChatPromptRuntimeContext,
         reasoningEffortOverride: QuickChatReasoningEffort? = nil
     ) -> QuickChatConfiguration {
         let modelID = currentModelID
@@ -388,6 +406,18 @@ final class QuickChatPreferences: ObservableObject {
         )
         let selectedModel = modelsForCurrentProvider.first(where: { $0.id == modelID })
         let usableModelID = provider == .openCode && selectedModel == nil ? "" : modelID
+        let fullUserName = NSFullUserName().trimmingCharacters(in: .whitespacesAndNewlines)
+        let promptContext = QuickChatPromptTemplate.Context(
+            date: Date(),
+            provider: provider.displayName,
+            model: selectedModel?.displayName ?? modelID,
+            reasoningEffort: effort.title,
+            searchProvider: isSearchToolEnabled ? searchProvider.displayName : "Disabled",
+            runtime: runtimePromptContext,
+            userName: fullUserName.isEmpty ? NSUserName() : fullUserName,
+            computerName: Host.current().localizedName
+                ?? ProcessInfo.processInfo.hostName
+        )
         let reasoningVariant = provider == .openCode
             && effort != .automatic
             && selectedModel?.reasoningEfforts.contains(effort) == true
@@ -400,11 +430,19 @@ final class QuickChatPreferences: ObservableObject {
             reasoningEffort: effort,
             reasoningVariant: reasoningVariant,
             supportsAttachments: selectedModel?.supportsAttachments ?? (provider != .openCode),
+            systemPrompt: QuickChatPromptTemplate.resolve(
+                systemPrompt,
+                context: promptContext
+            ),
             searchTool: isSearchToolEnabled
                 ? QuickChatSearchConfiguration(
                     provider: searchProvider,
                     apiKey: searchAPIKey(for: searchProvider)
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .trimmingCharacters(in: .whitespacesAndNewlines),
+                    prompt: QuickChatPromptTemplate.resolve(
+                        searchToolPrompt,
+                        context: promptContext
+                    )
                 )
                 : nil
         )
@@ -471,6 +509,8 @@ final class QuickChatPreferences: ObservableObject {
         static let newChatTimeoutSeconds = "super.quick-chat.new-chat-timeout-seconds"
         static let automaticallyCollapsesAgentWork =
             "super.quick-chat.automatically-collapses-agent-work"
+        static let systemPrompt = "super.quick-chat.system-prompt"
+        static let searchToolPrompt = "super.quick-chat.search.prompt"
         static let searchToolEnabled = "super.quick-chat.search.enabled"
         static let searchProvider = "super.quick-chat.search.provider"
     }

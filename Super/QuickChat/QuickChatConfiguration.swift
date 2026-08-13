@@ -39,6 +39,239 @@ nonisolated enum QuickChatSearchProvider: String, CaseIterable, Identifiable, Co
 nonisolated struct QuickChatSearchConfiguration: Sendable {
     let provider: QuickChatSearchProvider
     let apiKey: String
+    let prompt: String
+}
+
+nonisolated struct QuickChatCapturedPromptContext: Sendable {
+    static let empty = QuickChatCapturedPromptContext(
+        app: "",
+        window: "",
+        selectedText: ""
+    )
+
+    let app: String
+    let window: String
+    let selectedText: String
+}
+
+nonisolated struct QuickChatPromptRuntimeContext: Sendable {
+    let captured: QuickChatCapturedPromptContext
+    let clipboard: String
+    let attachmentCount: Int
+    let attachmentNames: [String]
+    let chatStartedAt: Date
+}
+
+nonisolated enum QuickChatPromptTemplate {
+    static let supportedPlaceholders = [
+        "{dateTime}",
+        "{date}",
+        "{time}",
+        "{weekday}",
+        "{timeZone}",
+        "{locale}",
+        "{provider}",
+        "{model}",
+        "{reasoningEffort}",
+        "{searchProvider}",
+        "{app}",
+        "{window}",
+        "{selectedText}",
+        "{clipboard}",
+        "{attachmentCount}",
+        "{attachmentNames}",
+        "{chatStartedAt}",
+        "{userName}",
+        "{computerName}",
+    ]
+    static let maximumExternalTextCharacters = 20_000
+
+    private static let customDatePrefix = "{date-{"
+    private static let dateFormatTokens: [(token: String, dateFormat: String)] = [
+        ("YYYY", "yyyy"),
+        ("YY", "yy"),
+        ("DD", "dd"),
+        ("MM", "MM"),
+        ("hh", "HH"),
+        ("mm", "mm"),
+        ("ss", "ss"),
+    ]
+    private static let dateFormatSeparators = CharacterSet(charactersIn: "-_.:")
+
+    private enum CustomDateFormatParseResult {
+        case valid(String)
+        case missingSeparator
+        case unsupportedSymbol
+    }
+
+    struct Context: Sendable {
+        let date: Date
+        let provider: String
+        let model: String
+        let reasoningEffort: String
+        let searchProvider: String
+        let runtime: QuickChatPromptRuntimeContext
+        let userName: String
+        let computerName: String
+    }
+
+    static func resolve(_ template: String, context: Context) -> String {
+        let attachmentNames = context.runtime.attachmentNames.isEmpty
+            ? "None"
+            : context.runtime.attachmentNames.joined(separator: ", ")
+        let replacements = [
+            "{dateTime}": localizedDateTime(context.date),
+            "{date}": localizedDate(context.date),
+            "{time}": localizedTime(context.date),
+            "{weekday}": weekday(context.date),
+            "{timeZone}": TimeZone.current.identifier,
+            "{locale}": Locale.current.identifier,
+            "{provider}": context.provider,
+            "{model}": context.model,
+            "{reasoningEffort}": context.reasoningEffort,
+            "{searchProvider}": context.searchProvider,
+            "{app}": context.runtime.captured.app.isEmpty
+                ? "Unavailable" : context.runtime.captured.app,
+            "{window}": context.runtime.captured.window.isEmpty
+                ? "Unavailable" : context.runtime.captured.window,
+            "{selectedText}": context.runtime.captured.selectedText,
+            "{clipboard}": context.runtime.clipboard,
+            "{attachmentCount}": String(context.runtime.attachmentCount),
+            "{attachmentNames}": attachmentNames,
+            "{chatStartedAt}": localizedDateTime(context.runtime.chatStartedAt),
+            "{userName}": context.userName,
+            "{computerName}": context.computerName,
+        ]
+
+        let resolved = replacingCustomDates(in: template, date: context.date)
+        let pattern = supportedPlaceholders
+            .map(NSRegularExpression.escapedPattern(for:))
+            .joined(separator: "|")
+        guard let expression = try? NSRegularExpression(pattern: pattern) else {
+            return resolved
+        }
+        let source = resolved as NSString
+        let fullRange = NSRange(location: 0, length: source.length)
+        let result = NSMutableString(string: resolved)
+        for match in expression.matches(in: resolved, range: fullRange).reversed() {
+            let placeholder = source.substring(with: match.range)
+            guard let value = replacements[placeholder] else { continue }
+            result.replaceCharacters(in: match.range, with: value)
+        }
+        return result as String
+    }
+
+    static func boundedExternalText(_ value: String?) -> String {
+        guard let value else { return "" }
+        guard value.count > maximumExternalTextCharacters else { return value }
+        return String(value.prefix(maximumExternalTextCharacters))
+            + "\n[Content truncated by Super]"
+    }
+
+    private static func localizedDateTime(_ date: Date) -> String {
+        DateFormatter.localizedString(
+            from: date,
+            dateStyle: .long,
+            timeStyle: .short
+        )
+    }
+
+    private static func localizedDate(_ date: Date) -> String {
+        DateFormatter.localizedString(
+            from: date,
+            dateStyle: .long,
+            timeStyle: .none
+        )
+    }
+
+    private static func localizedTime(_ date: Date) -> String {
+        DateFormatter.localizedString(
+            from: date,
+            dateStyle: .none,
+            timeStyle: .short
+        )
+    }
+
+    private static func weekday(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = .current
+        formatter.dateFormat = "EEEE"
+        return formatter.string(from: date)
+    }
+
+    private static func replacingCustomDates(in template: String, date: Date) -> String {
+        var result = ""
+        var index = template.startIndex
+
+        while index < template.endIndex {
+            guard template[index...].hasPrefix(customDatePrefix) else {
+                result.append(template[index])
+                index = template.index(after: index)
+                continue
+            }
+
+            let formatStart = template.index(index, offsetBy: customDatePrefix.count)
+            guard let formatClose = template[formatStart...].firstIndex(of: "}") else {
+                result.append(contentsOf: template[index...])
+                break
+            }
+            let outerClose = template.index(after: formatClose)
+            guard outerClose < template.endIndex, template[outerClose] == "}" else {
+                result.append(contentsOf: template[index...])
+                break
+            }
+
+            let friendlyFormat = String(template[formatStart..<formatClose])
+            guard case let .valid(dateFormat) = parseCustomDateFormat(friendlyFormat) else {
+                result.append(contentsOf: template[index...outerClose])
+                index = template.index(after: outerClose)
+                continue
+            }
+            result.append(customFormattedDate(date, format: dateFormat))
+            index = template.index(after: outerClose)
+        }
+
+        return result
+    }
+
+    private static func parseCustomDateFormat(
+        _ friendlyFormat: String
+    ) -> CustomDateFormatParseResult {
+        var result = ""
+        var index = friendlyFormat.startIndex
+        var previousItemWasToken = false
+        var containsToken = false
+
+        while index < friendlyFormat.endIndex {
+            let remainder = friendlyFormat[index...]
+            if let match = dateFormatTokens.first(where: { remainder.hasPrefix($0.token) }) {
+                guard !previousItemWasToken else { return .missingSeparator }
+                result += match.dateFormat
+                index = friendlyFormat.index(index, offsetBy: match.token.count)
+                previousItemWasToken = true
+                containsToken = true
+                continue
+            }
+
+            let character = friendlyFormat[index]
+            guard character.unicodeScalars.allSatisfy(dateFormatSeparators.contains) else {
+                return .unsupportedSymbol
+            }
+            result.append(character)
+            index = friendlyFormat.index(after: index)
+            previousItemWasToken = false
+        }
+
+        return containsToken ? .valid(result) : .unsupportedSymbol
+    }
+
+    private static func customFormattedDate(_ date: Date, format: String) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.dateFormat = format
+        return formatter.string(from: date)
+    }
 }
 
 nonisolated struct QuickChatModel: Identifiable, Hashable, Sendable {
@@ -172,5 +405,6 @@ nonisolated struct QuickChatConfiguration: Sendable {
     let reasoningEffort: QuickChatReasoningEffort
     let reasoningVariant: String?
     let supportsAttachments: Bool
+    let systemPrompt: String
     let searchTool: QuickChatSearchConfiguration?
 }
