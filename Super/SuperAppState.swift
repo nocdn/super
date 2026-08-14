@@ -51,6 +51,7 @@ final class SuperAppState: ObservableObject {
     private var hasRequestedAccessibilityPermission = false
     private var hasRequestedInputMonitoringPermission = false
     private var hasRequestedPrivilegedHelperInstall = false
+    private var privilegedHelperApprovalTimer: Timer?
     private var isRelaunchingForPermissionTransition = false
     private let miniBrowserDefaultsKey = "miniBrowserEnabled"
     private let quickChatDefaultsKey = "quickChatEnabled"
@@ -430,7 +431,9 @@ final class SuperAppState: ObservableObject {
     private func presentMaxFanSpeedError(_ error: Error) {
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Could not change fan speed"
+        alert.messageText = Self.isPrivilegedHelperApprovalError(error)
+            ? "Allow Super’s privileged helper"
+            : "Could not change fan speed"
         alert.informativeText = error.localizedDescription
         alert.addButton(withTitle: "OK")
         alert.runModal()
@@ -439,7 +442,9 @@ final class SuperAppState: ObservableObject {
     private func presentNoSleepLidCloseError(_ error: Error) {
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Could not change lid-close sleep"
+        alert.messageText = Self.isPrivilegedHelperApprovalError(error)
+            ? "Allow Super’s privileged helper"
+            : "Could not change lid-close sleep"
         alert.informativeText = error.localizedDescription
         alert.addButton(withTitle: "OK")
         alert.runModal()
@@ -457,6 +462,41 @@ final class SuperAppState: ObservableObject {
     func refreshPrivilegedHelperStatus() {
         privilegedHelperStatusText = SuperPrivilegedHelperClient.statusText
         privilegedHelperActionTitle = SuperPrivilegedHelperClient.actionTitle
+        if SuperPrivilegedHelperClient.registrationStatus == .requiresApproval {
+            startPrivilegedHelperApprovalPolling()
+        }
+    }
+
+    private func startPrivilegedHelperApprovalPolling() {
+        guard privilegedHelperApprovalTimer == nil else {
+            return
+        }
+        SuperLog.info("started privileged helper approval polling")
+        privilegedHelperApprovalTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self else {
+                return
+            }
+            self.privilegedHelperStatusText = SuperPrivilegedHelperClient.statusText
+            self.privilegedHelperActionTitle = SuperPrivilegedHelperClient.actionTitle
+            if SuperPrivilegedHelperClient.registrationStatus == .enabled {
+                SuperLog.info("privileged helper approval detected while polling")
+                self.stopPrivilegedHelperApprovalPolling()
+            }
+        }
+    }
+
+    private func stopPrivilegedHelperApprovalPolling() {
+        privilegedHelperApprovalTimer?.invalidate()
+        privilegedHelperApprovalTimer = nil
+    }
+
+    private static func isPrivilegedHelperApprovalError(_ error: Error) -> Bool {
+        if let helperError = error as? SuperPrivilegedHelperError {
+            if case .requiresApproval = helperError {
+                return true
+            }
+        }
+        return SuperPrivilegedHelperClient.registrationStatus == .requiresApproval
     }
 
     func setNoSleepLidCloseEnabled(_ isEnabled: Bool) {
@@ -507,6 +547,7 @@ final class SuperAppState: ObservableObject {
 
     func installPrivilegedHelper(presentError: Bool = true) {
         SuperLog.info("privileged helper install requested; status=\(SuperPrivilegedHelperClient.registrationStatus.privilegedHelperLogDescription)")
+        startPrivilegedHelperApprovalPolling()
         NSApp.activate(ignoringOtherApps: true)
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
@@ -514,10 +555,13 @@ final class SuperAppState: ObservableObject {
                 SuperLog.info("privileged helper install finished; status=\(SuperPrivilegedHelperClient.registrationStatus.privilegedHelperLogDescription)")
             } catch {
                 SuperLog.error("privileged helper install failed", error: error)
-                if presentError {
+                let stillWaiting = Self.isPrivilegedHelperApprovalError(error)
+                if presentError, !stillWaiting {
                     await MainActor.run {
                         self?.presentPrivilegedHelperError(error)
                     }
+                } else if stillWaiting {
+                    SuperLog.info("still waiting for privileged helper approval; will keep polling")
                 }
             }
             await MainActor.run {
@@ -542,6 +586,13 @@ final class SuperAppState: ObservableObject {
         refreshPrivilegedHelperStatus()
         guard SuperPrivilegedHelperClient.needsUserAction else {
             SuperLog.info("privileged helper already installed; skipping launch prompt")
+            return
+        }
+
+        if SuperPrivilegedHelperClient.registrationStatus == .requiresApproval {
+            SuperLog.info("privileged helper already waiting for Login Items approval; polling")
+            hasRequestedPrivilegedHelperInstall = true
+            startPrivilegedHelperApprovalPolling()
             return
         }
 

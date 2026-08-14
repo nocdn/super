@@ -1135,7 +1135,9 @@ private struct GeneralSettingsView: View {
             HStack {
                 SettingLabel(
                     title: "Privileged helper",
-                    subtitle: "One administrator approval covers fan speed, lid-close sleep, and future Super root work."
+                    subtitle: appState.privilegedHelperStatusText == "Waiting for approval"
+                        ? "Allow Super Privileged Helper in the system notification or in Login Items & Extensions. Super checks every second until it is on."
+                        : "One administrator approval covers fan speed, lid-close sleep, and future Super root work."
                 )
                 Spacer()
                 Text(appState.privilegedHelperStatusText)

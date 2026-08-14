@@ -18,7 +18,7 @@ enum SuperPrivilegedHelperError: LocalizedError, Sendable {
         case .missingHelperBinary:
             return "Super’s privileged helper is missing from the app bundle."
         case .requiresApproval:
-            return "Turn on Super Privileged Helper in System Settings → General → Login Items & Extensions, then try again."
+            return "Allow Super Privileged Helper in the system notification or in System Settings → General → Login Items & Extensions. Super will keep checking until it is on."
         case .registrationFailed(let error):
             return "Could not install Super’s privileged helper: \(error.localizedDescription)"
         case .notEnabled:
@@ -51,8 +51,10 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
     nonisolated(unsafe) private var heartbeatTimer: DispatchSourceTimer?
 
     private static let cdHashDefaultsKey = "super.privileged-helper.signing-identity"
-    private static let xpcTimeout: TimeInterval = 90
-    private static let startupTimeout: TimeInterval = 10
+    nonisolated private static let xpcTimeout: TimeInterval = 90
+    nonisolated private static let startupTimeout: TimeInterval = 15
+    nonisolated private static let approvalTimeout: TimeInterval = 180
+    nonisolated private static let approvalPollInterval: TimeInterval = 0.5
 
     nonisolated static var registrationStatus: SMAppService.Status {
         SMAppService.daemon(plistName: SuperPrivilegedXPC.plistName).status
@@ -63,7 +65,7 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
         case .enabled:
             return "Installed"
         case .requiresApproval:
-            return "Needs approval"
+            return "Waiting for approval"
         case .notFound:
             return "Not found"
         case .notRegistered:
@@ -145,11 +147,11 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
     }
 
     nonisolated func installOrOpenSettings() throws {
-        if Self.registrationStatus == .requiresApproval {
-            SMAppService.openSystemSettingsLoginItems()
-            throw SuperPrivilegedHelperError.requiresApproval
-        }
         try ensureReady()
+    }
+
+    nonisolated var isWaitingForApproval: Bool {
+        Self.registrationStatus == .requiresApproval
     }
 
     nonisolated private func invoke(
@@ -196,39 +198,20 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
                 } catch {
                     SuperLog.warning("privileged helper unregister failed; \(error.localizedDescription)")
                 }
-                do {
-                    try service.register()
-                } catch {
-                    throw SuperPrivilegedHelperError.registrationFailed(error)
-                }
+                try registerIgnoringPendingApproval(service)
             }
         case .requiresApproval:
-            SMAppService.openSystemSettingsLoginItems()
-            throw SuperPrivilegedHelperError.requiresApproval
+            SuperLog.info("privileged helper already waiting for Login Items approval")
         case .notRegistered, .notFound:
             SuperLog.info("registering privileged helper via SMAppService.daemon; status=\(service.status.logDescription)")
-            do {
-                try service.register()
-            } catch {
-                throw SuperPrivilegedHelperError.registrationFailed(error)
-            }
+            try registerIgnoringPendingApproval(service)
         @unknown default:
             SuperLog.info("registering privileged helper for unknown status \(service.status.rawValue)")
-            do {
-                try service.register()
-            } catch {
-                throw SuperPrivilegedHelperError.registrationFailed(error)
-            }
+            try registerIgnoringPendingApproval(service)
         }
 
-        switch service.status {
-        case .enabled:
-            break
-        case .requiresApproval:
-            SMAppService.openSystemSettingsLoginItems()
-            throw SuperPrivilegedHelperError.requiresApproval
-        default:
-            throw SuperPrivilegedHelperError.notEnabled
+        if service.status != .enabled {
+            try waitUntilEnabled()
         }
 
         if let bundledIdentity {
@@ -237,16 +220,55 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
         try waitUntilReachable()
     }
 
+    /// `register()` often throws as soon as macOS posts the Login Items prompt.
+    /// That is not a failure — wait for the user to allow the helper.
+    nonisolated private func registerIgnoringPendingApproval(_ service: SMAppService) throws {
+        do {
+            try service.register()
+        } catch {
+            SuperLog.warning(
+                "SMAppService.register returned an error while the system prompt may still be up; status=\(service.status.logDescription); \(error.localizedDescription)"
+            )
+        }
+        if service.status == .notFound {
+            throw SuperPrivilegedHelperError.notEnabled
+        }
+    }
+
+    nonisolated private func waitUntilEnabled() throws {
+        let service = SMAppService.daemon(plistName: SuperPrivilegedXPC.plistName)
+        if service.status == .enabled {
+            return
+        }
+
+        SuperLog.info("waiting for privileged helper approval; status=\(service.status.logDescription)")
+        SMAppService.openSystemSettingsLoginItems()
+        let deadline = Date().addingTimeInterval(Self.approvalTimeout)
+        while Date() < deadline {
+            if service.status == .enabled {
+                SuperLog.info("privileged helper is now enabled")
+                return
+            }
+            Thread.sleep(forTimeInterval: Self.approvalPollInterval)
+        }
+        SuperLog.warning("privileged helper still not approved; status=\(service.status.logDescription)")
+        if service.status == .requiresApproval {
+            throw SuperPrivilegedHelperError.requiresApproval
+        }
+        throw SuperPrivilegedHelperError.notEnabled
+    }
+
     nonisolated private func waitUntilReachable() throws {
         let deadline = Date().addingTimeInterval(Self.startupTimeout)
         var lastError: Error = SuperPrivilegedHelperError.unreachable
         while Date() < deadline {
+            invalidateConnection()
             do {
                 try ping()
                 return
             } catch {
                 lastError = error
-                Thread.sleep(forTimeInterval: 0.2)
+                Thread.sleep(forTimeInterval: 0.25)
             }
         }
         throw lastError
@@ -415,7 +437,7 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
                 result = value
                 resultLock.unlock()
             }
-            let deadline = Date().addingTimeInterval(Self.xpcTimeout + Self.startupTimeout + 5)
+            let deadline = Date().addingTimeInterval(Self.approvalTimeout + Self.xpcTimeout + Self.startupTimeout + 5)
             while Date() < deadline {
                 resultLock.lock()
                 let snapshot = result
@@ -437,7 +459,7 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
             resultLock.unlock()
             semaphore.signal()
         }
-        if semaphore.wait(timeout: .now() + Self.xpcTimeout + Self.startupTimeout + 5) == .timedOut {
+        if semaphore.wait(timeout: .now() + Self.approvalTimeout + Self.xpcTimeout + Self.startupTimeout + 5) == .timedOut {
             throw SuperPrivilegedHelperError.timeout
         }
         resultLock.lock()
