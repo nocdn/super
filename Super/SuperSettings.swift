@@ -7,6 +7,7 @@ nonisolated enum SuperPreferenceKey {
     static let purePasteStripNewlines = "super.pure-paste.strip-newlines"
     static let purePasteStripSpaces = "super.pure-paste.strip-spaces"
     static let purePasteAutomaticallyPurify = "super.pure-paste.automatically-purify"
+    static let purePasteConvertHEICImages = "super.pure-paste.convert-heic-images"
     static let contextMenuAirDrop = ContextMenuPreferences.airDropEnabled
     static let contextMenuDimensions = ContextMenuPreferences.dimensionsEnabled
     static let clipboardJSScript = "super.clipboard-js.script"
@@ -95,6 +96,17 @@ final class SuperSettings: ObservableObject {
         }
     }
 
+    /// When enabled, Pure Paste replaces a copied HEIC/HEIF image on the
+    /// clipboard with a high-quality JPEG of the same photo.
+    @Published var purePasteConvertHEICImages: Bool {
+        didSet {
+            defaults.set(
+                purePasteConvertHEICImages,
+                forKey: SuperPreferenceKey.purePasteConvertHEICImages
+            )
+        }
+    }
+
     /// When enabled, Finder’s file context menu includes an AirDrop action via Super’s Finder Sync extension.
     @Published var contextMenuAirDropEnabled: Bool {
         didSet {
@@ -163,6 +175,7 @@ final class SuperSettings: ObservableObject {
             SuperPreferenceKey.purePasteStripNewlines: false,
             SuperPreferenceKey.purePasteStripSpaces: true,
             SuperPreferenceKey.purePasteAutomaticallyPurify: false,
+            SuperPreferenceKey.purePasteConvertHEICImages: false,
             SuperPreferenceKey.contextMenuAirDrop: false,
             SuperPreferenceKey.contextMenuDimensions: false,
             SuperPreferenceKey.clipboardJSScript: Self.defaultClipboardJSScript,
@@ -184,6 +197,9 @@ final class SuperSettings: ObservableObject {
             ?? true
         purePasteAutomaticallyPurify = defaults.object(
             forKey: SuperPreferenceKey.purePasteAutomaticallyPurify
+        ) as? Bool ?? false
+        purePasteConvertHEICImages = defaults.object(
+            forKey: SuperPreferenceKey.purePasteConvertHEICImages
         ) as? Bool ?? false
         contextMenuAirDropEnabled = defaults.object(
             forKey: SuperPreferenceKey.contextMenuAirDrop

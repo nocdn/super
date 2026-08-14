@@ -172,6 +172,7 @@ final class SuperAppState: ObservableObject {
         self.purePasteController.setStripLeadingTrailingNewlines(settings.purePasteStripNewlines)
         self.purePasteController.setStripLeadingTrailingSpaces(settings.purePasteStripSpaces)
         self.purePasteController.setAutomaticallyPurify(settings.purePasteAutomaticallyPurify)
+        self.purePasteController.setConvertHEICImages(settings.purePasteConvertHEICImages)
         settings.$brightScreenReminderDelay
             .dropFirst()
             .sink { [weak self] delay in
@@ -208,6 +209,12 @@ final class SuperAppState: ObservableObject {
                 self?.purePasteController.setAutomaticallyPurify(automaticallyPurify)
                 // Register/unregister the paste-action hotkey with auto-purify mode.
                 self?.globalHotKeyController.shortcutsDidChange()
+            }
+            .store(in: &settingsCancellables)
+        settings.$purePasteConvertHEICImages
+            .dropFirst()
+            .sink { [weak self] convert in
+                self?.purePasteController.setConvertHEICImages(convert)
             }
             .store(in: &settingsCancellables)
 

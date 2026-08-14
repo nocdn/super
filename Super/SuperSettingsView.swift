@@ -1005,6 +1005,13 @@ private struct PurePasteSettingsView: View {
             )
             .disabled(!appState.featurePermissionsGranted || !appState.purePasteEnabled)
 
+            SwitchSettingRow(
+                isOn: $settings.purePasteConvertHEICImages,
+                title: "Convert HEIC images",
+                subtitle: "On copy of a HEIC image, replaces the clipboard with a high-quality JPEG of the same photo."
+            )
+            .disabled(!appState.featurePermissionsGranted || !appState.purePasteEnabled)
+
             if !settings.purePasteAutomaticallyPurify {
                 KeyboardShortcutSettingRow(action: .pastePlainText)
                     .disabled(!appState.featurePermissionsGranted || !appState.purePasteEnabled)
