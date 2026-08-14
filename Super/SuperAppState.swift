@@ -25,6 +25,8 @@ final class SuperAppState: ObservableObject {
     @Published private(set) var monitorCopyFolderPath: String?
     @Published private(set) var featurePermissionsGranted: Bool
     @Published private(set) var featurePermissionStatusText: String
+    @Published private(set) var privilegedHelperStatusText: String
+    @Published private(set) var privilegedHelperActionTitle: String?
 
     private let miniBrowserController: MiniBrowserController
     private let quickChatController: QuickChatController
@@ -48,6 +50,7 @@ final class SuperAppState: ObservableObject {
     private var noSleepLidCloseEnabledBySuper = false
     private var hasRequestedAccessibilityPermission = false
     private var hasRequestedInputMonitoringPermission = false
+    private var hasRequestedPrivilegedHelperInstall = false
     private var isRelaunchingForPermissionTransition = false
     private let miniBrowserDefaultsKey = "miniBrowserEnabled"
     private let quickChatDefaultsKey = "quickChatEnabled"
@@ -106,6 +109,8 @@ final class SuperAppState: ObservableObject {
         self.permissionState = initialPermissionState
         self.featurePermissionsGranted = initialPermissionState.allGranted
         self.featurePermissionStatusText = initialPermissionState.menuStatusText
+        self.privilegedHelperStatusText = SuperPrivilegedHelperClient.statusText
+        self.privilegedHelperActionTitle = SuperPrivilegedHelperClient.actionTitle
         self.loginItemStatus = SMAppService.mainApp.status
 
         // Mini browser is session-only: always start closed on launch so it never
@@ -245,7 +250,7 @@ final class SuperAppState: ObservableObject {
 
         SuperLog.info(
             """
-            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); permissions=\(initialPermissionState.logDescription); miniBrowserEnabled=\(miniBrowserEnabled); quickChatEnabled=\(quickChatEnabled); middleClickEnabled=\(middleClickEnabled); stableMouseEnabled=\(stableMouseEnabled); windowManagementEnabled=\(windowManagementEnabled); brightScreenEnabled=\(brightScreenEnabled); noSleepLidCloseEnabled=\(noSleepLidCloseEnabled); maxFanSpeedEnabled=\(maxFanSpeedEnabled); clipboardJSEnabled=\(clipboardJSEnabled); purePasteEnabled=\(purePasteEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
+            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); privilegedHelper=\(privilegedHelperStatusText); permissions=\(initialPermissionState.logDescription); miniBrowserEnabled=\(miniBrowserEnabled); quickChatEnabled=\(quickChatEnabled); middleClickEnabled=\(middleClickEnabled); stableMouseEnabled=\(stableMouseEnabled); windowManagementEnabled=\(windowManagementEnabled); brightScreenEnabled=\(brightScreenEnabled); noSleepLidCloseEnabled=\(noSleepLidCloseEnabled); maxFanSpeedEnabled=\(maxFanSpeedEnabled); clipboardJSEnabled=\(clipboardJSEnabled); purePasteEnabled=\(purePasteEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
             """
         )
 
@@ -259,6 +264,8 @@ final class SuperAppState: ObservableObject {
             self?.schedulePermissionRefresh()
             self?.refreshNoSleepLidCloseFromSystem(reason: "launch")
             self?.scheduleNoSleepLidCloseRefresh()
+            self?.refreshPrivilegedHelperStatus()
+            self?.requestPrivilegedHelperInstallIfReady()
             FinderSyncExtensionSupport.enableIfNeeded()
             ContextMenuAirDropService.shared.start()
         }
@@ -378,8 +385,6 @@ final class SuperAppState: ObservableObject {
         globalHotKeyController.shortcutsDidChange()
     }
 
-    /// Toggles kernel lid-close sleep via `sudo pmset`. Menu state always re-syncs from
-    /// the live `SleepDisabled` flag so the checkmark stays accurate.
     func setMaxFanSpeedEnabled(_ isEnabled: Bool) {
         guard !maxFanSpeedIsBusy else {
             SuperLog.info("max fan speed toggle ignored because a change is already in progress")
@@ -417,6 +422,7 @@ final class SuperAppState: ObservableObject {
                     self.presentMaxFanSpeedError(failure)
                 }
                 self.maxFanSpeedIsBusy = false
+                self.refreshPrivilegedHelperStatus()
             }
         }
     }
@@ -428,6 +434,29 @@ final class SuperAppState: ObservableObject {
         alert.informativeText = error.localizedDescription
         alert.addButton(withTitle: "OK")
         alert.runModal()
+    }
+
+    private func presentNoSleepLidCloseError(_ error: Error) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Could not change lid-close sleep"
+        alert.informativeText = error.localizedDescription
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+    }
+
+    private func presentPrivilegedHelperError(_ error: Error) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Could not install privileged helper"
+        alert.informativeText = error.localizedDescription
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+    }
+
+    func refreshPrivilegedHelperStatus() {
+        privilegedHelperStatusText = SuperPrivilegedHelperClient.statusText
+        privilegedHelperActionTitle = SuperPrivilegedHelperClient.actionTitle
     }
 
     func setNoSleepLidCloseEnabled(_ isEnabled: Bool) {
@@ -448,30 +477,112 @@ final class SuperAppState: ObservableObject {
         SuperLog.info("no sleep lid close toggle requested; isEnabled=\(isEnabled); currentlyEnabled=\(currentlyEnabled)")
         noSleepLidCloseIsBusy = true
 
-        // Bring Super forward so the Touch ID / password sheet is visible for a menu-bar app.
+        // Bring Super forward so the helper install sheet is visible for a menu-bar app.
         NSApp.activate(ignoringOtherApps: true)
 
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
-            let changeSucceeded: Bool
+            var failure: Error?
 
             do {
                 try self.noSleepLidCloseController.setSleepDisabled(isEnabled)
-                changeSucceeded = true
                 SuperLog.info("no sleep lid close privileged change succeeded; requested=\(isEnabled)")
             } catch {
-                changeSucceeded = false
+                failure = error
                 SuperLog.error("no sleep lid close privileged change failed", error: error)
             }
 
             await MainActor.run {
-                if changeSucceeded {
+                if failure == nil {
                     self.noSleepLidCloseEnabledBySuper = isEnabled
+                } else if let failure {
+                    self.presentNoSleepLidCloseError(failure)
                 }
                 self.noSleepLidCloseIsBusy = false
                 self.refreshNoSleepLidCloseFromSystem(reason: "after toggle")
+                self.refreshPrivilegedHelperStatus()
             }
         }
+    }
+
+    func installPrivilegedHelper(presentError: Bool = true) {
+        SuperLog.info("privileged helper install requested; status=\(SuperPrivilegedHelperClient.registrationStatus.privilegedHelperLogDescription)")
+        NSApp.activate(ignoringOtherApps: true)
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                try SuperPrivilegedHelperClient.shared.installOrOpenSettings()
+                SuperLog.info("privileged helper install finished; status=\(SuperPrivilegedHelperClient.registrationStatus.privilegedHelperLogDescription)")
+            } catch {
+                SuperLog.error("privileged helper install failed", error: error)
+                if presentError {
+                    await MainActor.run {
+                        self?.presentPrivilegedHelperError(error)
+                    }
+                }
+            }
+            await MainActor.run {
+                self?.refreshPrivilegedHelperStatus()
+            }
+        }
+    }
+
+    /// After Input Monitoring and Accessibility are both granted, ask once to install
+    /// the privileged helper. Never stacks on top of those permission prompts.
+    private func requestPrivilegedHelperInstallIfReady() {
+        guard featurePermissionsGranted else {
+            return
+        }
+        guard !isRelaunchingForPermissionTransition else {
+            return
+        }
+        guard !hasRequestedPrivilegedHelperInstall else {
+            return
+        }
+
+        refreshPrivilegedHelperStatus()
+        guard SuperPrivilegedHelperClient.needsUserAction else {
+            SuperLog.info("privileged helper already installed; skipping launch prompt")
+            return
+        }
+
+        hasRequestedPrivilegedHelperInstall = true
+        SuperLog.info("scheduling privileged helper install prompt after required permissions")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) { [weak self] in
+            self?.presentPrivilegedHelperInstallPromptIfNeeded()
+        }
+    }
+
+    private func presentPrivilegedHelperInstallPromptIfNeeded() {
+        guard featurePermissionsGranted else {
+            hasRequestedPrivilegedHelperInstall = false
+            SuperLog.info("privileged helper install prompt deferred because required permissions were revoked")
+            return
+        }
+        guard !isRelaunchingForPermissionTransition else {
+            hasRequestedPrivilegedHelperInstall = false
+            return
+        }
+
+        refreshPrivilegedHelperStatus()
+        guard SuperPrivilegedHelperClient.needsUserAction else {
+            return
+        }
+
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Install Super’s privileged helper?"
+        alert.informativeText = "Fan speed and lid-close sleep need a one-time administrator approval. After that Super will not ask again."
+        alert.addButton(withTitle: "Install…")
+        alert.addButton(withTitle: "Later")
+        SuperLog.info("presenting privileged helper install prompt")
+        let response = alert.runModal()
+        guard response == .alertFirstButtonReturn else {
+            SuperLog.info("privileged helper install prompt deferred by user")
+            return
+        }
+
+        installPrivilegedHelper(presentError: true)
     }
 
     func prepareForTermination() {
@@ -480,16 +591,17 @@ final class SuperAppState: ObservableObject {
         clipboardJSController.setEnabled(false)
         stableMouseController.prepareForTermination()
         brightScreenController.prepareForTermination()
-        // Restore normal lid sleep when credentials are still cached (no prompt on quit).
-        // Avoid interactive sudo here — a Touch ID sheet would hang app termination.
+        // Restore via the already-installed helper. Do not register here — a
+        // Touch ID sheet would hang app termination. The daemon also restores
+        // fans if Super is killed before this runs.
         if maxFanSpeedEnabled {
-            SuperLog.info("restoring automatic fan control on termination (non-interactive)")
+            SuperLog.info("restoring automatic fan control on termination")
             let restored = maxFanSpeedController.tryRestoreWithoutPrompt()
             if restored {
                 maxFanSpeedController.setEnabled(false)
                 maxFanSpeedReminderController.setMaxFanSpeedEnabled(false)
             } else {
-                SuperLog.warning("fans may still be at maximum after Super quit; toggle Max fan speed off from a new Super session or restart")
+                SuperLog.warning("fans may still be at maximum after Super quit; the privileged helper will restore them if it is running")
             }
         }
 
@@ -500,7 +612,7 @@ final class SuperAppState: ObservableObject {
                 noSleepLidCloseReminderController.setNoSleepEnabled(false)
             }
             if !restored {
-                SuperLog.warning("SleepDisabled still on after Super quit; toggle it off from Super or run: sudo pmset -a disablesleep 0")
+                SuperLog.warning("SleepDisabled still on after Super quit; toggle No Sleep off from Super or reinstall the privileged helper")
             }
         }
     }
@@ -763,6 +875,7 @@ final class SuperAppState: ObservableObject {
         featurePermissionStatusText = currentState.menuStatusText
         requestRequiredPermissionsIfNeeded()
         applyFeatureActivation(reason: "permission state changed")
+        requestPrivilegedHelperInstallIfReady()
     }
 
     private func requestRequiredPermissionsIfNeeded() {

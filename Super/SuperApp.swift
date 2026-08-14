@@ -8,10 +8,6 @@ struct SuperApp: App {
     @StateObject private var appState: SuperAppState
 
     init() {
-        if MaxFanSpeedController.shouldRunCLI {
-            exit(MaxFanSpeedController.runCLI())
-        }
-
         if ClipboardJavaScriptRunner.shouldRun {
             exit(ClipboardJavaScriptRunner.runFromStandardInput())
         }

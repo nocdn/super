@@ -7,7 +7,7 @@ import IOKit
 /// Layout matches the AppleSMC `IOConnectCallStructMethod` parameter block used
 /// by Macs Fan Control’s helper and open-source Apple Silicon controllers
 /// (ThermalForge / macos-smc-fan). Reads work unprivileged; writes require root.
-final class SMCConnection {
+public final class SMCConnection: @unchecked Sendable {
     private enum Command: UInt8 {
         case readBytes = 5
         case writeBytes = 6
@@ -63,7 +63,7 @@ final class SMCConnection {
 
     private let connection: io_connect_t
 
-    init?() {
+    public init?() {
         var iterator: io_iterator_t = 0
         defer { IOObjectRelease(iterator) }
 
@@ -92,11 +92,11 @@ final class SMCConnection {
         IOServiceClose(connection)
     }
 
-    func keyExists(_ key: String) -> Bool {
+    public func keyExists(_ key: String) -> Bool {
         getKeyInfo(key) != nil
     }
 
-    func getKeyInfo(_ key: String) -> (size: UInt32, type: String)? {
+    public func getKeyInfo(_ key: String) -> (size: UInt32, type: String)? {
         var input = Param()
         var output = Param()
         input.key = Self.fourCharCode(key)
@@ -107,7 +107,7 @@ final class SMCConnection {
         return (output.keyInfo.dataSize, Self.fourCharString(output.keyInfo.dataType))
     }
 
-    func readKey(_ key: String) -> (success: Bool, bytes: [UInt8], size: UInt32) {
+    public func readKey(_ key: String) -> (success: Bool, bytes: [UInt8], size: UInt32) {
         var input = Param()
         var output = Param()
         input.key = Self.fourCharCode(key)
@@ -132,7 +132,7 @@ final class SMCConnection {
         return (true, bytes, dataSize)
     }
 
-    func writeKey(_ key: String, bytes: [UInt8]) -> Bool {
+    public func writeKey(_ key: String, bytes: [UInt8]) -> Bool {
         var input = Param()
         var info = Param()
         input.key = Self.fourCharCode(key)
@@ -151,7 +151,7 @@ final class SMCConnection {
         return output.result == 0
     }
 
-    func readUInt8(_ key: String) -> UInt8? {
+    public func readUInt8(_ key: String) -> UInt8? {
         let result = readKey(key)
         guard result.success, !result.bytes.isEmpty else {
             return nil
@@ -159,7 +159,7 @@ final class SMCConnection {
         return result.bytes[0]
     }
 
-    func readFloat(_ key: String) -> Float? {
+    public func readFloat(_ key: String) -> Float? {
         let result = readKey(key)
         guard result.success, result.size == 4, result.bytes.count >= 4 else {
             return nil
@@ -169,11 +169,11 @@ final class SMCConnection {
         return value
     }
 
-    func writeUInt8(_ key: String, _ value: UInt8) -> Bool {
+    public func writeUInt8(_ key: String, _ value: UInt8) -> Bool {
         writeKey(key, bytes: [value])
     }
 
-    func writeFloat(_ key: String, _ value: Float) -> Bool {
+    public func writeFloat(_ key: String, _ value: Float) -> Bool {
         var v = value
         let bytes = withUnsafeBytes(of: &v) { Array($0) }
         return writeKey(key, bytes: bytes)

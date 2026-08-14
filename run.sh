@@ -218,6 +218,8 @@ install_app() {
 choose_signing_args
 
 echo "==> Stopping previous Super instances..."
+# Leave SuperPrivilegedHelper running until Super exits so quit-time
+# XPC restore can still put fans / SleepDisabled back.
 pkill -x Super 2>/dev/null || true
 pkill -x SuperFinderSync 2>/dev/null || true
 pkill -f "Super.app/Contents/MacOS/Super" 2>/dev/null || true
@@ -275,6 +277,15 @@ fi
 INSTALLED_APP="${INSTALL_DIR}/${APP_NAME}"
 
 install_app "${BUILT_APP}" "${INSTALLED_APP}"
+
+# Bounce the LaunchDaemon so launchd execs the newly copied helper binary.
+# Super has already quit (and restored) before we get here.
+if launchctl kickstart -k system/bartoszbak.org.Super.PrivilegedHelper >/dev/null 2>&1; then
+  echo "==> Restarted SuperPrivilegedHelper via launchctl kickstart"
+elif pgrep -x SuperPrivilegedHelper >/dev/null 2>&1; then
+  echo "==> Restarting SuperPrivilegedHelper so launchd loads the new binary..."
+  pkill -x SuperPrivilegedHelper 2>/dev/null || true
+fi
 
 mkdir -p "${IDENTITY_STATE_DIR}"
 maybe_flag_identity_change_reset "${INSTALLED_APP}"

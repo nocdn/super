@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>bartoszbak.org.Super.PrivilegedHelper</string>
+	<key>BundleProgram</key>
+	<string>Contents/MacOS/SuperPrivilegedHelper</string>
+	<key>MachServices</key>
+	<dict>
+		<key>bartoszbak.org.Super.PrivilegedHelper</key>
+		<true/>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>AssociatedBundleIdentifiers</key>
+	<array>
+		<string>bartoszbak.org.Super</string>
+	</array>
+</dict>
+</plist>

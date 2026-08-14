@@ -1131,6 +1131,24 @@ private struct GeneralSettingsView: View {
                 Text(appState.featurePermissionStatusText)
                     .foregroundStyle(.secondary)
             }
+
+            HStack {
+                SettingLabel(
+                    title: "Privileged helper",
+                    subtitle: "One administrator approval covers fan speed, lid-close sleep, and future Super root work."
+                )
+                Spacer()
+                Text(appState.privilegedHelperStatusText)
+                    .foregroundStyle(.secondary)
+                if let actionTitle = appState.privilegedHelperActionTitle {
+                    Button(actionTitle) {
+                        appState.installPrivilegedHelper()
+                    }
+                }
+            }
+            .onAppear {
+                appState.refreshPrivilegedHelperStatus()
+            }
         }
     }
 }
