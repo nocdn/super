@@ -8,6 +8,10 @@ struct SuperApp: App {
     @StateObject private var appState: SuperAppState
 
     init() {
+        if MaxFanSpeedController.shouldRunCLI {
+            exit(MaxFanSpeedController.runCLI())
+        }
+
         if ClipboardJavaScriptRunner.shouldRun {
             exit(ClipboardJavaScriptRunner.runFromStandardInput())
         }
@@ -33,7 +37,7 @@ struct SuperApp: App {
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
         .windowToolbarStyle(.unified)
-        .defaultSize(width: 720, height: 420)
+        .defaultSize(width: 720, height: 440)
         .windowResizability(.contentSize)
     }
 }
@@ -112,6 +116,8 @@ private struct SuperMenuBarContent: View {
         .disabled(appState.noSleepLidCloseIsBusy)
         .help("Reflects the live lid-close sleep state. When enabled, keeps the Mac awake when the lid closes and reminds you after two hours. Shortcut: Option-Command-S.")
 
+        maxFanSpeedMenuToggle
+
         Toggle(
             "Clipboard JS",
             isOn: Binding(
@@ -149,6 +155,30 @@ private struct SuperMenuBarContent: View {
             NSApplication.shared.terminate(nil)
         }
         .keyboardShortcut("q", modifiers: .command)
+    }
+
+    @ViewBuilder
+    private var maxFanSpeedMenuToggle: some View {
+        let toggle = Toggle(
+            "Max fan speed",
+            isOn: Binding(
+                get: { appState.maxFanSpeedEnabled },
+                set: { appState.setMaxFanSpeedEnabled($0) }
+            )
+        )
+        .disabled(appState.maxFanSpeedIsBusy)
+        .help({
+            if let shortcut = settings.maxFanSpeedShortcut {
+                return "Runs all fans at the SMC firmware maximum. Restores automatic control when off. Shortcut: \(shortcut.displayString)."
+            }
+            return "Runs all fans at the SMC firmware maximum. Restores automatic control when off. Assign a shortcut in Settings."
+        }())
+
+        if let shortcut = settings.maxFanSpeedShortcut, let key = shortcut.menuKeyEquivalent {
+            toggle.keyboardShortcut(key, modifiers: shortcut.menuModifiers)
+        } else {
+            toggle
+        }
     }
 
     @ViewBuilder

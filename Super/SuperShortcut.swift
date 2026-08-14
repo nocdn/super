@@ -7,6 +7,7 @@ nonisolated enum SuperShortcutAction: String, CaseIterable, Identifiable, Sendab
     case toggleMiniBrowser
     case toggleBrightScreen
     case toggleNoSleepLidClose
+    case toggleMaxFanSpeed
     case pastePlainText
 
     var id: String { rawValue }
@@ -19,6 +20,8 @@ nonisolated enum SuperShortcutAction: String, CaseIterable, Identifiable, Sendab
             return "Bright Screen"
         case .toggleNoSleepLidClose:
             return "No sleep on lid close"
+        case .toggleMaxFanSpeed:
+            return "Max fan speed"
         case .pastePlainText:
             return "Paste as plain text"
         }
@@ -32,6 +35,8 @@ nonisolated enum SuperShortcutAction: String, CaseIterable, Identifiable, Sendab
             return "Keyboard shortcut to enable or disable boosted display brightness."
         case .toggleNoSleepLidClose:
             return "Keyboard shortcut to allow or prevent sleep when the lid closes."
+        case .toggleMaxFanSpeed:
+            return "Keyboard shortcut to run fans at the SMC maximum or restore automatic control."
         case .pastePlainText:
             return "Keyboard shortcut to paste the clipboard as plain text."
         }
@@ -43,6 +48,7 @@ nonisolated enum SuperShortcutAction: String, CaseIterable, Identifiable, Sendab
         case .toggleBrightScreen: return 2
         case .toggleNoSleepLidClose: return 3
         case .pastePlainText: return 4
+        case .toggleMaxFanSpeed: return 5
         }
     }
 }
@@ -108,6 +114,11 @@ nonisolated struct SuperShortcut: Codable, Equatable, Sendable {
         keyCode: UInt32(kVK_ANSI_V),
         modifiers: [.command, .shift],
         keyLabel: "V"
+    )
+    static let defaultMaxFanSpeed = SuperShortcut(
+        keyCode: UInt32(kVK_ANSI_F),
+        modifiers: [.command, .option],
+        keyLabel: "F"
     )
 
     /// SwiftUI menu-bar keyboard shortcut key, when it can be represented cleanly.

@@ -4,6 +4,7 @@ import Foundation
 nonisolated enum SuperPreferenceKey {
     static let brightScreenReminderDelay = "super.reminders.bright-screen-delay"
     static let noSleepLidCloseReminderDelay = "super.reminders.no-sleep-lid-close-delay"
+    static let maxFanSpeedReminderDelay = "super.reminders.max-fan-speed-delay"
     static let purePasteStripNewlines = "super.pure-paste.strip-newlines"
     static let purePasteStripSpaces = "super.pure-paste.strip-spaces"
     static let purePasteAutomaticallyPurify = "super.pure-paste.automatically-purify"
@@ -15,6 +16,7 @@ nonisolated enum SuperPreferenceKey {
     static let brightScreenShortcut = "super.shortcuts.bright-screen"
     static let noSleepLidCloseShortcut = "super.shortcuts.no-sleep-lid-close"
     static let purePasteShortcut = "super.shortcuts.pure-paste"
+    static let maxFanSpeedShortcut = "super.shortcuts.max-fan-speed"
 }
 
 nonisolated enum ReminderDelay: Int, CaseIterable, Identifiable, Sendable {
@@ -59,6 +61,15 @@ final class SuperSettings: ObservableObject {
             defaults.set(
                 noSleepLidCloseReminderDelay.rawValue,
                 forKey: SuperPreferenceKey.noSleepLidCloseReminderDelay
+            )
+        }
+    }
+
+    @Published var maxFanSpeedReminderDelay: ReminderDelay {
+        didSet {
+            defaults.set(
+                maxFanSpeedReminderDelay.rawValue,
+                forKey: SuperPreferenceKey.maxFanSpeedReminderDelay
             )
         }
     }
@@ -165,6 +176,12 @@ final class SuperSettings: ObservableObject {
         }
     }
 
+    @Published var maxFanSpeedShortcut: SuperShortcut? {
+        didSet {
+            shortcutDidChange(maxFanSpeedShortcut, key: SuperPreferenceKey.maxFanSpeedShortcut)
+        }
+    }
+
     private let defaults: UserDefaults
 
     private init(defaults: UserDefaults = .standard) {
@@ -172,6 +189,7 @@ final class SuperSettings: ObservableObject {
         defaults.register(defaults: [
             SuperPreferenceKey.brightScreenReminderDelay: ReminderDelay.oneHour.rawValue,
             SuperPreferenceKey.noSleepLidCloseReminderDelay: ReminderDelay.twoHours.rawValue,
+            SuperPreferenceKey.maxFanSpeedReminderDelay: ReminderDelay.fifteenMinutes.rawValue,
             SuperPreferenceKey.purePasteStripNewlines: false,
             SuperPreferenceKey.purePasteStripSpaces: true,
             SuperPreferenceKey.purePasteAutomaticallyPurify: false,
@@ -183,6 +201,7 @@ final class SuperSettings: ObservableObject {
             SuperPreferenceKey.brightScreenShortcut: Self.encodedShortcut(.defaultBrightScreen),
             SuperPreferenceKey.noSleepLidCloseShortcut: Self.encodedShortcut(.defaultNoSleepLidClose),
             SuperPreferenceKey.purePasteShortcut: Self.encodedShortcut(.defaultPurePaste),
+            SuperPreferenceKey.maxFanSpeedShortcut: Self.encodedShortcut(.defaultMaxFanSpeed),
         ])
 
         brightScreenReminderDelay = ReminderDelay(
@@ -191,6 +210,9 @@ final class SuperSettings: ObservableObject {
         noSleepLidCloseReminderDelay = ReminderDelay(
             rawValue: defaults.integer(forKey: SuperPreferenceKey.noSleepLidCloseReminderDelay)
         ) ?? .twoHours
+        maxFanSpeedReminderDelay = ReminderDelay(
+            rawValue: defaults.integer(forKey: SuperPreferenceKey.maxFanSpeedReminderDelay)
+        ) ?? .fifteenMinutes
         purePasteStripNewlines = defaults.object(forKey: SuperPreferenceKey.purePasteStripNewlines) as? Bool
             ?? false
         purePasteStripSpaces = defaults.object(forKey: SuperPreferenceKey.purePasteStripSpaces) as? Bool
@@ -233,6 +255,11 @@ final class SuperSettings: ObservableObject {
             key: SuperPreferenceKey.purePasteShortcut,
             fallback: .defaultPurePaste
         )
+        maxFanSpeedShortcut = Self.decodedShortcut(
+            from: defaults,
+            key: SuperPreferenceKey.maxFanSpeedShortcut,
+            fallback: .defaultMaxFanSpeed
+        )
     }
 
     func shortcut(for action: SuperShortcutAction) -> SuperShortcut? {
@@ -240,6 +267,7 @@ final class SuperSettings: ObservableObject {
         case .toggleMiniBrowser: return miniBrowserShortcut
         case .toggleBrightScreen: return brightScreenShortcut
         case .toggleNoSleepLidClose: return noSleepLidCloseShortcut
+        case .toggleMaxFanSpeed: return maxFanSpeedShortcut
         case .pastePlainText: return purePasteShortcut
         }
     }
@@ -249,6 +277,7 @@ final class SuperSettings: ObservableObject {
         case .toggleMiniBrowser: miniBrowserShortcut = shortcut
         case .toggleBrightScreen: brightScreenShortcut = shortcut
         case .toggleNoSleepLidClose: noSleepLidCloseShortcut = shortcut
+        case .toggleMaxFanSpeed: maxFanSpeedShortcut = shortcut
         case .pastePlainText: purePasteShortcut = shortcut
         }
     }
@@ -275,7 +304,7 @@ final class SuperSettings: ObservableObject {
         switch action {
         case .pastePlainText:
             return !purePasteAutomaticallyPurify
-        case .toggleMiniBrowser, .toggleBrightScreen, .toggleNoSleepLidClose:
+        case .toggleMiniBrowser, .toggleBrightScreen, .toggleNoSleepLidClose, .toggleMaxFanSpeed:
             return true
         }
     }

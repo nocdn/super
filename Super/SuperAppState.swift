@@ -17,6 +17,8 @@ final class SuperAppState: ObservableObject {
     /// Reflects the live kernel `SleepDisabled` flag (lid-close sleep suppressed when true).
     @Published private(set) var noSleepLidCloseEnabled: Bool
     @Published private(set) var noSleepLidCloseIsBusy: Bool
+    @Published private(set) var maxFanSpeedEnabled: Bool
+    @Published private(set) var maxFanSpeedIsBusy: Bool
     @Published private(set) var clipboardJSEnabled: Bool
     @Published private(set) var purePasteEnabled: Bool
     @Published private(set) var monitorCopyFolderEnabled: Bool
@@ -34,6 +36,8 @@ final class SuperAppState: ObservableObject {
     private let brightScreenReminderController: BrightScreenReminderController
     private let noSleepLidCloseController: NoSleepLidCloseController
     private let noSleepLidCloseReminderController: NoSleepLidCloseReminderController
+    private let maxFanSpeedController: MaxFanSpeedController
+    private let maxFanSpeedReminderController: MaxFanSpeedReminderController
     private let clipboardJSController: ClipboardJSController
     private let purePasteController: PurePasteController
     private let folderCopyMonitorController: FolderCopyMonitorController
@@ -75,6 +79,8 @@ final class SuperAppState: ObservableObject {
         brightScreenReminderController: BrightScreenReminderController = BrightScreenReminderController(),
         noSleepLidCloseController: NoSleepLidCloseController = NoSleepLidCloseController(),
         noSleepLidCloseReminderController: NoSleepLidCloseReminderController = NoSleepLidCloseReminderController(),
+        maxFanSpeedController: MaxFanSpeedController = MaxFanSpeedController(),
+        maxFanSpeedReminderController: MaxFanSpeedReminderController = MaxFanSpeedReminderController(),
         clipboardJSController: ClipboardJSController = ClipboardJSController(),
         purePasteController: PurePasteController = PurePasteController(),
         folderCopyMonitorController: FolderCopyMonitorController = FolderCopyMonitorController()
@@ -92,6 +98,8 @@ final class SuperAppState: ObservableObject {
         self.brightScreenReminderController = brightScreenReminderController
         self.noSleepLidCloseController = noSleepLidCloseController
         self.noSleepLidCloseReminderController = noSleepLidCloseReminderController
+        self.maxFanSpeedController = maxFanSpeedController
+        self.maxFanSpeedReminderController = maxFanSpeedReminderController
         self.clipboardJSController = clipboardJSController
         self.purePasteController = purePasteController
         self.folderCopyMonitorController = folderCopyMonitorController
@@ -135,6 +143,8 @@ final class SuperAppState: ObservableObject {
         // as soon as the menu appears.
         self.noSleepLidCloseEnabled = initialNoSleepLidCloseEnabled
         self.noSleepLidCloseIsBusy = false
+        self.maxFanSpeedEnabled = false
+        self.maxFanSpeedIsBusy = false
 
         self.clipboardJSEnabled = UserDefaults.standard.bool(forKey: clipboardJSDefaultsKey)
 
@@ -160,6 +170,12 @@ final class SuperAppState: ObservableObject {
         self.noSleepLidCloseReminderController.onSnoozeRequested = { [weak self] in
             self?.snoozeNoSleepLidCloseReminder()
         }
+        self.maxFanSpeedReminderController.onDisableRequested = { [weak self] in
+            self?.setMaxFanSpeedEnabled(false)
+        }
+        self.maxFanSpeedReminderController.onSnoozeRequested = { [weak self] in
+            self?.snoozeMaxFanSpeedReminder()
+        }
 
         let settings = SuperSettings.shared
         self.brightScreenReminderController.setInitialReminderDelay(
@@ -167,6 +183,9 @@ final class SuperAppState: ObservableObject {
         )
         self.noSleepLidCloseReminderController.setInitialReminderDelay(
             settings.noSleepLidCloseReminderDelay.timeInterval
+        )
+        self.maxFanSpeedReminderController.setInitialReminderDelay(
+            settings.maxFanSpeedReminderDelay.timeInterval
         )
         self.clipboardJSController.setScript(settings.clipboardJSScript)
         self.purePasteController.setStripLeadingTrailingNewlines(settings.purePasteStripNewlines)
@@ -183,6 +202,12 @@ final class SuperAppState: ObservableObject {
             .dropFirst()
             .sink { [weak self] delay in
                 self?.noSleepLidCloseReminderController.setInitialReminderDelay(delay.timeInterval)
+            }
+            .store(in: &settingsCancellables)
+        settings.$maxFanSpeedReminderDelay
+            .dropFirst()
+            .sink { [weak self] delay in
+                self?.maxFanSpeedReminderController.setInitialReminderDelay(delay.timeInterval)
             }
             .store(in: &settingsCancellables)
         settings.$clipboardJSScript
@@ -220,7 +245,7 @@ final class SuperAppState: ObservableObject {
 
         SuperLog.info(
             """
-            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); permissions=\(initialPermissionState.logDescription); miniBrowserEnabled=\(miniBrowserEnabled); quickChatEnabled=\(quickChatEnabled); middleClickEnabled=\(middleClickEnabled); stableMouseEnabled=\(stableMouseEnabled); windowManagementEnabled=\(windowManagementEnabled); brightScreenEnabled=\(brightScreenEnabled); noSleepLidCloseEnabled=\(noSleepLidCloseEnabled); clipboardJSEnabled=\(clipboardJSEnabled); purePasteEnabled=\(purePasteEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
+            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); permissions=\(initialPermissionState.logDescription); miniBrowserEnabled=\(miniBrowserEnabled); quickChatEnabled=\(quickChatEnabled); middleClickEnabled=\(middleClickEnabled); stableMouseEnabled=\(stableMouseEnabled); windowManagementEnabled=\(windowManagementEnabled); brightScreenEnabled=\(brightScreenEnabled); noSleepLidCloseEnabled=\(noSleepLidCloseEnabled); maxFanSpeedEnabled=\(maxFanSpeedEnabled); clipboardJSEnabled=\(clipboardJSEnabled); purePasteEnabled=\(purePasteEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
             """
         )
 
@@ -355,6 +380,56 @@ final class SuperAppState: ObservableObject {
 
     /// Toggles kernel lid-close sleep via `sudo pmset`. Menu state always re-syncs from
     /// the live `SleepDisabled` flag so the checkmark stays accurate.
+    func setMaxFanSpeedEnabled(_ isEnabled: Bool) {
+        guard !maxFanSpeedIsBusy else {
+            SuperLog.info("max fan speed toggle ignored because a change is already in progress")
+            return
+        }
+        guard maxFanSpeedEnabled != isEnabled else {
+            return
+        }
+
+        SuperLog.info("max fan speed toggle requested; isEnabled=\(isEnabled)")
+        maxFanSpeedIsBusy = true
+        NSApp.activate(ignoringOtherApps: true)
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            var failure: Error?
+            do {
+                if isEnabled {
+                    try self.maxFanSpeedController.applySafeMaximum()
+                } else {
+                    try self.maxFanSpeedController.restoreAutomatic()
+                }
+                SuperLog.info("max fan speed privileged change succeeded; requested=\(isEnabled)")
+            } catch {
+                failure = error
+                SuperLog.error("max fan speed privileged change failed", error: error)
+            }
+
+            await MainActor.run {
+                if failure == nil {
+                    self.maxFanSpeedEnabled = isEnabled
+                    self.maxFanSpeedController.setEnabled(isEnabled)
+                    self.maxFanSpeedReminderController.setMaxFanSpeedEnabled(isEnabled)
+                } else if let failure {
+                    self.presentMaxFanSpeedError(failure)
+                }
+                self.maxFanSpeedIsBusy = false
+            }
+        }
+    }
+
+    private func presentMaxFanSpeedError(_ error: Error) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Could not change fan speed"
+        alert.informativeText = error.localizedDescription
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+    }
+
     func setNoSleepLidCloseEnabled(_ isEnabled: Bool) {
         guard !noSleepLidCloseIsBusy else {
             SuperLog.info("no sleep lid close toggle ignored because a change is already in progress")
@@ -407,6 +482,17 @@ final class SuperAppState: ObservableObject {
         brightScreenController.prepareForTermination()
         // Restore normal lid sleep when credentials are still cached (no prompt on quit).
         // Avoid interactive sudo here — a Touch ID sheet would hang app termination.
+        if maxFanSpeedEnabled {
+            SuperLog.info("restoring automatic fan control on termination (non-interactive)")
+            let restored = maxFanSpeedController.tryRestoreWithoutPrompt()
+            if restored {
+                maxFanSpeedController.setEnabled(false)
+                maxFanSpeedReminderController.setMaxFanSpeedEnabled(false)
+            } else {
+                SuperLog.warning("fans may still be at maximum after Super quit; toggle Max fan speed off from a new Super session or restart")
+            }
+        }
+
         if noSleepLidCloseEnabledBySuper && noSleepLidCloseController.isSleepDisabled() {
             SuperLog.info("restoring lid sleep on termination (non-interactive)")
             let restored = noSleepLidCloseController.tryRestoreSleepWithoutPrompt()
@@ -635,6 +721,15 @@ final class SuperAppState: ObservableObject {
         noSleepLidCloseReminderController.snooze()
     }
 
+    private func snoozeMaxFanSpeedReminder() {
+        guard maxFanSpeedEnabled else {
+            maxFanSpeedReminderController.setMaxFanSpeedEnabled(false)
+            return
+        }
+
+        maxFanSpeedReminderController.snooze()
+    }
+
     private func snoozeBrightScreenReminder() {
         guard brightScreenEnabled else {
             brightScreenReminderController.setBrightScreenEnabled(false)
@@ -810,6 +905,11 @@ extension SuperAppState: SuperGlobalHotKeyControllerDelegate {
     func toggleNoSleepLidCloseFromShortcut() {
         SuperLog.info("no sleep lid close shortcut requested toggle; currentlyEnabled=\(noSleepLidCloseEnabled)")
         setNoSleepLidCloseEnabled(!noSleepLidCloseEnabled)
+    }
+
+    func toggleMaxFanSpeedFromShortcut() {
+        SuperLog.info("max fan speed shortcut requested toggle; currentlyEnabled=\(maxFanSpeedEnabled)")
+        setMaxFanSpeedEnabled(!maxFanSpeedEnabled)
     }
 
     func pastePlainTextFromShortcut() {

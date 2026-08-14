@@ -4,7 +4,7 @@ import SwiftUI
 
 private enum SettingsLayout {
     static let windowWidth: CGFloat = 720
-    static let windowHeight: CGFloat = 420
+    static let windowHeight: CGFloat = 440
     static let sidebarWidth: CGFloat = 240
     static let detailHorizontalPadding: CGFloat = 24
     static let detailTopPadding: CGFloat = 12
@@ -20,6 +20,7 @@ enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
     case windowManagement
     case brightScreen
     case noSleepLidClose
+    case maxFanSpeed
     case clipboardJS
     case purePaste
     case folderMonitor
@@ -39,6 +40,7 @@ enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
         case .windowManagement: return "Window Management"
         case .brightScreen: return "Bright Screen"
         case .noSleepLidClose: return "No Sleep"
+        case .maxFanSpeed: return "Max Fan Speed"
         case .clipboardJS: return "Clipboard JS"
         case .purePaste: return "Pure Paste"
         case .folderMonitor: return "Folder Monitor"
@@ -152,10 +154,11 @@ struct SuperSettingsView: View {
                 .toolbar {
                     ToolbarItem(placement: .navigation) {
                         Button {
-                            // Decorative control matching the reference settings shell.
+                            navigation.selectedDestination = .general
                         } label: {
-                            Label("Settings", systemImage: "gearshape")
+                            Label("General", systemImage: "gearshape")
                         }
+                        .help("Open General settings")
                     }
                 }
         } detail: {
@@ -172,6 +175,7 @@ struct SuperSettingsView: View {
             }
             .listStyle(.sidebar)
             .environment(\.font, .body.weight(.regular))
+            .contentMargins(.top, 8, for: .scrollContent)
 
             List(selection: listSelection) {
                 sidebarLabel(for: .general)
@@ -206,6 +210,8 @@ struct SuperSettingsView: View {
             BrightScreenSettingsView()
         case .noSleepLidClose:
             NoSleepSettingsView()
+        case .maxFanSpeed:
+            MaxFanSpeedSettingsView()
         case .clipboardJS:
             ClipboardJSSettingsView()
         case .purePaste:
@@ -875,6 +881,22 @@ private struct NoSleepSettingsView: View {
             )
 
             KeyboardShortcutSettingRow(action: .toggleNoSleepLidClose)
+        }
+    }
+}
+
+private struct MaxFanSpeedSettingsView: View {
+    @ObservedObject private var settings = SuperSettings.shared
+
+    var body: some View {
+        SettingsPage {
+            ReminderDelaySettingRow(
+                title: "Reminder",
+                subtitle: "Reminds you after max fan speed has stayed enabled.",
+                selection: $settings.maxFanSpeedReminderDelay
+            )
+
+            KeyboardShortcutSettingRow(action: .toggleMaxFanSpeed)
         }
     }
 }
