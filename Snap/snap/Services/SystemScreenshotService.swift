@@ -1,0 +1,938 @@
+//
+//  SystemScreenshotService.swift
+//  snap
+//
+//  Clipboard-only system screenshots via ScreenCaptureKit.
+//
+
+import AppKit
+import CoreGraphics
+import Foundation
+import ScreenCaptureKit
+
+@MainActor
+enum SystemScreenshotService {
+    /// Full display under the mouse (or main display) → clipboard. No UI.
+    static func captureScreenToClipboard() async {
+        let focusRestoration = prepareMeasurementSession()
+        defer { focusRestoration.restore() }
+        guard await ensurePermission() else { return }
+        let mouse = NSEvent.mouseLocation
+        let screen = ScreenGeometry.screen(containing: mouse)
+        guard let screen else {
+            SnapLog.warning(.capture, "screen capture: no display")
+            return
+        }
+        do {
+            let captured = try await captureDisplay(screen)
+            let image = HeldMeasurementScreenshotRenderer.composite(
+                captured,
+                captureFrame: screen.frame,
+                displayFrame: screen.frame,
+                measurements: AppState.shared.heldMeasurements
+            )
+            try await ScreenshotDeliveryService.deliver(
+                image,
+                from: screen.frame,
+                on: screen
+            )
+            SnapLog.info(.capture, "screen capture delivered \(image.width)×\(image.height)")
+        } catch {
+            SnapLog.error(.capture, "screen capture failed: \(error.localizedDescription)")
+        }
+    }
+
+    /// Custom direct-manipulation selection → clipboard + preview.
+    static func captureSelectionToClipboard() async {
+        let focusRestoration = prepareMeasurementSession()
+        defer { focusRestoration.restore() }
+        guard await ensurePermission() else { return }
+        let frozenDisplays: [AreaScreenshotController.FrozenDisplay]
+        if AppSettings.shared.freezeScreenWhileSelectingArea {
+            // Capture the desktop in the same inactive-app state shown during
+            // selection, rather than visually replaying the prior focus state.
+            NSApp.activate()
+            frozenDisplays = await captureFrozenDisplays()
+        } else {
+            frozenDisplays = []
+        }
+        guard let selection = await AreaScreenshotController.shared.selectRegion(
+            frozenDisplays: frozenDisplays
+        ) else {
+            SnapLog.info(.capture, "selection capture cancelled")
+            return
+        }
+        defer {
+            AreaScreenshotController.shared.finishCapture(selection)
+            selection.restoreApplicationFocus()
+        }
+
+        do {
+            let image: CGImage
+            if let frozenImage = selection.frozenImage {
+                image = frozenImage
+            } else {
+                let captured = try await captureGlobalRect(
+                    selection.rect,
+                    displayID: selection.displayID
+                )
+                let displayFrame = ScreenGeometry.screen(
+                    displayID: selection.displayID,
+                    intersecting: selection.rect
+                )?.frame ?? selection.rect
+                image = HeldMeasurementScreenshotRenderer.composite(
+                    captured,
+                    captureFrame: selection.rect,
+                    displayFrame: displayFrame,
+                    measurements: AppState.shared.heldMeasurements
+                )
+            }
+            try await ScreenshotDeliveryService.deliver(
+                image,
+                from: selection.rect,
+                feedbackTrace: selection.feedbackTrace
+            )
+            SnapLog.info(
+                .capture,
+                "selection capture delivered \(image.width)×\(image.height) \(SnapLog.r(selection.rect))"
+            )
+        } catch {
+            SnapLog.error(.capture, "selection capture failed: \(error.localizedDescription)")
+        }
+    }
+
+    /// Single-flight handle so a newer OCR hotkey cancels prior recognition
+    /// work and cannot silently overwrite the clipboard later.
+    private static var textRecognitionTask: Task<Void, Never>?
+
+    /// Exact, unsnapped blue selection → Vision QR (preferred) or OCR → clipboard.
+    /// The saved line-break behavior is inverted while Option is held at mouse-up.
+    /// Holding Control (when enabled in Settings) sums real numbers in OCR text.
+    ///
+    /// The UI shows an optimistic "Copied" pill on mouse-up for both text and QR.
+    /// Success leaves that pill unchanged until dismiss; failures swap to red
+    /// "Recognition failed".
+    static func recognizeSelectionToClipboard() async {
+        textRecognitionTask?.cancel()
+        let task = Task { @MainActor in
+            await performRecognizeSelectionToClipboard()
+        }
+        textRecognitionTask = task
+        await task.value
+    }
+
+    private static func performRecognizeSelectionToClipboard() async {
+        let focusRestoration = prepareMeasurementSession()
+        defer { focusRestoration.restore() }
+        guard await ensurePermission() else { return }
+        guard let selection = await AreaScreenshotController.shared.selectTextRegion() else {
+            SnapLog.info(.capture, "OCR selection cancelled")
+            return
+        }
+        defer { selection.restoreApplicationFocus() }
+        let selectionID = selection.id
+
+        // Marquee is already ordered out on mouse-up; reassert and yield one
+        // frame so the compositor is not still sampling Snap chrome.
+        AreaScreenshotController.shared.prepareForOCRCapture()
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        guard !Task.isCancelled,
+              AreaScreenshotController.shared.isActiveOCRSelection(selectionID) else {
+            SnapLog.info(.capture, "OCR aborted after selection — superseded or cancelled")
+            return
+        }
+
+        do {
+            let image = try await captureGlobalRect(
+                selection.rect,
+                displayID: selection.displayID
+            )
+            selection.restoreApplicationFocus()
+            guard !Task.isCancelled,
+                  AreaScreenshotController.shared.isActiveOCRSelection(selectionID) else {
+                SnapLog.info(.capture, "OCR capture discarded — superseded")
+                return
+            }
+            SnapLog.info(
+                .capture,
+                "OCR capture \(image.width)×\(image.height) from \(SnapLog.r(selection.rect))"
+            )
+
+            // Skip QR when Control-sum is held so the user’s sum intent wins.
+            let recognizeQRCodes = AppSettings.shared.ocrRecognizeQRCodes
+                && !selection.sumsRecognizedNumbers
+            var qrResult: QRCodeRecognitionService.DecodeResult?
+            let text: String
+
+            if recognizeQRCodes {
+                async let qrTask = QRCodeRecognitionService.recognize(in: image)
+                async let ocrTask = TextRecognitionService.recognizeText(
+                    in: image,
+                    preservesLineBreaks: selection.preservesLineBreaks,
+                    recognitionMode: AppSettings.shared.ocrRecognitionMode
+                )
+                do {
+                    qrResult = try await qrTask
+                } catch {
+                    SnapLog.warning(
+                        .capture,
+                        "QR detect error (falling back to OCR): \(error.localizedDescription)"
+                    )
+                    qrResult = nil
+                }
+                do {
+                    text = try await ocrTask
+                } catch {
+                    if let qrResult,
+                       shouldDeliverQR(qrResult, ocrText: ""),
+                       deliverQR(
+                           qrResult,
+                           selectionID: selectionID,
+                           rect: selection.rect,
+                           note: "OCR errored: \(error.localizedDescription)"
+                       ) {
+                        return
+                    }
+                    throw error
+                }
+            } else {
+                qrResult = nil
+                text = try await TextRecognitionService.recognizeText(
+                    in: image,
+                    preservesLineBreaks: selection.preservesLineBreaks,
+                    recognitionMode: AppSettings.shared.ocrRecognitionMode
+                )
+            }
+
+            guard !Task.isCancelled,
+                  AreaScreenshotController.shared.isActiveOCRSelection(selectionID) else {
+                SnapLog.info(.capture, "OCR result discarded — superseded")
+                return
+            }
+
+            if let qrResult, shouldDeliverQR(qrResult, ocrText: text) {
+                if deliverQR(
+                    qrResult,
+                    selectionID: selectionID,
+                    rect: selection.rect,
+                    note: text.isEmpty ? nil : "OCR also found \(text.count) characters"
+                ) {
+                    return
+                }
+                // deliverQR already showed failure if clipboard write failed.
+                if !AreaScreenshotController.shared.isActiveOCRSelection(selectionID) {
+                    return
+                }
+            }
+
+            guard !text.isEmpty else {
+                let detail = recognizeQRCodes ? "no QR or text" : "no text"
+                SnapLog.error(
+                    .capture,
+                    "OCR recognition failed: \(detail) in \(SnapLog.r(selection.rect)) "
+                        + "(\(image.width)×\(image.height))"
+                )
+                AreaScreenshotController.shared.showOCRRecognitionFailed()
+                return
+            }
+
+            let clipboardText: String
+            let logDetail: String
+            if selection.sumsRecognizedNumbers {
+                let usesCommaDecimalSeparator = AppSettings.shared
+                    .ocrUsesCommaDecimalSeparator
+                let numbers = TextRecognitionService.realNumbers(
+                    in: text,
+                    usesCommaDecimalSeparator: usesCommaDecimalSeparator
+                )
+                if numbers.isEmpty {
+                    AreaScreenshotController.shared.updateOCRSumOutcome(foundNumbers: false)
+                    clipboardText = text
+                    logDetail = "\(text.count) characters "
+                        + "(sum requested, no numbers; line breaks "
+                        + "\(selection.preservesLineBreaks ? "preserved" : "removed"))"
+                } else {
+                    AreaScreenshotController.shared.updateOCRSumOutcome(foundNumbers: true)
+                    let sum = numbers.reduce(0, +)
+                    clipboardText = TextRecognitionService.formattedSum(
+                        sum,
+                        usesCommaDecimalSeparator: usesCommaDecimalSeparator
+                    )
+                    logDetail = "sum \(clipboardText) from \(numbers.count) number(s)"
+                }
+            } else {
+                clipboardText = text
+                logDetail = "\(text.count) characters "
+                    + "(line breaks \(selection.preservesLineBreaks ? "preserved" : "removed"))"
+            }
+
+            guard deliverClipboard(
+                clipboardText,
+                selectionID: selectionID,
+                success: { AreaScreenshotController.shared.confirmOCRSuccess() },
+                failureLog: "OCR recognition failed: clipboard write failed "
+                    + "(\(clipboardText.count) characters) from \(SnapLog.r(selection.rect))"
+            ) else { return }
+            SnapLog.info(
+                .capture,
+                "OCR → clipboard \(logDetail) from \(SnapLog.r(selection.rect))"
+            )
+        } catch {
+            guard !Task.isCancelled,
+                  AreaScreenshotController.shared.isActiveOCRSelection(selectionID) else {
+                return
+            }
+            SnapLog.error(
+                .capture,
+                "OCR recognition failed: \(error.localizedDescription) "
+                    + "from \(SnapLog.r(selection.rect))"
+            )
+            AreaScreenshotController.shared.showOCRRecognitionFailed()
+        }
+    }
+
+    /// High-confidence decoded QR wins over OCR; binary/base64 only if OCR empty.
+    private static func shouldDeliverQR(
+        _ result: QRCodeRecognitionService.DecodeResult,
+        ocrText: String
+    ) -> Bool {
+        if result.prefersOverOCR { return true }
+        return ocrText.isEmpty && !result.clipboardText.isEmpty
+    }
+
+    @discardableResult
+    private static func deliverQR(
+        _ result: QRCodeRecognitionService.DecodeResult,
+        selectionID: Int,
+        rect: CGRect,
+        note: String?
+    ) -> Bool {
+        let ok = deliverClipboard(
+            result.clipboardText,
+            selectionID: selectionID,
+            success: { AreaScreenshotController.shared.confirmOCRSuccess() },
+            failureLog: "OCR recognition failed: QR clipboard write failed "
+                + "(\(result.clipboardText.count) characters) from \(SnapLog.r(rect))"
+        )
+        if ok {
+            var message = "QR → clipboard \(result.clipboardText.count) characters "
+                + "(\(result.payloadCount) payload(s)) from \(SnapLog.r(rect))"
+            if let note { message += " (\(note))" }
+            SnapLog.info(.capture, message)
+        }
+        return ok
+    }
+
+    /// Writes the clipboard only while this selection is still the active OCR turn.
+    @discardableResult
+    private static func deliverClipboard(
+        _ text: String,
+        selectionID: Int,
+        success: () -> Void,
+        failureLog: String
+    ) -> Bool {
+        guard !Task.isCancelled,
+              AreaScreenshotController.shared.isActiveOCRSelection(selectionID) else {
+            SnapLog.info(.capture, "OCR clipboard write skipped — superseded")
+            return false
+        }
+        guard ClipboardService.copy(text) else {
+            SnapLog.error(.capture, failureLog)
+            if AreaScreenshotController.shared.isActiveOCRSelection(selectionID) {
+                AreaScreenshotController.shared.showOCRRecognitionFailed()
+            }
+            return false
+        }
+        guard AreaScreenshotController.shared.isActiveOCRSelection(selectionID) else {
+            SnapLog.info(.capture, "OCR clipboard write completed but UI superseded")
+            return false
+        }
+        success()
+        return true
+    }
+
+    /// Frontmost (non–Snap Snap) window, entire frame → clipboard + preview.
+    static func captureActiveWindowToClipboard() async {
+        let focusRestoration = prepareMeasurementSession()
+        defer { focusRestoration.restore() }
+        guard await ensurePermission() else { return }
+        do {
+            guard let target = try await frontmostCapturableWindow() else {
+                SnapLog.warning(.capture, "window capture: no target window")
+                return
+            }
+            let image = try await captureWindow(
+                target.window,
+                appKitFrame: target.appKitFrame
+            )
+            try await ScreenshotDeliveryService.deliver(
+                image,
+                from: target.appKitFrame,
+                capturedContent: CapturedContentInfo(
+                    appName: target.window.owningApplication?.applicationName,
+                    windowTitle: target.window.title
+                )
+            )
+            let title = target.window.title ?? "?"
+            SnapLog.info(.capture, "window capture delivered \(image.width)×\(image.height) “\(title)”")
+        } catch {
+            SnapLog.error(.capture, "window capture failed: \(error.localizedDescription)")
+        }
+    }
+
+    /// Webpage content of the frontmost browser window (no tab/toolbar chrome).
+    /// Uses Accessibility to find `AXWebArea`, then ScreenCaptureKit to crop.
+    /// Falls back to a full window capture when content bounds are unavailable.
+    static func captureBrowserPageToClipboard() async {
+        let focusRestoration = prepareMeasurementSession()
+        defer { focusRestoration.restore() }
+        guard await ensurePermission() else { return }
+        do {
+            guard let target = try await frontmostCapturableWindow() else {
+                SnapLog.warning(.capture, "page capture: no target window")
+                return
+            }
+
+            let pid = target.window.owningApplication?.processID
+                ?? FrontmostAppTracker.shared.targetPID(
+                    excluding: ProcessInfo.processInfo.processIdentifier
+                )
+            let bundleID = target.window.owningApplication?.bundleIdentifier
+            let appName = target.window.owningApplication?.applicationName
+            let windowTitle = target.window.title
+
+            var deliveryFrame = target.appKitFrame
+            var usedPageContent = false
+            var pageContentFrame: CGRect?
+
+            if let pid {
+                let content = BrowserContentLocator.contentBounds(
+                    pid: pid,
+                    windowAppKitFrame: target.appKitFrame,
+                    windowTitle: windowTitle,
+                    bundleID: bundleID,
+                    promptIfNeeded: true
+                )
+                if let content {
+                    pageContentFrame = content.appKitFrame
+                    deliveryFrame = content.appKitFrame
+                    usedPageContent = true
+                } else if !PermissionService.isAccessibilityTrusted {
+                    SnapLog.warning(
+                        .capture,
+                        "page capture: Accessibility denied — capturing full window; "
+                            + "enable Snap Snap in System Settings → Privacy & Security → Accessibility"
+                    )
+                }
+            }
+
+            // Capture the window (not the display) so floating UI from other apps
+            // is not composited into the page shot; then crop to AXWebArea.
+            let windowImage = try await captureWindow(
+                target.window,
+                appKitFrame: target.appKitFrame
+            )
+            let image: CGImage
+            if usedPageContent, let pageContentFrame,
+               let cropped = cropWindowImage(
+                   windowImage,
+                   windowAppKitFrame: target.appKitFrame,
+                   contentAppKitFrame: pageContentFrame
+               ) {
+                image = cropped
+            } else {
+                if usedPageContent {
+                    // Crop failed (coordinate mismatch / off-screen edge) — fall back.
+                    SnapLog.warning(
+                        .capture,
+                        "page capture: window crop failed, delivering full window"
+                    )
+                    usedPageContent = false
+                    deliveryFrame = target.appKitFrame
+                }
+                image = windowImage
+            }
+
+            try await ScreenshotDeliveryService.deliver(
+                image,
+                from: deliveryFrame,
+                capturedContent: CapturedContentInfo(
+                    appName: appName,
+                    windowTitle: windowTitle
+                )
+            )
+            let title = windowTitle ?? "?"
+            let mode = usedPageContent ? "page content" : "window fallback"
+            SnapLog.info(
+                .capture,
+                "page capture (\(mode)) delivered \(image.width)×\(image.height) “\(title)”"
+            )
+        } catch {
+            SnapLog.error(.capture, "page capture failed: \(error.localizedDescription)")
+        }
+    }
+
+    /// Full scrolling webpage (Option A scroll + stitch). Requires Accessibility
+    /// and an `AXWebArea`. Delivers one tall image via the normal screenshot path.
+    static func captureBrowserFullPageToClipboard() async {
+        let focusRestoration = prepareMeasurementSession()
+        defer { focusRestoration.restore() }
+        guard await ensurePermission() else { return }
+        do {
+            let result = try await ScrollingPageCaptureService.capture()
+            try await ScreenshotDeliveryService.deliver(
+                result.image,
+                from: result.contentAppKitFrame,
+                capturedContent: CapturedContentInfo(
+                    appName: result.appName,
+                    windowTitle: result.windowTitle
+                )
+            )
+            let title = result.windowTitle ?? "?"
+            SnapLog.info(
+                .capture,
+                "full page capture delivered \(result.image.width)×\(result.image.height) "
+                    + "from \(result.frameCount) frames “\(title)”"
+            )
+        } catch {
+            SnapLog.error(.capture, "full page capture failed: \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Shared helpers (page + full-page)
+
+    struct WindowCaptureTarget {
+        let window: SCWindow
+        let appKitFrame: CGRect
+    }
+
+    /// Frontmost capturable window (same rules as Screenshot Window).
+    static func resolveFrontmostWindow() async throws -> WindowCaptureTarget? {
+        try await frontmostCapturableWindow()
+    }
+
+    /// Re-find a window by CGWindowID after scrolling (fresh SCShareableContent).
+    static func window(
+        id windowID: CGWindowID,
+        preferredPID: pid_t?
+    ) async throws -> WindowCaptureTarget? {
+        let content = try await SCShareableContent.excludingDesktopWindows(
+            false,
+            onScreenWindowsOnly: true
+        )
+        if let match = content.windows.first(where: { $0.windowID == windowID && $0.isOnScreen }) {
+            let frame = ScreenGeometry.appKitRect(fromQuartz: match.frame)
+            return WindowCaptureTarget(window: match, appKitFrame: frame)
+        }
+        // Fallback: frontmost for the same PID.
+        if let preferredPID {
+            if let match = content.windows
+                .filter({
+                    $0.isOnScreen
+                        && $0.owningApplication?.processID == preferredPID
+                        && $0.frame.width >= 40
+                        && $0.frame.height >= 40
+                })
+                .sorted(by: { $0.frame.width * $0.frame.height > $1.frame.width * $1.frame.height })
+                .first {
+                return WindowCaptureTarget(
+                    window: match,
+                    appKitFrame: ScreenGeometry.appKitRect(fromQuartz: match.frame)
+                )
+            }
+        }
+        return nil
+    }
+
+    /// Window capture cropped to webpage content bounds (AppKit points).
+    static func capturePageContentStrip(
+        window: SCWindow,
+        windowAppKitFrame: CGRect,
+        contentAppKitFrame: CGRect
+    ) async throws -> CGImage? {
+        let windowImage = try await captureWindow(window, appKitFrame: windowAppKitFrame)
+        return cropWindowImage(
+            windowImage,
+            windowAppKitFrame: windowAppKitFrame,
+            contentAppKitFrame: contentAppKitFrame
+        )
+    }
+
+    // MARK: - Capture primitives
+
+    /// Screenshot shortcuts are also a one-way exit from the live measuring
+    /// state. This is intentionally idempotent so a later capture cannot clear
+    /// measurements that an earlier shortcut already left on screen.
+    private static func prepareMeasurementSession() -> ApplicationFocusRestoration {
+        let focusRestoration = ApplicationFocusRestoration.capture()
+        MeasurementSession.shared.prepareForSystemCapture()
+        return focusRestoration
+    }
+
+    private static func ensurePermission() async -> Bool {
+        let ok = await PermissionService.requestScreenRecordingOnLaunch()
+        if !ok {
+            SnapLog.warning(.capture, "screenshot blocked — no Screen Recording permission")
+        }
+        return ok
+    }
+
+    private static func captureDisplay(_ screen: NSScreen) async throws -> CGImage {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        guard let display = content.displays.first(where: { $0.displayID == screen.displayID })
+                ?? content.displays.first else {
+            throw ScreenshotError.noDisplay
+        }
+
+        let exclude = windowsToExclude(from: content)
+        let filter = SCContentFilter(display: display, excludingWindows: exclude)
+        let scale = screen.backingScaleFactor
+        let config = makeStreamConfiguration(
+            width: Int((screen.frame.width * scale).rounded()),
+            height: Int((screen.frame.height * scale).rounded())
+        )
+        return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+    }
+
+    private static func captureFrozenDisplays() async -> [AreaScreenshotController.FrozenDisplay] {
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(
+                false,
+                onScreenWindowsOnly: false
+            )
+            let excludedWindows = windowsToExclude(from: content)
+            let measurements = AppState.shared.heldMeasurements
+            var frozenDisplays: [AreaScreenshotController.FrozenDisplay] = []
+
+            for screen in NSScreen.screens {
+                guard let display = content.displays.first(where: {
+                    $0.displayID == screen.displayID
+                }) else {
+                    SnapLog.warning(
+                        .capture,
+                        "freeze frame: no display for id=\(screen.displayID)"
+                    )
+                    continue
+                }
+
+                do {
+                    let filter = SCContentFilter(
+                        display: display,
+                        excludingWindows: excludedWindows
+                    )
+                    let scale = screen.backingScaleFactor
+                    let config = makeStreamConfiguration(
+                        width: Int((screen.frame.width * scale).rounded()),
+                        height: Int((screen.frame.height * scale).rounded())
+                    )
+                    let captured = try await SCScreenshotManager.captureImage(
+                        contentFilter: filter,
+                        configuration: config
+                    )
+                    let image = HeldMeasurementScreenshotRenderer.composite(
+                        captured,
+                        captureFrame: screen.frame,
+                        displayFrame: screen.frame,
+                        measurements: measurements
+                    )
+                    frozenDisplays.append(
+                        AreaScreenshotController.FrozenDisplay(
+                            displayID: screen.displayID,
+                            frame: screen.frame,
+                            image: image
+                        )
+                    )
+                } catch {
+                    SnapLog.warning(
+                        .capture,
+                        "freeze frame failed display=\(screen.displayID): \(error.localizedDescription)"
+                    )
+                }
+            }
+
+            SnapLog.info(
+                .capture,
+                "freeze frame ready for \(frozenDisplays.count)/\(NSScreen.screens.count) displays"
+            )
+            return frozenDisplays
+        } catch {
+            SnapLog.warning(
+                .capture,
+                "freeze frame unavailable: \(error.localizedDescription)"
+            )
+            return []
+        }
+    }
+
+    /// Captures a selection expressed in AppKit-global points. The selector
+    /// constrains the region to one display so ScreenCaptureKit can sample the
+    /// underlying pixels while excluding Snap's translucent selection windows.
+    private static func captureGlobalRect(
+        _ rect: CGRect,
+        displayID: CGDirectDisplayID
+    ) async throws -> CGImage {
+        guard let screen = ScreenGeometry.screen(displayID: displayID, intersecting: rect) else {
+            throw ScreenshotError.noDisplay
+        }
+
+        let normalized = rect.standardized.intersection(screen.frame).integral
+        guard !normalized.isNull,
+              normalized.width >= 1,
+              normalized.height >= 1 else {
+            throw ScreenshotError.invalidRegion
+        }
+
+        let content = try await SCShareableContent.excludingDesktopWindows(
+            false,
+            onScreenWindowsOnly: false
+        )
+        guard let display = content.displays.first(where: { $0.displayID == screen.displayID })
+                ?? content.displays.first else {
+            throw ScreenshotError.noDisplay
+        }
+
+        let filter = SCContentFilter(
+            display: display,
+            excludingWindows: windowsToExclude(from: content)
+        )
+        let sourceRect = ScreenGeometry.quartzSourceRect(for: normalized, on: screen)
+        let scale = screen.backingScaleFactor
+        let config = makeStreamConfiguration(
+            width: max(1, Int((sourceRect.width * scale).rounded())),
+            height: max(1, Int((sourceRect.height * scale).rounded()))
+        )
+        config.sourceRect = sourceRect
+        return try await SCScreenshotManager.captureImage(
+            contentFilter: filter,
+            configuration: config
+        )
+    }
+
+    private static func captureWindow(
+        _ window: SCWindow,
+        appKitFrame: CGRect
+    ) async throws -> CGImage {
+        let filter = SCContentFilter(desktopIndependentWindow: window)
+        let scale = scaleForFrame(appKitFrame)
+        let width = max(1, Int((CGFloat(window.frame.width) * scale).rounded()))
+        let height = max(1, Int((CGFloat(window.frame.height) * scale).rounded()))
+
+        // macOS 26+: dedicated screenshot config can strip shadow + framing padding.
+        if #available(macOS 26.0, *) {
+            let config = SCScreenshotConfiguration()
+            config.width = width
+            config.height = height
+            config.showsCursor = false
+            config.ignoreShadows = true
+            config.ignoreClipping = true
+            config.includeChildWindows = true
+            let output = try await SCScreenshotManager.captureScreenshot(
+                contentFilter: filter,
+                configuration: config
+            )
+            if let image = output.sdrImage {
+                return image
+            }
+            SnapLog.debug(.capture, "SCScreenshotConfiguration returned no SDR image; falling back")
+        }
+
+        let config = makeStreamConfiguration(width: width, height: height)
+        // Window bounds only — no drop shadow / framing padding around the window.
+        if #available(macOS 14.0, *) {
+            config.ignoreShadowsSingleWindow = true
+            config.capturesShadowsOnly = false
+            // Keep off-screen parts of the window rather than expanding/clipping oddly.
+            config.ignoreGlobalClipSingleWindow = true
+        }
+        if #available(macOS 14.2, *) {
+            config.includeChildWindows = true
+        }
+        return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+    }
+
+    private static func makeStreamConfiguration(width: Int, height: Int) -> SCStreamConfiguration {
+        let config = SCStreamConfiguration()
+        config.width = width
+        config.height = height
+        config.scalesToFit = false
+        config.showsCursor = false
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.colorSpaceName = CGColorSpace.sRGB
+        if #available(macOS 14.0, *) {
+            config.captureResolution = .best
+        }
+        return config
+    }
+
+    /// Overlay / selection chrome that must never land on the clipboard.
+    private static func windowsToExclude(from content: SCShareableContent) -> [SCWindow] {
+        CaptureExclusionRegistry.shared.windows(in: content)
+    }
+
+    private static func scaleForFrame(_ frame: CGRect) -> CGFloat {
+        let screen = ScreenGeometry.screen(for: frame)
+        return screen?.backingScaleFactor ?? 2
+    }
+
+    /// Crops a window screenshot to a content rect expressed in AppKit global points.
+    /// Window images from ScreenCaptureKit are top-left origin matching the window top.
+    private static func cropWindowImage(
+        _ image: CGImage,
+        windowAppKitFrame: CGRect,
+        contentAppKitFrame: CGRect
+    ) -> CGImage? {
+        let clipped = contentAppKitFrame.intersection(windowAppKitFrame).integral
+        guard !clipped.isNull,
+              clipped.width >= 1,
+              clipped.height >= 1 else {
+            return nil
+        }
+
+        let scaleX = CGFloat(image.width) / max(1, windowAppKitFrame.width)
+        let scaleY = CGFloat(image.height) / max(1, windowAppKitFrame.height)
+
+        // AppKit: origin bottom-left, Y up. Image: origin top-left of window, Y down.
+        let pixelX = (clipped.minX - windowAppKitFrame.minX) * scaleX
+        let pixelY = (windowAppKitFrame.maxY - clipped.maxY) * scaleY
+        let pixelW = clipped.width * scaleX
+        let pixelH = clipped.height * scaleY
+
+        var crop = CGRect(x: pixelX, y: pixelY, width: pixelW, height: pixelH).integral
+        crop = crop.intersection(
+            CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        )
+        guard crop.width >= 1, crop.height >= 1 else { return nil }
+        return image.cropping(to: crop)
+    }
+
+    private static func frontmostCapturableWindow() async throws -> WindowCaptureTarget? {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let ourPID = ProcessInfo.processInfo.processIdentifier
+        let targetPID = FrontmostAppTracker.shared.targetPID(excluding: ourPID)
+
+        guard let list = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return nil
+        }
+
+        for entry in list {
+            guard let layer = entry[kCGWindowLayer as String] as? Int, layer == 0 else { continue }
+            guard let pid = entry[kCGWindowOwnerPID as String] as? pid_t, pid != ourPID else { continue }
+            if let targetPID, pid != targetPID { continue }
+            guard let windowID = entry[kCGWindowNumber as String] as? CGWindowID else { continue }
+            if let bounds = entry[kCGWindowBounds as String] as? [String: Any] {
+                let w = (bounds["Width"] as? NSNumber)?.doubleValue ?? 0
+                let h = (bounds["Height"] as? NSNumber)?.doubleValue ?? 0
+                if w < 40 || h < 40 { continue }
+            }
+            if let match = content.windows.first(where: { $0.windowID == windowID && $0.isOnScreen }) {
+                return WindowCaptureTarget(
+                    window: match,
+                    appKitFrame: appKitWindowFrame(from: entry, fallback: match.frame)
+                )
+            }
+        }
+
+        // If we filtered by PID and found nothing, retry without PID filter.
+        if targetPID != nil {
+            for entry in list {
+                guard let layer = entry[kCGWindowLayer as String] as? Int, layer == 0 else { continue }
+                guard let pid = entry[kCGWindowOwnerPID as String] as? pid_t, pid != ourPID else { continue }
+                guard let windowID = entry[kCGWindowNumber as String] as? CGWindowID else { continue }
+                if let match = content.windows.first(where: { $0.windowID == windowID && $0.isOnScreen }) {
+                    return WindowCaptureTarget(
+                        window: match,
+                        appKitFrame: appKitWindowFrame(from: entry, fallback: match.frame)
+                    )
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func appKitWindowFrame(
+        from entry: [String: Any],
+        fallback: CGRect
+    ) -> CGRect {
+        guard let bounds = entry[kCGWindowBounds as String] as? [String: Any],
+              let x = (bounds["X"] as? NSNumber)?.doubleValue,
+              let y = (bounds["Y"] as? NSNumber)?.doubleValue,
+              let width = (bounds["Width"] as? NSNumber)?.doubleValue,
+              let height = (bounds["Height"] as? NSNumber)?.doubleValue else {
+            return ScreenGeometry.appKitRect(fromQuartz: fallback)
+        }
+        return ScreenGeometry.appKitRect(
+            fromQuartz: CGRect(x: x, y: y, width: width, height: height)
+        )
+    }
+
+    enum ScreenshotError: LocalizedError {
+        case noDisplay
+        case invalidRegion
+
+        var errorDescription: String? {
+            switch self {
+            case .noDisplay: return "No display available"
+            case .invalidRegion: return "Invalid capture region"
+            }
+        }
+    }
+}
+
+// MARK: - Frontmost app (menu bar doesn’t steal window target)
+
+/// Remembers the last frontmost app that isn’t Snap Snap, so “Screenshot Window”
+/// from the menu still targets the previously active app.
+@MainActor
+final class FrontmostAppTracker {
+    static let shared = FrontmostAppTracker()
+
+    var lastForeignPID: pid_t?
+    private var observer: NSObjectProtocol?
+
+    private init() {}
+
+    func start() {
+        guard observer == nil else { return }
+        let ourPID = ProcessInfo.processInfo.processIdentifier
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != ourPID {
+            lastForeignPID = front.processIdentifier
+        }
+        observer = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
+                return
+            }
+            let pid = app.processIdentifier
+            MainActor.assumeIsolated {
+                guard pid != ProcessInfo.processInfo.processIdentifier else { return }
+                FrontmostAppTracker.shared.lastForeignPID = pid
+            }
+        }
+    }
+
+    func stop() {
+        if let observer {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            self.observer = nil
+        }
+    }
+
+    func targetPID(excluding ourPID: pid_t) -> pid_t? {
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != ourPID {
+            lastForeignPID = front.processIdentifier
+            return front.processIdentifier
+        }
+        if let lastForeignPID, lastForeignPID != ourPID {
+            return lastForeignPID
+        }
+        return nil
+    }
+}

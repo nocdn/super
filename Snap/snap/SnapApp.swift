@@ -1,0 +1,94 @@
+//
+//  SnapApp.swift
+//  snap
+//
+//  Menu-bar-only design measurement utility.
+//
+
+import AppKit
+import CoreGraphics
+import SwiftUI
+
+@main
+struct SnapApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @ObservedObject private var state = AppState.shared
+
+    var body: some Scene {
+        MenuBarExtra {
+            MenuBarContent()
+        } label: {
+            Label {
+                Text("Snap Snap")
+            } icon: {
+                Image(systemName: "scope")
+            }
+        }
+        .menuBarExtraStyle(.menu)
+
+        Window("Snap Snap Settings", id: "settings") {
+            SettingsView()
+        }
+        .defaultLaunchBehavior(.suppressed)
+        .windowToolbarStyle(.unified(showsTitle: false))
+        .windowResizability(.contentSize)
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+#if DEBUG
+        if EdgeDetectorHarness.isRequested {
+            do {
+                try EdgeDetectorHarness.run()
+            } catch {
+                fputs("edge harness: \(error.localizedDescription)\n", stderr)
+            }
+            NSApp.terminate(nil)
+            return
+        }
+#endif
+
+        // Agent / accessory app — no Dock icon, no main window.
+        NSApp.setActivationPolicy(.accessory)
+        _ = AppSettings.shared
+        SnapLog.info(.session, "Snap Snap launched — menu bar only. Filter Console by subsystem \(SnapLog.subsystem)")
+        FrontmostAppTracker.shared.start()
+        HotkeyManager.shared.start()
+
+        // Screen Recording first; Input Monitoring then Accessibility once
+        // capture is granted (usually the relaunch after Screen Recording).
+        Task {
+            await PermissionService.bootstrapLaunchPermissions()
+        }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        // Re-check when returning from System Settings so the menu state updates
+        // and the Screen → Input Monitoring → Accessibility chain can continue.
+        Task {
+            await PermissionService.handlePermissionRefresh()
+        }
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        FinderConversionRequestHandler.shared.handle(urls)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        PermissionService.stopPermissionRefresh()
+        HotkeyManager.shared.stop()
+        AppState.shared.stopMeasuring()
+        RecordingStopStatusItem.shared.hide()
+        // Best-effort finalize so an in-flight full-screen capture is not left open.
+        Task { @MainActor in
+            await FullScreenRecordingService.shared.stopIfNeeded()
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        // Clicking the app in Finder just focuses the menu extra; never open a window.
+        return false
+    }
+}

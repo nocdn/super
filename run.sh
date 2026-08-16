@@ -31,10 +31,10 @@ RESET_REASON=""
 
 usage() {
   cat <<'EOF'
-Usage: ./run.sh [--reset]
+Usage: ./run.sh [super|snap|both] [--reset]
 
-  Build Super, install to /Applications (or $INSTALL_DIR), unregister stale
-  copies so Privacy settings points at the installed app, and launch.
+  Build Super (default), Snap, or both. Super still installs to /Applications
+  with a stable Team ID so TCC grants stick. Snap uses Snap/run.sh.
 
   --reset   Wipe TCC permissions for the app and Finder Sync extension
             (Accessibility, Input Monitoring, Screen Recording, etc.) so
@@ -52,6 +52,15 @@ EOF
 
 for arg in "$@"; do
   case "${arg}" in
+    super)
+      ;;
+    snap)
+      exec "${ROOT}/Snap/run.sh" "${@:2}"
+      ;;
+    both)
+      "${ROOT}/run.sh" super "${@:2}"
+      exec "${ROOT}/Snap/run.sh" "${@:2}"
+      ;;
     --reset)
       RESET_PERMISSIONS=1
       RESET_REASON="--reset"

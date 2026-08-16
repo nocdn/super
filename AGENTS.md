@@ -1,3 +1,5 @@
 After every change you make for me, when you're done, make sure you kill any previous running instances, build the latest version, and launch the app for me to test — use `./run.sh` for that.
 
-`./run.sh` installs to a fixed path with a stable Team ID signing identity so TCC permissions stick across rebuilds and Privacy settings does not fill up with old copies. Do **not** pass `--reset` unless I ask for a clean permission prompt, or System Settings is stuck showing broken/old Super entries (`./run.sh --reset`).
+`./run.sh` installs Super to a fixed path with a stable Team ID signing identity so TCC permissions stick across rebuilds and Privacy settings does not fill up with old copies. Do **not** pass `--reset` unless I ask for a clean permission prompt, or System Settings is stuck showing broken/old Super entries (`./run.sh --reset`).
+
+This repo also contains Snap (`Snap/`). Shared settings UI lives in `Shared/SharedUI`. Use `./run.sh snap` or `./Snap/run.sh` when the work is Snap-only; `./run.sh both` builds and launches Super then Snap.

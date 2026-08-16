@@ -1,4 +1,5 @@
 import AppKit
+import SharedUI
 import Darwin
 import SwiftUI
 

@@ -1,0 +1,142 @@
+//
+//  AppShortcut.swift
+//  snap
+//
+//  Persisted, layout-aware global keyboard shortcuts.
+//
+
+import AppKit
+import SharedUI
+import Carbon.HIToolbox
+import Foundation
+
+typealias AppShortcut = SharedShortcut
+typealias StoredAppShortcut = StoredSharedShortcut
+
+nonisolated enum AppShortcutAction: String, CaseIterable, Identifiable, Sendable {
+    case toggleMeasure
+    case restoreLastMeasurement
+    case screenshotScreen
+    case screenshotSelection
+    case screenshotWindow
+    case screenshotPage
+    case screenshotFullPage
+    case selectionRecording
+    case fullScreenRecording
+    case alternateRecordingFormat
+    case recognizeText
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .toggleMeasure: return "Measure mode"
+        case .restoreLastMeasurement: return "Restore last measurement"
+        case .screenshotScreen: return "Capture screen"
+        case .screenshotSelection: return "Capture selection"
+        case .screenshotWindow: return "Capture window"
+        case .screenshotPage: return "Capture page"
+        case .screenshotFullPage: return "Capture full page"
+        case .selectionRecording: return "Record selection"
+        case .fullScreenRecording: return "Full screen recording"
+        case .alternateRecordingFormat: return "Alternate recording format"
+        case .recognizeText: return "Recognize text selection"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .toggleMeasure:
+            return "Keyboard shortcut to start or stop measure mode."
+        case .restoreLastMeasurement:
+            return "Keyboard shortcut to put the last selected measurement back on screen."
+        case .screenshotScreen:
+            return "Keyboard shortcut to capture the entire screen."
+        case .screenshotSelection:
+            return "Keyboard shortcut to select an area to capture."
+        case .screenshotWindow:
+            return "Keyboard shortcut to capture the active window."
+        case .screenshotPage:
+            return "Keyboard shortcut to capture the webpage content of the active browser window (no browser chrome)."
+        case .screenshotFullPage:
+            return "Keyboard shortcut to scroll-capture the entire webpage into one tall image."
+        case .selectionRecording:
+            return "Keyboard shortcut to draw an area and start recording it."
+        case .fullScreenRecording:
+            return "Keyboard shortcut to start or stop full-screen recording."
+        case .alternateRecordingFormat:
+            return "Stops an active recording using the format opposite the configured default."
+        case .recognizeText:
+            return "Keyboard shortcut to select an area and copy its recognized text."
+        }
+    }
+
+    var hotKeyID: UInt32 {
+        switch self {
+        case .toggleMeasure: return 1
+        case .restoreLastMeasurement: return 14
+        case .screenshotScreen: return 3
+        case .screenshotSelection: return 4
+        case .screenshotWindow: return 5
+        case .recognizeText: return 6
+        case .fullScreenRecording: return 9
+        case .alternateRecordingFormat: return 18
+        case .screenshotPage: return 15
+        case .screenshotFullPage: return 16
+        case .selectionRecording: return 19
+        }
+    }
+}
+
+extension AppShortcut {
+    static let defaultMeasure = AppShortcut(
+        keyCode: UInt32(kVK_ANSI_M),
+        modifiers: .option,
+        keyLabel: "M"
+    )
+    static let defaultRestoreLastMeasurement = AppShortcut(
+        keyCode: UInt32(kVK_ANSI_M),
+        modifiers: [.command, .option],
+        keyLabel: "M"
+    )
+    static let defaultScreenshotScreen = AppShortcut(
+        keyCode: UInt32(kVK_ANSI_1),
+        modifiers: [.command, .shift],
+        keyLabel: "1"
+    )
+    static let defaultScreenshotSelection = AppShortcut(
+        keyCode: UInt32(kVK_ANSI_2),
+        modifiers: [.command, .shift],
+        keyLabel: "2"
+    )
+    static let defaultScreenshotWindow = AppShortcut(
+        keyCode: UInt32(kVK_ANSI_3),
+        modifiers: [.command, .shift],
+        keyLabel: "3"
+    )
+    static let defaultRecognizeText = AppShortcut(
+        keyCode: UInt32(kVK_ANSI_4),
+        modifiers: [.command, .shift],
+        keyLabel: "4"
+    )
+    static let defaultScreenshotPage = AppShortcut(
+        keyCode: UInt32(kVK_ANSI_5),
+        modifiers: [.command, .shift],
+        keyLabel: "5"
+    )
+    static let defaultScreenshotFullPage = AppShortcut(
+        keyCode: UInt32(kVK_ANSI_6),
+        modifiers: [.command, .shift],
+        keyLabel: "6"
+    )
+    static let defaultSelectionRecording = AppShortcut(
+        keyCode: UInt32(kVK_ANSI_7),
+        modifiers: [.command, .shift],
+        keyLabel: "7"
+    )
+    static let defaultAlternateRecordingFormat = AppShortcut(
+        keyCode: UInt32(kVK_ANSI_G),
+        modifiers: .command,
+        keyLabel: "G"
+    )
+}

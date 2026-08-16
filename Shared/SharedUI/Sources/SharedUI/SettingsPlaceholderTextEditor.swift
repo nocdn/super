@@ -1,0 +1,110 @@
+import AppKit
+import SwiftUI
+
+public struct SettingsPlaceholderTextEditor: NSViewRepresentable {
+    @Binding var text: String
+    var accessibilityLabel: String
+    var style: PlaceholderHighlightStyle
+
+    public init(
+        text: Binding<String>,
+        accessibilityLabel: String,
+        style: PlaceholderHighlightStyle
+    ) {
+        _text = text
+        self.accessibilityLabel = accessibilityLabel
+        self.style = style
+    }
+
+    public func makeCoordinator() -> Coordinator {
+        Coordinator(text: $text, style: style)
+    }
+
+    public func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSTextView.scrollableTextView()
+        guard let textView = scrollView.documentView as? NSTextView else {
+            return scrollView
+        }
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        textView.delegate = context.coordinator
+        textView.string = text
+        textView.isRichText = false
+        textView.allowsUndo = true
+        textView.drawsBackground = false
+        textView.font = .systemFont(ofSize: NSFont.systemFontSize)
+        textView.textColor = .labelColor
+        textView.textContainerInset = NSSize(width: 1, height: 3)
+        textView.setAccessibilityLabel(accessibilityLabel)
+        context.coordinator.applyHighlight(to: textView)
+        return scrollView
+    }
+
+    public func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        context.coordinator.text = $text
+        context.coordinator.style = style
+        guard let textView = scrollView.documentView as? NSTextView else { return }
+        textView.setAccessibilityLabel(accessibilityLabel)
+        if textView.string != text {
+            textView.string = text
+        }
+        context.coordinator.applyHighlight(to: textView)
+    }
+
+    public final class Coordinator: NSObject, NSTextViewDelegate {
+        var text: Binding<String>
+        var style: PlaceholderHighlightStyle
+        private var isApplyingHighlight = false
+
+        init(text: Binding<String>, style: PlaceholderHighlightStyle) {
+            self.text = text
+            self.style = style
+        }
+
+        public func textDidChange(_ notification: Notification) {
+            guard !isApplyingHighlight,
+                  let textView = notification.object as? NSTextView else { return }
+            text.wrappedValue = textView.string
+            applyHighlight(to: textView)
+        }
+
+        public func textViewDidChangeSelection(_ notification: Notification) {
+            guard let textView = notification.object as? NSTextView else { return }
+            updateTypingAttributes(in: textView)
+        }
+
+        public func textView(
+            _ textView: NSTextView,
+            doCommandBy commandSelector: Selector
+        ) -> Bool {
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+                text.wrappedValue = textView.string
+                textView.window?.makeFirstResponder(nil)
+                return true
+            }
+            return false
+        }
+
+        func applyHighlight(to textView: NSTextView) {
+            guard !isApplyingHighlight,
+                  let storage = textView.textStorage else { return }
+            isApplyingHighlight = true
+            defer { isApplyingHighlight = false }
+            storage.beginEditing()
+            PlaceholderHighlighting.apply(to: storage, style: style)
+            storage.endEditing()
+            updateTypingAttributes(in: textView)
+        }
+
+        private func updateTypingAttributes(in textView: NSTextView) {
+            var attributes = textView.typingAttributes
+            attributes[.font] = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+            attributes[.foregroundColor] = PlaceholderHighlighting.typingColor(
+                in: textView.string,
+                insertionLocation: textView.selectedRange().location,
+                style: style
+            )
+            textView.typingAttributes = attributes
+        }
+    }
+}

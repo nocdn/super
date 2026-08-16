@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import SharedUI
 import Carbon.HIToolbox
 import ImageIO
 import UniformTypeIdentifiers

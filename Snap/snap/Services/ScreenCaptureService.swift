@@ -1,0 +1,250 @@
+//
+//  ScreenCaptureService.swift
+//  snap
+//
+//  Captures display bitmaps for contrast edge analysis.
+//  Always excludes Snap overlay windows so measurement chrome cannot
+//  feed back into edge detection (which causes half-second oscillation).
+//
+
+import AppKit
+import CoreGraphics
+import Foundation
+import ScreenCaptureKit
+
+actor ScreenCaptureService {
+    static let shared = ScreenCaptureService()
+
+    private var cache: [CGDirectDisplayID: (buffer: PixelBuffer, capturedAt: Date)] = [:]
+    private let cacheTTL: TimeInterval = 0.35
+    private var captureTasks: [CGDirectDisplayID: (generation: Int, task: Task<PixelBuffer?, Never>)] = [:]
+    private var captureGeneration = 0
+    /// Display/window metadata is stable until overlays or displays change; do
+    /// not enumerate every shareable window again for each 350ms refresh.
+    private var shareableContent: SCShareableContent?
+
+    /// Window numbers (NSWindow.windowNumber) that must never appear in captures.
+    private(set) var excludedWindowNumbers: Set<Int> = []
+
+    private init() {}
+
+    func setExcludedWindowNumbers(_ numbers: Set<Int>) {
+        if numbers != excludedWindowNumbers {
+            SnapLog.info(.capture, "exclude windows updated: \(numbers.sorted().map(String.init).joined(separator: ","))")
+            excludedWindowNumbers = numbers
+            // Stale buffers may still contain overlay pixels.
+            invalidate(clearShareableContent: true)
+        }
+    }
+
+    func checkPermission() async -> Bool {
+        do {
+            _ = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            SnapLog.info(.capture, "Screen Recording permission OK (SCShareableContent)")
+            return true
+        } catch {
+            SnapLog.error(.capture, "SCShareableContent failed: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    /// Returns a fresh-or-cached pixel buffer for `target`. Capture, bitmap
+    /// allocation, and CGImage conversion all remain off the main actor.
+    func buffer(
+        for target: DisplayCaptureTarget,
+        forceRefresh: Bool = false,
+        allowStaleWhileRefreshing: Bool = false,
+        excludingWindowNumbers numbers: Set<Int>? = nil
+    ) async -> PixelBuffer? {
+        if let numbers, numbers != excludedWindowNumbers {
+            setExcludedWindowNumbers(numbers)
+        }
+        let displayID = target.displayID
+        if !forceRefresh,
+           let entry = cache[displayID],
+           Date().timeIntervalSince(entry.capturedAt) < cacheTTL {
+            return entry.buffer
+        }
+
+        // The live 120Hz detector should never wait for a full-display capture
+        // when a valid prior frame exists. Refresh in the background and keep
+        // serving the immutable cached buffer. User-initiated screenshots and
+        // shrink-wrap omit this option and still await a fresh frame.
+        if forceRefresh,
+           allowStaleWhileRefreshing,
+           let stale = cache[displayID] {
+            startBackgroundRefreshIfNeeded(target: target)
+            return stale.buffer
+        }
+
+        if let inFlight = captureTasks[displayID] {
+            let captured = await inFlight.task.value
+            guard inFlight.generation == captureGeneration else {
+                return cache[displayID]?.buffer
+            }
+            if let captured, cache[displayID] == nil {
+                cache[displayID] = (captured, Date())
+            }
+            return captured ?? cache[displayID]?.buffer
+        }
+
+        let started = CFAbsoluteTimeGetCurrent()
+        let generation = captureGeneration
+        let task: Task<PixelBuffer?, Never> = Task { [weak self] in
+            guard let self else { return nil as PixelBuffer? }
+            return await self.captureDisplay(target: target)
+        }
+        captureTasks[displayID] = (generation, task)
+        let captured = await task.value
+
+        if captureTasks[displayID]?.generation == generation {
+            captureTasks[displayID] = nil
+        }
+        guard generation == captureGeneration else {
+            return cache[displayID]?.buffer
+        }
+        guard let buffer = captured else {
+            SnapLog.warning(.capture, "capture failed display=\(displayID); using cache=\(self.cache[displayID] != nil)")
+            return cache[displayID]?.buffer
+        }
+        let ms = (CFAbsoluteTimeGetCurrent() - started) * 1000
+        SnapLog.debug(.capture, 
+            "captured display=\(displayID) \(buffer.width)x\(buffer.height) @\(buffer.scale)x in \(String(format: "%.1f", ms))ms force=\(forceRefresh) excluded=\(self.excludedWindowNumbers.count)"
+        )
+        cache[displayID] = (buffer, Date())
+        return buffer
+    }
+
+    private func startBackgroundRefreshIfNeeded(target: DisplayCaptureTarget) {
+        let displayID = target.displayID
+        guard captureTasks[displayID] == nil else { return }
+
+        let generation = captureGeneration
+        let started = CFAbsoluteTimeGetCurrent()
+        let task: Task<PixelBuffer?, Never> = Task { [weak self] in
+            guard let self else { return nil as PixelBuffer? }
+            return await self.captureDisplay(target: target)
+        }
+        captureTasks[displayID] = (generation, task)
+
+        Task { [weak self] in
+            let captured = await task.value
+            guard let self else { return }
+            await self.finishBackgroundRefresh(
+                captured,
+                displayID: displayID,
+                generation: generation,
+                started: started
+            )
+        }
+    }
+
+    private func finishBackgroundRefresh(
+        _ captured: PixelBuffer?,
+        displayID: CGDirectDisplayID,
+        generation: Int,
+        started: CFAbsoluteTime
+    ) {
+        guard generation == captureGeneration,
+              captureTasks[displayID]?.generation == generation else {
+            return
+        }
+        captureTasks[displayID] = nil
+        guard let captured else { return }
+        cache[displayID] = (captured, Date())
+        let ms = (CFAbsoluteTimeGetCurrent() - started) * 1000
+        SnapLog.debug(
+            .capture,
+            "background captured display=\(displayID) \(captured.width)x\(captured.height) in \(String(format: "%.1f", ms))ms"
+        )
+    }
+
+    func invalidate() {
+        invalidate(clearShareableContent: false)
+    }
+
+    func reset() {
+        excludedWindowNumbers = []
+        invalidate(clearShareableContent: true)
+    }
+
+    private func invalidate(clearShareableContent: Bool) {
+        if !cache.isEmpty {
+            SnapLog.debug(.capture, "cache invalidated (\(self.cache.count) displays)")
+        }
+        captureGeneration += 1
+        captureTasks.values.forEach { $0.task.cancel() }
+        captureTasks.removeAll()
+        cache.removeAll()
+        if clearShareableContent {
+            shareableContent = nil
+        }
+    }
+
+    private func captureDisplay(target: DisplayCaptureTarget) async -> PixelBuffer? {
+        await captureWithScreenCaptureKit(target: target)
+    }
+
+    private func captureWithScreenCaptureKit(target: DisplayCaptureTarget) async -> PixelBuffer? {
+        do {
+            let content: SCShareableContent
+            if let shareableContent {
+                content = shareableContent
+            } else {
+                let fetched = try await SCShareableContent.excludingDesktopWindows(
+                    false,
+                    onScreenWindowsOnly: false
+                )
+                shareableContent = fetched
+                content = fetched
+            }
+            guard let display = content.displays.first(where: { $0.displayID == target.displayID })
+                    ?? content.displays.first else {
+                SnapLog.error(.capture, "No SCDisplay for id=\(target.displayID)")
+                return nil
+            }
+
+            let excludeIDs = Set(excludedWindowNumbers.map { CGWindowID($0) })
+            let windowsToExclude = content.windows.filter { excludeIDs.contains($0.windowID) }
+
+            if excludeIDs.count != windowsToExclude.count {
+                // Our windows may not be present in the first enumeration just
+                // after orderFront. Retry metadata on the next refresh rather
+                // than caching an incomplete exclusion list indefinitely.
+                shareableContent = nil
+                SnapLog.debug(.capture, 
+                    "exclude match \(windowsToExclude.count)/\(excludeIDs.count) SC windows (ours may not be shareable yet)"
+                )
+            }
+
+            let filter = SCContentFilter(display: display, excludingWindows: windowsToExclude)
+            let config = SCStreamConfiguration()
+            config.width = Int(target.frame.width * target.scale)
+            config.height = Int(target.frame.height * target.scale)
+            config.scalesToFit = false
+            config.showsCursor = false
+            config.pixelFormat = kCVPixelFormatType_32BGRA
+            config.colorSpaceName = CGColorSpace.sRGB
+            // Capture only on-screen content; keep our overlays out via excludingWindows.
+            if #available(macOS 14.0, *) {
+                config.captureResolution = .best
+            }
+
+            let image = try await SCScreenshotManager.captureImage(
+                contentFilter: filter,
+                configuration: config
+            )
+            return PixelBuffer(
+                cgImage: image,
+                scale: target.scale,
+                globalOrigin: target.frame.origin,
+                displayBounds: target.frame,
+                displayID: target.displayID
+            )
+        } catch {
+            SnapLog.error(.capture, "SCK capture error: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+}

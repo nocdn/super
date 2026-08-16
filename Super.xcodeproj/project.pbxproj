@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		A1B2C3D40000000100000001 /* SuperFinderSync.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A1B2C3D40000000100000010 /* SuperFinderSync.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		A1B2C3D40000000200000001 /* Textual in Frameworks */ = {isa = PBXBuildFile; productRef = A1B2C3D40000000200000003 /* Textual */; };
+		C80000010000000100000001 /* SharedUI in Frameworks */ = {isa = PBXBuildFile; productRef = C80000010000000100000003 /* SharedUI */; };
 		B700000100000001000000F0 /* bartoszbak.org.Super.PrivilegedHelper.plist in Copy LaunchDaemons */ = {isa = PBXBuildFile; fileRef = B700000100000001000000E0 /* bartoszbak.org.Super.PrivilegedHelper.plist */; };
 		B70000010000000100000100 /* SuperPrivilegedHelper in Embed Privileged Helper */ = {isa = PBXBuildFile; fileRef = B70000010000000100000010 /* SuperPrivilegedHelper */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 		B70000020000000100000001 /* SuperPrivilegedShared in Frameworks */ = {isa = PBXBuildFile; fileRef = B70000020000000100000010 /* libSuperPrivilegedShared.a */; };
@@ -142,6 +143,7 @@
 			isa = PBXFrameworksBuildPhase;
 			files = (
 				A1B2C3D40000000200000001 /* Textual in Frameworks */,
+				C80000010000000100000001 /* SharedUI in Frameworks */,
 				B70000020000000100000001 /* SuperPrivilegedShared in Frameworks */,
 			);
 		};
@@ -214,6 +216,7 @@
 			name = Super;
 			packageProductDependencies = (
 				A1B2C3D40000000200000003 /* Textual */,
+				C80000010000000100000003 /* SharedUI */,
 			);
 			productName = Super;
 			productReference = 4EBE48482FE9A8CD00188242 /* Super.app */;
@@ -313,6 +316,7 @@
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
 				A1B2C3D40000000200000002 /* XCRemoteSwiftPackageReference "textual" */,
+				C80000010000000100000002 /* XCLocalSwiftPackageReference "Shared/SharedUI" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 4EBE48492FE9A8CD00188242 /* Products */;
@@ -397,11 +401,23 @@
 		};
 /* End XCRemoteSwiftPackageReference section */
 
+/* Begin XCLocalSwiftPackageReference section */
+		C80000010000000100000002 /* XCLocalSwiftPackageReference "Shared/SharedUI" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Shared/SharedUI;
+		};
+/* End XCLocalSwiftPackageReference section */
+
 /* Begin XCSwiftPackageProductDependency section */
 		A1B2C3D40000000200000003 /* Textual */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = A1B2C3D40000000200000002 /* XCRemoteSwiftPackageReference "textual" */;
 			productName = Textual;
+		};
+		C80000010000000100000003 /* SharedUI */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = C80000010000000100000002 /* XCLocalSwiftPackageReference "Shared/SharedUI" */;
+			productName = SharedUI;
 		};
 /* End XCSwiftPackageProductDependency section */
 

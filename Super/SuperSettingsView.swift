@@ -1,4 +1,5 @@
 import AppKit
+import SharedUI
 import Combine
 import SwiftUI
 
@@ -62,69 +63,6 @@ final class SettingsNavigation: ObservableObject {
             selectedDestination = destination
         }
         openRequestID = UUID()
-    }
-}
-
-struct SettingLabel: View {
-    let title: String
-    let subtitle: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title)
-            Text(subtitle)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-    }
-}
-
-private struct SettingsTextAreaStyle: ViewModifier {
-    let accessibilityLabel: String
-
-    func body(content: Content) -> some View {
-        content
-            .frame(minHeight: 130)
-            .padding(4)
-            .background(.background)
-            .clipShape(RoundedRectangle(cornerRadius: 5))
-            .overlay {
-                RoundedRectangle(cornerRadius: 5)
-                    .stroke(.separator)
-            }
-            .padding(.top, 6)
-            .accessibilityLabel(accessibilityLabel)
-    }
-}
-
-private extension View {
-    func settingsTextArea(accessibilityLabel: String) -> some View {
-        modifier(SettingsTextAreaStyle(accessibilityLabel: accessibilityLabel))
-    }
-}
-
-struct SwitchSettingRow: View {
-    @Binding var isOn: Bool
-    let title: String
-    let subtitle: String
-
-    var body: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer()
-
-            Toggle(title, isOn: $isOn)
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .accessibilityLabel(title)
-        }
-        .frame(maxWidth: .infinity)
     }
 }
 
@@ -262,7 +200,7 @@ private struct MiniBrowserSettingsView: View {
             )
             .disabled(!appState.featurePermissionsGranted)
 
-            KeyboardShortcutSettingRow(action: .toggleMiniBrowser)
+            SuperKeyboardShortcutSettingRow(action: .toggleMiniBrowser)
         }
     }
 }
@@ -325,6 +263,7 @@ private struct QuickChatSettingsView: View {
                 .textFieldStyle(.roundedBorder)
                 .multilineTextAlignment(.trailing)
                 .frame(width: 100)
+                .settingsResignsFocusOnCommit()
                 .accessibilityLabel("New chat timeout in seconds")
             }
 
@@ -376,6 +315,7 @@ private struct QuickChatSettingsView: View {
                     SecureField("API key", text: apiKeyBinding)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 220)
+                        .settingsResignsFocusOnCommit()
                         .accessibilityLabel(preferences.provider.apiKeyTitle)
                 }
             }
@@ -464,6 +404,7 @@ private struct QuickChatSettingsView: View {
                     SecureField("API key", text: searchAPIKeyBinding)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 220)
+                        .settingsResignsFocusOnCommit()
                         .accessibilityLabel(preferences.searchProvider.apiKeyTitle)
                 }
 
@@ -482,300 +423,50 @@ private struct PromptTemplateSetting: View {
     let title: String
     let subtitle: String
 
-    @State private var showsHelp = false
-
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 SettingLabel(title: title, subtitle: subtitle)
-
                 Spacer()
-
-                Button {
-                    showsHelp.toggle()
-                } label: {
-                    Image(systemName: "questionmark.circle")
-                }
-                .padding(.leading, 4)
-                .buttonStyle(.borderless)
-                .help("Show available placeholders")
-                .accessibilityLabel("Show available prompt placeholders")
-                .popover(isPresented: $showsHelp, arrowEdge: .trailing) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        placeholderRow(
-                            "{dateTime}",
-                            description: "The current local date and time"
-                        )
-                        placeholderRow(
-                            "{date-{ ... }}",
-                            description: "Custom date; supports DD, MM, YY, YYYY, hh, mm, and ss with - _ . or : separators"
-                        )
-                        placeholderRow(
-                            "{date}",
-                            description: "The current local date"
-                        )
-                        placeholderRow(
-                            "{time}",
-                            description: "The current local time"
-                        )
-                        placeholderRow(
-                            "{weekday}",
-                            description: "The current weekday"
-                        )
-                        placeholderRow(
-                            "{timeZone}",
-                            description: "The current time zone identifier"
-                        )
-                        placeholderRow(
-                            "{locale}",
-                            description: "The current locale identifier"
-                        )
-                        placeholderRow(
-                            "{provider}",
-                            description: "The selected LLM provider"
-                        )
-                        placeholderRow(
-                            "{model}",
-                            description: "The selected model"
-                        )
-                        placeholderRow(
-                            "{reasoningEffort}",
-                            description: "The selected reasoning effort"
-                        )
-                        placeholderRow(
-                            "{searchProvider}",
-                            description: "The search provider, or Disabled"
-                        )
-                        placeholderRow(
-                            "{app}",
-                            description: "The application focused before Quick Chat opened"
-                        )
-                        placeholderRow(
-                            "{window}",
-                            description: "That application's focused window title"
-                        )
-                        placeholderRow(
-                            "{selectedText}",
-                            description: "Text selected before Quick Chat opened"
-                        )
-                        placeholderRow(
-                            "{clipboard}",
-                            description: "Current plain-text clipboard contents"
-                        )
-                        placeholderRow(
-                            "{attachmentCount}",
-                            description: "Number of attachments in the current message"
-                        )
-                        placeholderRow(
-                            "{attachmentNames}",
-                            description: "Attachment file names in the current message"
-                        )
-                        placeholderRow(
-                            "{chatStartedAt}",
-                            description: "The date and time this conversation started"
-                        )
-                        placeholderRow(
-                            "{userName}",
-                            description: "The current macOS user's name"
-                        )
-                        placeholderRow(
-                            "{computerName}",
-                            description: "This Mac's network name"
-                        )
-                        Text("Placeholders resolve when a message is sent. Clipboard and selected text are limited to 20,000 characters.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding()
-                    .frame(width: 470, alignment: .leading)
-                }
+                PlaceholderHelpButton(
+                    items: Self.helpItems,
+                    footer: "Placeholders resolve when a message is sent. Clipboard and selected text are limited to 20,000 characters.",
+                    tokenWidth: 154,
+                    accessibilityLabel: "Show available prompt placeholders"
+                )
             }
 
-            PromptTemplateTextEditor(
+            SettingsPlaceholderTextEditor(
                 text: $text,
-                accessibilityLabel: title
+                accessibilityLabel: title,
+                style: .knownTokens(QuickChatPromptTemplate.supportedPlaceholders)
             )
             .settingsTextArea(accessibilityLabel: title)
         }
     }
 
-    private func placeholderRow(_ placeholder: String, description: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text(placeholder)
-                .font(.system(.body, design: .monospaced))
-                .frame(width: 154, alignment: .leading)
-            Text(description)
-                .foregroundStyle(.secondary)
-        }
-    }
-}
-
-private struct PromptTemplateTextEditor: NSViewRepresentable {
-    @Binding var text: String
-    let accessibilityLabel: String
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(text: $text)
-    }
-
-    func makeNSView(context: Context) -> NSScrollView {
-        let scrollView = NSTextView.scrollableTextView()
-        guard let textView = scrollView.documentView as? NSTextView else {
-            return scrollView
-        }
-        scrollView.drawsBackground = false
-        scrollView.borderType = .noBorder
-        textView.delegate = context.coordinator
-        textView.string = text
-        textView.isRichText = false
-        textView.allowsUndo = true
-        textView.drawsBackground = false
-        textView.font = .systemFont(ofSize: NSFont.systemFontSize)
-        textView.textColor = .labelColor
-        textView.textContainerInset = NSSize(width: 1, height: 3)
-        textView.setAccessibilityLabel(accessibilityLabel)
-        context.coordinator.applyHighlight(to: textView)
-        return scrollView
-    }
-
-    func updateNSView(_ scrollView: NSScrollView, context: Context) {
-        context.coordinator.text = $text
-        guard let textView = scrollView.documentView as? NSTextView else { return }
-        textView.setAccessibilityLabel(accessibilityLabel)
-        if textView.string != text {
-            textView.string = text
-        }
-        context.coordinator.applyHighlight(to: textView)
-    }
-
-    final class Coordinator: NSObject, NSTextViewDelegate {
-        var text: Binding<String>
-
-        private let placeholderColor = NSColor(
-            srgbRed: 0,
-            green: 137 / 255,
-            blue: 243 / 255,
-            alpha: 1
-        )
-        private let dateFormatColor = NSColor.systemPink
-        private let placeholderExpression: NSRegularExpression
-        private let customDateExpression: NSRegularExpression
-        private var isApplyingHighlight = false
-
-        init(text: Binding<String>) {
-            self.text = text
-            let pattern = QuickChatPromptTemplate.supportedPlaceholders
-                .map(NSRegularExpression.escapedPattern(for:))
-                .joined(separator: "|")
-            placeholderExpression = try! NSRegularExpression(pattern: pattern)
-            customDateExpression = try! NSRegularExpression(
-                pattern: #"\{date-\{([^{}\r\n]*)\}\}"#
-            )
-        }
-
-        func textDidChange(_ notification: Notification) {
-            guard !isApplyingHighlight,
-                  let textView = notification.object as? NSTextView else { return }
-            text.wrappedValue = textView.string
-            applyHighlight(to: textView)
-        }
-
-        func textViewDidChangeSelection(_ notification: Notification) {
-            guard let textView = notification.object as? NSTextView else { return }
-            updateTypingAttributes(in: textView)
-        }
-
-        func applyHighlight(to textView: NSTextView) {
-            guard !isApplyingHighlight,
-                  let storage = textView.textStorage else { return }
-            isApplyingHighlight = true
-            defer { isApplyingHighlight = false }
-
-            let fullRange = NSRange(location: 0, length: storage.length)
-            if fullRange.length > 0 {
-                storage.beginEditing()
-                storage.addAttributes(
-                    [
-                        .foregroundColor: NSColor.labelColor,
-                        .font: NSFont.systemFont(ofSize: NSFont.systemFontSize),
-                    ],
-                    range: fullRange
-                )
-                for match in placeholderExpression.matches(
-                    in: storage.string,
-                    range: fullRange
-                ) {
-                    storage.addAttribute(
-                        .foregroundColor,
-                        value: placeholderColor,
-                        range: match.range
-                    )
-                }
-                for match in customDateExpression.matches(
-                    in: storage.string,
-                    range: fullRange
-                ) {
-                    storage.addAttribute(
-                        .foregroundColor,
-                        value: placeholderColor,
-                        range: match.range
-                    )
-                    let formatRange = match.range(at: 1)
-                    storage.addAttribute(
-                        .foregroundColor,
-                        value: dateFormatColor,
-                        range: NSRange(
-                            location: formatRange.location - 1,
-                            length: formatRange.length + 2
-                        )
-                    )
-                }
-                storage.endEditing()
-            }
-            updateTypingAttributes(in: textView)
-        }
-
-        private func updateTypingAttributes(in textView: NSTextView) {
-            let selectedRange = textView.selectedRange()
-            let fullRange = NSRange(location: 0, length: textView.string.utf16.count)
-            let fixedMatches = placeholderExpression.matches(
-                in: textView.string,
-                range: fullRange
-            )
-            let customDateMatches = customDateExpression.matches(
-                in: textView.string,
-                range: fullRange
-            )
-            let isInsidePlaceholder = selectedRange.length == 0
-                && (fixedMatches.contains {
-                    NSLocationInRange(selectedRange.location, $0.range)
-                } || customDateMatches.contains {
-                    NSLocationInRange(selectedRange.location, $0.range)
-                })
-            let isInsideDateFormat = selectedRange.length == 0
-                && customDateMatches.contains {
-                    let formatRange = $0.range(at: 1)
-                    return NSLocationInRange(
-                        selectedRange.location,
-                        NSRange(
-                            location: formatRange.location - 1,
-                            length: formatRange.length + 2
-                        )
-                    )
-                }
-
-            var attributes = textView.typingAttributes
-            attributes[.font] = NSFont.systemFont(ofSize: NSFont.systemFontSize)
-            if isInsideDateFormat {
-                attributes[.foregroundColor] = dateFormatColor
-            } else if isInsidePlaceholder {
-                attributes[.foregroundColor] = placeholderColor
-            } else {
-                attributes[.foregroundColor] = NSColor.labelColor
-            }
-            textView.typingAttributes = attributes
-        }
-    }
+    private static let helpItems = [
+        PlaceholderHelpItem(token: "{dateTime}", description: "The current local date and time"),
+        PlaceholderHelpItem(token: "{date-{ ... }}", description: "Custom date; supports DD, MM, YY, YYYY, hh, mm, and ss with - _ . or : separators"),
+        PlaceholderHelpItem(token: "{date}", description: "The current local date"),
+        PlaceholderHelpItem(token: "{time}", description: "The current local time"),
+        PlaceholderHelpItem(token: "{weekday}", description: "The current weekday"),
+        PlaceholderHelpItem(token: "{timeZone}", description: "The current time zone identifier"),
+        PlaceholderHelpItem(token: "{locale}", description: "The current locale identifier"),
+        PlaceholderHelpItem(token: "{provider}", description: "The selected LLM provider"),
+        PlaceholderHelpItem(token: "{model}", description: "The selected model"),
+        PlaceholderHelpItem(token: "{reasoningEffort}", description: "The selected reasoning effort"),
+        PlaceholderHelpItem(token: "{searchProvider}", description: "The search provider, or Disabled"),
+        PlaceholderHelpItem(token: "{app}", description: "The application focused before Quick Chat opened"),
+        PlaceholderHelpItem(token: "{window}", description: "That application's focused window title"),
+        PlaceholderHelpItem(token: "{selectedText}", description: "Text selected before Quick Chat opened"),
+        PlaceholderHelpItem(token: "{clipboard}", description: "Current plain-text clipboard contents"),
+        PlaceholderHelpItem(token: "{attachmentCount}", description: "Number of attachments in the current message"),
+        PlaceholderHelpItem(token: "{attachmentNames}", description: "Attachment file names in the current message"),
+        PlaceholderHelpItem(token: "{chatStartedAt}", description: "The date and time this conversation started"),
+        PlaceholderHelpItem(token: "{userName}", description: "The current macOS user's name"),
+        PlaceholderHelpItem(token: "{computerName}", description: "This Mac's network name"),
+    ]
 }
 
 private struct MiddleClickSettingsView: View {
@@ -853,7 +544,7 @@ private struct BrightScreenSettingsView: View {
                 selection: $settings.brightScreenReminderDelay
             )
 
-            KeyboardShortcutSettingRow(action: .toggleBrightScreen)
+            SuperKeyboardShortcutSettingRow(action: .toggleBrightScreen)
         }
     }
 }
@@ -880,7 +571,7 @@ private struct NoSleepSettingsView: View {
                 selection: $settings.noSleepLidCloseReminderDelay
             )
 
-            KeyboardShortcutSettingRow(action: .toggleNoSleepLidClose)
+            SuperKeyboardShortcutSettingRow(action: .toggleNoSleepLidClose)
         }
     }
 }
@@ -896,7 +587,7 @@ private struct MaxFanSpeedSettingsView: View {
                 selection: $settings.maxFanSpeedReminderDelay
             )
 
-            KeyboardShortcutSettingRow(action: .toggleMaxFanSpeed)
+            SuperKeyboardShortcutSettingRow(action: .toggleMaxFanSpeed)
         }
     }
 }
@@ -928,6 +619,7 @@ private struct ClipboardJSSettingsView: View {
                 TextEditor(text: $settings.clipboardJSScript)
                     .font(.system(.body, design: .monospaced))
                     .settingsTextArea(accessibilityLabel: "Clipboard JavaScript")
+                    .settingsResignsFocusOnCommit()
             }
 
             HStack(alignment: .center, spacing: 10) {
@@ -938,6 +630,7 @@ private struct ClipboardJSSettingsView: View {
 
                     TextField("", text: $testInput, axis: .vertical)
                         .lineLimit(3...5)
+                        .settingsResignsFocusOnCommit()
                         .accessibilityLabel("Input")
                 }
                 .frame(maxWidth: .infinity)
@@ -1035,7 +728,7 @@ private struct PurePasteSettingsView: View {
             .disabled(!appState.featurePermissionsGranted || !appState.purePasteEnabled)
 
             if !settings.purePasteAutomaticallyPurify {
-                KeyboardShortcutSettingRow(action: .pastePlainText)
+                SuperKeyboardShortcutSettingRow(action: .pastePlainText)
                     .disabled(!appState.featurePermissionsGranted || !appState.purePasteEnabled)
             }
         }
@@ -1161,17 +854,15 @@ private struct ReminderDelaySettingRow: View {
     @Binding var selection: ReminderDelay
 
     var body: some View {
-        HStack {
-            SettingLabel(title: title, subtitle: subtitle)
-            Spacer()
-            Picker(title, selection: $selection) {
-                ForEach(ReminderDelay.allCases) { delay in
-                    Text(delay.displayName).tag(delay)
-                }
+        SettingsMenuRow(
+            title: title,
+            subtitle: subtitle,
+            selection: $selection,
+            menuWidth: 140
+        ) {
+            ForEach(ReminderDelay.allCases) { delay in
+                Text(delay.displayName).tag(delay)
             }
-            .pickerStyle(.menu)
-            .labelsHidden()
-            .frame(width: 140, alignment: .trailing)
         }
     }
 }

@@ -1,0 +1,352 @@
+//
+//  FinderMediaConversionService.swift
+//  snap
+//
+//  Creates a format-converted copy beside a media file selected in Finder.
+//
+
+import AVFoundation
+import Foundation
+
+nonisolated enum FinderMediaConversionService {
+    enum MediaKind: Sendable {
+        case video
+        case audio
+    }
+
+    enum Format: String, CaseIterable, Sendable {
+        case mp4
+        case mov
+        case m4v
+        case gif
+        case webm
+        case mp3
+        case wav
+        case m4a
+        case aac
+        case flac
+        case aiff
+
+        var kind: MediaKind {
+            switch self {
+            case .mp4, .mov, .m4v, .gif, .webm:
+                return .video
+            case .mp3, .wav, .m4a, .aac, .flac, .aiff:
+                return .audio
+            }
+        }
+
+        var displayName: String { ".\(rawValue)" }
+    }
+
+    struct Outcome: Sendable {
+        let sourceURL: URL
+        let convertedURL: URL
+    }
+
+    private static let videoSourceExtensions: Set<String> = [
+        "mp4", "mov", "m4v", "gif", "webm", "mkv", "avi",
+    ]
+    private static let audioSourceExtensions: Set<String> = [
+        "mp3", "wav", "wave", "m4a", "aac", "flac", "aiff", "aif",
+        "caf", "ogg", "oga", "opus", "wma",
+    ]
+
+    static func kind(for sourceURL: URL) -> MediaKind? {
+        let pathExtension = sourceURL.pathExtension.lowercased()
+        if videoSourceExtensions.contains(pathExtension) {
+            return .video
+        }
+        if audioSourceExtensions.contains(pathExtension) {
+            return .audio
+        }
+        return nil
+    }
+
+    static func targetFormats(for sourceURL: URL) -> [Format] {
+        guard let kind = kind(for: sourceURL) else { return [] }
+        let sourceExtension = sourceURL.pathExtension.lowercased()
+        return Format.allCases.filter {
+            let compatible = $0.kind == kind || (kind == .video && $0.kind == .audio)
+            return compatible && $0.rawValue != sourceExtension
+        }
+    }
+
+    static func convertCopy(
+        sourceURL: URL,
+        to targetFormat: Format,
+        framesPerSecond: Int = 15
+    ) async throws -> Outcome {
+        let source = sourceURL.standardizedFileURL
+        guard FileManager.default.fileExists(atPath: source.path),
+              let sourceKind = kind(for: source) else {
+            throw ConversionError.unsupportedSourceFormat
+        }
+        let extractsAudio = sourceKind == .video && targetFormat.kind == .audio
+        guard sourceKind == targetFormat.kind || extractsAudio else {
+            throw ConversionError.incompatibleTargetFormat
+        }
+        guard source.pathExtension.lowercased() != targetFormat.rawValue else {
+            throw ConversionError.sameFormat
+        }
+
+        let destination = try MediaFileStore.availableRecordingURL(
+            beside: source,
+            pathExtension: targetFormat.rawValue
+        )
+        var didFinish = false
+        defer {
+            if !didFinish {
+                try? FileManager.default.removeItem(at: destination)
+            }
+        }
+
+        if let ffmpegURL {
+            try await runFFmpeg(
+                executableURL: ffmpegURL,
+                sourceURL: source,
+                destinationURL: destination,
+                targetFormat: targetFormat,
+                framesPerSecond: framesPerSecond
+            )
+        } else {
+            try await convertWithSystemFrameworks(
+                sourceURL: source,
+                destinationURL: destination,
+                targetFormat: targetFormat,
+                framesPerSecond: framesPerSecond
+            )
+        }
+
+        didFinish = true
+        return Outcome(sourceURL: source, convertedURL: destination)
+    }
+
+    private static var ffmpegURL: URL? {
+        let candidates = [
+            "/opt/homebrew/bin/ffmpeg",
+            "/usr/local/bin/ffmpeg",
+            "/opt/local/bin/ffmpeg",
+        ]
+        return candidates.first(where: {
+            FileManager.default.isExecutableFile(atPath: $0)
+        }).map(URL.init(fileURLWithPath:))
+    }
+
+    private static func runFFmpeg(
+        executableURL: URL,
+        sourceURL: URL,
+        destinationURL: URL,
+        targetFormat: Format,
+        framesPerSecond: Int
+    ) async throws {
+        var arguments = [
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-i", sourceURL.path,
+            "-map_metadata", "0",
+        ]
+
+        switch targetFormat {
+        case .mp4, .mov, .m4v:
+            arguments += [
+                "-map", "0:v:0",
+                "-map", "0:a?",
+                "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                "-c:v", "h264_videotoolbox",
+                "-allow_sw", "1",
+                "-c:a", "aac",
+                "-b:a", "192k",
+                "-movflags", "+faststart",
+            ]
+        case .gif:
+            arguments += [
+                "-vf", "fps=\(max(1, framesPerSecond))",
+                "-loop", "0",
+            ]
+        case .webm:
+            arguments += [
+                "-map", "0:v:0",
+                "-map", "0:a?",
+                "-c:v", "libvpx-vp9",
+                "-crf", "30",
+                "-b:v", "0",
+                "-c:a", "libopus",
+                "-b:a", "128k",
+            ]
+        case .mp3:
+            arguments += ["-vn", "-c:a", "libmp3lame", "-q:a", "2"]
+        case .wav:
+            arguments += ["-vn", "-c:a", "pcm_s16le"]
+        case .m4a, .aac:
+            arguments += ["-vn", "-c:a", "aac", "-b:a", "256k"]
+        case .flac:
+            arguments += ["-vn", "-c:a", "flac"]
+        case .aiff:
+            arguments += ["-vn", "-c:a", "pcm_s16be"]
+        }
+
+        arguments += ["-n", destinationURL.path]
+        try await runProcess(
+            executableURL: executableURL,
+            arguments: arguments,
+            failure: ConversionError.ffmpegFailed
+        )
+    }
+
+    private static func convertWithSystemFrameworks(
+        sourceURL: URL,
+        destinationURL: URL,
+        targetFormat: Format,
+        framesPerSecond: Int
+    ) async throws {
+        switch targetFormat {
+        case .gif:
+            _ = try await GIFRecordingExporter.convert(
+                mp4URL: sourceURL,
+                framesPerSecond: framesPerSecond,
+                destinationURL: destinationURL
+            )
+        case .mp4, .mov, .m4v:
+            if sourceURL.pathExtension.lowercased() == "gif" {
+                _ = try await GIFToMovieRecordingExporter.convert(
+                    gifURL: sourceURL,
+                    destinationURL: destinationURL,
+                    fileType: targetFormat.avFileType
+                )
+            } else {
+                try await exportMovie(
+                    sourceURL: sourceURL,
+                    destinationURL: destinationURL,
+                    fileType: targetFormat.avFileType
+                )
+            }
+        case .webm:
+            throw ConversionError.ffmpegRequired(targetFormat)
+        case .mp3:
+            throw ConversionError.ffmpegRequired(targetFormat)
+        case .wav, .m4a, .aac, .flac, .aiff:
+            try await runAFConvert(
+                sourceURL: sourceURL,
+                destinationURL: destinationURL,
+                targetFormat: targetFormat
+            )
+        }
+    }
+
+    private static func exportMovie(
+        sourceURL: URL,
+        destinationURL: URL,
+        fileType: AVFileType
+    ) async throws {
+        let asset = AVURLAsset(url: sourceURL)
+        guard let exporter = AVAssetExportSession(
+            asset: asset,
+            presetName: AVAssetExportPresetHighestQuality
+        ), exporter.supportedFileTypes.contains(fileType) else {
+            throw ConversionError.unsupportedConversion
+        }
+        try await exporter.export(to: destinationURL, as: fileType)
+    }
+
+    private static func runAFConvert(
+        sourceURL: URL,
+        destinationURL: URL,
+        targetFormat: Format
+    ) async throws {
+        let encoding: (file: String, data: String)
+        switch targetFormat {
+        case .wav:
+            encoding = ("WAVE", "LEI16")
+        case .m4a:
+            encoding = ("m4af", "aac")
+        case .aac:
+            encoding = ("adts", "aac")
+        case .flac:
+            encoding = ("flac", "flac")
+        case .aiff:
+            encoding = ("AIFF", "BEI16")
+        default:
+            throw ConversionError.unsupportedConversion
+        }
+
+        try await runProcess(
+            executableURL: URL(fileURLWithPath: "/usr/bin/afconvert"),
+            arguments: [
+                sourceURL.path,
+                destinationURL.path,
+                "-f", encoding.file,
+                "-d", encoding.data,
+            ],
+            failure: ConversionError.afconvertFailed
+        )
+    }
+
+    private static func runProcess(
+        executableURL: URL,
+        arguments: [String],
+        failure: @escaping @Sendable (String?) -> ConversionError
+    ) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            let process = Process()
+            let errorPipe = Pipe()
+            process.executableURL = executableURL
+            process.arguments = arguments
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = errorPipe
+            do {
+                try process.run()
+            } catch {
+                throw failure(error.localizedDescription)
+            }
+            let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else {
+                let detail = String(data: errorData, encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                throw failure(detail?.isEmpty == false ? detail : nil)
+            }
+        }.value
+    }
+
+    enum ConversionError: LocalizedError {
+        case unsupportedSourceFormat
+        case incompatibleTargetFormat
+        case sameFormat
+        case unsupportedConversion
+        case ffmpegRequired(Format)
+        case ffmpegFailed(String?)
+        case afconvertFailed(String?)
+
+        var errorDescription: String? {
+            switch self {
+            case .unsupportedSourceFormat:
+                return "This media file type is not supported."
+            case .incompatibleTargetFormat:
+                return "That output format does not match the media type."
+            case .sameFormat:
+                return "The file is already in that format."
+            case .unsupportedConversion:
+                return "macOS could not convert this file to the selected format."
+            case .ffmpegRequired(let format):
+                return "Converting to \(format.displayName) requires FFmpeg."
+            case .ffmpegFailed(let detail):
+                return detail ?? "FFmpeg could not convert the file."
+            case .afconvertFailed(let detail):
+                return detail ?? "macOS could not convert the audio file."
+            }
+        }
+    }
+}
+
+private extension FinderMediaConversionService.Format {
+    var avFileType: AVFileType {
+        switch self {
+        case .mp4: return .mp4
+        case .mov: return .mov
+        case .m4v: return .m4v
+        default: return .mp4
+        }
+    }
+}
