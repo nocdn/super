@@ -33,8 +33,8 @@ public struct SMCFanStatus: Sendable {
     }
 
     public var isAutomatic: Bool {
-        // 0 = auto command, 3 = system/thermalmonitord. Only 1 is manual.
-        fans.allSatisfy { $0.mode != 1 }
+        // 0 = auto command, 3 = system/thermalmonitord.
+        fans.allSatisfy { $0.mode == 0 || $0.mode == 3 }
     }
 
     public var isAtSafeMaximum: Bool {
@@ -90,17 +90,23 @@ public struct SMCFanHardware: Sendable {
             throw MaxFanSpeedError.notRoot
         }
 
-        let count = try fanCount()
-        try unlockFans(count: count)
-        Thread.sleep(forTimeInterval: 0.25)
+        do {
+            let count = try fanCount()
+            try unlockFans(count: count)
+            Thread.sleep(forTimeInterval: 0.25)
 
-        for index in 0..<count {
-            try writeSafeMaximum(for: index)
-        }
+            for index in 0..<count {
+                try writeSafeMaximum(for: index)
+            }
 
-        let after = try status()
-        guard after.isAtSafeMaximum else {
-            throw MaxFanSpeedError.stateMismatch(expected: "safe-maximum", actual: after.logDescription)
+            let after = try status()
+            guard after.isAtSafeMaximum else {
+                throw MaxFanSpeedError.stateMismatch(expected: "safe-maximum", actual: after.logDescription)
+            }
+        } catch {
+            // A partial manual-mode transition is less safe than returning to firmware control.
+            try? restoreAutomatic()
+            throw error
         }
     }
 
@@ -110,22 +116,39 @@ public struct SMCFanHardware: Sendable {
         }
 
         let count = try fanCount()
+        var firstWriteFailure: String?
         for index in 0..<count {
             let modeKey = modeKey(for: index)
-            guard smc.writeUInt8(modeKey, 0) else {
-                throw MaxFanSpeedError.writeFailed(modeKey)
+            if !smc.writeUInt8(modeKey, 0), firstWriteFailure == nil {
+                firstWriteFailure = modeKey
             }
         }
         if hasForceTest {
-            guard smc.writeUInt8(Self.forceTestKey, 0) else {
-                throw MaxFanSpeedError.writeFailed(Self.forceTestKey)
+            if !smc.writeUInt8(Self.forceTestKey, 0), firstWriteFailure == nil {
+                firstWriteFailure = Self.forceTestKey
             }
         }
 
-        let after = try status()
-        guard after.isAutomatic else {
-            throw MaxFanSpeedError.stateMismatch(expected: "automatic", actual: after.logDescription)
+        // thermalmonitord releases mode 1 asynchronously after Ftst is cleared.
+        let deadline = ProcessInfo.processInfo.systemUptime + Self.modeWriteTimeout
+        var lastStatus: SMCFanStatus?
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            if let current = try? status() {
+                lastStatus = current
+                if current.isAutomatic {
+                    return
+                }
+            }
+            Thread.sleep(forTimeInterval: 0.1)
         }
+
+        if let lastStatus {
+            throw MaxFanSpeedError.stateMismatch(expected: "automatic", actual: lastStatus.logDescription)
+        }
+        if let firstWriteFailure {
+            throw MaxFanSpeedError.writeFailed(firstWriteFailure)
+        }
+        throw MaxFanSpeedError.readFailed("fan status")
     }
 
     private func fanCount() throws -> Int {
@@ -209,6 +232,12 @@ public struct SMCFanHardware: Sendable {
     }
 
     private func unlockFans(count: Int) throws {
+        let modeKeys = (0..<count).map(modeKey(for:))
+        // Macs Fan Control writes each per-fan mode before publishing the global
+        // manual-mode flag. Retry the modes afterward for Macs that yield late.
+        for modeKey in modeKeys {
+            _ = smc.writeUInt8(modeKey, 1)
+        }
         if hasForceTest {
             guard smc.writeUInt8(Self.forceTestKey, 1) else {
                 throw MaxFanSpeedError.writeFailed(Self.forceTestKey)
@@ -216,18 +245,21 @@ public struct SMCFanHardware: Sendable {
             Thread.sleep(forTimeInterval: 0.5)
         }
 
-        for index in 0..<count {
-            let modeKey = modeKey(for: index)
-            let deadline = Date().addingTimeInterval(Self.modeWriteTimeout)
-            var wrote = false
-            while Date() < deadline {
-                if smc.writeUInt8(modeKey, 1) {
-                    wrote = true
-                    break
-                }
-                Thread.sleep(forTimeInterval: 0.1)
+        let deadline = ProcessInfo.processInfo.systemUptime + Self.modeWriteTimeout
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            var allManual = true
+            for modeKey in modeKeys where smc.readUInt8(modeKey) != 1 {
+                allManual = false
+                _ = smc.writeUInt8(modeKey, 1)
             }
-            if !wrote {
+            if allManual {
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+
+        for modeKey in modeKeys {
+            if smc.readUInt8(modeKey) != 1 {
                 throw MaxFanSpeedError.writeFailed(modeKey)
             }
         }

@@ -8,7 +8,7 @@ import SuperPrivilegedShared
 /// Safety matches Macs Fan Control / ThermalForge:
 /// - Never write above the per-fan SMC max (Apple’s safe ceiling).
 /// - Never change `F{n}Mn` / `F{n}Mx` themselves.
-/// - Unlock via `Ftst` on M1–M4; M5+ uses lowercase `F{n}md` with no `Ftst`.
+/// - Use lowercase `F{n}md` when exposed by newer Macs and release `Ftst` when present.
 /// - Writes run as root in Super’s SMAppService LaunchDaemon.
 /// - The daemon restores automatic control if Super is killed or the Mac sleeps.
 final class MaxFanSpeedController: @unchecked Sendable {

@@ -9,6 +9,9 @@ struct SuperApp: App {
     @StateObject private var appState: SuperAppState
 
     init() {
+        if let exitCode = SuperPrivilegedHelperClient.runMaintenanceCommandIfRequested() {
+            exit(exitCode)
+        }
         if ClipboardJavaScriptRunner.shouldRun {
             exit(ClipboardJavaScriptRunner.runFromStandardInput())
         }
