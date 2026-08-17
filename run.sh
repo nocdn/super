@@ -28,6 +28,7 @@ IDENTITY_STATE_DIR="${HOME}/Library/Application Support/${BUNDLE_ID}"
 IDENTITY_STATE_FILE="${IDENTITY_STATE_DIR}/dev-tcc-identity"
 RESET_PERMISSIONS=0
 RESET_REASON=""
+RESET_PRIVILEGED_HELPER=0
 
 usage() {
   cat <<'EOF'
@@ -37,10 +38,10 @@ Usage: ./run.sh [--reset]
   copies so Privacy settings points at the installed app, and launch.
 
   --reset   Wipe TCC permissions for the app and Finder Sync extension
-            (Accessibility, Input Monitoring, Screen Recording, etc.) so
-            system prompts appear again. Also runs automatically when the
-            code-signing identity changes between installs (avoids an
-            "enabled but wrong binary" Settings row).
+            (Accessibility, Input Monitoring, Screen Recording, etc.) and
+            unregister the privileged helper so install prompts appear again.
+            TCC reset also runs automatically when the code-signing identity
+            changes between installs.
 
 Environment:
   CONFIG            Xcode configuration (default: Debug)
@@ -55,6 +56,7 @@ for arg in "$@"; do
     --reset)
       RESET_PERMISSIONS=1
       RESET_REASON="--reset"
+      RESET_PRIVILEGED_HELPER=1
       ;;
     -h | --help)
       usage
@@ -278,17 +280,23 @@ INSTALLED_APP="${INSTALL_DIR}/${APP_NAME}"
 
 install_app "${BUILT_APP}" "${INSTALLED_APP}"
 
-# Bounce the LaunchDaemon so launchd execs the newly copied helper binary.
-# Super has already quit (and restored) before we get here.
-if launchctl kickstart -k system/bartoszbak.org.Super.PrivilegedHelper >/dev/null 2>&1; then
-  echo "==> Restarted SuperPrivilegedHelper via launchctl kickstart"
-elif pgrep -x SuperPrivilegedHelper >/dev/null 2>&1; then
-  echo "==> Restarting SuperPrivilegedHelper so launchd loads the new binary..."
-  pkill -x SuperPrivilegedHelper 2>/dev/null || true
-fi
-
 mkdir -p "${IDENTITY_STATE_DIR}"
 maybe_flag_identity_change_reset "${INSTALLED_APP}"
+
+EXECUTABLE_NAME="$(
+  plutil -extract CFBundleExecutable raw -o - "${INSTALLED_APP}/Contents/Info.plist"
+)"
+EXECUTABLE_PATH="${INSTALLED_APP}/Contents/MacOS/${EXECUTABLE_NAME}"
+
+# SMAppService owns the root daemon, so unprivileged launchctl/pkill cannot
+# reliably reload it. Ask the installed app to update its own registration.
+if [[ "${RESET_PRIVILEGED_HELPER}" -eq 1 ]]; then
+  echo "==> Resetting privileged helper registration..."
+  "${EXECUTABLE_PATH}" --reset-privileged-helper
+else
+  echo "==> Reloading the registered privileged helper if needed..."
+  "${EXECUTABLE_PATH}" --reload-privileged-helper
+fi
 
 # Single source of truth for Launch Services / Privacy UI.
 unregister_stale_app_copies "${INSTALLED_APP}"
@@ -312,11 +320,6 @@ else
 fi
 
 commit_identity_state
-
-EXECUTABLE_NAME="$(
-  plutil -extract CFBundleExecutable raw -o - "${INSTALLED_APP}/Contents/Info.plist"
-)"
-EXECUTABLE_PATH="${INSTALLED_APP}/Contents/MacOS/${EXECUTABLE_NAME}"
 
 echo "==> Launching ${INSTALLED_APP}"
 open -n "${INSTALLED_APP}"

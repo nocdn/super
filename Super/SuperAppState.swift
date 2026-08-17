@@ -415,11 +415,14 @@ final class SuperAppState: ObservableObject {
             }
 
             await MainActor.run {
-                if failure == nil {
+                // Off represents intent, not a promise that thermalmonitord has
+                // already acknowledged the transition. Never re-arm observers.
+                if failure == nil || !isEnabled {
                     self.maxFanSpeedEnabled = isEnabled
                     self.maxFanSpeedController.setEnabled(isEnabled)
                     self.maxFanSpeedReminderController.setMaxFanSpeedEnabled(isEnabled)
-                } else if let failure {
+                }
+                if let failure {
                     self.presentMaxFanSpeedError(failure)
                 }
                 self.maxFanSpeedIsBusy = false
@@ -533,9 +536,10 @@ final class SuperAppState: ObservableObject {
             }
 
             await MainActor.run {
-                if failure == nil {
+                if failure == nil || !isEnabled {
                     self.noSleepLidCloseEnabledBySuper = isEnabled
-                } else if let failure {
+                }
+                if let failure {
                     self.presentNoSleepLidCloseError(failure)
                 }
                 self.noSleepLidCloseIsBusy = false
@@ -623,7 +627,7 @@ final class SuperAppState: ObservableObject {
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.messageText = "Install Super’s privileged helper?"
-        alert.informativeText = "Fan speed and lid-close sleep need a one-time administrator approval. After that Super will not ask again."
+        alert.informativeText = SuperPrivilegedHelperClient.installPromptDescription
         alert.addButton(withTitle: "Install…")
         alert.addButton(withTitle: "Later")
         SuperLog.info("presenting privileged helper install prompt")

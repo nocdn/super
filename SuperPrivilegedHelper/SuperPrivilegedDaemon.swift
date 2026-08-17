@@ -8,11 +8,14 @@ import SuperPrivilegedShared
 final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivilegedHelping {
     private static let heartbeatTimeout: TimeInterval = 15
     private static let pmsetPath = "/usr/bin/pmset"
+    private static let trustedAppRequirementEnvironment = "SUPER_TRUSTED_APP_REQUIREMENT_BASE64"
 
     private let workQueue = DispatchQueue(label: "bartoszbak.org.Super.PrivilegedHelper.work")
     private let stateLock = NSLock()
     private var heldMaxFans = false
+    private var fansNeedRestore = false
     private var heldSleepDisabled = false
+    private var sleepNeedsRestore = false
     private var lastHeartbeat: Date?
     private var isSleeping = false
     private var rootPort: io_connect_t = 0
@@ -45,8 +48,12 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
         _ listener: NSXPCListener,
         shouldAcceptNewConnection newConnection: NSXPCConnection
     ) -> Bool {
-        // XPC drops the connection unless the caller is Super’s Team ID + bundle ID.
-        newConnection.setCodeSigningRequirement(SuperPrivilegedXPC.appCodeSigningRequirement)
+        guard let requirement = trustedAppRequirement() else {
+            NSLog("SuperPrivilegedHelper rejected XPC connection because Super's signing requirement could not be resolved")
+            return false
+        }
+
+        newConnection.setCodeSigningRequirement(requirement)
         newConnection.exportedInterface = NSXPCInterface(with: SuperPrivilegedHelping.self)
         newConnection.exportedObject = self
         newConnection.invalidationHandler = {
@@ -56,12 +63,50 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
         return true
     }
 
+    private func trustedAppRequirement() -> String? {
+        if let encoded = ProcessInfo.processInfo.environment[Self.trustedAppRequirementEnvironment],
+           let data = Data(base64Encoded: encoded),
+           let requirement = String(data: data, encoding: .utf8),
+           SuperPrivilegedCodeSigning.isValidRequirement(requirement) {
+            return requirement
+        }
+
+        guard let appURL = enclosingAppExecutableURL() else {
+            return nil
+        }
+        return SuperPrivilegedCodeSigning.peerRequirement(
+            executableURL: appURL,
+            expectedIdentifier: SuperPrivilegedXPC.appBundleIdentifier
+        )
+    }
+
+    private func enclosingAppExecutableURL() -> URL? {
+        guard let helperURL = Bundle.main.executableURL?.resolvingSymlinksInPath() else {
+            return nil
+        }
+
+        let appURL = helperURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        guard appURL.pathExtension == "app",
+              let appBundle = Bundle(url: appURL),
+              appBundle.bundleIdentifier == SuperPrivilegedXPC.appBundleIdentifier else {
+            return nil
+        }
+        return appBundle.executableURL?.resolvingSymlinksInPath()
+    }
+
     func setSleepDisabled(_ disabled: Bool, withReply reply: @escaping (NSError?) -> Void) {
         workQueue.async {
+            if !disabled {
+                self.markSleepForRestore()
+            }
             do {
                 try self.runPmset(sleepDisabled: disabled)
                 self.stateLock.lock()
                 self.heldSleepDisabled = disabled
+                self.sleepNeedsRestore = false
                 if disabled {
                     self.lastHeartbeat = Date()
                 }
@@ -69,6 +114,10 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
                 NSLog("SuperPrivilegedHelper setSleepDisabled=%d ok", disabled ? 1 : 0)
                 reply(nil)
             } catch {
+                if disabled {
+                    self.markSleepForRestore()
+                    try? self.restoreSleepToDefault()
+                }
                 NSLog("SuperPrivilegedHelper setSleepDisabled failed: %@", error.localizedDescription)
                 reply(SuperPrivilegedXPCError.wrap(error))
             }
@@ -78,14 +127,26 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
     func applyMaxFans(withReply reply: @escaping (NSError?) -> Void) {
         workQueue.async {
             do {
+                self.stateLock.lock()
+                let sleeping = self.isSleeping
+                self.stateLock.unlock()
+                guard !sleeping else {
+                    throw MaxFanSpeedError.busy
+                }
                 try SMCFanHardware().applySafeMaximum()
                 self.stateLock.lock()
                 self.heldMaxFans = true
+                self.fansNeedRestore = false
                 self.lastHeartbeat = Date()
                 self.stateLock.unlock()
                 NSLog("SuperPrivilegedHelper applyMaxFans ok")
                 reply(nil)
             } catch {
+                let isAutomatic = (try? SMCFanHardware().status().isAutomatic) == true
+                self.stateLock.lock()
+                self.heldMaxFans = false
+                self.fansNeedRestore = !isAutomatic
+                self.stateLock.unlock()
                 NSLog("SuperPrivilegedHelper applyMaxFans failed: %@", error.localizedDescription)
                 reply(SuperPrivilegedXPCError.wrap(error))
             }
@@ -94,11 +155,9 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
 
     func restoreFans(withReply reply: @escaping (NSError?) -> Void) {
         workQueue.async {
+            self.markFansForRestore()
             do {
-                try SMCFanHardware().restoreAutomatic()
-                self.stateLock.lock()
-                self.heldMaxFans = false
-                self.stateLock.unlock()
+                try self.restoreFansToAutomatic()
                 NSLog("SuperPrivilegedHelper restoreFans ok")
                 reply(nil)
             } catch {
@@ -119,6 +178,12 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
             return
         }
         workQueue.async {
+            self.stateLock.lock()
+            let stillHeld = self.heldMaxFans && !self.isSleeping
+            self.stateLock.unlock()
+            guard stillHeld else {
+                return
+            }
             guard let status = try? SMCFanHardware().status(), !status.isAtSafeMaximum else {
                 return
             }
@@ -129,6 +194,34 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
                 NSLog("SuperPrivilegedHelper heartbeat fan re-apply failed: %@", error.localizedDescription)
             }
         }
+    }
+
+    private func markFansForRestore() {
+        stateLock.lock()
+        heldMaxFans = false
+        fansNeedRestore = true
+        stateLock.unlock()
+    }
+
+    private func restoreFansToAutomatic() throws {
+        try SMCFanHardware().restoreAutomatic()
+        stateLock.lock()
+        fansNeedRestore = false
+        stateLock.unlock()
+    }
+
+    private func markSleepForRestore() {
+        stateLock.lock()
+        heldSleepDisabled = false
+        sleepNeedsRestore = true
+        stateLock.unlock()
+    }
+
+    private func restoreSleepToDefault() throws {
+        try runPmset(sleepDisabled: false)
+        stateLock.lock()
+        sleepNeedsRestore = false
+        stateLock.unlock()
     }
 
     private func runPmset(sleepDisabled: Bool) throws {
@@ -179,16 +272,12 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
 
     private func adoptLeftoverHardwareState() {
         if let status = try? SMCFanHardware().status(), !status.isAutomatic {
-            heldMaxFans = true
-            lastHeartbeat = Date()
-            NSLog("SuperPrivilegedHelper adopted leftover manual fans; %@", status.logDescription)
+            fansNeedRestore = true
+            NSLog("SuperPrivilegedHelper found leftover manual fans; queued automatic restore; %@", status.logDescription)
         }
         if isSleepDisabled() {
-            heldSleepDisabled = true
-            if lastHeartbeat == nil {
-                lastHeartbeat = Date()
-            }
-            NSLog("SuperPrivilegedHelper adopted leftover SleepDisabled")
+            sleepNeedsRestore = true
+            NSLog("SuperPrivilegedHelper found leftover SleepDisabled; queued restore")
         }
     }
 
@@ -207,11 +296,29 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
         let sleeping = isSleeping
         let lastBeat = lastHeartbeat
         let holdFans = heldMaxFans
+        let restoreFans = fansNeedRestore
         let holdSleep = heldSleepDisabled
+        let restoreSleep = sleepNeedsRestore
         stateLock.unlock()
 
         guard !sleeping else {
             return
+        }
+        if restoreFans {
+            do {
+                try restoreFansToAutomatic()
+                NSLog("SuperPrivilegedHelper retry restored fans")
+            } catch {
+                NSLog("SuperPrivilegedHelper retry fan restore failed: %@", error.localizedDescription)
+            }
+        }
+        if restoreSleep {
+            do {
+                try restoreSleepToDefault()
+                NSLog("SuperPrivilegedHelper retry restored SleepDisabled")
+            } catch {
+                NSLog("SuperPrivilegedHelper retry SleepDisabled restore failed: %@", error.localizedDescription)
+            }
         }
         guard holdFans || holdSleep else {
             return
@@ -222,22 +329,18 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
 
         NSLog("SuperPrivilegedHelper %@ — restoring held privileged state", reason)
         if holdFans {
+            markFansForRestore()
             do {
-                try SMCFanHardware().restoreAutomatic()
-                stateLock.lock()
-                heldMaxFans = false
-                stateLock.unlock()
+                try restoreFansToAutomatic()
                 NSLog("SuperPrivilegedHelper watchdog restored fans")
             } catch {
                 NSLog("SuperPrivilegedHelper watchdog fan restore failed: %@", error.localizedDescription)
             }
         }
         if holdSleep {
+            markSleepForRestore()
             do {
-                try runPmset(sleepDisabled: false)
-                stateLock.lock()
-                heldSleepDisabled = false
-                stateLock.unlock()
+                try restoreSleepToDefault()
                 NSLog("SuperPrivilegedHelper watchdog restored SleepDisabled")
             } catch {
                 NSLog("SuperPrivilegedHelper watchdog SleepDisabled restore failed: %@", error.localizedDescription)
@@ -248,26 +351,24 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
     private func restoreEverything(reason: String) {
         stateLock.lock()
         let holdFans = heldMaxFans
+        let restoreFans = fansNeedRestore
         let holdSleep = heldSleepDisabled
+        let restoreSleep = sleepNeedsRestore
         stateLock.unlock()
 
-        if holdFans {
+        if holdFans || restoreFans {
+            markFansForRestore()
             do {
-                try SMCFanHardware().restoreAutomatic()
-                stateLock.lock()
-                heldMaxFans = false
-                stateLock.unlock()
+                try restoreFansToAutomatic()
                 NSLog("SuperPrivilegedHelper restored fans (%@)", reason)
             } catch {
                 NSLog("SuperPrivilegedHelper fan restore failed (%@): %@", reason, error.localizedDescription)
             }
         }
-        if holdSleep {
+        if holdSleep || restoreSleep {
+            markSleepForRestore()
             do {
-                try runPmset(sleepDisabled: false)
-                stateLock.lock()
-                heldSleepDisabled = false
-                stateLock.unlock()
+                try restoreSleepToDefault()
                 NSLog("SuperPrivilegedHelper restored SleepDisabled (%@)", reason)
             } catch {
                 NSLog("SuperPrivilegedHelper SleepDisabled restore failed (%@): %@", reason, error.localizedDescription)
@@ -326,16 +427,27 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
     private func handleWillSleep() {
         stateLock.lock()
         isSleeping = true
-        let holdFans = heldMaxFans
         stateLock.unlock()
-        guard holdFans else {
-            return
-        }
-        NSLog("SuperPrivilegedHelper restoring fans for sleep")
-        do {
-            try SMCFanHardware().restoreAutomatic()
-        } catch {
-            NSLog("SuperPrivilegedHelper sleep fan restore failed: %@", error.localizedDescription)
+
+        workQueue.sync {
+            self.stateLock.lock()
+            let holdFans = self.heldMaxFans
+            let restoreFans = self.fansNeedRestore
+            self.stateLock.unlock()
+            guard holdFans || restoreFans else {
+                return
+            }
+
+            NSLog("SuperPrivilegedHelper restoring fans for sleep")
+            do {
+                if holdFans {
+                    try SMCFanHardware().restoreAutomatic()
+                } else {
+                    try self.restoreFansToAutomatic()
+                }
+            } catch {
+                NSLog("SuperPrivilegedHelper sleep fan restore failed: %@", error.localizedDescription)
+            }
         }
     }
 
