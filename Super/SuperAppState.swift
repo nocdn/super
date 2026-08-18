@@ -424,6 +424,11 @@ final class SuperAppState: ObservableObject {
                 }
                 if let failure {
                     self.presentMaxFanSpeedError(failure)
+                } else {
+                    MenuBarConfirmationPopover.shared.show(
+                        feature: "Max fan speed",
+                        isEnabled: isEnabled
+                    )
                 }
                 self.maxFanSpeedIsBusy = false
                 self.refreshPrivilegedHelperStatus()
@@ -541,6 +546,11 @@ final class SuperAppState: ObservableObject {
                 }
                 if let failure {
                     self.presentNoSleepLidCloseError(failure)
+                } else {
+                    MenuBarConfirmationPopover.shared.show(
+                        feature: "No sleep on lid close",
+                        isEnabled: isEnabled
+                    )
                 }
                 self.noSleepLidCloseIsBusy = false
                 self.refreshNoSleepLidCloseFromSystem(reason: "after toggle")
