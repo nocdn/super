@@ -5,7 +5,7 @@
 
 import AppKit
 
-enum MeasurementChromeRenderer {
+nonisolated enum MeasurementChromeRenderer {
     static let heldColor = NSColor.systemOrange
     static let rayLineWidth = MeasurementRayStyle.lineWidth
     static let labelAttributes: [NSAttributedString.Key: Any] = [

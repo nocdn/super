@@ -8,7 +8,7 @@
 
 import AppKit
 
-enum SnapFonts {
+nonisolated enum SnapFonts {
     /// CSS-ish 550: halfway between medium (500) and semibold (600).
     /// `NSFont.Weight` is a continuous axis (-1…1), not only named steps.
     static let uiWeight = NSFont.Weight(0.265)

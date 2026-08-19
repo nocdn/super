@@ -68,6 +68,7 @@ final class RegionRecorder: NSObject, ObservableObject {
         try await startCapture(
             screen: screen,
             sourceRect: sourceRect,
+            appKitCaptureFrame: region,
             excludingWindowNumbers: excludingWindowNumbers,
             logLabel: "region",
             recordingFormat: recordingFormat,
@@ -88,6 +89,7 @@ final class RegionRecorder: NSObject, ObservableObject {
         try await startCapture(
             screen: screen,
             sourceRect: sourceRect,
+            appKitCaptureFrame: screen.frame,
             excludingWindowNumbers: excludingWindowNumbers,
             logLabel: "full-display",
             capturedContent: capturedContent,
@@ -98,6 +100,7 @@ final class RegionRecorder: NSObject, ObservableObject {
     private func startCapture(
         screen: NSScreen,
         sourceRect: CGRect,
+        appKitCaptureFrame: CGRect,
         excludingWindowNumbers: Set<Int>,
         logLabel: String,
         recordingFormat: RecordingFormat? = nil,
@@ -186,7 +189,7 @@ final class RegionRecorder: NSObject, ObservableObject {
             config.height = pixelHeight
             config.sourceRect = sourceRect
             config.scalesToFit = false
-            config.showsCursor = true
+            config.showsCursor = settings.includeCursorInRecordings
             config.queueDepth = 8
             config.pixelFormat = kCVPixelFormatType_32BGRA
             config.colorSpaceName = CGColorSpace.sRGB
@@ -223,6 +226,12 @@ final class RegionRecorder: NSObject, ObservableObject {
                 framesPerSecond: frameRate.rawValue,
                 audioChannelCount: audioSource?.channelCount,
                 queue: writerQueue
+            )
+            // Persistent measurements are excluded from the raw stream via the
+            // content filter; the sample handler draws them back per frame.
+            sampleHandler.setMeasurementCompositing(
+                captureFrame: appKitCaptureFrame,
+                displayFrame: screen.frame
             )
 
             let stream = SCStream(filter: filter, configuration: config, delegate: sampleHandler)
@@ -538,9 +547,16 @@ private final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate, @
     private var accumulatedPauseDuration = CMTime.zero
     private var resumeSourceTime: CMTime?
     private var lastVideoSourceTime: CMTime?
+    /// Recorded region in AppKit-global points and its display, for drawing
+    /// held measurements into outgoing frames. Set once per recording.
+    private var measurementCompositing: (captureFrame: CGRect, displayFrame: CGRect)?
 
     var hasActiveWriter: Bool {
         writer != nil
+    }
+
+    func setMeasurementCompositing(captureFrame: CGRect, displayFrame: CGRect) {
+        measurementCompositing = (captureFrame, displayFrame)
     }
 
     func prepareWriter(
@@ -736,6 +752,7 @@ private final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate, @
         accumulatedPauseDuration = .zero
         resumeSourceTime = nil
         lastVideoSourceTime = nil
+        measurementCompositing = nil
     }
 
     // MARK: SCStreamOutput
@@ -788,7 +805,19 @@ private final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate, @
         }
 
         guard input.isReadyForMoreMediaData else { return }
-        if adaptor.append(pixelBuffer, withPresentationTime: pts) {
+        let outputBuffer: CVPixelBuffer
+        if let measurementCompositing,
+           let composited = HeldMeasurementFrameCompositor.composite(
+               pixelBuffer: pixelBuffer,
+               pixelBufferPool: adaptor.pixelBufferPool,
+               captureFrame: measurementCompositing.captureFrame,
+               displayFrame: measurementCompositing.displayFrame
+           ) {
+            outputBuffer = composited
+        } else {
+            outputBuffer = pixelBuffer
+        }
+        if adaptor.append(outputBuffer, withPresentationTime: pts) {
             frameCount += 1
         }
     }

@@ -119,7 +119,10 @@ final class MenuBarConfirmationPopover: NSObject, NSPopoverDelegate {
 
     private static func firstStatusBarButton(in view: NSView?) -> NSStatusBarButton? {
         guard let view else { return nil }
-        if let button = view as? NSStatusBarButton {
+        // Skip the temporary feature toggles (fan / zzz) so the popover keeps
+        // anchoring to Super's main MenuBarExtra button.
+        if let button = view as? NSStatusBarButton,
+           button.identifier != FeatureStatusItems.buttonIdentifier {
             return button
         }
         for subview in view.subviews {

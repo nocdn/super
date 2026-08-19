@@ -7,7 +7,7 @@
 
 import AppKit
 
-enum PillChrome {
+nonisolated enum PillChrome {
     static let previewOutline = NSColor(
         srgbRed: 202 / 255,
         green: 202 / 255,
@@ -68,7 +68,7 @@ enum PillChrome {
     }
 }
 
-enum MeasurementPillLayout {
+nonisolated enum MeasurementPillLayout {
     static let font = SnapFonts.system(ofSize: 12)
     static let roundedFont = SnapFonts.roundedMedium(ofSize: 12)
     static let padX = PillChrome.horizontalPadding

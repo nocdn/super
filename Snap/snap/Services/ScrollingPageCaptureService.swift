@@ -165,7 +165,21 @@ enum ScrollingPageCaptureService {
                 }
             } else {
                 unchangedStreak = 0
-                frames.append(strip)
+                // The page sits at scroll-top for the first frame, so held
+                // measurements burn into it at their on-screen positions.
+                // Later strips are scrolled views where screen-space
+                // annotations no longer map to page content.
+                if frames.isEmpty {
+                    frames.append(
+                        HeldMeasurementScreenshotRenderer.compositingHeldMeasurements(
+                            strip,
+                            captureFrame: bounds,
+                            displayFrame: ScreenGeometry.screen(for: bounds)?.frame ?? bounds
+                        )
+                    )
+                } else {
+                    frames.append(strip)
+                }
                 lastFrame = strip
                 SnapLog.debug(
                     .capture,

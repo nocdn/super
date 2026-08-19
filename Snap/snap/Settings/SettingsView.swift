@@ -226,6 +226,12 @@ private struct PicturesSettingsView: View {
             )
 
             SwitchSettingRow(
+                isOn: $settings.includeCursorInPictures,
+                title: "Include cursor in pictures",
+                subtitle: "Shows the mouse pointer in screenshots at its current position."
+            )
+
+            SwitchSettingRow(
                 isOn: $settings.pictureAutomaticallyCopies,
                 title: "Automatically copy to clipboard",
                 subtitle: "Copies each new capture to the clipboard."
@@ -268,6 +274,12 @@ private struct RecordingSettingsView: View {
             SnapKeyboardShortcutSettingRow(action: .selectionRecording)
             SnapKeyboardShortcutSettingRow(action: .fullScreenRecording)
             SnapKeyboardShortcutSettingRow(action: .alternateRecordingFormat)
+
+            SwitchSettingRow(
+                isOn: $settings.includeCursorInRecordings,
+                title: "Include cursor in recordings",
+                subtitle: "Shows the mouse pointer in screen recordings."
+            )
 
             SwitchSettingRow(
                 isOn: $settings.recordingAutomaticallyCopies,

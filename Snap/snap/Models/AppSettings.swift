@@ -27,6 +27,8 @@ nonisolated enum SnapPreferenceKey {
     static let picturePreviewPlacement = "snap.pictures.preview-placement"
     static let recordingPreviewPlacement = "snap.recording.preview-placement"
     static let freezeScreenWhileSelectingArea = "snap.pictures.freeze-screen-while-selecting-area"
+    static let includeCursorInPictures = "snap.pictures.include-cursor"
+    static let includeCursorInRecordings = "snap.recording.include-cursor"
     static let pictureFilenameTemplate = "snap.pictures.filename-template"
     static let recordingFilenameTemplate = "snap.recording.filename-template"
     static let pictureLowercaseAppName = "snap.pictures.lowercase-app-name"
@@ -303,6 +305,7 @@ final class AppSettings: ObservableObject {
                 allowMeasurementsAcrossDisplays,
                 forKey: SnapPreferenceKey.allowMeasurementsAcrossDisplays
             )
+            HeldMeasurementSnapshot.shared.updateFromCurrentState()
         }
     }
 
@@ -362,6 +365,26 @@ final class AppSettings: ObservableObject {
             defaults.set(
                 freezeScreenWhileSelectingArea,
                 forKey: SnapPreferenceKey.freezeScreenWhileSelectingArea
+            )
+        }
+    }
+
+    /// When enabled, still captures draw the mouse pointer at its current position.
+    @Published var includeCursorInPictures: Bool {
+        didSet {
+            defaults.set(
+                includeCursorInPictures,
+                forKey: SnapPreferenceKey.includeCursorInPictures
+            )
+        }
+    }
+
+    /// When enabled, recordings draw the mouse pointer at its current position.
+    @Published var includeCursorInRecordings: Bool {
+        didSet {
+            defaults.set(
+                includeCursorInRecordings,
+                forKey: SnapPreferenceKey.includeCursorInRecordings
             )
         }
     }
@@ -600,6 +623,8 @@ final class AppSettings: ObservableObject {
             SnapPreferenceKey.picturePreviewPlacement: PreviewPlacement.defaultValue.rawValue,
             SnapPreferenceKey.recordingPreviewPlacement: PreviewPlacement.defaultValue.rawValue,
             SnapPreferenceKey.freezeScreenWhileSelectingArea: false,
+            SnapPreferenceKey.includeCursorInPictures: false,
+            SnapPreferenceKey.includeCursorInRecordings: true,
             SnapPreferenceKey.pictureFilenameTemplate: MediaFilenameTemplate.captureDefault,
             SnapPreferenceKey.recordingFilenameTemplate: MediaFilenameTemplate.recordingDefault,
             SnapPreferenceKey.pictureLowercaseAppName: false,
@@ -684,6 +709,12 @@ final class AppSettings: ObservableObject {
         ) ?? .defaultValue
         freezeScreenWhileSelectingArea = defaults.bool(
             forKey: SnapPreferenceKey.freezeScreenWhileSelectingArea
+        )
+        includeCursorInPictures = defaults.bool(
+            forKey: SnapPreferenceKey.includeCursorInPictures
+        )
+        includeCursorInRecordings = defaults.bool(
+            forKey: SnapPreferenceKey.includeCursorInRecordings
         )
         let storedPictureFilenameTemplate = defaults.string(
             forKey: SnapPreferenceKey.pictureFilenameTemplate

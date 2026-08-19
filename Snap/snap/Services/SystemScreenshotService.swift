@@ -25,11 +25,10 @@ enum SystemScreenshotService {
         }
         do {
             let captured = try await captureDisplay(screen)
-            let image = HeldMeasurementScreenshotRenderer.composite(
+            let image = HeldMeasurementScreenshotRenderer.compositingHeldMeasurements(
                 captured,
                 captureFrame: screen.frame,
-                displayFrame: screen.frame,
-                measurements: AppState.shared.heldMeasurements
+                displayFrame: screen.frame
             )
             try await ScreenshotDeliveryService.deliver(
                 image,
@@ -74,17 +73,17 @@ enum SystemScreenshotService {
             } else {
                 let captured = try await captureGlobalRect(
                     selection.rect,
-                    displayID: selection.displayID
+                    displayID: selection.displayID,
+                    showsCursor: AppSettings.shared.includeCursorInPictures
                 )
                 let displayFrame = ScreenGeometry.screen(
                     displayID: selection.displayID,
                     intersecting: selection.rect
                 )?.frame ?? selection.rect
-                image = HeldMeasurementScreenshotRenderer.composite(
+                image = HeldMeasurementScreenshotRenderer.compositingHeldMeasurements(
                     captured,
                     captureFrame: selection.rect,
-                    displayFrame: displayFrame,
-                    measurements: AppState.shared.heldMeasurements
+                    displayFrame: displayFrame
                 )
             }
             try await ScreenshotDeliveryService.deliver(
@@ -145,7 +144,10 @@ enum SystemScreenshotService {
         do {
             let image = try await captureGlobalRect(
                 selection.rect,
-                displayID: selection.displayID
+                displayID: selection.displayID,
+                // OCR consumes pixels, not a picture; the cursor can only
+                // degrade recognition, so it stays out regardless of Settings.
+                showsCursor: false
             )
             selection.restoreApplicationFocus()
             guard !Task.isCancelled,
@@ -361,9 +363,16 @@ enum SystemScreenshotService {
                 SnapLog.warning(.capture, "window capture: no target window")
                 return
             }
-            let image = try await captureWindow(
+            let captured = try await captureWindow(
                 target.window,
                 appKitFrame: target.appKitFrame
+            )
+            let displayFrame = ScreenGeometry.screen(for: target.appKitFrame)?.frame
+                ?? target.appKitFrame
+            let image = HeldMeasurementScreenshotRenderer.compositingHeldMeasurements(
+                captured,
+                captureFrame: target.appKitFrame,
+                displayFrame: displayFrame
             )
             try await ScreenshotDeliveryService.deliver(
                 image,
@@ -432,14 +441,14 @@ enum SystemScreenshotService {
                 target.window,
                 appKitFrame: target.appKitFrame
             )
-            let image: CGImage
+            let pageImage: CGImage
             if usedPageContent, let pageContentFrame,
                let cropped = cropWindowImage(
                    windowImage,
                    windowAppKitFrame: target.appKitFrame,
                    contentAppKitFrame: pageContentFrame
                ) {
-                image = cropped
+                pageImage = cropped
             } else {
                 if usedPageContent {
                     // Crop failed (coordinate mismatch / off-screen edge) — fall back.
@@ -450,8 +459,14 @@ enum SystemScreenshotService {
                     usedPageContent = false
                     deliveryFrame = target.appKitFrame
                 }
-                image = windowImage
+                pageImage = windowImage
             }
+
+            let image = HeldMeasurementScreenshotRenderer.compositingHeldMeasurements(
+                pageImage,
+                captureFrame: deliveryFrame,
+                displayFrame: ScreenGeometry.screen(for: deliveryFrame)?.frame ?? deliveryFrame
+            )
 
             try await ScreenshotDeliveryService.deliver(
                 image,
@@ -589,7 +604,8 @@ enum SystemScreenshotService {
         let scale = screen.backingScaleFactor
         let config = makeStreamConfiguration(
             width: Int((screen.frame.width * scale).rounded()),
-            height: Int((screen.frame.height * scale).rounded())
+            height: Int((screen.frame.height * scale).rounded()),
+            showsCursor: AppSettings.shared.includeCursorInPictures
         )
         return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
     }
@@ -601,7 +617,6 @@ enum SystemScreenshotService {
                 onScreenWindowsOnly: false
             )
             let excludedWindows = windowsToExclude(from: content)
-            let measurements = AppState.shared.heldMeasurements
             var frozenDisplays: [AreaScreenshotController.FrozenDisplay] = []
 
             for screen in NSScreen.screens {
@@ -623,17 +638,17 @@ enum SystemScreenshotService {
                     let scale = screen.backingScaleFactor
                     let config = makeStreamConfiguration(
                         width: Int((screen.frame.width * scale).rounded()),
-                        height: Int((screen.frame.height * scale).rounded())
+                        height: Int((screen.frame.height * scale).rounded()),
+                        showsCursor: AppSettings.shared.includeCursorInPictures
                     )
                     let captured = try await SCScreenshotManager.captureImage(
                         contentFilter: filter,
                         configuration: config
                     )
-                    let image = HeldMeasurementScreenshotRenderer.composite(
+                    let image = HeldMeasurementScreenshotRenderer.compositingHeldMeasurements(
                         captured,
                         captureFrame: screen.frame,
-                        displayFrame: screen.frame,
-                        measurements: measurements
+                        displayFrame: screen.frame
                     )
                     frozenDisplays.append(
                         AreaScreenshotController.FrozenDisplay(
@@ -669,7 +684,8 @@ enum SystemScreenshotService {
     /// underlying pixels while excluding Snap's translucent selection windows.
     private static func captureGlobalRect(
         _ rect: CGRect,
-        displayID: CGDirectDisplayID
+        displayID: CGDirectDisplayID,
+        showsCursor: Bool
     ) async throws -> CGImage {
         guard let screen = ScreenGeometry.screen(displayID: displayID, intersecting: rect) else {
             throw ScreenshotError.noDisplay
@@ -699,7 +715,8 @@ enum SystemScreenshotService {
         let scale = screen.backingScaleFactor
         let config = makeStreamConfiguration(
             width: max(1, Int((sourceRect.width * scale).rounded())),
-            height: max(1, Int((sourceRect.height * scale).rounded()))
+            height: max(1, Int((sourceRect.height * scale).rounded())),
+            showsCursor: showsCursor
         )
         config.sourceRect = sourceRect
         return try await SCScreenshotManager.captureImage(
@@ -722,7 +739,7 @@ enum SystemScreenshotService {
             let config = SCScreenshotConfiguration()
             config.width = width
             config.height = height
-            config.showsCursor = false
+            config.showsCursor = AppSettings.shared.includeCursorInPictures
             config.ignoreShadows = true
             config.ignoreClipping = true
             config.includeChildWindows = true
@@ -736,7 +753,11 @@ enum SystemScreenshotService {
             SnapLog.debug(.capture, "SCScreenshotConfiguration returned no SDR image; falling back")
         }
 
-        let config = makeStreamConfiguration(width: width, height: height)
+        let config = makeStreamConfiguration(
+            width: width,
+            height: height,
+            showsCursor: AppSettings.shared.includeCursorInPictures
+        )
         // Window bounds only — no drop shadow / framing padding around the window.
         if #available(macOS 14.0, *) {
             config.ignoreShadowsSingleWindow = true
@@ -750,12 +771,16 @@ enum SystemScreenshotService {
         return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
     }
 
-    private static func makeStreamConfiguration(width: Int, height: Int) -> SCStreamConfiguration {
+    private static func makeStreamConfiguration(
+        width: Int,
+        height: Int,
+        showsCursor: Bool
+    ) -> SCStreamConfiguration {
         let config = SCStreamConfiguration()
         config.width = width
         config.height = height
         config.scalesToFit = false
-        config.showsCursor = false
+        config.showsCursor = showsCursor
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.colorSpaceName = CGColorSpace.sRGB
         if #available(macOS 14.0, *) {

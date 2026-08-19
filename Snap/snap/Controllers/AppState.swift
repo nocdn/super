@@ -35,7 +35,13 @@ final class AppState: ObservableObject {
     // MARK: - Guides & held measurements
 
     @Published var guides: [Guide] = []
-    @Published var heldMeasurements: [HeldMeasurement] = []
+    @Published var heldMeasurements: [HeldMeasurement] = [] {
+        didSet {
+            // Keep the recorder-visible snapshot in sync so video frames
+            // composited off the main actor match the on-screen chrome.
+            HeldMeasurementSnapshot.shared.updateFromCurrentState()
+        }
+    }
     @Published private(set) var lastMeasurementSelection: CGRect?
 
     // MARK: - Live overlay data

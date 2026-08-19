@@ -269,6 +269,7 @@ final class SuperAppState: ObservableObject {
             self?.requestPrivilegedHelperInstallIfReady()
             FinderSyncExtensionSupport.enableIfNeeded()
             ContextMenuAirDropService.shared.start()
+            FeatureStatusItems.shared.start()
         }
     }
 
@@ -652,6 +653,7 @@ final class SuperAppState: ObservableObject {
 
     func prepareForTermination() {
         SuperLog.info("app preparing for termination")
+        FeatureStatusItems.shared.stop()
         quickChatController.prepareForTermination()
         clipboardJSController.setEnabled(false)
         stableMouseController.prepareForTermination()

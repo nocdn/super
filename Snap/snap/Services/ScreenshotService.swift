@@ -22,7 +22,11 @@ enum ScreenshotService {
         guard rect.width > 1, rect.height > 1 else { return nil }
         let center = CGPoint(x: rect.midX, y: rect.midY)
         guard let target = DisplayCaptureTarget.containing(center),
-              let buffer = await ScreenCaptureService.shared.buffer(for: target, forceRefresh: true),
+              let buffer = await ScreenCaptureService.shared.buffer(
+                  for: target,
+                  forceRefresh: true,
+                  includeCursor: AppSettings.shared.includeCursorInPictures
+              ),
               let full = buffer.cgImageSnapshot() else { return nil }
 
         // rect.minX,maxY is top-left in AppKit; buffer origin is top-left of the display.
@@ -40,7 +44,18 @@ enum ScreenshotService {
         guard cropRect.width > 0, cropRect.height > 0,
               let cropped = full.cropping(to: cropRect) else { return nil }
 
-        let base = NSImage(cgImage: cropped, size: NSSize(width: cropRect.width / buffer.scale, height: cropRect.height / buffer.scale))
+        // Held measurements are drawn back into the crop like every other
+        // capture path; the clamped crop is the frame actually captured.
+        let capturedFrame = rect.standardized.intersection(buffer.displayBounds)
+        let composited = HeldMeasurementScreenshotRenderer.compositingHeldMeasurements(
+            cropped,
+            captureFrame: capturedFrame.isNull ? rect : capturedFrame,
+            displayFrame: buffer.displayBounds
+        )
+        let base = NSImage(
+            cgImage: composited,
+            size: NSSize(width: cropRect.width / buffer.scale, height: cropRect.height / buffer.scale)
+        )
 
         switch style {
         case .cleanAsset:

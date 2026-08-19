@@ -50,14 +50,20 @@ actor ScreenCaptureService {
 
     /// Returns a fresh-or-cached pixel buffer for `target`. Capture, bitmap
     /// allocation, and CGImage conversion all remain off the main actor.
+    /// `includeCursor` performs a dedicated uncached capture so pointer pixels
+    /// can never leak into the shared edge-detection buffers.
     func buffer(
         for target: DisplayCaptureTarget,
         forceRefresh: Bool = false,
         allowStaleWhileRefreshing: Bool = false,
-        excludingWindowNumbers numbers: Set<Int>? = nil
+        excludingWindowNumbers numbers: Set<Int>? = nil,
+        includeCursor: Bool = false
     ) async -> PixelBuffer? {
         if let numbers, numbers != excludedWindowNumbers {
             setExcludedWindowNumbers(numbers)
+        }
+        if includeCursor {
+            return await captureDisplay(target: target, includeCursor: true)
         }
         let displayID = target.displayID
         if !forceRefresh,
@@ -181,11 +187,17 @@ actor ScreenCaptureService {
         }
     }
 
-    private func captureDisplay(target: DisplayCaptureTarget) async -> PixelBuffer? {
-        await captureWithScreenCaptureKit(target: target)
+    private func captureDisplay(
+        target: DisplayCaptureTarget,
+        includeCursor: Bool = false
+    ) async -> PixelBuffer? {
+        await captureWithScreenCaptureKit(target: target, includeCursor: includeCursor)
     }
 
-    private func captureWithScreenCaptureKit(target: DisplayCaptureTarget) async -> PixelBuffer? {
+    private func captureWithScreenCaptureKit(
+        target: DisplayCaptureTarget,
+        includeCursor: Bool
+    ) async -> PixelBuffer? {
         do {
             let content: SCShareableContent
             if let shareableContent {
@@ -222,7 +234,7 @@ actor ScreenCaptureService {
             config.width = Int(target.frame.width * target.scale)
             config.height = Int(target.frame.height * target.scale)
             config.scalesToFit = false
-            config.showsCursor = false
+            config.showsCursor = includeCursor
             config.pixelFormat = kCVPixelFormatType_32BGRA
             config.colorSpaceName = CGColorSpace.sRGB
             // Capture only on-screen content; keep our overlays out via excludingWindows.

@@ -3,13 +3,16 @@
 //  snap
 //
 //  Burns only static orange measurements into clean ScreenCaptureKit output.
+//  Every capture path (screens, selections, windows, pages, and video frames)
+//  funnels through here so persistent measurements look identical everywhere.
 //
 
 import AppKit
 import CoreGraphics
+import CoreVideo
+import VideoToolbox
 
-@MainActor
-enum HeldMeasurementScreenshotRenderer {
+nonisolated enum HeldMeasurementScreenshotRenderer {
     private enum Layer {
         case linework
         case labels
@@ -18,6 +21,25 @@ enum HeldMeasurementScreenshotRenderer {
     private static let heldColor = MeasurementChromeRenderer.heldColor
     private static let rayLineWidth = MeasurementChromeRenderer.rayLineWidth
 
+    /// Main-actor entry point used by every still capture path: draws the
+    /// current persistent measurements back into a capture that excluded
+    /// Snap's overlay windows. Returns the input unchanged when nothing
+    /// intersects `captureFrame`.
+    @MainActor
+    static func compositingHeldMeasurements(
+        _ image: CGImage,
+        captureFrame: CGRect,
+        displayFrame: CGRect
+    ) -> CGImage {
+        composite(
+            image,
+            captureFrame: captureFrame,
+            displayFrame: displayFrame,
+            measurements: AppState.shared.heldMeasurements,
+            allowAcrossDisplays: AppSettings.shared.allowMeasurementsAcrossDisplays
+        )
+    }
+
     /// The base capture contains no Snap windows. Draw the static held state
     /// back in using AppKit points while retaining the source image's native
     /// pixel dimensions (including Retina scale).
@@ -25,12 +47,13 @@ enum HeldMeasurementScreenshotRenderer {
         _ image: CGImage,
         captureFrame: CGRect,
         displayFrame: CGRect,
-        measurements: [HeldMeasurement]
+        measurements: [HeldMeasurement],
+        allowAcrossDisplays: Bool
     ) -> CGImage {
         let captureFrame = captureFrame.standardized
         let displayFrame = displayFrame.standardized
         let relevantMeasurements = measurements.filter {
-            if !AppSettings.shared.allowMeasurementsAcrossDisplays,
+            if !allowAcrossDisplays,
                !displayFrame.contains(anchor(for: $0)) {
                 return false
             }
@@ -368,5 +391,75 @@ enum HeldMeasurementScreenshotRenderer {
         displayFrame: CGRect
     ) -> CGRect {
         MeasurementChromeRenderer.labelFrame(text, near: point, clampTo: displayFrame)
+    }
+}
+
+// MARK: - Recorded video frames
+
+/// Burns persistent measurements into one recorded video frame. Runs on the
+/// recorder's writer queue, reading the lock-protected snapshot; shares the
+/// exact rendering used for still captures so videos match screenshots.
+nonisolated enum HeldMeasurementFrameCompositor {
+    /// Returns a new pixel buffer with the current held measurements drawn in,
+    /// or nil when the frame can be appended as-is (no measurements, none
+    /// intersecting the recorded region, or no usable pool).
+    static func composite(
+        pixelBuffer: CVPixelBuffer,
+        pixelBufferPool: CVPixelBufferPool?,
+        captureFrame: CGRect,
+        displayFrame: CGRect
+    ) -> CVPixelBuffer? {
+        let snapshot = HeldMeasurementSnapshot.shared.current
+        guard !snapshot.measurements.isEmpty,
+              let pixelBufferPool else { return nil }
+
+        var sourceImage: CGImage?
+        guard VTCreateCGImageFromCVPixelBuffer(pixelBuffer, options: nil, imageOut: &sourceImage) == noErr,
+              let sourceImage else { return nil }
+
+        let composited = HeldMeasurementScreenshotRenderer.composite(
+            sourceImage,
+            captureFrame: captureFrame,
+            displayFrame: displayFrame,
+            measurements: snapshot.measurements,
+            allowAcrossDisplays: snapshot.allowAcrossDisplays
+        )
+        // The renderer returns its input when nothing intersects the region.
+        guard composited !== sourceImage else { return nil }
+
+        var output: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(
+            kCFAllocatorDefault,
+            pixelBufferPool,
+            &output
+        ) == kCVReturnSuccess, let output else { return nil }
+
+        let width = CVPixelBufferGetWidth(output)
+        let height = CVPixelBufferGetHeight(output)
+        CVPixelBufferLockBaseAddress(output, [])
+        guard let baseAddress = CVPixelBufferGetBaseAddress(output),
+              let context = CGContext(
+                  data: baseAddress,
+                  width: width,
+                  height: height,
+                  bitsPerComponent: 8,
+                  bytesPerRow: CVPixelBufferGetBytesPerRow(output),
+                  space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+                  bitmapInfo: CGBitmapInfo(
+                      rawValue: CGBitmapInfo.byteOrder32Little.rawValue
+                          | CGImageAlphaInfo.premultipliedFirst.rawValue
+                  )
+              ) else {
+            CVPixelBufferUnlockBaseAddress(output, [])
+            return nil
+        }
+
+        // Bitmap contexts draw y=0 at the first (topmost) pixel row; flip so
+        // the CGImage lands upright.
+        context.translateBy(x: 0, y: CGFloat(height))
+        context.scaleBy(x: 1, y: -1)
+        context.draw(composited, in: CGRect(x: 0, y: 0, width: width, height: height))
+        CVPixelBufferUnlockBaseAddress(output, [])
+        return output
     }
 }
