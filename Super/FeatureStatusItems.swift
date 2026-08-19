@@ -59,7 +59,7 @@ final class FeatureStatusItems {
         if visible {
             guard maxFanStatusItem == nil else { return }
             maxFanStatusItem = makeStatusItem(
-                symbolName: "fan.fill",
+                symbolName: "fan",
                 toolTip: "Max fan speed is enabled — click to disable",
                 action: #selector(maxFanItemClicked(_:))
             )
@@ -77,7 +77,7 @@ final class FeatureStatusItems {
         if visible {
             guard noSleepStatusItem == nil else { return }
             noSleepStatusItem = makeStatusItem(
-                symbolName: "zzz",
+                symbolName: "sleep.circle.fill",
                 toolTip: "No sleep on lid close is enabled — click to disable",
                 action: #selector(noSleepItemClicked(_:))
             )

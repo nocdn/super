@@ -268,10 +268,17 @@ private struct QuickChatSettingsView: View {
             }
 
             SwitchSettingRow(
+                isOn: $preferences.alwaysCollapsesAgentWork,
+                title: "Always collapse model work",
+                subtitle: "Starts reasoning and tool activity collapsed. You can still expand it."
+            )
+
+            SwitchSettingRow(
                 isOn: $preferences.automaticallyCollapsesAgentWork,
                 title: "Automatically collapse model work",
                 subtitle: "Collapses reasoning and tool activity when a response finishes."
             )
+            .disabled(preferences.alwaysCollapsesAgentWork)
 
             HStack {
                 SettingLabel(

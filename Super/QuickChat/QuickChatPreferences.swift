@@ -62,6 +62,15 @@ final class QuickChatPreferences: ObservableObject {
         }
     }
 
+    @Published var alwaysCollapsesAgentWork: Bool {
+        didSet {
+            defaults.set(
+                alwaysCollapsesAgentWork,
+                forKey: PreferenceKey.alwaysCollapsesAgentWork
+            )
+        }
+    }
+
     @Published var systemPrompt: String {
         didSet { defaults.set(systemPrompt, forKey: PreferenceKey.systemPrompt) }
     }
@@ -144,6 +153,9 @@ final class QuickChatPreferences: ObservableObject {
         automaticallyCollapsesAgentWork = defaults.object(
             forKey: PreferenceKey.automaticallyCollapsesAgentWork
         ) == nil || defaults.bool(forKey: PreferenceKey.automaticallyCollapsesAgentWork)
+        alwaysCollapsesAgentWork = defaults.object(
+            forKey: PreferenceKey.alwaysCollapsesAgentWork
+        ) == nil || defaults.bool(forKey: PreferenceKey.alwaysCollapsesAgentWork)
         systemPrompt = defaults.string(forKey: PreferenceKey.systemPrompt)
             ?? Self.defaultSystemPrompt
         searchToolPrompt = defaults.string(forKey: PreferenceKey.searchToolPrompt)
@@ -509,6 +521,8 @@ final class QuickChatPreferences: ObservableObject {
         static let newChatTimeoutSeconds = "super.quick-chat.new-chat-timeout-seconds"
         static let automaticallyCollapsesAgentWork =
             "super.quick-chat.automatically-collapses-agent-work"
+        static let alwaysCollapsesAgentWork =
+            "super.quick-chat.always-collapses-agent-work"
         static let systemPrompt = "super.quick-chat.system-prompt"
         static let searchToolPrompt = "super.quick-chat.search.prompt"
         static let searchToolEnabled = "super.quick-chat.search.enabled"

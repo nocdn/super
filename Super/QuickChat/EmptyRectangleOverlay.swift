@@ -77,6 +77,16 @@ struct EmptyRectangleOverlay: View {
         duration: 0.30,
         extraBounce: 0
     )
+    private enum ContentIdentity: Hashable {
+        case chat
+        case history
+    }
+
+    private enum NewChatNoticePhase: Equatable {
+        case hidden
+        case visible
+        case exiting
+    }
 
     var composerFocus: OverlayComposerFocus
     var onRequestDismiss: () -> Void
@@ -111,7 +121,10 @@ struct EmptyRectangleOverlay: View {
     @State private var isShowingHistory = false
     @State private var historySearch = ""
     @State private var selectedHistoryID: UUID?
+    @State private var historySelectionScrollGeneration = 0
     @State private var pendingHistoryDeletion: PendingHistoryDeletion?
+    @State private var newChatNoticePhase = NewChatNoticePhase.hidden
+    @State private var newChatNoticeTask: Task<Void, Never>?
     /// Armed while generating: current draft will send when the model finishes,
     /// unless the draft is edited or Escape is pressed.
     @State private var isSendQueued = false
@@ -139,6 +152,10 @@ struct EmptyRectangleOverlay: View {
 
     private var hasComposerContent: Bool {
         !trimmedDraft.isEmpty || !draftAttachments.isEmpty
+    }
+
+    private var contentIdentity: ContentIdentity {
+        isShowingHistory ? .history : .chat
     }
 
     private var isPreparingAttachments: Bool {
@@ -180,19 +197,32 @@ struct EmptyRectangleOverlay: View {
             RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
                 .fill(Color(nsColor: .windowBackgroundColor))
 
-            if isShowingHistory {
-                historyScreen
-            } else {
-                VStack(spacing: 0) {
-                    chatTranscript
+            ZStack {
+                if isShowingHistory {
+                    historyScreen
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .id(ContentIdentity.history)
+                        .transition(.quickChatContent)
+                } else {
+                    VStack(spacing: 0) {
+                        chatTranscript
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                    chatComposer
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, 12)
-                        .padding(.top, 8)
+                        chatComposer
+                            .padding(.horizontal, 12)
+                            .padding(.bottom, 12)
+                            .padding(.top, 8)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .id(ContentIdentity.chat)
+                    .transition(.quickChatContent)
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .animation(
+                QuickChatContentTransitionStyle.defaultAnimation,
+                value: contentIdentity
+            )
 
             // Hidden shortcut targets (panel has no menu chrome).
             shortcutButtons
@@ -203,6 +233,15 @@ struct EmptyRectangleOverlay: View {
                 .strokeBorder(Color.primary.opacity(0.03), lineWidth: 1)
         }
         .clipShape(RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
+        .background {
+            HistoryBackspaceCapture(
+                isEnabled: isShowingHistory && historySearch.isEmpty
+                    && selectedHistoryID != nil,
+                action: {
+                    _ = deleteSelectedHistory()
+                }
+            )
+        }
         .onAppear {
             chat.updateCapturedPromptContext(composerFocus.promptContext)
             focusActiveSurface()
@@ -233,6 +272,7 @@ struct EmptyRectangleOverlay: View {
         .onChange(of: composerFocus.dismissalGeneration) { _, _ in
             presentedSourcesMessageID = nil
             isComposerModelPopoverPresented = false
+            cancelNewChatNotice()
         }
         .onChange(of: draftMessage) { _, _ in
             // Any edit while queued cancels the pending send.
@@ -364,10 +404,10 @@ struct EmptyRectangleOverlay: View {
                         .padding(.vertical, 10)
                     }
                 }
-                .scrollIndicators(.automatic)
+                .scrollIndicators(.never)
                 .verticalScrollFade()
-                .onChange(of: selectedHistoryID) { _, selectedID in
-                    guard let selectedID else { return }
+                .onChange(of: historySelectionScrollGeneration) { _, _ in
+                    guard let selectedID = selectedHistoryID else { return }
                     withAnimation(.easeOut(duration: 0.12)) {
                         proxy.scrollTo(selectedID, anchor: .center)
                     }
@@ -376,14 +416,6 @@ struct EmptyRectangleOverlay: View {
         }
         .onChange(of: historySearch) { _, _ in
             ensureValidHistorySelection()
-        }
-        .background {
-            HistoryBackspaceCapture(
-                isEnabled: historySearch.isEmpty && selectedHistoryID != nil,
-                action: {
-                    _ = deleteSelectedHistory()
-                }
-            )
         }
     }
 
@@ -415,12 +447,12 @@ struct EmptyRectangleOverlay: View {
         .contentShape(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
         )
-        .onTapGesture(count: 2) {
+        .onTapGesture {
             loadHistoryConversation(conversation)
         }
-        .onTapGesture {
+        .onHover { isHovering in
+            guard isHovering else { return }
             selectedHistoryID = conversation.id
-            isHistorySearchFocused = true
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(
@@ -466,6 +498,7 @@ struct EmptyRectangleOverlay: View {
 
         persistCurrentConversation()
         presentedSourcesMessageID = nil
+        cancelNewChatNotice()
         historySearch = ""
         isShowingHistory = true
         selectedHistoryID = filteredHistory.first?.id
@@ -503,6 +536,7 @@ struct EmptyRectangleOverlay: View {
                 ? conversations.last?.id
                 : conversations.first?.id
         }
+        historySelectionScrollGeneration &+= 1
         return .handled
     }
 
@@ -512,6 +546,7 @@ struct EmptyRectangleOverlay: View {
             return
         }
         selectedHistoryID = filteredHistory.first?.id
+        historySelectionScrollGeneration &+= 1
     }
 
     private func openSelectedHistory() {
@@ -527,6 +562,7 @@ struct EmptyRectangleOverlay: View {
     private func loadHistoryConversation(
         _ conversation: ChatHistoryStore.Conversation
     ) {
+        cancelNewChatNotice()
         if editingUserMessageID != nil {
             discardUserMessageEdit()
         }
@@ -553,6 +589,7 @@ struct EmptyRectangleOverlay: View {
     }
 
     private func deleteSelectedHistory() -> KeyPress.Result {
+        guard isShowingHistory else { return .handled }
         let visibleBeforeDelete = filteredHistory
         guard
             let selectedHistoryID,
@@ -627,40 +664,65 @@ struct EmptyRectangleOverlay: View {
 
     // MARK: - Transcript
 
+    private var isTranscriptStatusVisible: Bool {
+        switch newChatNoticePhase {
+        case .hidden:
+            return isProviderInitializing
+        case .visible:
+            return true
+        case .exiting:
+            return false
+        }
+    }
+
+    @ViewBuilder
+    private var transcriptStatusContent: some View {
+        if newChatNoticePhase == .hidden {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(AssistantActionStyle.gray)
+                Text(
+                    "\(quickChatPreferences.provider.displayName) is still initialising"
+                )
+                .font(Self.chatBodyFont)
+            }
+        } else {
+            Text("New chat started")
+                .font(Self.chatBodyFont)
+        }
+    }
+
+    private var transcriptStatus: some View {
+        transcriptStatusContent
+            .foregroundStyle(AssistantActionStyle.gray)
+            .opacity(isTranscriptStatusVisible ? 1 : 0)
+            .blur(
+                radius: isTranscriptStatusVisible
+                    ? 0
+                    : StaggeredEntranceStyle.hiddenBlur
+            )
+            .scaleEffect(
+                isTranscriptStatusVisible
+                    ? 1
+                    : StaggeredEntranceStyle.hiddenScale,
+                anchor: .leading
+            )
+            .frame(height: isTranscriptStatusVisible ? 34 : 0, alignment: .center)
+            .clipped()
+            .allowsHitTesting(false)
+            .animation(
+                StaggeredEntranceStyle.animation,
+                value: isTranscriptStatusVisible
+            )
+    }
+
     private var chatTranscript: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
-                    if chat.messages.isEmpty {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(AssistantActionStyle.gray)
-                            Text(
-                                "\(quickChatPreferences.provider.displayName) is still initialising"
-                            )
-                                .font(Self.chatBodyFont)
-                        }
-                        .foregroundStyle(AssistantActionStyle.gray)
-                        .opacity(isProviderInitializing ? 1 : 0)
-                        .blur(
-                            radius: isProviderInitializing
-                                ? 0
-                                : StaggeredEntranceStyle.hiddenBlur
-                        )
-                        .scaleEffect(
-                            isProviderInitializing
-                                ? 1
-                                : StaggeredEntranceStyle.hiddenScale,
-                            anchor: .leading
-                        )
-                        .frame(height: isProviderInitializing ? 34 : 0, alignment: .center)
-                        .clipped()
-                        .allowsHitTesting(false)
-                        .animation(
-                            StaggeredEntranceStyle.animation,
-                            value: isProviderInitializing
-                        )
+                    if chat.messages.isEmpty || newChatNoticePhase != .hidden {
+                        transcriptStatus
                     }
 
                     ForEach(chat.messages) { message in
@@ -695,6 +757,7 @@ struct EmptyRectangleOverlay: View {
             // is already there. Do not toggle this with pin state — swapping
             // ScrollView modifiers at the edge causes hitching.
             .defaultScrollAnchor(.bottom, for: .sizeChanges)
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
             .verticalScrollFade()
             // Discrete pin region only — continuous CGFloat distances fire every
             // pixel and are unnecessary for free-scroll smoothness.
@@ -1132,6 +1195,7 @@ struct EmptyRectangleOverlay: View {
                 workEndedAt: message.agentWorkEndedAt,
                 isPreparingOpenCode: message.isPreparingOpenCode == true,
                 automaticallyCollapses: quickChatPreferences.automaticallyCollapsesAgentWork,
+                alwaysCollapses: quickChatPreferences.alwaysCollapsesAgentWork,
                 hasResponse: message.isError || !message.content.isEmpty,
                 onOpenLink: openSourceLink
             )
@@ -1310,14 +1374,14 @@ struct EmptyRectangleOverlay: View {
                     }
                     .pickerStyle(.menu)
                     .labelsHidden()
-                    .frame(width: 220, alignment: .trailing)
+                    .frame(width: 200, alignment: .trailing)
                 }
 
                 settingRow("Model") {
                     if preferences.modelsForCurrentProvider.isEmpty {
                         Text(preferences.isLoadingOpenCodeModels ? "Loading…" : "Unavailable")
                             .foregroundStyle(.secondary)
-                            .frame(width: 220, alignment: .trailing)
+                            .frame(width: 200, alignment: .trailing)
                     } else {
                         Picker("Model", selection: modelBinding) {
                             ForEach(preferences.modelsForCurrentProvider) { model in
@@ -1326,7 +1390,7 @@ struct EmptyRectangleOverlay: View {
                         }
                         .pickerStyle(.menu)
                         .labelsHidden()
-                        .frame(width: 220, alignment: .trailing)
+                        .frame(width: 200, alignment: .trailing)
                     }
                 }
 
@@ -1338,11 +1402,11 @@ struct EmptyRectangleOverlay: View {
                     }
                     .pickerStyle(.menu)
                     .labelsHidden()
-                    .frame(width: 220, alignment: .trailing)
+                    .frame(width: 200, alignment: .trailing)
                 }
             }
             .padding(14)
-            .frame(width: 340)
+            .frame(width: 320)
         }
 
         private func settingRow<Content: View>(
@@ -1937,8 +2001,51 @@ struct EmptyRectangleOverlay: View {
         cancelAllAttachmentConversions()
         pinTranscriptToBottom()
         chat.startNewChat()
+        showNewChatStartedNotice()
         focusComposer()
         HotkeyLogger.log("\(reason) new chat")
+    }
+
+    private func showNewChatStartedNotice() {
+        newChatNoticeTask?.cancel()
+
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            newChatNoticePhase = .visible
+        }
+
+        newChatNoticeTask = Task { @MainActor in
+            do {
+                try await Task.sleep(for: .milliseconds(750))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+
+            newChatNoticePhase = .exiting
+
+            do {
+                try await Task.sleep(for: .seconds(StaggeredEntranceStyle.duration))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+
+            newChatNoticePhase = .hidden
+            newChatNoticeTask = nil
+        }
+    }
+
+    private func cancelNewChatNotice() {
+        newChatNoticeTask?.cancel()
+        newChatNoticeTask = nil
+
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            newChatNoticePhase = .hidden
+        }
     }
 
     /// Starts a fresh chat when the panel is reopened after long inactivity.
@@ -2823,6 +2930,7 @@ private struct AgentActivityPanel: View {
     let workEndedAt: Date?
     let isPreparingOpenCode: Bool
     let automaticallyCollapses: Bool
+    let alwaysCollapses: Bool
     let hasResponse: Bool
     let onOpenLink: (URL) -> Void
 
@@ -2834,6 +2942,7 @@ private struct AgentActivityPanel: View {
         workEndedAt: Date?,
         isPreparingOpenCode: Bool,
         automaticallyCollapses: Bool,
+        alwaysCollapses: Bool,
         hasResponse: Bool,
         onOpenLink: @escaping (URL) -> Void
     ) {
@@ -2842,9 +2951,12 @@ private struct AgentActivityPanel: View {
         self.workEndedAt = workEndedAt
         self.isPreparingOpenCode = isPreparingOpenCode
         self.automaticallyCollapses = automaticallyCollapses
+        self.alwaysCollapses = alwaysCollapses
         self.hasResponse = hasResponse
         self.onOpenLink = onOpenLink
-        _isExpanded = State(initialValue: workEndedAt == nil || !automaticallyCollapses)
+        _isExpanded = State(
+            initialValue: !alwaysCollapses && (workEndedAt == nil || !automaticallyCollapses)
+        )
     }
 
     private var workPhase: AgentWorkPhase {
@@ -2888,9 +3000,13 @@ private struct AgentActivityPanel: View {
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .padding(.bottom, hasResponse ? 16 : 0)
         .onChange(of: workEndedAt) { oldValue, newValue in
-            guard automaticallyCollapses,
+            guard automaticallyCollapses || alwaysCollapses,
                   oldValue == nil,
                   newValue != nil else { return }
+            setExpanded(false)
+        }
+        .onChange(of: alwaysCollapses) { _, isAlwaysCollapsed in
+            guard isAlwaysCollapsed else { return }
             setExpanded(false)
         }
     }
@@ -3214,7 +3330,46 @@ private struct SendButtonIconTransition: ViewModifier {
     }
 }
 
+private enum QuickChatContentTransitionStyle {
+    static let opacityAnimation = Animation.timingCurve(
+        0.26,
+        0.08,
+        0.25,
+        1,
+        duration: 0.08
+    )
+    static let defaultAnimation = Animation.timingCurve(
+        0.26,
+        0.08,
+        0.25,
+        1,
+        duration: 0.16
+    )
+}
+
+private struct QuickChatContentTransformTransitionModifier: ViewModifier {
+    let isVisible: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(isVisible ? 1 : 0.98)
+            .blur(radius: isVisible ? 0 : 2)
+    }
+}
+
 private extension AnyTransition {
+    static var quickChatContent: AnyTransition {
+        .opacity
+            .animation(QuickChatContentTransitionStyle.opacityAnimation)
+            .combined(
+                with: .modifier(
+                    active: QuickChatContentTransformTransitionModifier(isVisible: false),
+                    identity: QuickChatContentTransformTransitionModifier(isVisible: true)
+                )
+                .animation(QuickChatContentTransitionStyle.defaultAnimation)
+            )
+    }
+
     static var sendButtonIcon: AnyTransition {
         .modifier(
             active: SendButtonIconTransition(isVisible: false),

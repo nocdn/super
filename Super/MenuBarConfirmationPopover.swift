@@ -85,7 +85,7 @@ final class MenuBarConfirmationPopover: NSObject, NSPopoverDelegate {
         )
 
         let label = NSTextField(labelWithAttributedString: text)
-        let textSize = label.intrinsicContentSize
+        let textSize = label.fittingSize
         let horizontalPadding: CGFloat = 12
         let verticalPadding: CGFloat = 8
         label.frame = NSRect(
@@ -119,7 +119,7 @@ final class MenuBarConfirmationPopover: NSObject, NSPopoverDelegate {
 
     private static func firstStatusBarButton(in view: NSView?) -> NSStatusBarButton? {
         guard let view else { return nil }
-        // Skip the temporary feature toggles (fan / zzz) so the popover keeps
+        // Skip the temporary feature toggles so the popover keeps
         // anchoring to Super's main MenuBarExtra button.
         if let button = view as? NSStatusBarButton,
            button.identifier != FeatureStatusItems.buttonIdentifier {
