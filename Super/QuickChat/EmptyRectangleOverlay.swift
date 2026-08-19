@@ -1374,14 +1374,14 @@ struct EmptyRectangleOverlay: View {
                     }
                     .pickerStyle(.menu)
                     .labelsHidden()
-                    .frame(width: 200, alignment: .trailing)
+                    .frame(width: 180, alignment: .trailing)
                 }
 
                 settingRow("Model") {
                     if preferences.modelsForCurrentProvider.isEmpty {
                         Text(preferences.isLoadingOpenCodeModels ? "Loading…" : "Unavailable")
                             .foregroundStyle(.secondary)
-                            .frame(width: 200, alignment: .trailing)
+                            .frame(width: 180, alignment: .trailing)
                     } else {
                         Picker("Model", selection: modelBinding) {
                             ForEach(preferences.modelsForCurrentProvider) { model in
@@ -1390,7 +1390,7 @@ struct EmptyRectangleOverlay: View {
                         }
                         .pickerStyle(.menu)
                         .labelsHidden()
-                        .frame(width: 200, alignment: .trailing)
+                        .frame(width: 180, alignment: .trailing)
                     }
                 }
 
@@ -1402,18 +1402,18 @@ struct EmptyRectangleOverlay: View {
                     }
                     .pickerStyle(.menu)
                     .labelsHidden()
-                    .frame(width: 200, alignment: .trailing)
+                    .frame(width: 180, alignment: .trailing)
                 }
             }
-            .padding(14)
-            .frame(width: 320)
+            .padding(12)
+            .frame(width: 280)
         }
 
         private func settingRow<Content: View>(
             _ label: String,
             @ViewBuilder content: () -> Content
         ) -> some View {
-            HStack(spacing: 20) {
+            HStack(spacing: 8) {
                 Text(label)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -3747,8 +3747,10 @@ private struct AssistantMessageDetailsPopover: View {
     var body: some View {
         VStack(spacing: 8) {
             detailRow("Timestamp", value: timestamp)
-            detailRow("Tokens", value: tokenCount)
-            detailRow("Tok/s", value: tokensPerSecond)
+            if metrics != nil {
+                detailRow("Tokens", value: tokenCount)
+                detailRow("Tok/s", value: tokensPerSecond)
+            }
         }
         .padding(14)
         .frame(width: 190)

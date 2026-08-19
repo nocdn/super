@@ -312,6 +312,16 @@ final class SuperAppState: ObservableObject {
         quickChatController.setEnabled(isEnabled)
     }
 
+    func openQuickChat() {
+        guard quickChatEnabled else {
+            SuperLog.info("Quick Chat open requested while disabled")
+            return
+        }
+
+        SuperLog.info("Quick Chat open requested from menu")
+        quickChatController.show()
+    }
+
     func setMiddleClickEnabled(_ isEnabled: Bool) {
         guard canSetFeatureEnabled(isEnabled, featureName: "middle click") else {
             return

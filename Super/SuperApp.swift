@@ -65,13 +65,9 @@ private struct SuperMenuBarContent: View {
         .disabled(!appState.featurePermissionsGranted)
         .help("Shows a floating browser panel. You can also toggle it with Option-Command-B, and Command-W in the panel turns it off.")
 
-        Toggle(
-            "Quick Chat",
-            isOn: Binding(
-                get: { appState.quickChatEnabled },
-                set: { appState.setQuickChatEnabled($0) }
-            )
-        )
+        Button("Quick Chat") {
+            appState.openQuickChat()
+        }
         .disabled(!appState.featurePermissionsGranted)
         .help("Shows the imported LLM chat when left Command and right Command are pressed together.")
 
