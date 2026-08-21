@@ -1,6 +1,6 @@
 import AppKit
 
-/// Brief native confirmation attached to Super’s menu-bar extra.
+/// Brief native confirmation popover attached to Super’s menu-bar extra.
 @MainActor
 final class MenuBarConfirmationPopover: NSObject, NSPopoverDelegate {
     static let shared = MenuBarConfirmationPopover()
@@ -8,12 +8,32 @@ final class MenuBarConfirmationPopover: NSObject, NSPopoverDelegate {
     private var popover: NSPopover?
     private var dismissItem: DispatchWorkItem?
     private static let visibleDuration: TimeInterval = 1
+    private static let horizontalPadding: CGFloat = 12
+    private static let verticalPadding: CGFloat = 8
 
     private override init() {
         super.init()
     }
 
     func show(feature: String, isEnabled: Bool) {
+        present(Self.makeContent(feature: feature, isEnabled: isEnabled), autoDismiss: true)
+    }
+
+    func dismiss() {
+        dismissItem?.cancel()
+        dismissItem = nil
+        popover?.close()
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        if popover === notification.object as? NSPopover {
+            dismissItem?.cancel()
+            dismissItem = nil
+            popover = nil
+        }
+    }
+
+    private func present(_ content: NSView, autoDismiss: Bool) {
         guard let button = Self.statusBarButton() else {
             SuperLog.warning("menu bar confirmation skipped; status item button not found")
             return
@@ -22,14 +42,20 @@ final class MenuBarConfirmationPopover: NSObject, NSPopoverDelegate {
         dismissItem?.cancel()
         popover?.close()
 
+        // Chrome intentionally left native: the popover material is
+        // translucent and shows the desktop behind it, so forcing an
+        // appearance only made it render inconsistently dark.
+        let container = NSView()
+        container.addSubview(content)
+        container.frame = content.frame
+
         let popover = NSPopover()
         popover.behavior = .transient
         popover.animates = true
         popover.delegate = self
-        popover.contentViewController = Self.makeContent(
-            feature: feature,
-            isEnabled: isEnabled
-        )
+        let contentController = NSViewController()
+        contentController.view = container
+        popover.contentViewController = contentController
         self.popover = popover
 
         let present = { [weak self, weak button, weak popover] in
@@ -37,7 +63,9 @@ final class MenuBarConfirmationPopover: NSObject, NSPopoverDelegate {
                 return
             }
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            self.scheduleDismiss()
+            if autoDismiss {
+                self.scheduleDismiss()
+            }
         }
 
         if button.isHighlighted {
@@ -49,24 +77,16 @@ final class MenuBarConfirmationPopover: NSObject, NSPopoverDelegate {
         }
     }
 
-    func popoverDidClose(_ notification: Notification) {
-        if popover === notification.object as? NSPopover {
-            dismissItem?.cancel()
-            dismissItem = nil
-            popover = nil
-        }
-    }
-
     private func scheduleDismiss() {
         let work = DispatchWorkItem { [weak self] in
             self?.popover?.performClose(nil)
         }
+        dismissItem?.cancel()
         dismissItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.visibleDuration, execute: work)
     }
 
-    private static func makeContent(feature: String, isEnabled: Bool) -> NSViewController {
-        let status = isEnabled ? "enabled" : "disabled"
+    private static func makeContent(feature: String, isEnabled: Bool) -> NSView {
         let text = NSMutableAttributedString(
             string: "\(feature) ",
             attributes: [
@@ -76,7 +96,7 @@ final class MenuBarConfirmationPopover: NSObject, NSPopoverDelegate {
         )
         text.append(
             NSAttributedString(
-                string: status,
+                string: isEnabled ? "enabled" : "disabled",
                 attributes: [
                     .font: NSFont.menuBarFont(ofSize: 0),
                     .foregroundColor: isEnabled ? NSColor.systemGreen : NSColor.systemRed,
@@ -86,8 +106,6 @@ final class MenuBarConfirmationPopover: NSObject, NSPopoverDelegate {
 
         let label = NSTextField(labelWithAttributedString: text)
         let textSize = label.fittingSize
-        let horizontalPadding: CGFloat = 12
-        let verticalPadding: CGFloat = 8
         label.frame = NSRect(
             x: horizontalPadding,
             y: verticalPadding,
@@ -95,8 +113,7 @@ final class MenuBarConfirmationPopover: NSObject, NSPopoverDelegate {
             height: textSize.height
         )
 
-        let controller = NSViewController()
-        controller.view = NSView(
+        let view = NSView(
             frame: NSRect(
                 x: 0,
                 y: 0,
@@ -104,8 +121,8 @@ final class MenuBarConfirmationPopover: NSObject, NSPopoverDelegate {
                 height: textSize.height + (verticalPadding * 2)
             )
         )
-        controller.view.addSubview(label)
-        return controller
+        view.addSubview(label)
+        return view
     }
 
     private static func statusBarButton() -> NSStatusBarButton? {
@@ -118,7 +135,9 @@ final class MenuBarConfirmationPopover: NSObject, NSPopoverDelegate {
     }
 
     private static func firstStatusBarButton(in view: NSView?) -> NSStatusBarButton? {
-        guard let view else { return nil }
+        guard let view else {
+            return nil
+        }
         // Skip the temporary feature toggles so the popover keeps
         // anchoring to Super's main MenuBarExtra button.
         if let button = view as? NSStatusBarButton,

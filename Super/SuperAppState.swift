@@ -408,7 +408,10 @@ final class SuperAppState: ObservableObject {
 
         SuperLog.info("max fan speed toggle requested; isEnabled=\(isEnabled)")
         maxFanSpeedIsBusy = true
-        NSApp.activate(ignoringOtherApps: true)
+
+        // Show feedback immediately; the privileged round trip (and the fan
+        // ramp that follows it) takes seconds the user should not wait on.
+        MenuBarConfirmationPopover.shared.show(feature: "Max fan speed", isEnabled: isEnabled)
 
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
@@ -434,12 +437,12 @@ final class SuperAppState: ObservableObject {
                     self.maxFanSpeedReminderController.setMaxFanSpeedEnabled(isEnabled)
                 }
                 if let failure {
+                    // The popover already claimed success; don't leave it up beside the error alert.
+                    MenuBarConfirmationPopover.shared.dismiss()
+                    // runModal alerts from a background menu-bar app stay
+                    // hidden behind other windows unless activated first.
+                    NSApp.activate(ignoringOtherApps: true)
                     self.presentMaxFanSpeedError(failure)
-                } else {
-                    MenuBarConfirmationPopover.shared.show(
-                        feature: "Max fan speed",
-                        isEnabled: isEnabled
-                    )
                 }
                 self.maxFanSpeedIsBusy = false
                 self.refreshPrivilegedHelperStatus()
@@ -525,22 +528,24 @@ final class SuperAppState: ObservableObject {
             return
         }
 
-        let currentlyEnabled = noSleepLidCloseController.isSleepDisabled()
-        guard currentlyEnabled != isEnabled else {
-            noSleepLidCloseEnabled = currentlyEnabled
-            noSleepLidCloseReminderController.setNoSleepEnabled(currentlyEnabled)
-            SuperLog.info("no sleep lid close already at requested state; isEnabled=\(isEnabled)")
-            return
-        }
-
-        SuperLog.info("no sleep lid close toggle requested; isEnabled=\(isEnabled); currentlyEnabled=\(currentlyEnabled)")
         noSleepLidCloseIsBusy = true
-
-        // Bring Super forward so the helper install sheet is visible for a menu-bar app.
-        NSApp.activate(ignoringOtherApps: true)
-
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
+
+            // pmset reads take ~100ms; keep them off the main thread so the
+            // toggle reacts instantly instead of blocking the click.
+            let currentlyEnabled = self.noSleepLidCloseController.isSleepDisabled()
+            guard currentlyEnabled != isEnabled else {
+                SuperLog.info("no sleep lid close already at requested state; isEnabled=\(isEnabled)")
+                await MainActor.run {
+                    self.noSleepLidCloseEnabled = currentlyEnabled
+                    self.noSleepLidCloseReminderController.setNoSleepEnabled(currentlyEnabled)
+                    self.noSleepLidCloseIsBusy = false
+                }
+                return
+            }
+
+            SuperLog.info("no sleep lid close toggle requested; isEnabled=\(isEnabled); currentlyEnabled=\(currentlyEnabled)")
             var failure: Error?
 
             do {
@@ -552,10 +557,19 @@ final class SuperAppState: ObservableObject {
             }
 
             await MainActor.run {
+                // Off represents intent, not a promise that pmset has
+                // acknowledged the transition; the periodic refresh timer
+                // re-syncs with the kernel flag.
+                let state = (failure == nil) ? isEnabled : !isEnabled
                 if failure == nil || !isEnabled {
                     self.noSleepLidCloseEnabledBySuper = isEnabled
                 }
+                self.noSleepLidCloseEnabled = state
+                self.noSleepLidCloseReminderController.setNoSleepEnabled(state)
                 if let failure {
+                    // runModal alerts from a background menu-bar app stay
+                    // hidden behind other windows unless activated first.
+                    NSApp.activate(ignoringOtherApps: true)
                     self.presentNoSleepLidCloseError(failure)
                 } else {
                     MenuBarConfirmationPopover.shared.show(
@@ -564,7 +578,6 @@ final class SuperAppState: ObservableObject {
                     )
                 }
                 self.noSleepLidCloseIsBusy = false
-                self.refreshNoSleepLidCloseFromSystem(reason: "after toggle")
                 self.refreshPrivilegedHelperStatus()
             }
         }

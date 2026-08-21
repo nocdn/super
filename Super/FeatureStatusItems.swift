@@ -60,6 +60,7 @@ final class FeatureStatusItems {
             guard maxFanStatusItem == nil else { return }
             maxFanStatusItem = makeStatusItem(
                 symbolName: "fan",
+                pointSize: 13,
                 toolTip: "Max fan speed is enabled — click to disable",
                 action: #selector(maxFanItemClicked(_:))
             )
@@ -77,7 +78,7 @@ final class FeatureStatusItems {
         if visible {
             guard noSleepStatusItem == nil else { return }
             noSleepStatusItem = makeStatusItem(
-                symbolName: "sleep.circle.fill",
+                image: MoonStatusIcon.image(pointSize: 15),
                 toolTip: "No sleep on lid close is enabled — click to disable",
                 action: #selector(noSleepItemClicked(_:))
             )
@@ -93,25 +94,34 @@ final class FeatureStatusItems {
 
     private func makeStatusItem(
         symbolName: String,
+        pointSize: CGFloat = 15,
+        toolTip: String,
+        action: Selector
+    ) -> NSStatusItem? {
+        let symbol = NSImage(
+            systemSymbolName: symbolName,
+            accessibilityDescription: toolTip
+        )
+        let configured = symbol?.withSymbolConfiguration(
+            NSImage.SymbolConfiguration(pointSize: pointSize, weight: .medium)
+        )
+        return makeStatusItem(image: configured, toolTip: toolTip, action: action)
+    }
+
+    private func makeStatusItem(
+        image: NSImage?,
         toolTip: String,
         action: Selector
     ) -> NSStatusItem? {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         guard let button = item.button else {
             NSStatusBar.system.removeStatusItem(item)
-            SuperLog.error("feature status item has no button (\(symbolName))")
+            SuperLog.error("feature status item has no button")
             return nil
         }
 
-        let symbol = NSImage(
-            systemSymbolName: symbolName,
-            accessibilityDescription: toolTip
-        )
-        let configured = symbol?.withSymbolConfiguration(
-            NSImage.SymbolConfiguration(pointSize: 15, weight: .medium)
-        )
-        configured?.isTemplate = true
-        button.image = configured
+        image?.isTemplate = true
+        button.image = image
         button.identifier = Self.buttonIdentifier
         button.toolTip = toolTip
         button.setAccessibilityLabel(toolTip)
@@ -128,6 +138,77 @@ final class FeatureStatusItems {
 
     @objc private func noSleepItemClicked(_ sender: Any?) {
         SuperLog.info("no-sleep status item clicked; disabling no sleep on lid close")
+        // Hide after a short beat so the removal feels like the fan item's
+        // natural round trip instead of vanishing in the click frame. The
+        // Combine sink no-ops if the real state flip lands first.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            self?.setNoSleepItemVisible(false)
+        }
         SuperAppState.shared.setNoSleepLidCloseEnabled(false)
+    }
+}
+
+/// The Tabler "moon" crescent drawn as a template image so the menu bar
+/// tints it like SF Symbols. Coordinates mirror the source SVG's 24-unit
+/// viewBox, 1.5-unit round stroke.
+private enum MoonStatusIcon {
+    static func image(pointSize: CGFloat) -> NSImage {
+        let scale = pointSize / 24
+        let image = NSImage(size: NSSize(width: pointSize, height: pointSize), flipped: true) { _ in
+            guard let context = NSGraphicsContext.current?.cgContext else {
+                return false
+            }
+            // Draw in solid black; isTemplate lets the system supply the tint.
+            context.setStrokeColor(NSColor.black.cgColor)
+            context.setLineWidth(1.5 * scale)
+            context.setLineCap(.round)
+            context.setLineJoin(.round)
+            context.addPath(moonPath(scale: scale))
+            context.strokePath()
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }
+
+    private static func moonPath(scale: CGFloat) -> CGPath {
+        func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: x * scale, y: y * scale)
+        }
+
+        let path = CGMutablePath()
+        path.move(to: p(21.5, 14.0784))
+        path.addCurve(
+            to: p(17.4751, 15.0821),
+            control1: p(20.3003, 14.7189),
+            control2: p(18.9301, 15.0821)
+        )
+        path.addCurve(
+            to: p(8.91792, 6.52485),
+            control1: p(12.7491, 15.0821),
+            control2: p(8.91792, 11.2509)
+        )
+        path.addCurve(
+            to: p(9.92163, 2.5),
+            control1: p(8.91792, 5.06986),
+            control2: p(9.28105, 3.69968)
+        )
+        path.addCurve(
+            to: p(2.5, 11.8731),
+            control1: p(5.66765, 3.49698),
+            control2: p(2.5, 7.31513)
+        )
+        path.addCurve(
+            to: p(12.1269, 21.5),
+            control1: p(2.5, 17.1899),
+            control2: p(6.8101, 21.5)
+        )
+        path.addCurve(
+            to: p(21.5, 14.0784),
+            control1: p(16.6849, 21.5),
+            control2: p(20.503, 18.3324)
+        )
+        path.closeSubpath()
+        return path
     }
 }

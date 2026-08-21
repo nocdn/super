@@ -19,17 +19,11 @@ final class NoSleepLidCloseController {
     }
 
     /// Enables or disables lid-close sleep. Installs the privileged helper on first use.
+    /// The helper checks pmset's exit status and Super's periodic state refresh
+    /// catches drift, so no extra verification round trip runs here.
     func setSleepDisabled(_ sleepDisabled: Bool) throws {
         SuperLog.info("setting SleepDisabled via privileged helper; value=\(sleepDisabled ? 1 : 0)")
         try SuperPrivilegedHelperClient.shared.setSleepDisabled(sleepDisabled)
-
-        let actual = isSleepDisabled()
-        guard actual == sleepDisabled else {
-            if sleepDisabled {
-                _ = SuperPrivilegedHelperClient.shared.tryRestoreSleepWithoutInstall()
-            }
-            throw NoSleepLidCloseError.stateMismatch(expected: sleepDisabled, actual: actual)
-        }
     }
 
     /// Best-effort restore of normal lid sleep without showing an install prompt.
@@ -90,14 +84,11 @@ final class NoSleepLidCloseController {
 
 enum NoSleepLidCloseError: LocalizedError {
     case commandFailed(executable: String, exitCode: Int32, stderr: String)
-    case stateMismatch(expected: Bool, actual: Bool)
 
     var errorDescription: String? {
         switch self {
         case let .commandFailed(executable, exitCode, stderr):
             return "\(executable) failed (exit \(exitCode)): \(stderr)"
-        case let .stateMismatch(expected, actual):
-            return "SleepDisabled state mismatch after change (expected \(expected), actual \(actual))"
         }
     }
 }
