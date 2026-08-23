@@ -32,10 +32,11 @@ RESET_PRIVILEGED_HELPER=0
 
 usage() {
   cat <<'EOF'
-Usage: ./run.sh [super|snap|both] [--reset]
+Usage: ./run.sh [super|snap|ecosystem|both|all] [--reset]
 
-  Build Super (default), Snap, or both. Super still installs to /Applications
-  with a stable Team ID so TCC grants stick. Snap uses Snap/run.sh.
+  Build Super (default), Snap, Ecosystem MCP, Super + Snap (both), or all three.
+  Super installs to /Applications with a stable Team ID so TCC grants stick.
+  Snap uses Snap/run.sh and Ecosystem MCP uses EcosystemMCP/run.sh.
 
   --reset   Wipe TCC permissions for the app and Finder Sync extension
             (Accessibility, Input Monitoring, Screen Recording, etc.) and
@@ -58,9 +59,17 @@ for arg in "$@"; do
     snap)
       exec "${ROOT}/Snap/run.sh" "${@:2}"
       ;;
+    ecosystem)
+      exec "${ROOT}/EcosystemMCP/run.sh" "${@:2}"
+      ;;
     both)
       "${ROOT}/run.sh" super "${@:2}"
       exec "${ROOT}/Snap/run.sh" "${@:2}"
+      ;;
+    all)
+      "${ROOT}/run.sh" super "${@:2}"
+      "${ROOT}/Snap/run.sh" "${@:2}"
+      exec "${ROOT}/EcosystemMCP/run.sh" "${@:2}"
       ;;
     --reset)
       RESET_PERMISSIONS=1
