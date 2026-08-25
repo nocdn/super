@@ -29,6 +29,8 @@ struct SettingsView: View {
             case 3:
                 OCRSettingsView()
             case 4:
+                ColorPickerSettingsView()
+            case 5:
                 GeneralSettingsView()
             default:
                 EmptyView()
@@ -43,7 +45,8 @@ struct SettingsView: View {
                     Text("Pictures").tag(1)
                     Text("Record").tag(2)
                     Text("OCR").tag(3)
-                    Text("General").tag(4)
+                    Text("Color").tag(4)
+                    Text("General").tag(5)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
@@ -225,12 +228,6 @@ private struct PicturesSettingsView: View {
             )
 
             SwitchSettingRow(
-                isOn: $settings.includeCursorInPictures,
-                title: "Include cursor in pictures",
-                subtitle: "Shows the mouse pointer in screenshots at its current position."
-            )
-
-            SwitchSettingRow(
                 isOn: $settings.pictureAutomaticallyCopies,
                 title: "Automatically copy to clipboard",
                 subtitle: "Copies each new capture to the clipboard."
@@ -273,12 +270,6 @@ private struct RecordingSettingsView: View {
             SnapKeyboardShortcutSettingRow(action: .selectionRecording)
             SnapKeyboardShortcutSettingRow(action: .fullScreenRecording)
             SnapKeyboardShortcutSettingRow(action: .alternateRecordingFormat)
-
-            SwitchSettingRow(
-                isOn: $settings.includeCursorInRecordings,
-                title: "Include cursor in recordings",
-                subtitle: "Shows the mouse pointer in screen recordings."
-            )
 
             SwitchSettingRow(
                 isOn: $settings.recordingAutomaticallyCopies,
@@ -418,6 +409,53 @@ private struct OCRSettingsView: View {
                 subtitle: "Treats commas as decimals and periods as thousands, for example 1.234,56."
             )
             .disabled(!settings.ocrSumNumbersWithControl)
+        }
+        .frame(width: SettingsLayout.contentWidth, alignment: .leading)
+    }
+}
+
+private struct ColorPickerSettingsView: View {
+    @ObservedObject private var settings = AppSettings.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            SnapKeyboardShortcutSettingRow(action: .pickColor)
+
+            SwitchSettingRow(
+                isOn: $settings.includeColorPickerLoupeInCaptures,
+                title: "Show loupe in captures",
+                subtitle: "Includes the color picker loupe in screenshots and recordings while it is active."
+            )
+
+            SettingsMenuRow(
+                title: "Default zoom",
+                subtitle: "Sets the starting magnification. Scroll while picking to adjust it.",
+                selection: $settings.defaultColorPickerZoom
+            ) {
+                ForEach(ColorPickerZoom.allCases) { zoom in
+                    Text(zoom.displayName).tag(zoom)
+                }
+            }
+
+            SettingsMenuRow(
+                title: "Copy color as",
+                subtitle: "Chooses the text format copied after selecting a color.",
+                selection: $settings.colorCopyFormat
+            ) {
+                ForEach(ColorCopyFormat.allCases) { format in
+                    Text(format.displayName).tag(format)
+                }
+            }
+
+            SettingsMenuRow(
+                title: "Pill duration",
+                subtitle: "Chooses how long the copied color remains visible.",
+                selection: $settings.colorPillDuration
+            ) {
+                ForEach(ColorPillDisplayDuration.allCases) { duration in
+                    Text(duration.displayName).tag(duration)
+                }
+            }
         }
         .frame(width: SettingsLayout.contentWidth, alignment: .leading)
     }

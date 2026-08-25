@@ -14,6 +14,7 @@ import ScreenCaptureKit
 
 actor ScreenCaptureService {
     static let shared = ScreenCaptureService()
+    private static let colorPickerCaptureSide: CGFloat = 640
 
     private var cache: [CGDirectDisplayID: (buffer: PixelBuffer, capturedAt: Date)] = [:]
     private let cacheTTL: TimeInterval = 0.35
@@ -22,6 +23,8 @@ actor ScreenCaptureService {
     /// Display/window metadata is stable until overlays or displays change; do
     /// not enumerate every shareable window again for each 350ms refresh.
     private var shareableContent: SCShareableContent?
+    private var colorPickerFilters: [CGDirectDisplayID: SCContentFilter] = [:]
+    private var colorPickerFilterGeneration = 0
 
     /// Window numbers (NSWindow.windowNumber) that must never appear in captures.
     private(set) var excludedWindowNumbers: Set<Int> = []
@@ -46,6 +49,189 @@ actor ScreenCaptureService {
             SnapLog.error(.capture, "SCShareableContent failed: \(error.localizedDescription)")
             return false
         }
+    }
+
+    func hasColorPickerFilter(for displayID: CGDirectDisplayID) -> Bool {
+        colorPickerFilters[displayID] != nil
+    }
+
+    func prepareColorPickerFilters() async {
+        guard colorPickerFilters.isEmpty else { return }
+        let generation = colorPickerFilterGeneration
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(
+                false,
+                onScreenWindowsOnly: false
+            )
+            guard generation == colorPickerFilterGeneration else { return }
+            let ownPID = ProcessInfo.processInfo.processIdentifier
+            guard let ownApplication = content.applications.first(where: {
+                $0.processID == ownPID
+            }) else {
+                SnapLog.warning(.capture, "color picker filter prewarm could not find Snap")
+                return
+            }
+            for display in content.displays {
+                colorPickerFilters[display.displayID] = SCContentFilter(
+                    display: display,
+                    excludingApplications: [ownApplication],
+                    exceptingWindows: []
+                )
+            }
+            let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
+            SnapLog.info(
+                .capture,
+                "color picker filters prewarmed displays=\(content.displays.count) "
+                    + "total=\(SnapLog.ms(elapsed))"
+            )
+        } catch {
+            guard generation == colorPickerFilterGeneration else { return }
+            SnapLog.warning(
+                .capture,
+                "color picker filter prewarm failed: \(error.localizedDescription)"
+            )
+        }
+    }
+
+    /// Captures one display for the custom color picker. The current process is
+    /// excluded as a whole so its transparent input windows and glass loupe can
+    /// never feed back into the sampled pixels.
+    func colorPickerBuffer(
+        for target: DisplayCaptureTarget,
+        centeredAt point: CGPoint,
+        refreshFilter: Bool,
+        diagnosticStage: String? = nil
+    ) async -> PixelBuffer? {
+        guard !Task.isCancelled else { return nil }
+        let requestStartedAt = ProcessInfo.processInfo.systemUptime
+        let filterGeneration = colorPickerFilterGeneration
+        var requestFilter: SCContentFilter?
+        do {
+            let filterStartedAt = ProcessInfo.processInfo.systemUptime
+            let filter: SCContentFilter
+            let filterSource: String
+            if !refreshFilter, let existing = colorPickerFilters[target.displayID] {
+                filter = existing
+                filterSource = "cached"
+            } else {
+                colorPickerFilters[target.displayID] = nil
+                let content = try await SCShareableContent.excludingDesktopWindows(
+                    false,
+                    onScreenWindowsOnly: false
+                )
+                guard filterGeneration == colorPickerFilterGeneration else { return nil }
+                guard let display = content.displays.first(where: {
+                    $0.displayID == target.displayID
+                }) else {
+                    SnapLog.error(.capture, "color picker: no display for id=\(target.displayID)")
+                    return nil
+                }
+                let ownPID = ProcessInfo.processInfo.processIdentifier
+                guard let ownApplication = content.applications.first(where: {
+                    $0.processID == ownPID
+                }) else {
+                    SnapLog.warning(.capture, "color picker: Snap is not shareable yet")
+                    return nil
+                }
+                let created = SCContentFilter(
+                    display: display,
+                    excludingApplications: [ownApplication],
+                    exceptingWindows: []
+                )
+                colorPickerFilters[target.displayID] = created
+                filter = created
+                filterSource = "created"
+            }
+            requestFilter = filter
+            let filterFinishedAt = ProcessInfo.processInfo.systemUptime
+            guard !Task.isCancelled else { return nil }
+
+            let captureFrame = colorPickerCaptureFrame(for: target, centeredAt: point)
+            let sourceRect = CGRect(
+                x: captureFrame.minX - target.frame.minX,
+                y: target.frame.maxY - captureFrame.maxY,
+                width: captureFrame.width,
+                height: captureFrame.height
+            ).integral
+            let scale = max(1, CGFloat(filter.pointPixelScale))
+            let config = SCStreamConfiguration()
+            config.width = max(1, Int((sourceRect.width * scale).rounded()))
+            config.height = max(1, Int((sourceRect.height * scale).rounded()))
+            config.sourceRect = sourceRect
+            config.scalesToFit = false
+            config.showsCursor = false
+            config.pixelFormat = kCVPixelFormatType_32BGRA
+            config.colorSpaceName = CGColorSpace.sRGB
+            config.captureResolution = .best
+
+            let captureStartedAt = ProcessInfo.processInfo.systemUptime
+            let image = try await SCScreenshotManager.captureImage(
+                contentFilter: filter,
+                configuration: config
+            )
+            let captureFinishedAt = ProcessInfo.processInfo.systemUptime
+            guard !Task.isCancelled,
+                  filterGeneration == colorPickerFilterGeneration else { return nil }
+            let conversionStartedAt = ProcessInfo.processInfo.systemUptime
+            let buffer = PixelBuffer(
+                cgImage: image,
+                scale: scale,
+                globalOrigin: captureFrame.origin,
+                displayBounds: captureFrame,
+                displayID: target.displayID
+            )
+            let conversionFinishedAt = ProcessInfo.processInfo.systemUptime
+            let stage = diagnosticStage ?? "refresh"
+            let filterDuration = SnapLog.ms(filterFinishedAt - filterStartedAt)
+            let captureDuration = SnapLog.ms(captureFinishedAt - captureStartedAt)
+            let bufferDuration = SnapLog.ms(conversionFinishedAt - conversionStartedAt)
+            let totalDuration = SnapLog.ms(conversionFinishedAt - requestStartedAt)
+            let bufferSize = buffer.map { "\($0.width)x\($0.height)" } ?? "unavailable"
+            let message = "color picker frame stage=\(stage) display=\(target.displayID) "
+                + "filter=\(filterSource):\(filterDuration) "
+                + "capture=\(captureDuration) buffer=\(bufferDuration) total=\(totalDuration) "
+                + "size=\(bufferSize) scale=\(scale)x"
+            if diagnosticStage == nil {
+                SnapLog.debug(.capture, message)
+            } else {
+                SnapLog.info(.capture, message)
+            }
+            return buffer
+        } catch {
+            guard !Task.isCancelled, !(error is CancellationError) else { return nil }
+            if filterGeneration == colorPickerFilterGeneration,
+               let requestFilter,
+               colorPickerFilters[target.displayID] === requestFilter {
+                colorPickerFilters[target.displayID] = nil
+            }
+            let elapsed = ProcessInfo.processInfo.systemUptime - requestStartedAt
+            SnapLog.error(
+                .capture,
+                "color picker capture failed stage=\(diagnosticStage ?? "refresh") "
+                    + "after=\(SnapLog.ms(elapsed)): \(error.localizedDescription)"
+            )
+            return nil
+        }
+    }
+
+    private func colorPickerCaptureFrame(
+        for target: DisplayCaptureTarget,
+        centeredAt point: CGPoint
+    ) -> CGRect {
+        let width = min(Self.colorPickerCaptureSide, target.frame.width)
+        let height = min(Self.colorPickerCaptureSide, target.frame.height)
+        let origin = CGPoint(
+            x: min(
+                max(point.x - width / 2, target.frame.minX),
+                target.frame.maxX - width
+            ),
+            y: min(
+                max(point.y - height / 2, target.frame.minY),
+                target.frame.maxY - height
+            )
+        )
+        return CGRect(origin: origin, size: CGSize(width: width, height: height)).integral
     }
 
     /// Returns a fresh-or-cached pixel buffer for `target`. Capture, bitmap
@@ -172,6 +358,11 @@ actor ScreenCaptureService {
     func reset() {
         excludedWindowNumbers = []
         invalidate(clearShareableContent: true)
+    }
+
+    func invalidateColorPickerFilters() {
+        colorPickerFilterGeneration &+= 1
+        colorPickerFilters.removeAll()
     }
 
     private func invalidate(clearShareableContent: Bool) {

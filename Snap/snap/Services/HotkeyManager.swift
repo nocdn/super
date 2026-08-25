@@ -31,6 +31,7 @@ final class HotkeyManager {
     private var nativeFileDragActive = false
     private var toleranceAdjustmentEnabled = false
     private var postSelectionShortcutsEnabled = false
+    private var nativeSystemSelectorDepth = 0
     private var lastPostSelectionHotKeyTime: [UInt32: TimeInterval] = [:]
     private var lastHandledEscapeTime: TimeInterval = -1
     private var isStarted = false
@@ -133,6 +134,20 @@ final class HotkeyManager {
         updatePreviewQuickLookRegistration()
     }
 
+    /// A native selector owns Escape while active. Keep Snap's Carbon and event
+    /// monitor paths out of the way, then restore registration from current state.
+    func withNativeSystemSelectorActive<T>(
+        _ body: () async throws -> T
+    ) async rethrows -> T {
+        nativeSystemSelectorDepth += 1
+        updateEscapeRegistration()
+        defer {
+            nativeSystemSelectorDepth -= 1
+            updateEscapeRegistration()
+        }
+        return try await body()
+    }
+
     func setNativeFileDragActive(_ active: Bool) {
         guard nativeFileDragActive != active else { return }
         nativeFileDragActive = active
@@ -224,7 +239,9 @@ final class HotkeyManager {
     }
 
     private func updateEscapeRegistration() {
-        if !nativeFileDragActive && (measurementNeedsEscape || previewNeedsEscape) {
+        if nativeSystemSelectorDepth == 0,
+           !nativeFileDragActive,
+           measurementNeedsEscape || previewNeedsEscape {
             guard escapeHotKey == nil else { return }
             installCarbonEventHandler()
 
@@ -305,15 +322,19 @@ final class HotkeyManager {
               eventHotKeyID.signature == Self.carbonSignature else {
             return status == noErr ? OSStatus(eventNotHandledErr) : status
         }
-
         if let action = AppShortcutAction.allCases.first(where: { $0.hotKeyID == eventHotKeyID.id }) {
+            if nativeSystemSelectorDepth > 0,
+               !(ColorSamplerService.shared.isActive && action.canRunWhilePickingColor) {
+                return noErr
+            }
             perform(action)
             return noErr
         }
+        guard nativeSystemSelectorDepth == 0 else { return noErr }
 
         switch eventHotKeyID.id {
         case Self.escapeHotKeyID:
-            if !handleEscapePress() {
+            if nativeSystemSelectorDepth > 0 || !handleEscapePress() {
                 return OSStatus(eventNotHandledErr)
             }
         case Self.toleranceUpHotKeyID:
@@ -517,6 +538,8 @@ final class HotkeyManager {
             }
         case .recognizeText:
             Task { await SystemScreenshotService.recognizeSelectionToClipboard() }
+        case .pickColor:
+            ColorSamplerService.shared.pickColor()
         }
     }
 
@@ -569,7 +592,7 @@ final class HotkeyManager {
 
     @discardableResult
     private func handle(_ event: NSEvent) -> Bool {
-        guard !isRecordingShortcut else { return false }
+        guard !isRecordingShortcut, nativeSystemSelectorDepth == 0 else { return false }
         let state = AppState.shared
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let key = event.keyCode

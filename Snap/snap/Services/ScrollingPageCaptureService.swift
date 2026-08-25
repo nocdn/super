@@ -39,6 +39,7 @@ enum ScrollingPageCaptureService {
     private static let scrollToTopMaxIterations = 35
 
     private static var isCapturing = false
+    static var isActive: Bool { isCapturing }
 
     struct Result {
         let image: CGImage
@@ -147,7 +148,9 @@ enum ScrollingPageCaptureService {
             guard let strip = try await SystemScreenshotService.capturePageContentStrip(
                 window: target.window,
                 windowAppKitFrame: target.appKitFrame,
-                contentAppKitFrame: bounds
+                contentAppKitFrame: bounds,
+                // A stitched page should contain one pointer, not one per strip.
+                showsCursor: frames.isEmpty
             ) else {
                 SnapLog.warning(.capture, "full page: strip capture failed at \(frameIndex)")
                 break
@@ -287,7 +290,8 @@ enum ScrollingPageCaptureService {
             let strip = try? await SystemScreenshotService.capturePageContentStrip(
                 window: target.window,
                 windowAppKitFrame: target.appKitFrame,
-                contentAppKitFrame: contentFrame
+                contentAppKitFrame: contentFrame,
+                showsCursor: false
             ) else {
                 continue
             }

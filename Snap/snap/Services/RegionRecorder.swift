@@ -13,7 +13,7 @@ import CoreAudio
 import CoreMedia
 import CoreVideo
 import Foundation
-import ScreenCaptureKit
+@preconcurrency import ScreenCaptureKit
 
 @MainActor
 final class RegionRecorder: NSObject, ObservableObject {
@@ -22,12 +22,27 @@ final class RegionRecorder: NSObject, ObservableObject {
     @Published private(set) var isRecording = false
     @Published private(set) var isPaused = false
     var isStarting: Bool { startingOperationID != nil }
-    var isActive: Bool { isStarting || isRecording || stopTask != nil }
+    var isActive: Bool {
+        isStarting || isRecording || stopTask != nil || isTearingDownCapture
+    }
+    var hasActiveCaptureStream: Bool { stream != nil }
     var currentRecordingFormat: RecordingFormat? {
         isActive ? activeRecordingFormat : nil
     }
 
     private var stream: SCStream?
+    private var activeStreamConfiguration: SCStreamConfiguration?
+    private var appliedShowsSystemCursor: Bool?
+    private var desiredShowsSystemCursor = true
+    private var cursorConfigurationTask: Task<Void, Never>?
+    private var cursorConfigurationGeneration = 0
+    private var appliedCursorConfigurationGeneration = 0
+    private var pointerTransitionInProgress = false
+    private var isTearingDownCapture = false
+    private var terminalWriterCleanupComplete = true
+    private var captureStopRetryTask: Task<Void, Never>?
+    private var captureStopRetryGeneration = 0
+    private var captureStopFailureCount = 0
     private let sampleHandler = SampleHandler()
     private let writerQueue = DispatchQueue(label: "bartoszbak.org.snap.region-recorder")
     @Published private var startingOperationID: UUID?
@@ -38,12 +53,20 @@ final class RegionRecorder: NSObject, ObservableObject {
     private var activeFrameRate = RecordingFrameRate.defaultValue
     private var activeRecordingFormat = RecordingFormat.defaultValue
     private var exclusionRefreshTask: Task<Void, Never>?
+    private var exclusionRefreshGeneration = 0
+    private var appliedExclusionRefreshGeneration = 0
+    private var requiredExclusionWindowIDs: Set<CGWindowID> = []
     /// Serializes stop so the stop button + click monitor can't race.
     private var stopTask: Task<URL, Error>?
     @Published private(set) var isFinalizing = false
 
     private override init() {
         super.init()
+        sampleHandler.streamDidStop = { [weak self] stream, error in
+            Task { @MainActor [weak self] in
+                await self?.handleStreamStop(stream, error: error)
+            }
+        }
     }
 
     /// Start capturing `region` (AppKit global points) on its containing display.
@@ -81,6 +104,7 @@ final class RegionRecorder: NSObject, ObservableObject {
     func startFullDisplay(
         screen: NSScreen,
         excludingWindowNumbers: Set<Int>,
+        pickerLease: ColorPickerCaptureLease? = nil,
         operationID: UUID
     ) async throws {
         // Entire display in AppKit space → full Quartz source rect (points).
@@ -93,6 +117,7 @@ final class RegionRecorder: NSObject, ObservableObject {
             excludingWindowNumbers: excludingWindowNumbers,
             logLabel: "full-display",
             capturedContent: capturedContent,
+            pickerLease: pickerLease,
             operationID: operationID
         )
     }
@@ -105,6 +130,7 @@ final class RegionRecorder: NSObject, ObservableObject {
         logLabel: String,
         recordingFormat: RecordingFormat? = nil,
         capturedContent: CapturedContentInfo,
+        pickerLease: ColorPickerCaptureLease? = nil,
         operationID: UUID
     ) async throws {
         guard !isActive, !sampleHandler.hasActiveWriter else {
@@ -113,7 +139,6 @@ final class RegionRecorder: NSObject, ObservableObject {
         guard sourceRect.width >= 2, sourceRect.height >= 2 else {
             throw RecorderError.invalidRegion
         }
-
         let settings = AppSettings.shared
         let frameRate = settings.recordingFrameRate
         let resolvedRecordingFormat = recordingFormat ?? settings.recordingFormat
@@ -145,9 +170,9 @@ final class RegionRecorder: NSObject, ObservableObject {
             }
             try ensureStartIsCurrent(operationID)
 
-            let content = try await SCShareableContent.excludingDesktopWindows(
-                false,
-                onScreenWindowsOnly: false
+            let initialExclusionGeneration = exclusionRefreshGeneration
+            let content = try await shareableContentForRecordingStart(
+                requiringWindowNumber: pickerLease?.window?.windowNumber
             )
             try ensureStartIsCurrent(operationID)
             guard let display = content.displays.first(where: { $0.displayID == screen.displayID })
@@ -184,12 +209,17 @@ final class RegionRecorder: NSObject, ObservableObject {
                 lowercaseAppName: AppSettings.shared.recordingLowercaseAppName
             )
 
+            let initialCursorGeneration = cursorConfigurationGeneration
             let config = SCStreamConfiguration()
             config.width = pixelWidth
             config.height = pixelHeight
             config.sourceRect = sourceRect
             config.scalesToFit = false
-            config.showsCursor = settings.includeCursorInRecordings
+            config.showsCursor = pickerLease?.showsSystemCursor
+                ?? CapturePointerPolicy.showsSystemCursor(
+                    colorPickerIsVisible: ColorPickerSession.shared
+                        .suppressesSystemCursorInRecordings
+                )
             config.queueDepth = 8
             config.pixelFormat = kCVPixelFormatType_32BGRA
             config.colorSpaceName = CGColorSpace.sRGB
@@ -227,6 +257,7 @@ final class RegionRecorder: NSObject, ObservableObject {
                 audioChannelCount: audioSource?.channelCount,
                 queue: writerQueue
             )
+            sampleHandler.setPointerTransitioning(pointerTransitionInProgress)
             // Persistent measurements are excluded from the raw stream via the
             // content filter; the sample handler draws them back per frame.
             sampleHandler.setMeasurementCompositing(
@@ -235,6 +266,8 @@ final class RegionRecorder: NSObject, ObservableObject {
             )
 
             let stream = SCStream(filter: filter, configuration: config, delegate: sampleHandler)
+            self.stream = stream
+            var didAttemptStartCapture = false
             do {
                 try stream.addStreamOutput(sampleHandler, type: .screen, sampleHandlerQueue: writerQueue)
                 if let audioSource {
@@ -248,20 +281,46 @@ final class RegionRecorder: NSObject, ObservableObject {
                     )
                 }
                 try ensureStartIsCurrent(operationID)
+                didAttemptStartCapture = true
                 try await stream.startCapture()
+                guard self.stream === stream else {
+                    throw RecorderError.streamStoppedDuringStart
+                }
                 try ensureStartIsCurrent(operationID)
             } catch {
-                try? await stream.stopCapture()
+                if !didAttemptStartCapture {
+                    if self.stream === stream {
+                        self.stream = nil
+                    }
+                } else if self.stream === stream {
+                    writerQueue.sync {
+                        sampleHandler.stopAcceptingSamples()
+                    }
+                    continueStoppingCaptureStream(stream, context: "failed-start stopCapture")
+                    if !(await waitForCaptureStopConfirmation(stream)) {
+                        beginCaptureTeardown()
+                        detachOutputs(from: stream)
+                    }
+                }
                 throw error
             }
 
-            self.stream = stream
+            activeStreamConfiguration = config
+            appliedShowsSystemCursor = config.showsCursor
+            appliedCursorConfigurationGeneration = initialCursorGeneration
+            appliedExclusionRefreshGeneration = initialExclusionGeneration
             captureDisplayID = display.displayID
             recordingOperationID = operationID
             activeFrameRate = frameRate
             activeRecordingFormat = resolvedRecordingFormat
             isPaused = false
             isRecording = true
+            scheduleCaptureExclusionRefreshIfNeeded()
+            setSystemCursorCaptureEnabled(
+                CapturePointerPolicy.showsSystemCursor(
+                    colorPickerIsVisible: ColorPickerSession.shared.suppressesSystemCursorInRecordings
+                )
+            )
             startingOperationID = nil
             cancelledStartingOperationID = nil
             SnapLog.info(
@@ -280,6 +339,10 @@ final class RegionRecorder: NSObject, ObservableObject {
                 cancelledStartingOperationID = nil
             }
             await sampleHandler.abortWriting(queue: writerQueue)
+            if isTearingDownCapture {
+                terminalWriterCleanupComplete = true
+                finishCaptureTeardownIfPossible()
+            }
             throw error
         }
     }
@@ -291,42 +354,476 @@ final class RegionRecorder: NSObject, ObservableObject {
         }
     }
 
+    private func shareableContentForRecordingStart(
+        requiringWindowNumber windowNumber: Int?
+    ) async throws -> SCShareableContent {
+        let requiredWindowID = windowNumber.flatMap(CGWindowID.init(exactly:))
+        for attempt in 0..<3 {
+            let content = try await SCShareableContent.excludingDesktopWindows(
+                false,
+                onScreenWindowsOnly: false
+            )
+            if requiredWindowID == nil
+                || content.windows.contains(where: { $0.windowID == requiredWindowID }) {
+                return content
+            }
+            if attempt < 2 {
+                try? await Task.sleep(for: .milliseconds(16))
+            }
+        }
+        throw RecorderError.pickerWindowUnavailable
+    }
+
     func cancelStart(operationID: UUID) {
         guard startingOperationID == operationID else { return }
         cancelledStartingOperationID = operationID
     }
 
     func captureExclusionsDidChange() {
-        guard isRecording,
-              let operationID = recordingOperationID,
-              let displayID = captureDisplayID else { return }
+        requestCaptureExclusionRefresh()
+    }
 
-        exclusionRefreshTask?.cancel()
+    /// Waits until the current recording filter reflects every registered
+    /// protected window. The color picker uses this before revealing a loupe
+    /// that the user explicitly chose to keep out of recordings.
+    func synchronizeCaptureExclusions(requiredWindowNumber: Int? = nil) async -> Bool {
+        guard isRecording else { return true }
+        let requiredWindowID = requiredWindowNumber.flatMap(CGWindowID.init(exactly:))
+        if let requiredWindowID {
+            requiredExclusionWindowIDs.insert(requiredWindowID)
+        }
+        defer {
+            if let requiredWindowID {
+                requiredExclusionWindowIDs.remove(requiredWindowID)
+            }
+        }
+
+        let targetGeneration = requestCaptureExclusionRefresh()
+        for _ in 0..<50 {
+            guard isRecording else { return true }
+            if appliedExclusionRefreshGeneration >= targetGeneration { return true }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return appliedExclusionRefreshGeneration >= targetGeneration
+    }
+
+    @discardableResult
+    private func requestCaptureExclusionRefresh() -> Int {
+        exclusionRefreshGeneration &+= 1
+        scheduleCaptureExclusionRefreshIfNeeded()
+        return exclusionRefreshGeneration
+    }
+
+    private func scheduleCaptureExclusionRefreshIfNeeded() {
+        guard isRecording, stream != nil, exclusionRefreshTask == nil else { return }
         exclusionRefreshTask = Task { @MainActor [weak self] in
-            await Task.yield()
-            guard let self, !Task.isCancelled else { return }
+            await self?.applyDesiredCaptureExclusions()
+        }
+    }
+
+    private func applyDesiredCaptureExclusions() async {
+        defer {
+            if !Task.isCancelled {
+                exclusionRefreshTask = nil
+                if isRecording,
+                   appliedExclusionRefreshGeneration < exclusionRefreshGeneration {
+                    scheduleCaptureExclusionRefreshIfNeeded()
+                }
+            }
+        }
+        var failures = 0
+        while !Task.isCancelled,
+              isRecording,
+              appliedExclusionRefreshGeneration < exclusionRefreshGeneration,
+              let operationID = recordingOperationID,
+              let displayID = captureDisplayID {
+            let targetGeneration = exclusionRefreshGeneration
             do {
                 let content = try await SCShareableContent.excludingDesktopWindows(
                     false,
                     onScreenWindowsOnly: false
                 )
                 guard !Task.isCancelled,
-                      self.recordingOperationID == operationID,
-                      let stream = self.stream,
+                      recordingOperationID == operationID,
+                      let stream,
                       let display = content.displays.first(where: { $0.displayID == displayID }) else {
                     return
+                }
+                let availableIDs = Set(content.windows.map(\.windowID))
+                guard requiredExclusionWindowIDs.isSubset(of: availableIDs) else {
+                    try await Task.sleep(for: .milliseconds(16))
+                    continue
                 }
                 let filter = SCContentFilter(
                     display: display,
                     excludingWindows: CaptureExclusionRegistry.shared.windows(in: content)
                 )
                 try await stream.updateContentFilter(filter)
+                guard !Task.isCancelled,
+                      isRecording,
+                      recordingOperationID == operationID,
+                      self.stream === stream else { return }
+                appliedExclusionRefreshGeneration = targetGeneration
+                failures = 0
             } catch is CancellationError {
                 return
             } catch {
-                SnapLog.warning(.capture, "refresh capture exclusions failed: \(error.localizedDescription)")
+                failures += 1
+                if failures == 1 {
+                    SnapLog.warning(
+                        .capture,
+                        "refresh capture exclusions failed; retrying: \(error.localizedDescription)"
+                    )
+                }
+                let retryDelay = min(500, 30 * failures)
+                do {
+                    try await Task.sleep(for: .milliseconds(retryDelay))
+                } catch {
+                    return
+                }
             }
         }
+    }
+
+    func setSystemCursorCaptureEnabled(_ enabled: Bool) {
+        _ = requestSystemCursorCaptureEnabled(enabled)
+    }
+
+    @discardableResult
+    private func requestSystemCursorCaptureEnabled(_ enabled: Bool) -> Int {
+        desiredShowsSystemCursor = enabled
+        cursorConfigurationGeneration &+= 1
+        scheduleCursorConfigurationUpdateIfNeeded()
+        return cursorConfigurationGeneration
+    }
+
+    func beginPointerTransition() {
+        guard !pointerTransitionInProgress else { return }
+        pointerTransitionInProgress = true
+        writerQueue.sync {
+            sampleHandler.setPointerTransitioning(true)
+        }
+    }
+
+    func endPointerTransition() {
+        guard pointerTransitionInProgress else { return }
+        pointerTransitionInProgress = false
+        writerQueue.sync {
+            sampleHandler.setPointerTransitioning(false)
+        }
+    }
+
+    func synchronizeSystemCursorCaptureEnabled(_ enabled: Bool) async -> Bool {
+        let targetGeneration = requestSystemCursorCaptureEnabled(enabled)
+        guard stream != nil else { return true }
+
+        for _ in 0..<25 {
+            guard stream != nil else { return true }
+            if appliedCursorConfigurationGeneration >= targetGeneration,
+               appliedShowsSystemCursor == enabled {
+                return true
+            }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        return appliedCursorConfigurationGeneration >= targetGeneration
+            && appliedShowsSystemCursor == enabled
+    }
+
+    private func scheduleCursorConfigurationUpdateIfNeeded() {
+        guard isRecording,
+              stream != nil,
+              cursorConfigurationTask == nil,
+              appliedCursorConfigurationGeneration < cursorConfigurationGeneration else { return }
+        cursorConfigurationTask = Task { @MainActor [weak self] in
+            await self?.applyDesiredCursorConfiguration()
+        }
+    }
+
+    private func applyDesiredCursorConfiguration() async {
+        defer {
+            if !Task.isCancelled {
+                cursorConfigurationTask = nil
+                if isRecording,
+                   appliedCursorConfigurationGeneration < cursorConfigurationGeneration {
+                    scheduleCursorConfigurationUpdateIfNeeded()
+                }
+            }
+        }
+        var failures = 0
+        while !Task.isCancelled,
+              isRecording,
+              let stream,
+              let config = activeStreamConfiguration,
+              appliedCursorConfigurationGeneration < cursorConfigurationGeneration {
+            let targetGeneration = cursorConfigurationGeneration
+            let previous = config.showsCursor
+            let desired = desiredShowsSystemCursor
+            config.showsCursor = desired
+            do {
+                try await stream.updateConfiguration(config)
+                guard !Task.isCancelled,
+                      isRecording,
+                      self.stream === stream else { return }
+                appliedShowsSystemCursor = desired
+                appliedCursorConfigurationGeneration = targetGeneration
+                failures = 0
+            } catch is CancellationError {
+                config.showsCursor = previous
+                return
+            } catch {
+                config.showsCursor = previous
+                failures += 1
+                if failures == 1 {
+                    SnapLog.warning(
+                        .capture,
+                        "cursor capture update failed; retrying: \(error.localizedDescription)"
+                    )
+                }
+                let retryDelay = min(500, 50 * failures)
+                do {
+                    try await Task.sleep(for: .milliseconds(retryDelay))
+                } catch {
+                    return
+                }
+            }
+        }
+    }
+
+    func stopCaptureAfterPointerTransitionFailure() async {
+        guard let activeStream = stream,
+              isRecording,
+              stopTask == nil else { return }
+        SnapLog.error(.capture, "stopping capture after pointer transition failure")
+        await terminateRecordingAfterStreamFailure(
+            activeStream,
+            stopCapture: true,
+            stopContext: "pointer transition stopCapture"
+        )
+    }
+
+    func waitForCaptureStreamToStop() async {
+        guard let activeStream = stream else { return }
+        guard !(await waitForCaptureStopConfirmation(activeStream)),
+              stream === activeStream,
+              !isRecording else { return }
+        writerQueue.sync {
+            sampleHandler.stopAcceptingSamples()
+        }
+        detachOutputs(from: activeStream)
+        SnapLog.warning(.capture, "timed out waiting for capture stream to stop; outputs detached")
+    }
+
+    private func handleStreamStop(_ stoppedStream: SCStream, error: Error) async {
+        guard stream === stoppedStream else { return }
+        SnapLog.warning(.capture, "SCStream stopped: \(error.localizedDescription)")
+
+        guard isRecording, stopTask == nil else {
+            stream = nil
+            cancelCaptureStopRetry()
+            finishCaptureTeardownIfPossible()
+            return
+        }
+        await terminateRecordingAfterStreamFailure(
+            stoppedStream,
+            stopCapture: false,
+            stopContext: "SCStream stopped"
+        )
+    }
+
+    private func terminateRecordingAfterStreamFailure(
+        _ failedStream: SCStream,
+        stopCapture: Bool,
+        stopContext: String
+    ) async {
+        guard stream === failedStream, isRecording, stopTask == nil else { return }
+        let operationID = recordingOperationID
+
+        beginCaptureTeardown()
+        if !stopCapture {
+            stream = nil
+        }
+        isRecording = false
+        isPaused = false
+        recordingOperationID = nil
+        stoppingOperationID = nil
+        captureDisplayID = nil
+        isFinalizing = false
+        writerQueue.sync {
+            sampleHandler.stopAcceptingSamples()
+        }
+
+        let ownerHandledFailure = operationID.map {
+            FullScreenRecordingService.shared.recordingCaptureDidFail(operationID: $0)
+                || MeasurementSession.shared.recordingCaptureDidFail(operationID: $0)
+        } ?? false
+        if !ownerHandledFailure {
+            RecordingStopStatusItem.shared.hide()
+            AppState.shared.showToast("Recording stopped unexpectedly")
+        }
+
+        exclusionRefreshGeneration &+= 1
+        exclusionRefreshTask?.cancel()
+        exclusionRefreshTask = nil
+        cursorConfigurationGeneration &+= 1
+        cursorConfigurationTask?.cancel()
+        cursorConfigurationTask = nil
+
+        if stopCapture {
+            detachOutputs(from: failedStream)
+            continueStoppingCaptureStream(failedStream, context: stopContext)
+        }
+        activeStreamConfiguration = nil
+        appliedShowsSystemCursor = nil
+        cursorConfigurationGeneration &+= 1
+        appliedCursorConfigurationGeneration = cursorConfigurationGeneration
+        appliedExclusionRefreshGeneration = exclusionRefreshGeneration
+        requiredExclusionWindowIDs.removeAll()
+        desiredShowsSystemCursor = true
+        activeFrameRate = .defaultValue
+        activeRecordingFormat = .defaultValue
+        await sampleHandler.abortWriting(queue: writerQueue)
+        terminalWriterCleanupComplete = true
+        finishCaptureTeardownIfPossible()
+    }
+
+    private func waitForCaptureStopConfirmation(_ activeStream: SCStream) async -> Bool {
+        for _ in 0..<100 {
+            guard stream === activeStream else { return true }
+            do {
+                try await Task.sleep(for: .milliseconds(10))
+            } catch {
+                return stream !== activeStream
+            }
+        }
+        return stream !== activeStream
+    }
+
+    private func beginCaptureTeardown() {
+        isTearingDownCapture = true
+        terminalWriterCleanupComplete = false
+    }
+
+    private func finishCaptureTeardownIfPossible() {
+        guard isTearingDownCapture,
+              terminalWriterCleanupComplete,
+              stream == nil else { return }
+        isTearingDownCapture = false
+    }
+
+    private func cancelCaptureStopRetry() {
+        captureStopRetryGeneration &+= 1
+        captureStopRetryTask?.cancel()
+        captureStopRetryTask = nil
+        captureStopFailureCount = 0
+    }
+
+    private func continueStoppingCaptureStream(_ activeStream: SCStream, context: String) {
+        guard stream === activeStream, captureStopRetryTask == nil else { return }
+        captureStopRetryGeneration &+= 1
+        let generation = captureStopRetryGeneration
+        captureStopRetryTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(1))
+            } catch {
+                return
+            }
+            guard let self,
+                  self.captureStopRetryGeneration == generation,
+                  self.stream === activeStream else { return }
+            self.captureStopRetryTask = nil
+            self.captureStopAttemptFailed(
+                activeStream,
+                context: context,
+                generation: generation,
+                detail: "timed out"
+            )
+        }
+        activeStream.stopCapture { [weak self] error in
+            Task { @MainActor [weak self] in
+                self?.captureStopAttemptCompleted(
+                    activeStream,
+                    context: context,
+                    generation: generation,
+                    error: error
+                )
+            }
+        }
+    }
+
+    private func captureStopAttemptCompleted(
+        _ activeStream: SCStream,
+        context: String,
+        generation: Int,
+        error: Error?
+    ) {
+        guard stream === activeStream else { return }
+        guard let error else {
+            cancelCaptureStopRetry()
+            stream = nil
+            finishCaptureTeardownIfPossible()
+            return
+        }
+        guard captureStopRetryGeneration == generation else { return }
+        captureStopRetryTask?.cancel()
+        captureStopRetryTask = nil
+        captureStopAttemptFailed(
+            activeStream,
+            context: context,
+            generation: generation,
+            detail: error.localizedDescription
+        )
+    }
+
+    private func captureStopAttemptFailed(
+        _ activeStream: SCStream,
+        context: String,
+        generation: Int,
+        detail: String
+    ) {
+        guard stream === activeStream,
+              captureStopRetryGeneration == generation else { return }
+        captureStopFailureCount += 1
+        if captureStopFailureCount == 1 || captureStopFailureCount.isMultiple(of: 10) {
+            SnapLog.warning(
+                .capture,
+                "\(context) retry \(captureStopFailureCount): \(detail)"
+            )
+        }
+        if captureStopFailureCount == 1 {
+            detachOutputs(from: activeStream)
+        }
+        scheduleCaptureStopRetry(activeStream, context: context)
+    }
+
+    private func scheduleCaptureStopRetry(_ activeStream: SCStream, context: String) {
+        guard stream === activeStream, captureStopRetryTask == nil else { return }
+        captureStopRetryGeneration &+= 1
+        let generation = captureStopRetryGeneration
+        captureStopRetryTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(500))
+            } catch {
+                return
+            }
+            guard let self,
+                  self.captureStopRetryGeneration == generation,
+                  self.stream === activeStream else { return }
+            self.captureStopRetryTask = nil
+            self.continueStoppingCaptureStream(activeStream, context: context)
+        }
+    }
+
+    private func detachOutputs(from activeStream: SCStream) {
+        do {
+            try activeStream.removeStreamOutput(sampleHandler, type: .screen)
+        } catch {
+            SnapLog.warning(
+                .capture,
+                "detach screen output after stop failure: \(error.localizedDescription)"
+            )
+        }
+        try? activeStream.removeStreamOutput(sampleHandler, type: .audio)
+        try? activeStream.removeStreamOutput(sampleHandler, type: .microphone)
     }
 
     /// Pauses media delivery without stopping ScreenCaptureKit. The sample
@@ -415,17 +912,35 @@ final class RegionRecorder: NSObject, ObservableObject {
         isPaused = false
         recordingOperationID = nil
         captureDisplayID = nil
+        exclusionRefreshGeneration &+= 1
         exclusionRefreshTask?.cancel()
-        exclusionRefreshTask = nil
+        self.exclusionRefreshTask = nil
+        cursorConfigurationGeneration &+= 1
+        cursorConfigurationTask?.cancel()
+        self.cursorConfigurationTask = nil
+        activeStreamConfiguration = nil
+        appliedShowsSystemCursor = nil
+        appliedCursorConfigurationGeneration = cursorConfigurationGeneration
+        appliedExclusionRefreshGeneration = exclusionRefreshGeneration
+        requiredExclusionWindowIDs.removeAll()
+        desiredShowsSystemCursor = true
         let stream = self.stream
-        self.stream = nil
 
-        // Prefer a clean stream shutdown; ignore cancel-style errors after stop.
+        writerQueue.sync {
+            sampleHandler.stopAcceptingSamples()
+        }
+
+        // Keep ownership until stopCapture succeeds or its delegate confirms termination.
         if let stream {
-            do {
-                try await stream.stopCapture()
-            } catch {
-                SnapLog.warning(.capture, "SCStream stopCapture: \(error.localizedDescription)")
+            continueStoppingCaptureStream(stream, context: "SCStream stopCapture")
+            let stopped = await waitForCaptureStopConfirmation(stream)
+            guard stopped else {
+                beginCaptureTeardown()
+                detachOutputs(from: stream)
+                await sampleHandler.abortWriting(queue: writerQueue)
+                terminalWriterCleanupComplete = true
+                finishCaptureTeardownIfPossible()
+                throw RecorderError.streamStopFailed
             }
         }
 
@@ -467,14 +982,23 @@ final class RegionRecorder: NSObject, ObservableObject {
         } catch {
             SnapLog.error(.capture, "region record stopIfNeeded failed: \(error.localizedDescription)")
             await sampleHandler.abortWriting(queue: writerQueue)
-            stream = nil
             isRecording = false
             isPaused = false
             recordingOperationID = nil
             stoppingOperationID = nil
             captureDisplayID = nil
+            exclusionRefreshGeneration &+= 1
             exclusionRefreshTask?.cancel()
-            exclusionRefreshTask = nil
+            self.exclusionRefreshTask = nil
+            cursorConfigurationGeneration &+= 1
+            cursorConfigurationTask?.cancel()
+            self.cursorConfigurationTask = nil
+            activeStreamConfiguration = nil
+            appliedShowsSystemCursor = nil
+            appliedCursorConfigurationGeneration = cursorConfigurationGeneration
+            appliedExclusionRefreshGeneration = exclusionRefreshGeneration
+            requiredExclusionWindowIDs.removeAll()
+            desiredShowsSystemCursor = true
             stopTask = nil
         }
     }
@@ -499,8 +1023,11 @@ final class RegionRecorder: NSObject, ObservableObject {
         case startCancelled
         case invalidRegion
         case noDisplay
+        case pickerWindowUnavailable
         case microphoneAccessDenied
         case noBuiltInMicrophone
+        case streamStoppedDuringStart
+        case streamStopFailed
         case gifConversionFailed(URL, Error)
         case cannotCreateFile
         case writerFailed(String)
@@ -512,8 +1039,11 @@ final class RegionRecorder: NSObject, ObservableObject {
             case .startCancelled: return "Recording start cancelled"
             case .invalidRegion: return "Selection is too small to record"
             case .noDisplay: return "No display for selection"
+            case .pickerWindowUnavailable: return "Color picker was unavailable for recording"
             case .microphoneAccessDenied: return "Microphone access is required to record audio"
             case .noBuiltInMicrophone: return "No built-in microphone is available"
+            case .streamStoppedDuringStart: return "Screen capture stopped while starting"
+            case .streamStopFailed: return "Screen capture did not stop"
             case let .gifConversionFailed(_, error):
                 return "GIF conversion failed: \(error.localizedDescription)"
             case .cannotCreateFile: return "Couldn't create recording file"
@@ -531,6 +1061,7 @@ final class RegionRecorder: NSObject, ObservableObject {
 // MARK: - Sample handler / writer (off main actor)
 
 private final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    var streamDidStop: (@Sendable (SCStream, Error) -> Void)?
     private var writer: AVAssetWriter?
     private var videoInput: AVAssetWriterInput?
     private var audioInput: AVAssetWriterInput?
@@ -542,6 +1073,8 @@ private final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate, @
     private var audioSampleCount = 0
     private var isFinishing = false
     private var isPaused = false
+    private var isPointerTransitioning = false
+    private var acceptsSamples = true
     private var isAwaitingResumeAnchor = false
     private var frameDuration = CMTime(value: 1, timescale: 60)
     private var accumulatedPauseDuration = CMTime.zero
@@ -643,6 +1176,7 @@ private final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate, @
         self.audioSampleCount = 0
         self.isFinishing = false
         self.isPaused = false
+        self.acceptsSamples = true
         self.isAwaitingResumeAnchor = false
         self.frameDuration = CMTime(value: 1, timescale: CMTimeScale(framesPerSecond))
         self.accumulatedPauseDuration = .zero
@@ -658,6 +1192,14 @@ private final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate, @
             return
         }
         isAwaitingResumeAnchor = true
+    }
+
+    func setPointerTransitioning(_ transitioning: Bool) {
+        isPointerTransitioning = transitioning
+    }
+
+    func stopAcceptingSamples() {
+        acceptsSamples = false
     }
 
     func finishWriting(queue: DispatchQueue) async throws -> URL {
@@ -747,6 +1289,8 @@ private final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate, @
         audioSampleCount = 0
         isFinishing = false
         isPaused = false
+        isPointerTransitioning = false
+        acceptsSamples = true
         isAwaitingResumeAnchor = false
         frameDuration = CMTime(value: 1, timescale: 60)
         accumulatedPauseDuration = .zero
@@ -759,12 +1303,14 @@ private final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate, @
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard !isFinishing else { return }
+        guard acceptsSamples else { return }
         guard CMSampleBufferDataIsReady(sampleBuffer) else { return }
         guard !isPaused else { return }
         if isAwaitingResumeAnchor, type != .screen { return }
 
         switch type {
         case .screen:
+            guard !isPointerTransitioning else { return }
             appendScreenSample(sampleBuffer)
         case .audio, .microphone:
             appendAudioSample(sampleBuffer)
@@ -920,7 +1466,6 @@ private final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate, @
     // MARK: SCStreamDelegate
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        // User-initiated stop often surfaces as a stream error; don't treat as fatal.
-        SnapLog.warning(.capture, "SCStream stopped: \(error.localizedDescription)")
+        streamDidStop?(stream, error)
     }
 }

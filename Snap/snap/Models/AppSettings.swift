@@ -27,8 +27,6 @@ nonisolated enum SnapPreferenceKey {
     static let picturePreviewPlacement = "snap.pictures.preview-placement"
     static let recordingPreviewPlacement = "snap.recording.preview-placement"
     static let freezeScreenWhileSelectingArea = "snap.pictures.freeze-screen-while-selecting-area"
-    static let includeCursorInPictures = "snap.pictures.include-cursor"
-    static let includeCursorInRecordings = "snap.recording.include-cursor"
     static let pictureFilenameTemplate = "snap.pictures.filename-template"
     static let recordingFilenameTemplate = "snap.recording.filename-template"
     static let pictureLowercaseAppName = "snap.pictures.lowercase-app-name"
@@ -44,6 +42,10 @@ nonisolated enum SnapPreferenceKey {
     static let ocrSumNumbersWithControl = "snap.ocr.sum-numbers-with-control"
     static let ocrUsesCommaDecimalSeparator = "snap.ocr.uses-comma-decimal-separator"
     static let ocrRecognitionMode = "snap.ocr.recognition-mode"
+    static let colorCopyFormat = "snap.color.copy-format"
+    static let colorPillDuration = "snap.color.pill-duration"
+    static let includeColorPickerLoupeInCaptures = "snap.color.include-loupe-in-captures"
+    static let defaultColorPickerZoom = "snap.color.default-zoom"
     static let measureShortcut = "snap.shortcuts.measure"
     static let restoreLastMeasurementShortcut = "snap.shortcuts.restore-last-measurement"
     static let screenshotScreenShortcut = "snap.shortcuts.screenshot-screen"
@@ -55,6 +57,7 @@ nonisolated enum SnapPreferenceKey {
     static let fullScreenRecordingShortcut = "snap.shortcuts.full-screen-recording"
     static let alternateRecordingFormatShortcut = "snap.shortcuts.alternate-recording-format"
     static let recognizeTextShortcut = "snap.shortcuts.recognize-text"
+    static let pickColorShortcut = "snap.shortcuts.pick-color"
 }
 
 nonisolated enum RecordingFrameRate: Int, CaseIterable, Identifiable, Sendable {
@@ -369,26 +372,6 @@ final class AppSettings: ObservableObject {
         }
     }
 
-    /// When enabled, still captures draw the mouse pointer at its current position.
-    @Published var includeCursorInPictures: Bool {
-        didSet {
-            defaults.set(
-                includeCursorInPictures,
-                forKey: SnapPreferenceKey.includeCursorInPictures
-            )
-        }
-    }
-
-    /// When enabled, recordings draw the mouse pointer at its current position.
-    @Published var includeCursorInRecordings: Bool {
-        didSet {
-            defaults.set(
-                includeCursorInRecordings,
-                forKey: SnapPreferenceKey.includeCursorInRecordings
-            )
-        }
-    }
-
     @Published var pictureFilenameTemplate: String {
         didSet {
             defaults.set(pictureFilenameTemplate, forKey: SnapPreferenceKey.pictureFilenameTemplate)
@@ -507,6 +490,36 @@ final class AppSettings: ObservableObject {
         }
     }
 
+    @Published var colorCopyFormat: ColorCopyFormat {
+        didSet {
+            defaults.set(colorCopyFormat.rawValue, forKey: SnapPreferenceKey.colorCopyFormat)
+        }
+    }
+
+    @Published var colorPillDuration: ColorPillDisplayDuration {
+        didSet {
+            defaults.set(colorPillDuration.rawValue, forKey: SnapPreferenceKey.colorPillDuration)
+        }
+    }
+
+    @Published var includeColorPickerLoupeInCaptures: Bool {
+        didSet {
+            defaults.set(
+                includeColorPickerLoupeInCaptures,
+                forKey: SnapPreferenceKey.includeColorPickerLoupeInCaptures
+            )
+        }
+    }
+
+    @Published var defaultColorPickerZoom: ColorPickerZoom {
+        didSet {
+            defaults.set(
+                defaultColorPickerZoom.rawValue,
+                forKey: SnapPreferenceKey.defaultColorPickerZoom
+            )
+        }
+    }
+
     @Published var measureShortcut: AppShortcut? {
         didSet { shortcutDidChange(measureShortcut, key: SnapPreferenceKey.measureShortcut) }
     }
@@ -601,10 +614,20 @@ final class AppSettings: ObservableObject {
         }
     }
 
+    @Published var pickColorShortcut: AppShortcut? {
+        didSet {
+            shortcutDidChange(
+                pickColorShortcut,
+                key: SnapPreferenceKey.pickColorShortcut
+            )
+        }
+    }
+
     private let defaults: UserDefaults
 
     private init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        Self.preserveExistingOptionZAssignment(in: defaults)
         defaults.register(defaults: [
             SnapPreferenceKey.restorePreviewAfterDrop: false,
             SnapPreferenceKey.dismissPreviewAfterPaste: true,
@@ -623,8 +646,6 @@ final class AppSettings: ObservableObject {
             SnapPreferenceKey.picturePreviewPlacement: PreviewPlacement.defaultValue.rawValue,
             SnapPreferenceKey.recordingPreviewPlacement: PreviewPlacement.defaultValue.rawValue,
             SnapPreferenceKey.freezeScreenWhileSelectingArea: false,
-            SnapPreferenceKey.includeCursorInPictures: false,
-            SnapPreferenceKey.includeCursorInRecordings: true,
             SnapPreferenceKey.pictureFilenameTemplate: MediaFilenameTemplate.captureDefault,
             SnapPreferenceKey.recordingFilenameTemplate: MediaFilenameTemplate.recordingDefault,
             SnapPreferenceKey.pictureLowercaseAppName: false,
@@ -640,6 +661,10 @@ final class AppSettings: ObservableObject {
             SnapPreferenceKey.ocrSumNumbersWithControl: true,
             SnapPreferenceKey.ocrUsesCommaDecimalSeparator: false,
             SnapPreferenceKey.ocrRecognitionMode: OCRRecognitionMode.defaultValue.rawValue,
+            SnapPreferenceKey.colorCopyFormat: ColorCopyFormat.defaultValue.rawValue,
+            SnapPreferenceKey.colorPillDuration: ColorPillDisplayDuration.defaultValue.rawValue,
+            SnapPreferenceKey.includeColorPickerLoupeInCaptures: true,
+            SnapPreferenceKey.defaultColorPickerZoom: ColorPickerZoom.defaultValue.rawValue,
             SnapPreferenceKey.measureShortcut: Self.encodedShortcut(.defaultMeasure),
             SnapPreferenceKey.restoreLastMeasurementShortcut: Self.encodedShortcut(
                 .defaultRestoreLastMeasurement
@@ -657,6 +682,7 @@ final class AppSettings: ObservableObject {
                 .defaultAlternateRecordingFormat
             ),
             SnapPreferenceKey.recognizeTextShortcut: Self.encodedShortcut(.defaultRecognizeText),
+            SnapPreferenceKey.pickColorShortcut: Self.encodedShortcut(.defaultPickColor),
         ])
 
         restorePreviewAfterDrop = defaults.bool(
@@ -709,12 +735,6 @@ final class AppSettings: ObservableObject {
         ) ?? .defaultValue
         freezeScreenWhileSelectingArea = defaults.bool(
             forKey: SnapPreferenceKey.freezeScreenWhileSelectingArea
-        )
-        includeCursorInPictures = defaults.bool(
-            forKey: SnapPreferenceKey.includeCursorInPictures
-        )
-        includeCursorInRecordings = defaults.bool(
-            forKey: SnapPreferenceKey.includeCursorInRecordings
         )
         let storedPictureFilenameTemplate = defaults.string(
             forKey: SnapPreferenceKey.pictureFilenameTemplate
@@ -781,6 +801,18 @@ final class AppSettings: ObservableObject {
         ocrRecognitionMode = OCRRecognitionMode(
             rawValue: defaults.string(forKey: SnapPreferenceKey.ocrRecognitionMode) ?? ""
         ) ?? .defaultValue
+        colorCopyFormat = ColorCopyFormat(
+            rawValue: defaults.string(forKey: SnapPreferenceKey.colorCopyFormat) ?? ""
+        ) ?? .defaultValue
+        colorPillDuration = ColorPillDisplayDuration(
+            rawValue: defaults.integer(forKey: SnapPreferenceKey.colorPillDuration)
+        ) ?? .defaultValue
+        includeColorPickerLoupeInCaptures = defaults.bool(
+            forKey: SnapPreferenceKey.includeColorPickerLoupeInCaptures
+        )
+        defaultColorPickerZoom = ColorPickerZoom(
+            rawValue: defaults.integer(forKey: SnapPreferenceKey.defaultColorPickerZoom)
+        ) ?? .defaultValue
         measureShortcut = Self.decodedShortcut(
             from: defaults,
             key: SnapPreferenceKey.measureShortcut,
@@ -836,6 +868,11 @@ final class AppSettings: ObservableObject {
             key: SnapPreferenceKey.recognizeTextShortcut,
             fallback: .defaultRecognizeText
         )
+        pickColorShortcut = Self.decodedShortcut(
+            from: defaults,
+            key: SnapPreferenceKey.pickColorShortcut,
+            fallback: .defaultPickColor
+        )
     }
 
     func shortcut(for action: AppShortcutAction) -> AppShortcut? {
@@ -851,6 +888,7 @@ final class AppSettings: ObservableObject {
         case .fullScreenRecording: return fullScreenRecordingShortcut
         case .alternateRecordingFormat: return alternateRecordingFormatShortcut
         case .recognizeText: return recognizeTextShortcut
+        case .pickColor: return pickColorShortcut
         }
     }
 
@@ -867,6 +905,7 @@ final class AppSettings: ObservableObject {
         case .fullScreenRecording: fullScreenRecordingShortcut = shortcut
         case .alternateRecordingFormat: alternateRecordingFormatShortcut = shortcut
         case .recognizeText: recognizeTextShortcut = shortcut
+        case .pickColor: pickColorShortcut = shortcut
         }
     }
 
@@ -908,6 +947,41 @@ final class AppSettings: ObservableObject {
             return fallback
         }
         return stored.shortcut
+    }
+
+    /// Preserve an existing user-assigned ⌥Z binding when this action first
+    /// appears. Persisting nil prevents the registered default from returning.
+    private static func preserveExistingOptionZAssignment(in defaults: UserDefaults) {
+        guard defaults.object(forKey: SnapPreferenceKey.pickColorShortcut) == nil else {
+            return
+        }
+        let existingKeys = [
+            SnapPreferenceKey.measureShortcut,
+            SnapPreferenceKey.restoreLastMeasurementShortcut,
+            SnapPreferenceKey.screenshotScreenShortcut,
+            SnapPreferenceKey.screenshotSelectionShortcut,
+            SnapPreferenceKey.screenshotWindowShortcut,
+            SnapPreferenceKey.screenshotPageShortcut,
+            SnapPreferenceKey.screenshotFullPageShortcut,
+            SnapPreferenceKey.selectionRecordingShortcut,
+            SnapPreferenceKey.fullScreenRecordingShortcut,
+            SnapPreferenceKey.alternateRecordingFormatShortcut,
+            SnapPreferenceKey.recognizeTextShortcut,
+        ]
+        let hasConflict = existingKeys.contains { key in
+            guard let data = defaults.data(forKey: key),
+                  let stored = try? JSONDecoder().decode(
+                    StoredAppShortcut.self,
+                    from: data
+                  ) else { return false }
+            return stored.shortcut == .defaultPickColor
+        }
+        if hasConflict {
+            defaults.set(
+                encodedShortcut(nil),
+                forKey: SnapPreferenceKey.pickColorShortcut
+            )
+        }
     }
 
     private func shortcutDidChange(_ shortcut: AppShortcut?, key: String) {

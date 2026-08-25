@@ -25,8 +25,22 @@ nonisolated enum AppShortcutAction: String, CaseIterable, Identifiable, Sendable
     case fullScreenRecording
     case alternateRecordingFormat
     case recognizeText
+    case pickColor
 
     var id: String { rawValue }
+
+    var canRunWhilePickingColor: Bool {
+        switch self {
+        case .screenshotScreen,
+             .screenshotWindow,
+             .screenshotPage,
+             .fullScreenRecording,
+             .alternateRecordingFormat:
+            return true
+        default:
+            return false
+        }
+    }
 
     var title: String {
         switch self {
@@ -41,6 +55,7 @@ nonisolated enum AppShortcutAction: String, CaseIterable, Identifiable, Sendable
         case .fullScreenRecording: return "Full screen recording"
         case .alternateRecordingFormat: return "Alternate recording format"
         case .recognizeText: return "Recognize text selection"
+        case .pickColor: return "Pick color"
         }
     }
 
@@ -68,6 +83,8 @@ nonisolated enum AppShortcutAction: String, CaseIterable, Identifiable, Sendable
             return "Stops an active recording using the format opposite the configured default."
         case .recognizeText:
             return "Keyboard shortcut to select an area and copy its recognized text."
+        case .pickColor:
+            return "Keyboard shortcut to sample an onscreen color and copy it."
         }
     }
 
@@ -84,6 +101,7 @@ nonisolated enum AppShortcutAction: String, CaseIterable, Identifiable, Sendable
         case .screenshotPage: return 15
         case .screenshotFullPage: return 16
         case .selectionRecording: return 19
+        case .pickColor: return 20
         }
     }
 }
@@ -118,6 +136,11 @@ extension AppShortcut {
         keyCode: UInt32(kVK_ANSI_4),
         modifiers: [.command, .shift],
         keyLabel: "4"
+    )
+    static let defaultPickColor = AppShortcut(
+        keyCode: UInt32(kVK_ANSI_Z),
+        modifiers: .option,
+        keyLabel: "Z"
     )
     static let defaultScreenshotPage = AppShortcut(
         keyCode: UInt32(kVK_ANSI_5),

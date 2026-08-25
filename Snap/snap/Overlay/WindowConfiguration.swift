@@ -51,7 +51,7 @@ enum WindowConfiguration {
     static func apply(
         _ policy: OverlayWindowPolicy,
         to window: NSWindow,
-        captureRole: CaptureExclusionRegistry.WindowRole = .protected
+        captureRole: CaptureExclusionRegistry.WindowRole? = .protected
     ) {
         window.isOpaque = false
         window.backgroundColor = .clear
@@ -70,7 +70,9 @@ enum WindowConfiguration {
         window.hidesOnDeactivate = false
         window.animationBehavior = policy.animationBehavior
         window.sharingType = policy.sharingType
-        CaptureExclusionRegistry.shared.register(window, role: captureRole)
+        if let captureRole {
+            CaptureExclusionRegistry.shared.register(window, role: captureRole)
+        }
         if policy.activation == .activateApplication {
             NSApp.activate()
         }

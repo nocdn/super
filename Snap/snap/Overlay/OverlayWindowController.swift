@@ -198,7 +198,13 @@ final class OverlayWindowController: NSObject {
     func withOverlaysInvisible<T>(
         _ body: () async throws -> T
     ) async rethrows -> T {
-        for window in windows {
+        let hiddenWindows: [NSWindow] = windows
+            + [contextWindow, selectionInteractionWindow].compactMap { $0 }
+        guard !hiddenWindows.isEmpty else {
+            return try await body()
+        }
+        let priorStates = hiddenWindows.map { (window: $0, alpha: $0.alphaValue) }
+        for window in hiddenWindows {
             window.alphaValue = 0
         }
 
@@ -207,8 +213,8 @@ final class OverlayWindowController: NSObject {
         try? await Task.sleep(nanoseconds: 16_000_000)
 
         defer {
-            for window in windows {
-                window.alphaValue = 1
+            for state in priorStates {
+                state.window.alphaValue = state.alpha
             }
         }
 

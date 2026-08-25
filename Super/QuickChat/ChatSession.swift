@@ -101,6 +101,8 @@ final class ChatSession {
 
     /// Bumped when the transcript should scroll to the latest message.
     private(set) var scrollTick: Int = 0
+    /// Cumulative streamed transcript publications, sampled by scroll diagnostics.
+    @ObservationIgnored private(set) var streamedTranscriptUpdateCount: Int = 0
 
     private var streamTask: Task<Void, Never>?
     /// The assistant message currently receiving stream tokens (if any).
@@ -108,6 +110,11 @@ final class ChatSession {
     private var hasReasoningEffortOverride = false
     private var capturedPromptContext = QuickChatCapturedPromptContext.empty
     private var chatStartedAt: Date?
+    @ObservationIgnored private var streamMutationCount = 0
+    @ObservationIgnored private var streamMutationTotalNanoseconds: UInt64 = 0
+    @ObservationIgnored private var streamMutationMaximumNanoseconds: UInt64 = 0
+    @ObservationIgnored private var streamMutationShortestGapNanoseconds: UInt64?
+    @ObservationIgnored private var previousStreamMutationStartedAt: UInt64?
 
     init() {
         reasoningEffort = QuickChatPreferences.shared.currentDefaultReasoningEffort
@@ -364,6 +371,11 @@ final class ChatSession {
     private func startAssistantStream() {
         let assistantID = UUID()
         let e2eStart = Date()
+        streamMutationCount = 0
+        streamMutationTotalNanoseconds = 0
+        streamMutationMaximumNanoseconds = 0
+        streamMutationShortestGapNanoseconds = nil
+        previousStreamMutationStartedAt = nil
         activeAssistantID = assistantID
         messages.append(
             ChatMessage(
@@ -658,6 +670,7 @@ final class ChatSession {
     }
 
     private func appendToken(_ piece: String, to assistantID: UUID) {
+        let mutationStartedAt = DispatchTime.now().uptimeNanoseconds
         guard let index = messages.firstIndex(where: { $0.id == assistantID }) else { return }
 
         // Content only — per-token fade arrays are unused by the UI and caused
@@ -665,7 +678,20 @@ final class ChatSession {
         var message = messages[index]
         message.content += piece
         messages[index] = message
-        bumpScroll()
+        streamedTranscriptUpdateCount &+= 1
+        streamMutationCount += 1
+
+        let duration = DispatchTime.now().uptimeNanoseconds - mutationStartedAt
+        streamMutationTotalNanoseconds += duration
+        streamMutationMaximumNanoseconds = max(streamMutationMaximumNanoseconds, duration)
+        if let previousStreamMutationStartedAt {
+            let gap = mutationStartedAt - previousStreamMutationStartedAt
+            streamMutationShortestGapNanoseconds = min(
+                streamMutationShortestGapNanoseconds ?? gap,
+                gap
+            )
+        }
+        previousStreamMutationStartedAt = mutationStartedAt
     }
 
     private func setResponseMetrics(
@@ -684,7 +710,7 @@ final class ChatSession {
         var message = messages[index]
         message.agentWorkEndedAt = Date()
         messages[index] = message
-        bumpScroll()
+        streamedTranscriptUpdateCount &+= 1
     }
 
     private func finishOpenCodePreparation(in assistantID: UUID) {
@@ -695,7 +721,7 @@ final class ChatSession {
         var message = messages[index]
         message.isPreparingOpenCode = false
         messages[index] = message
-        bumpScroll()
+        streamedTranscriptUpdateCount &+= 1
     }
 
     /// Appends streamed CoT text. Starts a new reasoning step when none is active
@@ -715,7 +741,7 @@ final class ChatSession {
         }) {
             message.agentActivities[activityIndex].content += piece
             messages[index] = message
-            bumpScroll()
+            streamedTranscriptUpdateCount &+= 1
             return false
         }
 
@@ -729,7 +755,7 @@ final class ChatSession {
         )
         message.agentActivities.append(activity)
         messages[index] = message
-        bumpScroll()
+        streamedTranscriptUpdateCount &+= 1
         return true
     }
 
@@ -746,7 +772,7 @@ final class ChatSession {
         }
         guard changed else { return }
         messages[index] = message
-        bumpScroll()
+        streamedTranscriptUpdateCount &+= 1
     }
 
     private func appendActivity(
@@ -761,7 +787,7 @@ final class ChatSession {
             message.agentActivities.append(activity)
         }
         messages[index] = message
-        bumpScroll()
+        streamedTranscriptUpdateCount &+= 1
     }
 
     private func finishActivity(
@@ -779,7 +805,7 @@ final class ChatSession {
         var message = messages[messageIndex]
         message.agentActivities[activityIndex].status = status
         messages[messageIndex] = message
-        bumpScroll()
+        streamedTranscriptUpdateCount &+= 1
     }
 
     private func appendSources(
@@ -809,7 +835,7 @@ final class ChatSession {
             }
         }
         messages[messageIndex] = message
-        bumpScroll()
+        streamedTranscriptUpdateCount &+= 1
     }
 
     private func finishStreaming(
@@ -854,6 +880,9 @@ final class ChatSession {
         HotkeyLogger.log("assistant finished id=\(assistantID)")
         HotkeyLogger.log(
             "perf.e2e.done assistant=\(assistantID.uuidString.prefix(8)) e2eMs=\(HotkeyLogger.ms(since: e2eStart)) streamMs=\(HotkeyLogger.ms(since: streamStart)) agentWorkMs=\(agentWorkMs) timeToFirstTextMs=\(timeToFirstText) activities=\(activityCount) textChunks=\(textChunks) textChars=\(textChars)"
+        )
+        HotkeyLogger.log(
+            "perf.ui.stream.done assistant=\(assistantID.uuidString.prefix(8)) publications=\(streamMutationCount) mutationTotalUs=\(streamMutationTotalNanoseconds / 1_000) mutationMaxUs=\(streamMutationMaximumNanoseconds / 1_000) shortestGapUs=\((streamMutationShortestGapNanoseconds ?? 0) / 1_000)"
         )
     }
 

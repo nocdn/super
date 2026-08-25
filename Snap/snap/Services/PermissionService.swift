@@ -76,6 +76,11 @@ enum PermissionService {
 
         guard screenAfter else { return }
 
+        if !screenBefore {
+            await ScreenCaptureService.shared.invalidateColorPickerFilters()
+            await ScreenCaptureService.shared.prepareColorPickerFilters()
+        }
+
         let shouldRequestInputMonitoring = !isInputMonitoringTrusted
             && !isInputMonitoringDenied
             && !hasRequestedInputMonitoring
@@ -187,6 +192,7 @@ enum PermissionService {
             // Secondary nudge: deep-link is available from the menu bar item.
         } else {
             SnapLog.info(.session, "Screen Recording granted")
+            await ScreenCaptureService.shared.prepareColorPickerFilters()
         }
         return granted
     }

@@ -113,12 +113,31 @@ nonisolated final class PixelBuffer: @unchecked Sendable {
 
     /// Convert global AppKit point → pixel coordinates in this buffer.
     func pixelPoint(fromGlobal point: CGPoint) -> (x: Int, y: Int)? {
+        Self.pixelPoint(
+            fromGlobal: point,
+            displayBounds: displayBounds,
+            width: width,
+            height: height,
+            scale: scale
+        )
+    }
+
+    static func pixelPoint(
+        fromGlobal point: CGPoint,
+        displayBounds: CGRect,
+        width: Int,
+        height: Int,
+        scale: CGFloat
+    ) -> (x: Int, y: Int)? {
+        guard width > 0,
+              height > 0,
+              scale > 0,
+              displayBounds.contains(point) else { return nil }
         let localX = (point.x - displayBounds.minX) * scale
         // AppKit Y grows upward; our buffer Y grows downward from top of display.
         let localYFromTop = (displayBounds.maxY - point.y) * scale
-        let x = Int(localX.rounded())
-        let y = Int(localYFromTop.rounded())
-        guard x >= 0, y >= 0, x < width, y < height else { return nil }
+        let x = min(width - 1, max(0, Int(localX.rounded(.down))))
+        let y = min(height - 1, max(0, Int(localYFromTop.rounded(.down))))
         return (x, y)
     }
 

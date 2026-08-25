@@ -68,6 +68,12 @@ built-in fixture assertions:
 ./Scripts/test-edge-detector.sh /path/to/window.png 320 180
 ```
 
+Run the color-format regression test after changing color conversion code:
+
+```bash
+./Scripts/test-sampled-color.sh
+```
+
 ## Usage
 
 1. Click the **ruler** icon in the menu bar → **Start Measuring**, or press **⌥M**.
@@ -77,7 +83,12 @@ built-in fixture assertions:
 5. **Esc** or **⌥M** to exit.
 
 Open **Settings…** from the menu bar (or press `⌘,`) to customize the three
-measurement tolerances, recording FPS and `.mp4`/`.gif` format, and OCR mode.
+measurement tolerances, recording FPS and `.mp4`/`.gif` format, OCR mode, and
+whether sampled colors copy as HEX, RGB, HSL, or LCH and how long their result
+pill remains visible. Snap captures always include the normal pointer; while the
+color picker is active, scroll to change its zoom or hold Option for slower,
+zoom-scaled loupe movement. Its Color settings control the starting zoom and
+whether captures show the loupe.
 The OCR line-break checkbox sets the default; holding Option at mouse-up always
 temporarily performs the opposite behavior. When “Sum numbers with Control” is
 enabled (default), holding Control at mouse-up sums real numbers in the
@@ -89,6 +100,7 @@ the total.
 | Shortcut | Action |
 |----------|--------|
 | `⌥M` | Toggle measure mode |
+| `⌥Z` | Pick an onscreen color → clipboard |
 | `Esc` | Exit |
 | `⌘⇧4` | Recognize text in an exact blue selection → clipboard |
 | `⌘⇧7` | Draw an exact purple selection → start recording |

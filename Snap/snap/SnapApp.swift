@@ -72,12 +72,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationDidChangeScreenParameters(_ notification: Notification) {
+        Task {
+            await ScreenCaptureService.shared.invalidateColorPickerFilters()
+            if AppState.shared.hasScreenPermission {
+                await ScreenCaptureService.shared.prepareColorPickerFilters()
+            }
+        }
+    }
+
     func application(_ application: NSApplication, open urls: [URL]) {
         FinderConversionRequestHandler.shared.handle(urls)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         PermissionService.stopPermissionRefresh()
+        ColorSamplerService.shared.cancel()
         HotkeyManager.shared.stop()
         AppState.shared.stopMeasuring()
         RecordingStopStatusItem.shared.hide()

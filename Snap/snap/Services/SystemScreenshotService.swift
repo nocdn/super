@@ -14,17 +14,21 @@ import ScreenCaptureKit
 enum SystemScreenshotService {
     /// Full display under the mouse (or main display) → clipboard. No UI.
     static func captureScreenToClipboard() async {
+        let pickerLease = ColorPickerSession.shared.beginCaptureLease()
+        defer { ColorPickerSession.shared.endCaptureLease(pickerLease) }
         let focusRestoration = prepareMeasurementSession()
-        defer { focusRestoration.restore() }
+        defer { focusRestoration?.restore() }
         guard await ensurePermission() else { return }
         let mouse = NSEvent.mouseLocation
-        let screen = ScreenGeometry.screen(containing: mouse)
+        let screen = pickerLease.displayID.flatMap {
+            ScreenGeometry.screen(displayID: $0)
+        } ?? ScreenGeometry.screen(containing: mouse)
         guard let screen else {
             SnapLog.warning(.capture, "screen capture: no display")
             return
         }
         do {
-            let captured = try await captureDisplay(screen)
+            let captured = try await captureDisplay(screen, pickerLease: pickerLease)
             let image = HeldMeasurementScreenshotRenderer.compositingHeldMeasurements(
                 captured,
                 captureFrame: screen.frame,
@@ -44,7 +48,7 @@ enum SystemScreenshotService {
     /// Custom direct-manipulation selection → clipboard + preview.
     static func captureSelectionToClipboard() async {
         let focusRestoration = prepareMeasurementSession()
-        defer { focusRestoration.restore() }
+        defer { focusRestoration?.restore() }
         guard await ensurePermission() else { return }
         let frozenDisplays: [AreaScreenshotController.FrozenDisplay]
         if AppSettings.shared.freezeScreenWhileSelectingArea {
@@ -74,7 +78,7 @@ enum SystemScreenshotService {
                 let captured = try await captureGlobalRect(
                     selection.rect,
                     displayID: selection.displayID,
-                    showsCursor: AppSettings.shared.includeCursorInPictures
+                    showsCursor: showsSystemCursor
                 )
                 let displayFrame = ScreenGeometry.screen(
                     displayID: selection.displayID,
@@ -122,7 +126,7 @@ enum SystemScreenshotService {
 
     private static func performRecognizeSelectionToClipboard() async {
         let focusRestoration = prepareMeasurementSession()
-        defer { focusRestoration.restore() }
+        defer { focusRestoration?.restore() }
         guard await ensurePermission() else { return }
         guard let selection = await AreaScreenshotController.shared.selectTextRegion() else {
             SnapLog.info(.capture, "OCR selection cancelled")
@@ -355,8 +359,10 @@ enum SystemScreenshotService {
 
     /// Frontmost (non–Snap Snap) window, entire frame → clipboard + preview.
     static func captureActiveWindowToClipboard() async {
+        let pickerLease = ColorPickerSession.shared.beginCaptureLease()
+        defer { ColorPickerSession.shared.endCaptureLease(pickerLease) }
         let focusRestoration = prepareMeasurementSession()
-        defer { focusRestoration.restore() }
+        defer { focusRestoration?.restore() }
         guard await ensurePermission() else { return }
         do {
             guard let target = try await frontmostCapturableWindow() else {
@@ -365,7 +371,9 @@ enum SystemScreenshotService {
             }
             let captured = try await captureWindow(
                 target.window,
-                appKitFrame: target.appKitFrame
+                appKitFrame: target.appKitFrame,
+                showsCursor: showsSystemCursor,
+                pickerLease: pickerLease
             )
             let displayFrame = ScreenGeometry.screen(for: target.appKitFrame)?.frame
                 ?? target.appKitFrame
@@ -393,8 +401,10 @@ enum SystemScreenshotService {
     /// Uses Accessibility to find `AXWebArea`, then ScreenCaptureKit to crop.
     /// Falls back to a full window capture when content bounds are unavailable.
     static func captureBrowserPageToClipboard() async {
+        let pickerLease = ColorPickerSession.shared.beginCaptureLease()
+        defer { ColorPickerSession.shared.endCaptureLease(pickerLease) }
         let focusRestoration = prepareMeasurementSession()
-        defer { focusRestoration.restore() }
+        defer { focusRestoration?.restore() }
         guard await ensurePermission() else { return }
         do {
             guard let target = try await frontmostCapturableWindow() else {
@@ -439,7 +449,9 @@ enum SystemScreenshotService {
             // is not composited into the page shot; then crop to AXWebArea.
             let windowImage = try await captureWindow(
                 target.window,
-                appKitFrame: target.appKitFrame
+                appKitFrame: target.appKitFrame,
+                showsCursor: showsSystemCursor,
+                pickerLease: pickerLease
             )
             let pageImage: CGImage
             if usedPageContent, let pageContentFrame,
@@ -491,7 +503,7 @@ enum SystemScreenshotService {
     /// and an `AXWebArea`. Delivers one tall image via the normal screenshot path.
     static func captureBrowserFullPageToClipboard() async {
         let focusRestoration = prepareMeasurementSession()
-        defer { focusRestoration.restore() }
+        defer { focusRestoration?.restore() }
         guard await ensurePermission() else { return }
         do {
             let result = try await ScrollingPageCaptureService.capture()
@@ -563,9 +575,14 @@ enum SystemScreenshotService {
     static func capturePageContentStrip(
         window: SCWindow,
         windowAppKitFrame: CGRect,
-        contentAppKitFrame: CGRect
+        contentAppKitFrame: CGRect,
+        showsCursor: Bool
     ) async throws -> CGImage? {
-        let windowImage = try await captureWindow(window, appKitFrame: windowAppKitFrame)
+        let windowImage = try await captureWindow(
+            window,
+            appKitFrame: windowAppKitFrame,
+            showsCursor: showsCursor
+        )
         return cropWindowImage(
             windowImage,
             windowAppKitFrame: windowAppKitFrame,
@@ -578,7 +595,11 @@ enum SystemScreenshotService {
     /// Screenshot shortcuts are also a one-way exit from the live measuring
     /// state. This is intentionally idempotent so a later capture cannot clear
     /// measurements that an earlier shortcut already left on screen.
-    private static func prepareMeasurementSession() -> ApplicationFocusRestoration {
+    private static func prepareMeasurementSession() -> ApplicationFocusRestoration? {
+        // The picker already owns focus and prepared measurement chrome before
+        // it appeared. A nested capture must not supersede that lease or tear
+        // down an active selection recording underneath the picker.
+        guard !ColorSamplerService.shared.isActive else { return nil }
         let focusRestoration = ApplicationFocusRestoration.capture()
         MeasurementSession.shared.prepareForSystemCapture()
         return focusRestoration
@@ -592,8 +613,13 @@ enum SystemScreenshotService {
         return ok
     }
 
-    private static func captureDisplay(_ screen: NSScreen) async throws -> CGImage {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+    private static func captureDisplay(
+        _ screen: NSScreen,
+        pickerLease: ColorPickerCaptureLease
+    ) async throws -> CGImage {
+        let content = try await shareableContent(
+            requiringWindowNumber: pickerLease.window?.windowNumber
+        )
         guard let display = content.displays.first(where: { $0.displayID == screen.displayID })
                 ?? content.displays.first else {
             throw ScreenshotError.noDisplay
@@ -605,7 +631,7 @@ enum SystemScreenshotService {
         let config = makeStreamConfiguration(
             width: Int((screen.frame.width * scale).rounded()),
             height: Int((screen.frame.height * scale).rounded()),
-            showsCursor: AppSettings.shared.includeCursorInPictures
+            showsCursor: pickerLease.showsSystemCursor
         )
         return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
     }
@@ -639,7 +665,9 @@ enum SystemScreenshotService {
                     let config = makeStreamConfiguration(
                         width: Int((screen.frame.width * scale).rounded()),
                         height: Int((screen.frame.height * scale).rounded()),
-                        showsCursor: AppSettings.shared.includeCursorInPictures
+                        // The pointer is composited at mouse-up so the frozen
+                        // desktop never contains a stale cursor ghost.
+                        showsCursor: false
                     )
                     let captured = try await SCScreenshotManager.captureImage(
                         contentFilter: filter,
@@ -727,19 +755,23 @@ enum SystemScreenshotService {
 
     private static func captureWindow(
         _ window: SCWindow,
-        appKitFrame: CGRect
+        appKitFrame: CGRect,
+        showsCursor: Bool,
+        pickerLease: ColorPickerCaptureLease? = nil
     ) async throws -> CGImage {
+        let effectiveShowsCursor = pickerLease?.showsSystemCursor ?? showsCursor
         let filter = SCContentFilter(desktopIndependentWindow: window)
-        let scale = scaleForFrame(appKitFrame)
+        let scale = max(1, CGFloat(filter.pointPixelScale))
         let width = max(1, Int((CGFloat(window.frame.width) * scale).rounded()))
         let height = max(1, Int((CGFloat(window.frame.height) * scale).rounded()))
+        let captured: CGImage
 
         // macOS 26+: dedicated screenshot config can strip shadow + framing padding.
         if #available(macOS 26.0, *) {
             let config = SCScreenshotConfiguration()
             config.width = width
             config.height = height
-            config.showsCursor = AppSettings.shared.includeCursorInPictures
+            config.showsCursor = effectiveShowsCursor
             config.ignoreShadows = true
             config.ignoreClipping = true
             config.includeChildWindows = true
@@ -748,15 +780,54 @@ enum SystemScreenshotService {
                 configuration: config
             )
             if let image = output.sdrImage {
-                return image
+                captured = image
+            } else {
+                SnapLog.debug(
+                    .capture,
+                    "SCScreenshotConfiguration returned no SDR image; falling back"
+                )
+                captured = try await captureWindowWithStreamConfiguration(
+                    filter: filter,
+                    width: width,
+                    height: height,
+                    showsCursor: effectiveShowsCursor
+                )
             }
-            SnapLog.debug(.capture, "SCScreenshotConfiguration returned no SDR image; falling back")
+        } else {
+            captured = try await captureWindowWithStreamConfiguration(
+                filter: filter,
+                width: width,
+                height: height,
+                showsCursor: effectiveShowsCursor
+            )
         }
 
+        let patches = try await colorPickerPatches(
+            over: window,
+            appKitFrame: appKitFrame,
+            pickerWindow: pickerLease?.window
+        )
+        guard !patches.isEmpty else { return captured }
+        guard let composited = compositeWindowPatches(
+            patches,
+            over: captured,
+            windowFrame: appKitFrame
+        ) else {
+            throw ScreenshotError.imageCompositingFailed
+        }
+        return composited
+    }
+
+    private static func captureWindowWithStreamConfiguration(
+        filter: SCContentFilter,
+        width: Int,
+        height: Int,
+        showsCursor: Bool
+    ) async throws -> CGImage {
         let config = makeStreamConfiguration(
             width: width,
             height: height,
-            showsCursor: AppSettings.shared.includeCursorInPictures
+            showsCursor: showsCursor
         )
         // Window bounds only — no drop shadow / framing padding around the window.
         if #available(macOS 14.0, *) {
@@ -769,6 +840,174 @@ enum SystemScreenshotService {
             config.includeChildWindows = true
         }
         return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+    }
+
+    private struct ColorPickerWindowPatch {
+        let image: CGImage
+        let appKitFrame: CGRect
+    }
+
+    /// A desktop-independent window filter cannot include Snap's separate loupe
+    /// window. Capture only the overlap through each relevant display, then lay
+    /// those compositor-rendered pixels back over the complete window image.
+    private static func colorPickerPatches(
+        over window: SCWindow,
+        appKitFrame: CGRect,
+        pickerWindow: ColorPickerCaptureWindow?
+    ) async throws -> [ColorPickerWindowPatch] {
+        guard let pickerWindow,
+              pickerWindow.isIncludedInCaptures,
+              let pickerWindowID = CGWindowID(exactly: pickerWindow.windowNumber) else {
+            return []
+        }
+
+        for attempt in 0..<3 {
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(
+                    false,
+                    onScreenWindowsOnly: false
+                )
+                guard let currentTarget = content.windows.first(where: {
+                    $0.windowID == window.windowID
+                }),
+                let currentPicker = content.windows.first(where: {
+                    $0.windowID == pickerWindowID
+                }) else {
+                    if attempt < 2 {
+                        try? await Task.sleep(for: .milliseconds(16))
+                    }
+                    continue
+                }
+
+                let overlap = pickerWindow.frame.intersection(appKitFrame)
+                guard !overlap.isNull,
+                      overlap.width >= 1,
+                      overlap.height >= 1 else { return [] }
+
+                var patches: [ColorPickerWindowPatch] = []
+                for screen in NSScreen.screens where screen.frame.intersects(overlap) {
+                    guard let display = content.displays.first(where: {
+                        $0.displayID == screen.displayID
+                    }) else { continue }
+                    let patchFrame = overlap.intersection(screen.frame).integral
+                    guard !patchFrame.isNull,
+                          patchFrame.width >= 1,
+                          patchFrame.height >= 1 else { continue }
+
+                    let filter = SCContentFilter(
+                        display: display,
+                        including: [currentTarget, currentPicker]
+                    )
+                    let sourceRect = ScreenGeometry.quartzSourceRect(
+                        for: patchFrame,
+                        on: screen
+                    )
+                    let scale = max(1, CGFloat(filter.pointPixelScale))
+                    let config = makeStreamConfiguration(
+                        width: max(1, Int((sourceRect.width * scale).rounded())),
+                        height: max(1, Int((sourceRect.height * scale).rounded())),
+                        showsCursor: false
+                    )
+                    config.sourceRect = sourceRect
+                    if #available(macOS 14.2, *) {
+                        config.includeChildWindows = true
+                    }
+                    let image = try await SCScreenshotManager.captureImage(
+                        contentFilter: filter,
+                        configuration: config
+                    )
+                    patches.append(
+                        ColorPickerWindowPatch(image: image, appKitFrame: patchFrame)
+                    )
+                }
+                guard !patches.isEmpty else { throw ScreenshotError.noDisplay }
+                return patches
+            } catch {
+                if attempt < 2 {
+                    try? await Task.sleep(for: .milliseconds(16))
+                    continue
+                }
+                SnapLog.warning(
+                    .capture,
+                    "loupe patch capture failed: \(error.localizedDescription)"
+                )
+                throw error
+            }
+        }
+
+        SnapLog.warning(.capture, "loupe window was not shareable in time for window capture")
+        throw ScreenshotError.loupeUnavailable
+    }
+
+    private static func shareableContent(
+        requiringWindowNumber windowNumber: Int?
+    ) async throws -> SCShareableContent {
+        let requiredWindowID = windowNumber.flatMap(CGWindowID.init(exactly:))
+        for attempt in 0..<3 {
+            let content = try await SCShareableContent.excludingDesktopWindows(
+                false,
+                onScreenWindowsOnly: false
+            )
+            if requiredWindowID == nil
+                || content.windows.contains(where: { $0.windowID == requiredWindowID }) {
+                return content
+            }
+            if attempt < 2 {
+                try? await Task.sleep(for: .milliseconds(16))
+            }
+        }
+        throw ScreenshotError.loupeUnavailable
+    }
+
+    private static func compositeWindowPatches(
+        _ patches: [ColorPickerWindowPatch],
+        over image: CGImage,
+        windowFrame: CGRect
+    ) -> CGImage? {
+        guard windowFrame.width > 0,
+              windowFrame.height > 0,
+              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(
+                  data: nil,
+                  width: image.width,
+                  height: image.height,
+                  bitsPerComponent: 8,
+                  bytesPerRow: 0,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else { return nil }
+
+        context.scaleBy(
+            x: CGFloat(image.width) / windowFrame.width,
+            y: CGFloat(image.height) / windowFrame.height
+        )
+        let graphicsContext = NSGraphicsContext(cgContext: context, flipped: false)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = graphicsContext
+        defer { NSGraphicsContext.restoreGraphicsState() }
+
+        NSImage(cgImage: image, size: windowFrame.size).draw(
+            in: CGRect(origin: .zero, size: windowFrame.size),
+            from: .zero,
+            operation: .copy,
+            fraction: 1
+        )
+        for patch in patches {
+            let destination = CGRect(
+                x: patch.appKitFrame.minX - windowFrame.minX,
+                y: patch.appKitFrame.minY - windowFrame.minY,
+                width: patch.appKitFrame.width,
+                height: patch.appKitFrame.height
+            )
+            NSImage(cgImage: patch.image, size: patch.appKitFrame.size).draw(
+                in: destination,
+                from: .zero,
+                operation: .sourceOver,
+                fraction: 1
+            )
+        }
+        graphicsContext.flushGraphics()
+        return context.makeImage()
     }
 
     private static func makeStreamConfiguration(
@@ -797,6 +1036,12 @@ enum SystemScreenshotService {
     private static func scaleForFrame(_ frame: CGRect) -> CGFloat {
         let screen = ScreenGeometry.screen(for: frame)
         return screen?.backingScaleFactor ?? 2
+    }
+
+    private static var showsSystemCursor: Bool {
+        CapturePointerPolicy.showsSystemCursor(
+            colorPickerIsVisible: ColorPickerSession.shared.isMagnifierVisible
+        )
     }
 
     /// Crops a window screenshot to a content rect expressed in AppKit global points.
@@ -896,11 +1141,15 @@ enum SystemScreenshotService {
     enum ScreenshotError: LocalizedError {
         case noDisplay
         case invalidRegion
+        case loupeUnavailable
+        case imageCompositingFailed
 
         var errorDescription: String? {
             switch self {
             case .noDisplay: return "No display available"
             case .invalidRegion: return "Invalid capture region"
+            case .loupeUnavailable: return "The color picker loupe was not available for capture"
+            case .imageCompositingFailed: return "Could not composite the color picker loupe"
             }
         }
     }

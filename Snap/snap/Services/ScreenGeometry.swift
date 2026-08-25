@@ -17,6 +17,17 @@ struct DisplayCaptureTarget: Equatable, Sendable {
             DisplayCaptureTarget(frame: $0.frame, scale: $0.backingScaleFactor, displayID: $0.displayID)
         }
     }
+
+    @MainActor
+    static func exactlyContaining(_ point: CGPoint) -> DisplayCaptureTarget? {
+        ScreenGeometry.screenExactly(containing: point).map {
+            DisplayCaptureTarget(
+                frame: $0.frame,
+                scale: $0.backingScaleFactor,
+                displayID: $0.displayID
+            )
+        }
+    }
 }
 
 @MainActor

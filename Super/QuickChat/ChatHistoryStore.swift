@@ -127,16 +127,22 @@ final class ChatHistoryStore {
     }
 
     private func save() {
+        let saveStart = DispatchTime.now().uptimeNanoseconds
         do {
             let directory = Self.storeURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(
                 at: directory,
                 withIntermediateDirectories: true
             )
+            let encodeStart = DispatchTime.now().uptimeNanoseconds
             let data = try JSONEncoder().encode(conversations)
+            let encodeMilliseconds = Self.milliseconds(since: encodeStart)
+            let writeStart = DispatchTime.now().uptimeNanoseconds
             try data.write(to: Self.storeURL, options: .atomic)
+            let writeMilliseconds = Self.milliseconds(since: writeStart)
+            let messageCount = conversations.reduce(0) { $0 + $1.messages.count }
             HotkeyLogger.log(
-                "saved chat history conversations=\(conversations.count)"
+                "perf.ui.history.persist conversations=\(conversations.count) messages=\(messageCount) bytes=\(data.count) encodeMs=\(encodeMilliseconds) writeMs=\(writeMilliseconds) totalMs=\(Self.milliseconds(since: saveStart))"
             )
         } catch {
             HotkeyLogger.log(
@@ -146,15 +152,23 @@ final class ChatHistoryStore {
     }
 
     private static func load() -> [Conversation] {
+        let loadStart = DispatchTime.now().uptimeNanoseconds
         do {
             let data = try Data(contentsOf: storeURL)
+            let decodeStart = DispatchTime.now().uptimeNanoseconds
             let loaded = try JSONDecoder().decode([Conversation].self, from: data)
-            return loaded.sorted {
+            let decodeMilliseconds = milliseconds(since: decodeStart)
+            let sorted = loaded.sorted {
                 if $0.updatedAt == $1.updatedAt {
                     return $0.startedAt > $1.startedAt
                 }
                 return $0.updatedAt > $1.updatedAt
             }
+            let messageCount = sorted.reduce(0) { $0 + $1.messages.count }
+            HotkeyLogger.log(
+                "perf.ui.history.load conversations=\(sorted.count) messages=\(messageCount) bytes=\(data.count) decodeMs=\(decodeMilliseconds) totalMs=\(milliseconds(since: loadStart))"
+            )
+            return sorted
         } catch where (error as? CocoaError)?.code == .fileReadNoSuchFile {
             return []
         } catch {
@@ -175,4 +189,9 @@ final class ChatHistoryStore {
             .appendingPathComponent(directoryName, isDirectory: true)
             .appendingPathComponent("chat-history-v1.json", isDirectory: false)
     }()
+
+    private static func milliseconds(since startedAtNanoseconds: UInt64) -> Int {
+        let elapsed = DispatchTime.now().uptimeNanoseconds - startedAtNanoseconds
+        return Int(elapsed / 1_000_000)
+    }
 }

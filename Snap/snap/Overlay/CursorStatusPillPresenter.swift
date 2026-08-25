@@ -1,0 +1,80 @@
+//
+//  CursorStatusPillPresenter.swift
+//  snap
+//
+
+import AppKit
+
+@MainActor
+final class CursorStatusPillPresenter {
+    static let shared = CursorStatusPillPresenter()
+
+    private var window: CursorStatusWindow?
+    private var dismissTask: Task<Void, Never>?
+    private var generation = 0
+
+    private init() {}
+
+    func dismiss() {
+        generation &+= 1
+        dismissCurrent()
+    }
+
+    func show(text: String) {
+        guard !text.isEmpty else { return }
+        let cursor = NSEvent.mouseLocation
+        guard let screen = ScreenGeometry.screen(containing: cursor) else { return }
+
+        generation &+= 1
+        let currentGeneration = generation
+        dismissCurrent()
+
+        let window = CursorStatusWindow(
+            text: text,
+            cursor: cursor,
+            screenFrame: screen.frame,
+            decoration: .plain
+        )
+        self.window = window
+        window.fadeIn { [weak self, weak window] in
+            guard let self, let window,
+                  self.generation == currentGeneration,
+                  self.window === window else { return }
+            self.scheduleDismiss(window: window, generation: currentGeneration)
+        }
+    }
+
+    private func scheduleDismiss(window: CursorStatusWindow, generation: Int) {
+        dismissTask?.cancel()
+        let displayDuration = AppSettings.shared.colorPillDuration.duration
+        dismissTask = Task { @MainActor [weak self, weak window] in
+            do {
+                try await Task.sleep(for: displayDuration)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled,
+                  let self,
+                  let window,
+                  self.generation == generation,
+                  self.window === window else { return }
+            window.fadeOut { [weak self, weak window] in
+                guard let self,
+                      let window,
+                      self.generation == generation,
+                      self.window === window else { return }
+                window.orderOut(nil)
+                self.window = nil
+                self.dismissTask = nil
+            }
+        }
+    }
+
+    private func dismissCurrent() {
+        dismissTask?.cancel()
+        dismissTask = nil
+        window?.stopTracking()
+        window?.orderOut(nil)
+        window = nil
+    }
+}

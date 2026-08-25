@@ -121,13 +121,17 @@ final class AreaScreenshotController: NSObject {
     private var currentPoint: CGPoint?
     private var activeScreen: NSScreen?
     private var activePurpose = SelectionPurpose.screenshot
-    private var statusWindow: OCRStatusWindow?
+    private var statusWindow: CursorStatusWindow?
     private var statusTask: Task<Void, Never>?
     private var frozenDisplays: [CGDirectDisplayID: FrozenDisplay] = [:]
     private var focusRestoration: ApplicationFocusRestoration?
     private var screenshotFeedbackTrace: ScreenshotFeedbackTrace?
     /// Selection id for the in-flight optimistic OCR pill (dismiss / failure).
     private var activeOCRSelectionID: Int?
+
+    var hasActiveSelector: Bool {
+        phase.id != nil || continuation != nil || !windows.isEmpty
+    }
 
     private override init() {
         super.init()
@@ -156,6 +160,10 @@ final class AreaScreenshotController: NSObject {
         for purpose: SelectionPurpose,
         frozenDisplays: [FrozenDisplay]
     ) async -> Selection? {
+        guard !ColorSamplerService.shared.isActive else {
+            NSSound.beep()
+            return nil
+        }
         cancelCurrentSelection(logCancellation: false)
         self.frozenDisplays = frozenDisplays.reduce(into: [:]) { result, display in
             result[display.displayID] = display
@@ -347,7 +355,11 @@ final class AreaScreenshotController: NSObject {
             && AppSettings.shared.ocrSumNumbersWithControl
             && controlHeld
         let frozenImage = activePurpose == .screenshot
-            ? croppedFrozenImage(for: rect, on: activeScreen)
+            ? croppedFrozenImage(
+                for: rect,
+                on: activeScreen,
+                cursorAt: currentPoint ?? point
+            )
             : nil
 
         phase = .capturing(selectionID)
@@ -450,12 +462,14 @@ final class AreaScreenshotController: NSObject {
         windows.forEach { $0.orderOut(nil) }
         windows.removeAll()
 
-        let statusWindow = OCRStatusWindow(
+        let decoration: CursorStatusPillDecoration = sumsRecognizedNumbers
+            ? .summedNumbers
+            : .lineBreaks(preserves: preservesLineBreaks)
+        let statusWindow = CursorStatusWindow(
             text: "Copied",
             cursor: cursor,
             screenFrame: screen.frame,
-            preservesLineBreaks: preservesLineBreaks,
-            sumsRecognizedNumbers: sumsRecognizedNumbers
+            decoration: decoration
         )
         self.statusWindow = statusWindow
         statusWindow.fadeIn { }
@@ -537,7 +551,11 @@ final class AreaScreenshotController: NSObject {
         )
     }
 
-    private func croppedFrozenImage(for rect: CGRect, on screen: NSScreen) -> CGImage? {
+    private func croppedFrozenImage(
+        for rect: CGRect,
+        on screen: NSScreen,
+        cursorAt cursorPoint: CGPoint
+    ) -> CGImage? {
         guard let frozen = frozenDisplays[screen.displayID],
               frozen.frame.width > 0,
               frozen.frame.height > 0 else { return nil }
@@ -560,7 +578,70 @@ final class AreaScreenshotController: NSObject {
         guard !cropRect.isNull,
               cropRect.width >= 1,
               cropRect.height >= 1 else { return nil }
-        return frozen.image.cropping(to: cropRect)
+        guard let cropped = frozen.image.cropping(to: cropRect) else { return nil }
+        return compositingCurrentCursor(
+            over: cropped,
+            cursorAt: cursorPoint,
+            captureFrame: normalized
+        ) ?? cropped
+    }
+
+    private func compositingCurrentCursor(
+        over image: CGImage,
+        cursorAt cursorPoint: CGPoint,
+        captureFrame: CGRect
+    ) -> CGImage? {
+        guard captureFrame.width > 0,
+              captureFrame.height > 0,
+              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(
+                  data: nil,
+                  width: image.width,
+                  height: image.height,
+                  bitsPerComponent: 8,
+                  bytesPerRow: 0,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else { return nil }
+
+        let scaleX = CGFloat(image.width) / captureFrame.width
+        let scaleY = CGFloat(image.height) / captureFrame.height
+        context.scaleBy(x: scaleX, y: scaleY)
+
+        let graphicsContext = NSGraphicsContext(cgContext: context, flipped: false)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = graphicsContext
+        defer { NSGraphicsContext.restoreGraphicsState() }
+
+        let bounds = CGRect(origin: .zero, size: captureFrame.size)
+        NSImage(cgImage: image, size: captureFrame.size).draw(
+            in: bounds,
+            from: .zero,
+            operation: .copy,
+            fraction: 1
+        )
+
+        let cursor = NSCursor.current
+        let cursorSize = cursor.image.size
+        let hotSpot = cursor.hotSpot
+        let cursorOrigin = CGPoint(
+            x: cursorPoint.x - captureFrame.minX - hotSpot.x,
+            y: cursorPoint.y - captureFrame.minY - (cursorSize.height - hotSpot.y)
+        )
+        let cursorRect = CGRect(
+            x: cursorOrigin.x,
+            y: cursorOrigin.y,
+            width: cursorSize.width,
+            height: cursorSize.height
+        )
+        cursor.image.draw(
+            in: cursorRect,
+            from: .zero,
+            operation: .sourceOver,
+            fraction: 1
+        )
+        graphicsContext.flushGraphics()
+        return context.makeImage()
     }
 }
 
@@ -778,35 +859,39 @@ private final class AreaSelectView: NSView {
     }
 }
 
-// MARK: - OCR result tag
+// MARK: - Cursor status tag
 
 /// A transient, click-through tag anchored just below-right of the mouse-up
 /// point. Its pill view deliberately uses the exact drawing tokens of the
 /// recording duration pill in ScreenshotPreviewController.
-private final class OCRStatusWindow: NSPanel {
+enum CursorStatusPillDecoration {
+    case plain
+    case lineBreaks(preserves: Bool)
+    case summedNumbers
+}
+
+final class CursorStatusWindow: NSPanel {
     private static let margin: CGFloat = 8
     private static let blurRadius: CGFloat = 0.15
 
     private let initialCursor: CGPoint
     private var currentScreenFrame: CGRect
     private var lastCursor: CGPoint
-    private let pillView: OCRStatusPillView
+    private let pillView: CursorStatusPillView
     private var cursorFollower: CursorFollower?
 
     init(
         text: String,
         cursor: CGPoint,
         screenFrame: CGRect,
-        preservesLineBreaks: Bool,
-        sumsRecognizedNumbers: Bool
+        decoration: CursorStatusPillDecoration
     ) {
         initialCursor = cursor
         lastCursor = cursor
         currentScreenFrame = screenFrame
-        pillView = OCRStatusPillView(
+        pillView = CursorStatusPillView(
             text: text,
-            preservesLineBreaks: preservesLineBreaks,
-            sumsRecognizedNumbers: sumsRecognizedNumbers
+            decoration: decoration
         )
 
         let pillFrame = Self.pillFrame(
@@ -934,8 +1019,8 @@ private final class OCRStatusWindow: NSPanel {
     }
 }
 
-private final class OCRStatusPillView: NSView {
-    private static let blurFilterName = "ocrStatusBlur"
+private final class CursorStatusPillView: NSView {
+    private static let blurFilterName = "cursorStatusBlur"
     private static let symbolSize: CGFloat = 12
     /// Optical nudge so the heavier sum symbol sits with the "Copied" label.
     private static let sumSymbolYOffset: CGFloat = 1
@@ -944,6 +1029,11 @@ private final class OCRStatusPillView: NSView {
 
     private static let defaultTextAttributes: [NSAttributedString.Key: Any] = [
         .font: MeasurementPillLayout.durationFont,
+        .foregroundColor: MeasurementPillLayout.labelColor,
+    ]
+
+    private static let plainTextAttributes: [NSAttributedString.Key: Any] = [
+        .font: MeasurementPillLayout.roundedFont,
         .foregroundColor: MeasurementPillLayout.labelColor,
     ]
 
@@ -958,44 +1048,66 @@ private final class OCRStatusPillView: NSView {
     private let symbolView: NSImageView
     private let sumsRecognizedNumbers: Bool
     private var symbolDescription: String
+    private var showsSymbol: Bool
     private var isTerminalStatus = false
 
-    init(text: String, preservesLineBreaks: Bool, sumsRecognizedNumbers: Bool) {
+    init(text: String, decoration: CursorStatusPillDecoration) {
         self.text = text
-        self.sumsRecognizedNumbers = sumsRecognizedNumbers
-        textAttributes = Self.defaultTextAttributes
-        textSize = (text as NSString).size(withAttributes: Self.defaultTextAttributes)
-        let symbolName: String
-        let symbolColor: NSColor
-        let symbolWeight: NSFont.Weight
-        if sumsRecognizedNumbers {
-            symbolName = "plus.forwardslash.minus"
-            symbolDescription = "Numbers summed"
-            symbolColor = .systemBlue
-            symbolWeight = .bold
+        if case .plain = decoration {
+            textAttributes = Self.plainTextAttributes
         } else {
-            symbolName = "return"
-            symbolDescription = preservesLineBreaks
-                ? "Line breaks included"
-                : "Line breaks removed"
-            symbolColor = preservesLineBreaks ? .systemGreen : .systemRed
-            symbolWeight = SnapFonts.symbolWeight
+            textAttributes = Self.defaultTextAttributes
         }
-        let symbol = NSImage(
-            systemSymbolName: symbolName,
-            accessibilityDescription: symbolDescription
-        ) ?? NSImage(size: .zero)
+        textSize = (text as NSString).size(withAttributes: textAttributes)
+        let symbolConfiguration: (
+            name: String,
+            description: String,
+            color: NSColor,
+            weight: NSFont.Weight
+        )?
+        switch decoration {
+        case .plain:
+            sumsRecognizedNumbers = false
+            symbolConfiguration = nil
+        case let .lineBreaks(preserves):
+            sumsRecognizedNumbers = false
+            symbolConfiguration = (
+                "return",
+                preserves ? "Line breaks included" : "Line breaks removed",
+                preserves ? .systemGreen : .systemRed,
+                SnapFonts.symbolWeight
+            )
+        case .summedNumbers:
+            sumsRecognizedNumbers = true
+            symbolConfiguration = (
+                "plus.forwardslash.minus",
+                "Numbers summed",
+                .systemBlue,
+                .bold
+            )
+        }
+        symbolDescription = symbolConfiguration?.description ?? ""
+        showsSymbol = symbolConfiguration != nil
+        let symbol = symbolConfiguration.flatMap {
+            NSImage(
+                systemSymbolName: $0.name,
+                accessibilityDescription: $0.description
+            )
+        } ?? NSImage(size: .zero)
         symbolView = NSImageView(image: symbol)
         super.init(frame: .zero)
         PillChrome.configureShadow(self)
 
         symbolView.imageAlignment = .alignCenter
         symbolView.imageScaling = .scaleProportionallyDown
-        symbolView.contentTintColor = symbolColor
-        symbolView.symbolConfiguration = NSImage.SymbolConfiguration(
-            pointSize: Self.symbolSize,
-            weight: symbolWeight
-        )
+        symbolView.isHidden = !showsSymbol
+        if let symbolConfiguration {
+            symbolView.contentTintColor = symbolConfiguration.color
+            symbolView.symbolConfiguration = NSImage.SymbolConfiguration(
+                pointSize: Self.symbolSize,
+                weight: symbolConfiguration.weight
+            )
+        }
         addSubview(symbolView)
 
         let blur = CIFilter(name: "CIGaussianBlur")
@@ -1005,7 +1117,11 @@ private final class OCRStatusPillView: NSView {
 
         setAccessibilityElement(true)
         setAccessibilityRole(.staticText)
-        setAccessibilityLabel("\(text), \(symbolDescription.lowercased())")
+        setAccessibilityLabel(
+            symbolDescription.isEmpty
+                ? text
+                : "\(text), \(symbolDescription.lowercased())"
+        )
     }
 
     @available(*, unavailable)
@@ -1026,6 +1142,7 @@ private final class OCRStatusPillView: NSView {
         textAttributes = Self.failedTextAttributes
         textSize = (text as NSString).size(withAttributes: textAttributes)
         symbolDescription = "Recognition failed"
+        showsSymbol = true
         symbolView.isHidden = false
         symbolView.contentTintColor = .systemRed
         let symbol = NSImage(
@@ -1045,14 +1162,9 @@ private final class OCRStatusPillView: NSView {
 
     override var intrinsicContentSize: NSSize {
         return CGSize(
-            width: ceil(
-                textSize.width
-                    + Self.contentSpacing
-                    + Self.symbolSize
-                    + MeasurementPillLayout.padX * 2
-            ),
+            width: ceil(contentWidth + MeasurementPillLayout.padX * 2),
             height: ceil(
-                max(textSize.height, Self.symbolSize)
+                max(textSize.height, showsSymbol ? Self.symbolSize : 0)
                     + MeasurementPillLayout.padY * 2
             )
         )
@@ -1060,7 +1172,10 @@ private final class OCRStatusPillView: NSView {
 
     override func layout() {
         super.layout()
-        let contentWidth = textSize.width + Self.contentSpacing + Self.symbolSize
+        guard showsSymbol else {
+            symbolView.frame = .zero
+            return
+        }
         let contentX = floor((bounds.width - contentWidth) / 2)
         let yOffset: CGFloat = (!isTerminalStatus && sumsRecognizedNumbers)
             ? Self.sumSymbolYOffset
@@ -1089,14 +1204,13 @@ private final class OCRStatusPillView: NSView {
         animation.duration = duration
         animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
         layer.setValue(to, forKeyPath: keyPath)
-        layer.add(animation, forKey: "ocr-status-blur")
+        layer.add(animation, forKey: "cursor-status-blur")
     }
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         PillChrome.drawCapsule(in: bounds)
 
-        let contentWidth = textSize.width + Self.contentSpacing + Self.symbolSize
         (text as NSString).draw(
             at: CGPoint(
                 x: floor((bounds.width - contentWidth) / 2),
@@ -1104,5 +1218,9 @@ private final class OCRStatusPillView: NSView {
             ),
             withAttributes: textAttributes
         )
+    }
+
+    private var contentWidth: CGFloat {
+        textSize.width + (showsSymbol ? Self.contentSpacing + Self.symbolSize : 0)
     }
 }

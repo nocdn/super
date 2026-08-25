@@ -61,6 +61,10 @@ nonisolated enum SnapLog {
         String(format: "(%.1f, %.1f) %.1f×%.1f", rect.origin.x, rect.origin.y, rect.width, rect.height)
     }
 
+    static func ms(_ interval: TimeInterval) -> String {
+        String(format: "%.1fms", interval * 1_000)
+    }
+
     static func bounds(_ b: MeasurementBounds?) -> String {
         guard let b else { return "nil" }
         return "\(b.pixelWidth)x\(b.pixelHeight) @ \(r(b.rect))"

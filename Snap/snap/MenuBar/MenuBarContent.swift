@@ -53,6 +53,11 @@ struct MenuBarContent: View {
             }
             .keyboardShortcut(settings.recognizeTextShortcut?.swiftUIShortcut)
 
+            Button("Pick Color") {
+                ColorSamplerService.shared.pickColor()
+            }
+            .keyboardShortcut(settings.pickColorShortcut?.swiftUIShortcut)
+
             Button("Screenshot Page") {
                 Task { await SystemScreenshotService.captureBrowserPageToClipboard() }
             }

@@ -105,6 +105,10 @@ struct EmptyRectangleOverlay: View {
     @State private var promptHistoryIndex: Int?
     @State private var draftBeforeHistoryNavigation = ""
     @State private var hoveredUserMessageID: UUID?
+    @State private var agentActivityExpansionOverrides: [UUID: Bool] = [:]
+    @State private var isTranscriptScrolling = false
+    @State private var lastTranscriptPointerLocation: NSPoint?
+    @State private var performanceMonitor = QuickChatPerformanceMonitor()
     @State private var editingUserMessageID: UUID?
     @State private var originalUserMessage = ""
     @State private var originalUserAttachments: [ChatAttachment] = []
@@ -122,6 +126,7 @@ struct EmptyRectangleOverlay: View {
     @State private var historySearch = ""
     @State private var selectedHistoryID: UUID?
     @State private var historySelectionScrollGeneration = 0
+    @State private var lastHistoryPointerLocation: NSPoint?
     @State private var pendingHistoryDeletion: PendingHistoryDeletion?
     @State private var newChatNoticePhase = NewChatNoticePhase.hidden
     @State private var newChatNoticeTask: Task<Void, Never>?
@@ -131,10 +136,13 @@ struct EmptyRectangleOverlay: View {
     /// When true, content-size growth should keep the transcript at the bottom.
     /// Cleared when the user scrolls away; re-armed near the bottom / on send.
     @State private var isPinnedToBottom = true
+    @State private var transcriptScrollPosition = ScrollPosition(edge: .bottom)
     /// Bumped for intentional one-shot sticks (send / re-pin). Streaming does not bump this.
     @State private var forceStickGeneration = 0
     /// Coalesces rare force sticks to the next run-loop turn.
     @State private var isForceStickScheduled = false
+    @State private var streamFollowTask: Task<Void, Never>?
+    @State private var streamFollowGeneration = 0
     @FocusState private var isInputFocused: Bool
     @FocusState private var isHistorySearchFocused: Bool
 
@@ -273,6 +281,8 @@ struct EmptyRectangleOverlay: View {
             presentedSourcesMessageID = nil
             isComposerModelPopoverPresented = false
             cancelNewChatNotice()
+            performanceMonitor.cancel()
+            cancelStreamingBottomFollow()
         }
         .onChange(of: draftMessage) { _, _ in
             // Any edit while queued cancels the pending send.
@@ -317,7 +327,7 @@ struct EmptyRectangleOverlay: View {
     private var shortcutButtons: some View {
         Group {
             Button("New Chat") {
-                startNewChat()
+                startNewChatFromShortcut()
             }
             .keyboardShortcut("n", modifiers: .command)
 
@@ -450,9 +460,9 @@ struct EmptyRectangleOverlay: View {
         .onTapGesture {
             loadHistoryConversation(conversation)
         }
-        .onHover { isHovering in
-            guard isHovering else { return }
-            selectedHistoryID = conversation.id
+        .onContinuousHover { phase in
+            guard case .active = phase else { return }
+            selectHistoryOnPointerMovement(conversation.id)
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(
@@ -502,6 +512,7 @@ struct EmptyRectangleOverlay: View {
         historySearch = ""
         isShowingHistory = true
         selectedHistoryID = filteredHistory.first?.id
+        lastHistoryPointerLocation = NSEvent.mouseLocation
         HotkeyLogger.log(
             "history opened conversations=\(historyStore.conversations.count)"
         )
@@ -522,6 +533,8 @@ struct EmptyRectangleOverlay: View {
         let conversations = filteredHistory
         guard !conversations.isEmpty else { return .handled }
 
+        lastHistoryPointerLocation = NSEvent.mouseLocation
+
         if let selectedHistoryID,
            let currentIndex = conversations.firstIndex(
                where: { $0.id == selectedHistoryID }
@@ -538,6 +551,13 @@ struct EmptyRectangleOverlay: View {
         }
         historySelectionScrollGeneration &+= 1
         return .handled
+    }
+
+    private func selectHistoryOnPointerMovement(_ conversationID: UUID) {
+        let pointerLocation = NSEvent.mouseLocation
+        guard pointerLocation != lastHistoryPointerLocation else { return }
+        lastHistoryPointerLocation = pointerLocation
+        selectedHistoryID = conversationID
     }
 
     private func ensureValidHistorySelection() {
@@ -575,6 +595,8 @@ struct EmptyRectangleOverlay: View {
         draftAttachments = []
         revealedDraftAttachmentIDs = []
         cancelAllAttachmentConversions()
+        agentActivityExpansionOverrides.removeAll()
+        performanceMonitor.beginTranscriptLoad(messages: conversation.messages)
         chat.loadConversation(
             id: conversation.id,
             messages: conversation.messages
@@ -720,7 +742,7 @@ struct EmptyRectangleOverlay: View {
     private var chatTranscript: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
+                LazyVStack(alignment: .leading, spacing: 22) {
                     if chat.messages.isEmpty || newChatNoticePhase != .hidden {
                         transcriptStatus
                     }
@@ -728,11 +750,14 @@ struct EmptyRectangleOverlay: View {
                     ForEach(chat.messages) { message in
                         messageRow(message)
                             .id(message.id)
+                            .onAppear {
+                                performanceMonitor.noteTranscriptRowAppeared(message.id)
+                            }
                     }
 
                     // Sentinel for rare force sticks (send / load / re-pin).
-                    // Streaming follow uses defaultScrollAnchor(.bottom, for: .sizeChange)
-                    // so we do not spam scrollTo on every token (that felt bad on 120Hz).
+                    // Streaming uses semantic positioning with a frame-coalesced
+                    // correction rather than a scrollTo for every token.
                     Color.clear
                         .frame(height: 1)
                         .id(Self.transcriptBottomID)
@@ -741,6 +766,14 @@ struct EmptyRectangleOverlay: View {
                 .padding(.top, 22)
                 .padding(.bottom, 16)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .background {
+                    TranscriptScrollViewConfigurator(
+                        estimatedContentHeight: max(
+                            Self.size.height,
+                            CGFloat(chat.messages.count) * 230
+                        )
+                    )
+                }
                 .animation(
                     Self.editedAttachmentLayoutAnimation,
                     value: editingUserMessageID
@@ -751,14 +784,31 @@ struct EmptyRectangleOverlay: View {
                 )
             }
             .scrollIndicators(.automatic)
-            // System keeps the bottom stable when content grows *and* the user is
-            // already at the bottom — smooth on high refresh, no per-token scrollTo.
-            // Always registered; the system only holds the bottom when the user
-            // is already there. Do not toggle this with pin state — swapping
-            // ScrollView modifiers at the edge causes hitching.
-            .defaultScrollAnchor(.bottom, for: .sizeChanges)
+            // A semantic bottom position follows streaming growth until the user
+            // scrolls. Unlike a global size-change anchor, it does not compensate
+            // when lazy rows above correct their estimated heights.
+            .scrollPosition($transcriptScrollPosition)
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             .verticalScrollFade()
+            .onScrollGeometryChange(for: TranscriptLayoutGeometry.self) { geometry in
+                TranscriptLayoutGeometry(
+                    contentHeight: Int(geometry.contentSize.height.rounded()),
+                    viewportHeight: Int(geometry.containerSize.height.rounded())
+                )
+            } action: { _, geometry in
+                performanceMonitor.noteTranscriptLayout(
+                    contentHeight: geometry.contentHeight,
+                    viewportHeight: geometry.viewportHeight
+                )
+                scheduleStreamingBottomFollow()
+            }
+            .onScrollPhaseChange { oldPhase, newPhase, context in
+                handleTranscriptScrollPhase(
+                    oldPhase: oldPhase,
+                    newPhase: newPhase,
+                    geometry: context.geometry
+                )
+            }
             // Discrete pin region only — continuous CGFloat distances fire every
             // pixel and are unnecessary for free-scroll smoothness.
             .onScrollGeometryChange(for: TranscriptPinRegion.self) { geometry in
@@ -771,9 +821,16 @@ struct EmptyRectangleOverlay: View {
             }
             .onChange(of: chat.scrollTick) { _, _ in
                 // Load / new-chat / explicit requestScrollToBottom while idle.
-                // Never while streaming — defaultScrollAnchor owns that path.
+                // Never while streaming -- semantic positioning owns that path.
                 guard isPinnedToBottom, !chat.isGenerating else { return }
                 scheduleForceStickToBottom(proxy: proxy)
+            }
+            .onDisappear {
+                cancelStreamingBottomFollow()
+                isTranscriptScrolling = false
+                lastTranscriptPointerLocation = nil
+                hoveredUserMessageID = nil
+                performanceMonitor.cancelScroll()
             }
         }
     }
@@ -784,6 +841,55 @@ struct EmptyRectangleOverlay: View {
         case nearBottom
         /// Anywhere else in the scrollable range.
         case awayFromBottom
+    }
+
+    private struct TranscriptLayoutGeometry: Equatable {
+        let contentHeight: Int
+        let viewportHeight: Int
+    }
+
+    private func handleTranscriptScrollPhase(
+        oldPhase: ScrollPhase,
+        newPhase: ScrollPhase,
+        geometry: ScrollGeometry
+    ) {
+        if newPhase == .tracking || newPhase == .interacting {
+            transcriptScrollPosition.isPositionedByUser = true
+            cancelStreamingBottomFollow()
+        }
+
+        let wasScrolling = oldPhase.isScrolling
+        let isScrolling = newPhase.isScrolling
+        guard wasScrolling != isScrolling else { return }
+        isTranscriptScrolling = isScrolling
+
+        let contentOffset = Int(
+            (geometry.contentOffset.y + geometry.contentInsets.top).rounded()
+        )
+        let contentHeight = Int(geometry.contentSize.height.rounded())
+        let viewportHeight = Int(geometry.containerSize.height.rounded())
+        if isScrolling {
+            lastTranscriptPointerLocation = NSEvent.mouseLocation
+            hoveredUserMessageID = nil
+            performanceMonitor.beginScroll(
+                contentOffset: contentOffset,
+                contentHeight: contentHeight,
+                streamUpdates: chat.streamedTranscriptUpdateCount
+            )
+        } else {
+            if transcriptDistanceFromBottom(in: geometry)
+                <= Self.transcriptRepinThreshold {
+                positionTranscriptAtBottom()
+            }
+            performanceMonitor.endScroll(
+                messages: chat.messages,
+                contentOffset: contentOffset,
+                contentHeight: contentHeight,
+                viewportHeight: viewportHeight,
+                streamUpdates: chat.streamedTranscriptUpdateCount,
+                isGenerating: chat.isGenerating
+            )
+        }
     }
 
     private func transcriptPinRegion(in geometry: ScrollGeometry) -> TranscriptPinRegion {
@@ -806,11 +912,28 @@ struct EmptyRectangleOverlay: View {
         return distance <= Self.transcriptRepinThreshold ? .nearBottom : .awayFromBottom
     }
 
+    private func transcriptDistanceFromBottom(in geometry: ScrollGeometry) -> CGFloat {
+        let normalizedOffset = max(
+            0,
+            geometry.contentOffset.y + geometry.contentInsets.top
+        )
+        let maximumOffset = max(
+            0,
+            geometry.contentSize.height
+                + geometry.contentInsets.top
+                + geometry.contentInsets.bottom
+                - geometry.containerSize.height
+        )
+        return max(0, maximumOffset - normalizedOffset)
+    }
+
     /// Pin bookkeeping only — no scrollTo, no logging on the scroll hot path.
     private func handleTranscriptPinRegion(_ region: TranscriptPinRegion) {
         switch region {
         case .awayFromBottom:
-            if isPinnedToBottom {
+            // Content growth can transiently move the measured bottom without
+            // any user input. Only genuine user positioning releases the pin.
+            if isPinnedToBottom, transcriptScrollPosition.isPositionedByUser {
                 isPinnedToBottom = false
             }
         case .nearBottom:
@@ -841,7 +964,48 @@ struct EmptyRectangleOverlay: View {
     /// per-token scroll path.
     private func pinTranscriptToBottom() {
         isPinnedToBottom = true
+        positionTranscriptAtBottom()
         forceStickGeneration &+= 1
+    }
+
+    private func positionTranscriptAtBottom() {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        transaction.animation = nil
+        withTransaction(transaction) {
+            transcriptScrollPosition.scrollTo(edge: .bottom)
+        }
+    }
+
+    private func scheduleStreamingBottomFollow() {
+        guard isPinnedToBottom, chat.isGenerating, !isTranscriptScrolling else {
+            return
+        }
+        guard streamFollowTask == nil else { return }
+
+        streamFollowGeneration &+= 1
+        let generation = streamFollowGeneration
+        streamFollowTask = Task { @MainActor in
+            do {
+                try await Task.sleep(for: .milliseconds(16))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, generation == streamFollowGeneration else {
+                return
+            }
+            streamFollowTask = nil
+            guard isPinnedToBottom, chat.isGenerating, !isTranscriptScrolling else {
+                return
+            }
+            positionTranscriptAtBottom()
+        }
+    }
+
+    private func cancelStreamingBottomFollow() {
+        streamFollowGeneration &+= 1
+        streamFollowTask?.cancel()
+        streamFollowTask = nil
     }
 
     @ViewBuilder
@@ -873,11 +1037,7 @@ struct EmptyRectangleOverlay: View {
                 .frame(maxWidth: 400, alignment: .trailing)
                 .contentShape(Rectangle())
                 .onHover { isHovering in
-                    if isHovering {
-                        hoveredUserMessageID = message.id
-                    } else if hoveredUserMessageID == message.id {
-                        hoveredUserMessageID = nil
-                    }
+                    updateUserMessageHover(message.id, isHovering: isHovering)
                 }
             }
 
@@ -931,6 +1091,20 @@ struct EmptyRectangleOverlay: View {
 
         case .system:
             EmptyView()
+        }
+    }
+
+    private func updateUserMessageHover(_ messageID: UUID, isHovering: Bool) {
+        let pointerLocation = NSEvent.mouseLocation
+        if isTranscriptScrolling {
+            guard pointerLocation != lastTranscriptPointerLocation else { return }
+        }
+        lastTranscriptPointerLocation = pointerLocation
+
+        if isHovering {
+            hoveredUserMessageID = messageID
+        } else if hoveredUserMessageID == messageID {
+            hoveredUserMessageID = nil
         }
     }
 
@@ -1190,6 +1364,7 @@ struct EmptyRectangleOverlay: View {
     private func assistantBody(_ message: ChatMessage) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             AgentActivityPanel(
+                isExpanded: agentActivityExpandedBinding(for: message),
                 activities: message.agentActivities,
                 workStartedAt: message.agentWorkStartedAt ?? message.timestamp,
                 workEndedAt: message.agentWorkEndedAt,
@@ -1209,6 +1384,20 @@ struct EmptyRectangleOverlay: View {
                 markdownResponse(message.content)
             }
         }
+    }
+
+    private func agentActivityExpandedBinding(
+        for message: ChatMessage
+    ) -> Binding<Bool> {
+        Binding(
+            get: {
+                agentActivityExpansionOverrides[message.id]
+                    ?? (!quickChatPreferences.alwaysCollapsesAgentWork
+                        && (message.agentWorkEndedAt == nil
+                            || !quickChatPreferences.automaticallyCollapsesAgentWork))
+            },
+            set: { agentActivityExpansionOverrides[message.id] = $0 }
+        )
     }
 
     private func markdownResponse(_ markdown: String) -> some View {
@@ -1985,7 +2174,19 @@ struct EmptyRectangleOverlay: View {
         onRequestDismiss()
     }
 
-    private func startNewChat(reason: String = "⌘N") {
+    private func startNewChatFromShortcut() {
+        let isAlreadyInNewChat = !isShowingHistory
+            && chat.messages.isEmpty
+            && !hasComposerContent
+            && editingUserMessageID == nil
+        guard !isAlreadyInNewChat else {
+            HotkeyLogger.log("⌘N ignored (already in a new chat)")
+            return
+        }
+        startNewChat(reason: "⌘N", showsNotice: true)
+    }
+
+    private func startNewChat(reason: String, showsNotice: Bool) {
         if editingUserMessageID != nil {
             discardUserMessageEdit()
         }
@@ -1999,9 +2200,14 @@ struct EmptyRectangleOverlay: View {
         draftAttachments = []
         revealedDraftAttachmentIDs = []
         cancelAllAttachmentConversions()
+        agentActivityExpansionOverrides.removeAll()
         pinTranscriptToBottom()
         chat.startNewChat()
-        showNewChatStartedNotice()
+        if showsNotice {
+            showNewChatStartedNotice()
+        } else {
+            cancelNewChatNotice()
+        }
         focusComposer()
         HotkeyLogger.log("\(reason) new chat")
     }
@@ -2017,7 +2223,7 @@ struct EmptyRectangleOverlay: View {
 
         newChatNoticeTask = Task { @MainActor in
             do {
-                try await Task.sleep(for: .milliseconds(750))
+                try await Task.sleep(for: .milliseconds(450))
             } catch {
                 return
             }
@@ -2058,7 +2264,7 @@ struct EmptyRectangleOverlay: View {
             HotkeyLogger.log("auto inactivity new chat skipped (already empty)")
             return
         }
-        startNewChat(reason: "auto inactivity")
+        startNewChat(reason: "auto inactivity", showsNotice: false)
     }
 
     private func handlePrimarySendAction() {
@@ -2165,6 +2371,192 @@ struct EmptyRectangleOverlay: View {
     private func resetPromptHistoryNavigation() {
         promptHistoryIndex = nil
         draftBeforeHistoryNavigation = ""
+    }
+}
+
+private struct TranscriptScrollViewConfigurator: NSViewRepresentable {
+    let estimatedContentHeight: CGFloat
+
+    func makeNSView(context: Context) -> TranscriptScrollViewProbe {
+        let probe = TranscriptScrollViewProbe()
+        probe.estimatedContentHeight = estimatedContentHeight
+        return probe
+    }
+
+    func updateNSView(
+        _ nsView: TranscriptScrollViewProbe,
+        context: Context
+    ) {
+        nsView.estimatedContentHeight = estimatedContentHeight
+        nsView.configureEnclosingScrollView()
+    }
+}
+
+private final class TranscriptScrollViewProbe: NSView {
+    var estimatedContentHeight: CGFloat = 0 {
+        didSet {
+            guard oldValue != estimatedContentHeight,
+                  let scroller = configuredScrollView?.verticalScroller
+                    as? ThinTranscriptScroller else { return }
+            scroller.estimatedContentHeight = estimatedContentHeight
+        }
+    }
+
+    private weak var configuredScrollView: NSScrollView?
+    private var isConfigurationScheduled = false
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        configureEnclosingScrollView()
+    }
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        configureEnclosingScrollView()
+    }
+
+    func configureEnclosingScrollView() {
+        let currentScrollView = containingScrollView()
+        if let configuredScrollView,
+           let currentScrollView,
+           configuredScrollView === currentScrollView,
+           configuredScrollView.scrollerStyle == .overlay,
+           configuredScrollView.verticalScroller is ThinTranscriptScroller {
+            return
+        }
+        guard !isConfigurationScheduled else { return }
+        isConfigurationScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.isConfigurationScheduled = false
+            guard let scrollView = self.containingScrollView() else {
+                return
+            }
+            scrollView.scrollerStyle = .overlay
+            scrollView.hasVerticalScroller = true
+            if !(scrollView.verticalScroller is ThinTranscriptScroller) {
+                let scroller = ThinTranscriptScroller()
+                scroller.controlSize = .mini
+                scroller.knobStyle = .default
+                scroller.estimatedContentHeight = estimatedContentHeight
+                scroller.owningScrollView = scrollView
+                scrollView.verticalScroller = scroller
+                scrollView.reflectScrolledClipView(scrollView.contentView)
+            } else if let scroller = scrollView.verticalScroller
+                as? ThinTranscriptScroller {
+                scroller.estimatedContentHeight = estimatedContentHeight
+                scroller.owningScrollView = scrollView
+            }
+            self.configuredScrollView = scrollView
+        }
+    }
+
+    private func containingScrollView() -> NSScrollView? {
+        var candidate: NSView? = self
+        while let view = candidate {
+            if let scrollView = view as? NSScrollView {
+                return scrollView
+            }
+            candidate = view.superview
+        }
+        return nil
+    }
+}
+
+private final class ThinTranscriptScroller: NSScroller {
+    private static let knobWidth: CGFloat = 4
+
+    weak var owningScrollView: NSScrollView? {
+        didSet {
+            applyStableKnobProportion()
+        }
+    }
+    var estimatedContentHeight: CGFloat = 0 {
+        didSet {
+            guard oldValue != estimatedContentHeight else { return }
+            applyStableKnobProportion()
+            needsDisplay = true
+        }
+    }
+    override var knobProportion: CGFloat {
+        get { super.knobProportion }
+        set {
+            actualKnobProportion = newValue
+            applyStableKnobProportion()
+        }
+    }
+    private var actualKnobProportion: CGFloat = 1
+    private var isPointerInside = false
+    private var hoverTrackingArea: NSTrackingArea?
+
+    override class var isCompatibleWithOverlayScrollers: Bool {
+        self == ThinTranscriptScroller.self
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea {
+            removeTrackingArea(hoverTrackingArea)
+        }
+        let trackingArea = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(trackingArea)
+        hoverTrackingArea = trackingArea
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isPointerInside = true
+        needsDisplay = true
+        super.mouseEntered(with: event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isPointerInside = false
+        needsDisplay = true
+        super.mouseExited(with: event)
+    }
+
+    override func drawKnob() {
+        let hitRect = super.rect(for: .knob)
+        guard !hitRect.isEmpty else { return }
+
+        let knobRect = NSRect(
+            x: hitRect.midX - Self.knobWidth / 2,
+            y: hitRect.minY,
+            width: Self.knobWidth,
+            height: hitRect.height
+        )
+        NSColor.tertiaryLabelColor.withAlphaComponent(
+            isPointerInside ? 0.42 : 0.16
+        ).setFill()
+        NSBezierPath(
+            roundedRect: knobRect,
+            xRadius: Self.knobWidth / 2,
+            yRadius: Self.knobWidth / 2
+        ).fill()
+    }
+
+    override func drawKnobSlot(in slotRect: NSRect, highlight flag: Bool) {
+        // The transcript uses a floating thumb without a track or gutter.
+    }
+
+    private func applyStableKnobProportion() {
+        guard actualKnobProportion < 1,
+              let scrollView = owningScrollView,
+              estimatedContentHeight > 0 else {
+            super.knobProportion = actualKnobProportion
+            return
+        }
+
+        let viewportHeight = scrollView.contentView.bounds.height
+        super.knobProportion = min(
+            1,
+            viewportHeight / max(viewportHeight, estimatedContentHeight)
+        )
     }
 }
 
@@ -2925,6 +3317,7 @@ private enum AgentWorkPhase: Equatable {
 
 /// Step-by-step agent activity: tools + streamed model chain-of-thought.
 private struct AgentActivityPanel: View {
+    @Binding var isExpanded: Bool
     let activities: [QuickChatClient.AgentActivity]
     let workStartedAt: Date
     let workEndedAt: Date?
@@ -2934,9 +3327,8 @@ private struct AgentActivityPanel: View {
     let hasResponse: Bool
     let onOpenLink: (URL) -> Void
 
-    @State private var isExpanded: Bool
-
     init(
+        isExpanded: Binding<Bool>,
         activities: [QuickChatClient.AgentActivity],
         workStartedAt: Date,
         workEndedAt: Date?,
@@ -2946,6 +3338,7 @@ private struct AgentActivityPanel: View {
         hasResponse: Bool,
         onOpenLink: @escaping (URL) -> Void
     ) {
+        _isExpanded = isExpanded
         self.activities = activities
         self.workStartedAt = workStartedAt
         self.workEndedAt = workEndedAt
@@ -2954,9 +3347,6 @@ private struct AgentActivityPanel: View {
         self.alwaysCollapses = alwaysCollapses
         self.hasResponse = hasResponse
         self.onOpenLink = onOpenLink
-        _isExpanded = State(
-            initialValue: !alwaysCollapses && (workEndedAt == nil || !automaticallyCollapses)
-        )
     }
 
     private var workPhase: AgentWorkPhase {

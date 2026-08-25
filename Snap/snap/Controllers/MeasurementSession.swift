@@ -324,9 +324,31 @@ final class MeasurementSession: NSObject, ObservableObject {
         handleEscape()
     }
 
+    /// Native system selectors need Snap chrome and input handling gone before
+    /// they begin, rather than waiting for the normal Escape fade to complete.
+    func prepareForSystemSelector() {
+        guard isLiveMeasurementActive else { return }
+        _ = takeFocusRestoration()
+
+        let state = AppState.shared
+        if isRestoredSelectionMode
+            || (state.heldMeasurements.isEmpty && state.guides.isEmpty) {
+            state.stopMeasuring()
+        } else {
+            suspendLiveMeasurement()
+        }
+    }
+
+    func withMeasurementOverlaysInvisible<T>(
+        _ body: () async throws -> T
+    ) async rethrows -> T {
+        try await overlayController.withOverlaysInvisible(body)
+    }
+
     private func suspendLiveMeasurement() {
         guard isRunning, isLiveMeasurementActive else { return }
         isLiveMeasurementActive = false
+        isEscapeTransitioning = false
         HotkeyManager.shared.setToleranceAdjustmentEnabled(false)
 
         overlayController.stopDisplayLink()
@@ -527,8 +549,10 @@ final class MeasurementSession: NSObject, ObservableObject {
         }
         // Claim the operation immediately so every stop trigger shares one handoff.
         guard case let .recording(operationID) = selectionRecordingPhase else { return }
-        let completionFocusRestoration = ApplicationFocusRestoration.capture()
-        defer { completionFocusRestoration.restore() }
+        let completionFocusRestoration = ColorSamplerService.shared.isActive
+            ? nil
+            : ApplicationFocusRestoration.capture()
+        defer { completionFocusRestoration?.restore() }
         let recordingSessionRevision = sessionRevision
         let recordedRegion = currentSelectionRect()
         selectionRecordingPhase = .finalizing(operationID)
@@ -751,6 +775,17 @@ final class MeasurementSession: NSObject, ObservableObject {
         guard paused != isSelectionRecordingPaused else { return }
         isSelectionRecordingPaused = paused
         renderOverlayImmediately()
+    }
+
+    @discardableResult
+    func recordingCaptureDidFail(operationID: UUID) -> Bool {
+        guard selectionRecordingPhase == .starting(operationID)
+                || selectionRecordingPhase == .recording(operationID) else { return false }
+        selectionRecordingPhase = .idle
+        isSelectionRecordingPaused = false
+        restoreSelectionRecordingUI()
+        AppState.shared.showToast("Recording stopped unexpectedly")
+        return true
     }
 
     private func isCurrentRecordingFinalization(

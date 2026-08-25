@@ -54,8 +54,12 @@ final class FullScreenRecordingService: ObservableObject {
             return
         }
 
-        let focusRestoration = ApplicationFocusRestoration.capture()
-        defer { focusRestoration.restore() }
+        let pickerLease = ColorPickerSession.shared.beginCaptureLease()
+        defer { ColorPickerSession.shared.endCaptureLease(pickerLease) }
+        let focusRestoration = ColorSamplerService.shared.isActive
+            ? nil
+            : ApplicationFocusRestoration.capture()
+        defer { focusRestoration?.restore() }
         let operationID = UUID()
         phase = .starting(operationID)
 
@@ -68,7 +72,9 @@ final class FullScreenRecordingService: ObservableObject {
         }
 
         let mouse = NSEvent.mouseLocation
-        let screen = ScreenGeometry.screen(containing: mouse)
+        let screen = pickerLease.displayID.flatMap {
+            ScreenGeometry.screen(displayID: $0)
+        } ?? ScreenGeometry.screen(containing: mouse)
         guard let screen else {
             phase = .idle
             state.showToast("No display to record")
@@ -79,6 +85,7 @@ final class FullScreenRecordingService: ObservableObject {
             try await RegionRecorder.shared.startFullDisplay(
                 screen: screen,
                 excludingWindowNumbers: CaptureExclusionRegistry.shared.windowNumbers,
+                pickerLease: pickerLease,
                 operationID: operationID
             )
             guard phase == .starting(operationID) else {
@@ -120,8 +127,10 @@ final class FullScreenRecordingService: ObservableObject {
         let state = AppState.shared
         guard state.isRecordingScreen,
               case let .recording(operationID) = phase else { return }
-        let focusRestoration = ApplicationFocusRestoration.capture()
-        defer { focusRestoration.restore() }
+        let focusRestoration = ColorSamplerService.shared.isActive
+            ? nil
+            : ApplicationFocusRestoration.capture()
+        defer { focusRestoration?.restore() }
         phase = .finalizing(operationID)
         defer {
             if phase == .finalizing(operationID) { phase = .idle }
@@ -253,6 +262,19 @@ final class FullScreenRecordingService: ObservableObject {
         }
         guard AppState.shared.isRecordingScreen else { return }
         await stop()
+    }
+
+    @discardableResult
+    func recordingCaptureDidFail(operationID: UUID) -> Bool {
+        guard phase == .starting(operationID)
+                || phase == .recording(operationID) else { return false }
+        phase = .idle
+        recordedScreenFrame = nil
+        preferredScreen = nil
+        AppState.shared.isRecordingScreen = false
+        RecordingStopStatusItem.shared.hide()
+        AppState.shared.showToast("Recording stopped unexpectedly")
+        return true
     }
 
 }
