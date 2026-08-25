@@ -65,5 +65,6 @@ final class QuickChatController {
         panel.hide()
         QuickChatPreferences.shared.stopOpenCode()
         OpenCodeServerManager.shared.stop(force: true)
+        ChatHistoryStore.flushPendingWrites()
     }
 }

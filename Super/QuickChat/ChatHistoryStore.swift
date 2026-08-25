@@ -11,7 +11,7 @@ import Observation
 @MainActor
 @Observable
 final class ChatHistoryStore {
-    struct Conversation: Identifiable, Codable {
+    struct Conversation: Identifiable, Codable, Sendable {
         let id: UUID
         let startedAt: Date
         var updatedAt: Date
@@ -50,15 +50,21 @@ final class ChatHistoryStore {
         }
     }
 
-    struct DeletedConversation {
+    struct DeletedConversation: Sendable {
         let conversation: Conversation
         let index: Int
     }
 
-    private(set) var conversations: [Conversation]
+    private(set) var conversations: [Conversation] = []
+    private(set) var isLoading = true
+    private(set) var loadFailed = false
 
     init() {
-        conversations = Self.load()
+        Self.persistence.load { [weak self] loaded in
+            Task { @MainActor [weak self] in
+                self?.finishLoading(loaded)
+            }
+        }
     }
 
     func upsert(id: UUID, messages: [ChatMessage]) {
@@ -127,6 +133,30 @@ final class ChatHistoryStore {
     }
 
     private func save() {
+        Self.persistence.enqueueSave(
+            conversations,
+            mergingLoadedHistory: isLoading
+        )
+    }
+
+    private func finishLoading(_ loaded: [Conversation]?) {
+        guard isLoading else { return }
+
+        loadFailed = loaded == nil
+        let loaded = loaded ?? []
+        if conversations.isEmpty {
+            conversations = loaded
+        } else {
+            conversations = Self.merged(loaded, with: conversations)
+        }
+        isLoading = false
+    }
+
+    nonisolated static func flushPendingWrites() {
+        persistence.flush()
+    }
+
+    fileprivate nonisolated static func save(_ conversations: [Conversation]) -> Bool {
         let saveStart = DispatchTime.now().uptimeNanoseconds
         do {
             let directory = Self.storeURL.deletingLastPathComponent()
@@ -141,45 +171,116 @@ final class ChatHistoryStore {
             try data.write(to: Self.storeURL, options: .atomic)
             let writeMilliseconds = Self.milliseconds(since: writeStart)
             let messageCount = conversations.reduce(0) { $0 + $1.messages.count }
-            HotkeyLogger.log(
+            log(
                 "perf.ui.history.persist conversations=\(conversations.count) messages=\(messageCount) bytes=\(data.count) encodeMs=\(encodeMilliseconds) writeMs=\(writeMilliseconds) totalMs=\(Self.milliseconds(since: saveStart))"
             )
+            return true
         } catch {
-            HotkeyLogger.log(
+            log(
                 "failed saving chat history: \(error.localizedDescription)"
             )
+            return false
         }
     }
 
-    private static func load() -> [Conversation] {
+    fileprivate nonisolated static func load() -> [Conversation]? {
         let loadStart = DispatchTime.now().uptimeNanoseconds
+        let data: Data
         do {
-            let data = try Data(contentsOf: storeURL)
-            let decodeStart = DispatchTime.now().uptimeNanoseconds
-            let loaded = try JSONDecoder().decode([Conversation].self, from: data)
-            let decodeMilliseconds = milliseconds(since: decodeStart)
-            let sorted = loaded.sorted {
-                if $0.updatedAt == $1.updatedAt {
-                    return $0.startedAt > $1.startedAt
-                }
-                return $0.updatedAt > $1.updatedAt
-            }
-            let messageCount = sorted.reduce(0) { $0 + $1.messages.count }
-            HotkeyLogger.log(
-                "perf.ui.history.load conversations=\(sorted.count) messages=\(messageCount) bytes=\(data.count) decodeMs=\(decodeMilliseconds) totalMs=\(milliseconds(since: loadStart))"
-            )
-            return sorted
+            data = try Data(contentsOf: storeURL)
         } catch where (error as? CocoaError)?.code == .fileReadNoSuchFile {
             return []
         } catch {
-            HotkeyLogger.log(
+            log(
+                "failed reading chat history: \(error.localizedDescription)"
+            )
+            return nil
+        }
+
+        do {
+            let decodeStart = DispatchTime.now().uptimeNanoseconds
+            let loaded = try JSONDecoder().decode([Conversation].self, from: data)
+            let decodeMilliseconds = milliseconds(since: decodeStart)
+            let sorted = merged([], with: loaded)
+            let messageCount = sorted.reduce(0) { $0 + $1.messages.count }
+            log(
+                "perf.ui.history.load conversations=\(sorted.count) messages=\(messageCount) bytes=\(data.count) decodeMs=\(decodeMilliseconds) totalMs=\(milliseconds(since: loadStart))"
+            )
+            return sorted
+        } catch {
+            log(
                 "failed loading chat history: \(error.localizedDescription)"
             )
-            return []
+            return moveCorruptStoreAside() ? [] : nil
         }
     }
 
-    private static let storeURL: URL = {
+    fileprivate nonisolated static func merged(
+        _ existing: [Conversation],
+        with updates: [Conversation]
+    ) -> [Conversation] {
+        var conversationsByID: [UUID: Conversation] = [:]
+        for conversation in existing {
+            if let current = conversationsByID[conversation.id],
+               !isNewer(conversation, than: current) {
+                continue
+            }
+            conversationsByID[conversation.id] = conversation
+        }
+
+        var updatesByID: [UUID: Conversation] = [:]
+        for conversation in updates {
+            if let current = updatesByID[conversation.id],
+               !isNewer(conversation, than: current) {
+                continue
+            }
+            updatesByID[conversation.id] = conversation
+        }
+        for (id, conversation) in updatesByID {
+            // In-memory updates win over loaded data even if their timestamps match.
+            conversationsByID[id] = conversation
+        }
+        return conversationsByID.values.sorted {
+            if $0.updatedAt == $1.updatedAt {
+                if $0.startedAt == $1.startedAt {
+                    return $0.id.uuidString > $1.id.uuidString
+                }
+                return $0.startedAt > $1.startedAt
+            }
+            return $0.updatedAt > $1.updatedAt
+        }
+    }
+
+    private nonisolated static func isNewer(
+        _ candidate: Conversation,
+        than current: Conversation
+    ) -> Bool {
+        if candidate.updatedAt == current.updatedAt {
+            return candidate.startedAt >= current.startedAt
+        }
+        return candidate.updatedAt > current.updatedAt
+    }
+
+    private nonisolated static func moveCorruptStoreAside() -> Bool {
+        let backupURL = storeURL.deletingLastPathComponent().appendingPathComponent(
+            "\(storeURL.deletingPathExtension().lastPathComponent).corrupt-\(UUID().uuidString).json",
+            isDirectory: false
+        )
+        do {
+            try FileManager.default.moveItem(at: storeURL, to: backupURL)
+            log("moved corrupt chat history to \(backupURL.lastPathComponent)")
+            return true
+        } catch {
+            log(
+                "failed preserving corrupt chat history: \(error.localizedDescription)"
+            )
+            return false
+        }
+    }
+
+    private nonisolated static let persistence = ChatHistoryPersistence()
+
+    private nonisolated static let storeURL: URL = {
         let root = FileManager.default.urls(
             for: .applicationSupportDirectory,
             in: .userDomainMask
@@ -190,8 +291,166 @@ final class ChatHistoryStore {
             .appendingPathComponent("chat-history-v1.json", isDirectory: false)
     }()
 
-    private static func milliseconds(since startedAtNanoseconds: UInt64) -> Int {
+    private nonisolated static func milliseconds(since startedAtNanoseconds: UInt64) -> Int {
         let elapsed = DispatchTime.now().uptimeNanoseconds - startedAtNanoseconds
         return Int(elapsed / 1_000_000)
+    }
+
+    fileprivate nonisolated static func log(_ message: String) {
+        Task { @MainActor in
+            HotkeyLogger.log(message)
+        }
+    }
+}
+
+private nonisolated final class ChatHistoryPersistence: @unchecked Sendable {
+    typealias Conversation = ChatHistoryStore.Conversation
+
+    private struct SaveRequest {
+        let conversations: [Conversation]
+        let mergingLoadedHistory: Bool
+        let failedAttempts: Int
+
+        var retry: SaveRequest {
+            SaveRequest(
+                conversations: conversations,
+                mergingLoadedHistory: mergingLoadedHistory,
+                failedAttempts: failedAttempts + 1
+            )
+        }
+    }
+
+    private let queue = DispatchQueue(
+        label: "bartoszbak.org.Super.quick-chat-history",
+        qos: .utility
+    )
+    private let condition = NSCondition()
+    private var loadStarted = false
+    private var loadFinished = false
+    private var loadedConversations: [Conversation]?
+    private var loadCompletions: [@Sendable ([Conversation]?) -> Void] = []
+    private var pendingSave: SaveRequest?
+    private var saveWorkerRunning = false
+
+    func load(completion: @escaping @Sendable ([Conversation]?) -> Void) {
+        condition.lock()
+        if loadFinished {
+            let conversations = loadedConversations
+            condition.unlock()
+            completion(conversations)
+            return
+        }
+        loadCompletions.append(completion)
+        let shouldStart = !loadStarted
+        loadStarted = true
+        condition.unlock()
+
+        if shouldStart {
+            queue.async { [self] in
+                performLoad()
+            }
+        }
+    }
+
+    func enqueueSave(
+        _ conversations: [Conversation],
+        mergingLoadedHistory: Bool
+    ) {
+        condition.lock()
+        pendingSave = SaveRequest(
+            conversations: conversations,
+            mergingLoadedHistory: mergingLoadedHistory,
+            failedAttempts: 0
+        )
+        let shouldStartLoad = !loadStarted
+        loadStarted = true
+        let shouldStartWorker = loadFinished && !saveWorkerRunning
+        saveWorkerRunning = true
+        condition.unlock()
+
+        if shouldStartLoad {
+            queue.async { [self] in
+                performLoad()
+            }
+        }
+        if shouldStartWorker {
+            queue.async { [self] in
+                drainSaves()
+            }
+        }
+    }
+
+    func flush() {
+        condition.lock()
+        while saveWorkerRunning {
+            condition.wait()
+        }
+        condition.unlock()
+    }
+
+    private func performLoad() {
+        let conversations = ChatHistoryStore.load()
+
+        condition.lock()
+        loadedConversations = conversations
+        loadFinished = true
+        let completions = loadCompletions
+        loadCompletions.removeAll()
+        let shouldDrainSaves = saveWorkerRunning && pendingSave != nil
+        condition.broadcast()
+        condition.unlock()
+
+        for completion in completions {
+            completion(conversations)
+        }
+        if shouldDrainSaves {
+            drainSaves()
+        }
+    }
+
+    private func drainSaves() {
+        while true {
+            condition.lock()
+            guard let request = pendingSave else {
+                saveWorkerRunning = false
+                condition.broadcast()
+                condition.unlock()
+                return
+            }
+            pendingSave = nil
+            let existing = loadedConversations
+            condition.unlock()
+
+            guard let existing else {
+                ChatHistoryStore.log(
+                    "skipped saving chat history because the existing file could not be loaded"
+                )
+                continue
+            }
+            let conversations = request.mergingLoadedHistory
+                ? ChatHistoryStore.merged(existing, with: request.conversations)
+                : request.conversations
+            guard ChatHistoryStore.save(conversations) else {
+                condition.lock()
+                let shouldRetry = pendingSave == nil && request.failedAttempts < 1
+                if shouldRetry {
+                    pendingSave = request.retry
+                }
+                condition.unlock()
+
+                if shouldRetry {
+                    ChatHistoryStore.log("retrying failed chat history save")
+                    queue.asyncAfter(deadline: .now() + 0.5) { [self] in
+                        drainSaves()
+                    }
+                    return
+                }
+                continue
+            }
+
+            condition.lock()
+            loadedConversations = conversations
+            condition.unlock()
+        }
     }
 }

@@ -92,6 +92,13 @@
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		C90000010000000100000050 /* Exceptions for "Super" folder in "Super" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+			);
+			target = 4EBE48472FE9A8CD00188242 /* Super */;
+		};
 		A1B2C3D40000000100000050 /* Exceptions for "SuperFinderSync" folder in "SuperFinderSync" target */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
@@ -112,6 +119,9 @@
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		4EBE484A2FE9A8CD00188242 /* Super */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				C90000010000000100000050 /* Exceptions for "Super" folder in "Super" target */,
+			);
 			path = Super;
 			sourceTree = "<group>";
 		};
@@ -555,6 +565,7 @@
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Super/Info.plist;
 				INFOPLIST_KEY_LSUIElement = YES;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -587,6 +598,7 @@
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Super/Info.plist;
 				INFOPLIST_KEY_LSUIElement = YES;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				LD_RUNPATH_SEARCH_PATHS = (

@@ -393,7 +393,18 @@ struct EmptyRectangleOverlay: View {
 
             ScrollViewReader { proxy in
                 ScrollView {
-                    if filteredHistory.isEmpty {
+                    if historyStore.isLoading {
+                        ProgressView()
+                            .controlSize(.small)
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 48)
+                    } else if historyStore.loadFailed {
+                        Text("Chat history couldn’t be loaded")
+                            .font(.system(size: 14))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 48)
+                    } else if filteredHistory.isEmpty {
                         Text(
                             historySearch.isEmpty
                                 ? "No chat history yet"
@@ -425,6 +436,9 @@ struct EmptyRectangleOverlay: View {
             }
         }
         .onChange(of: historySearch) { _, _ in
+            ensureValidHistorySelection()
+        }
+        .onChange(of: historyStore.conversations.map(\.id)) { _, _ in
             ensureValidHistorySelection()
         }
     }
@@ -1084,6 +1098,7 @@ struct EmptyRectangleOverlay: View {
                         onRedo: {
                             pinTranscriptToBottom()
                             chat.regenerateMessage(message.id)
+                            persistCurrentConversation()
                         }
                     )
                 }
@@ -1292,6 +1307,7 @@ struct EmptyRectangleOverlay: View {
                 content: editedUserMessage,
                 attachments: editedUserAttachments
             ) else { return }
+            persistCurrentConversation()
             resetUserMessageEditState()
             pinTranscriptToBottom()
         }
@@ -2332,6 +2348,7 @@ struct EmptyRectangleOverlay: View {
         cancelAllAttachmentConversions()
         // Clearing draft would cancel a queue via onChange — queue already cleared.
         chat.sendUserMessage(text, attachments: attachments)
+        persistCurrentConversation()
         focusComposer()
     }
 
