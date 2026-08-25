@@ -37,7 +37,7 @@ struct SuperApp: App {
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
         .windowToolbarStyle(.unified)
-        .defaultSize(width: 720, height: 440)
+        .defaultSize(width: 720, height: 500)
         .windowResizability(.contentSize)
     }
 }

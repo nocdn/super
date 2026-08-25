@@ -35,8 +35,9 @@ final class OpenCodeServerManager {
     private var startupID: UUID?
     private var runtimeDirectoryURL: URL?
     private var serverLifetimePipe: Pipe?
-    private var searchAPIKeyURL: URL?
-    private var searchAPIKey = ""
+    private var searchConfigurationURL: URL?
+    private var searchConfiguration = OpenCodeSearchTool.Configuration(nil)
+    private var activeSearchConfiguration: OpenCodeSearchTool.Configuration?
     private var activeChatCount = 0
     private var stopWhenIdle = false
 
@@ -84,13 +85,21 @@ final class OpenCodeServerManager {
 
     func beginChat() {
         stopWhenIdle = false
+        if activeChatCount == 0 {
+            activeSearchConfiguration = searchConfiguration
+        }
         activeChatCount += 1
     }
 
     func endChat() {
         activeChatCount = max(0, activeChatCount - 1)
-        if activeChatCount == 0, stopWhenIdle {
-            stop(force: true)
+        if activeChatCount == 0 {
+            activeSearchConfiguration = nil
+            if stopWhenIdle {
+                stop(force: true)
+            } else {
+                persistSearchConfiguration()
+            }
         }
     }
 
@@ -106,14 +115,23 @@ final class OpenCodeServerManager {
         stopProcess()
     }
 
-    func updateSearchAPIKey(_ apiKey: String) {
-        searchAPIKey = apiKey
-        guard let searchAPIKeyURL else { return }
+    func updateSearchConfiguration(_ configuration: QuickChatSearchConfiguration?) {
+        let configuration = OpenCodeSearchTool.Configuration(configuration)
+        searchConfiguration = configuration
+        guard activeChatCount == 0 else { return }
+        persistSearchConfiguration()
+    }
+
+    private func persistSearchConfiguration() {
+        guard let searchConfigurationURL else { return }
         do {
-            try OpenCodeSearchTool.updateAPIKey(apiKey, at: searchAPIKeyURL)
+            try OpenCodeSearchTool.updateConfiguration(
+                searchConfiguration,
+                at: searchConfigurationURL
+            )
         } catch {
             HotkeyLogger.log(
-                "OpenCode Firecrawl credential update failed: \(error.localizedDescription)"
+                "OpenCode web search configuration update failed: \(error.localizedDescription)"
             )
         }
     }
@@ -150,11 +168,11 @@ final class OpenCodeServerManager {
             ) else {
                 throw ServerError(message: "Super could not secure OpenCode's temporary runtime.")
             }
-            let searchAPIKeyURL = try OpenCodeSearchTool.install(
+            let searchConfigurationURL = try OpenCodeSearchTool.install(
                 in: runtimeDirectory,
-                apiKey: searchAPIKey
+                configuration: activeSearchConfiguration ?? searchConfiguration
             )
-            self.searchAPIKeyURL = searchAPIKeyURL
+            self.searchConfigurationURL = searchConfigurationURL
 
             let port = Int.random(in: 49_152...65_535)
             let username = "super"
@@ -189,7 +207,7 @@ final class OpenCodeServerManager {
                 username: username,
                 password: password,
                 validationNonce: validationNonce,
-                searchAPIKeyURL: searchAPIKeyURL,
+                searchConfigurationURL: searchConfigurationURL,
                 disabledMCPNames: disabledMCPNames
             )
             serverLifetimePipe = lifetimePipe
@@ -280,7 +298,7 @@ final class OpenCodeServerManager {
         username: String,
         password: String,
         validationNonce: String,
-        searchAPIKeyURL: URL,
+        searchConfigurationURL: URL,
         disabledMCPNames: Set<String>
     ) throws -> [String: String] {
         let userHome = FileManager.default.homeDirectoryForCurrentUser.path
@@ -298,7 +316,7 @@ final class OpenCodeServerManager {
         environment["XDG_STATE_HOME"] = runtimeDirectory.appendingPathComponent("state").path
         environment["OPENCODE_SERVER_USERNAME"] = username
         environment["OPENCODE_SERVER_PASSWORD"] = password
-        environment["SUPER_FIRECRAWL_KEY_PATH"] = searchAPIKeyURL.path
+        environment["SUPER_WEB_SEARCH_CONFIG_PATH"] = searchConfigurationURL.path
         environment["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
         environment["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
         environment["OPENCODE_DISABLE_EXTERNAL_SKILLS"] = "1"
@@ -448,7 +466,7 @@ final class OpenCodeServerManager {
 
     private func stopProcess() {
         activeConnection = nil
-        searchAPIKeyURL = nil
+        searchConfigurationURL = nil
         let serverLifetimePipe = self.serverLifetimePipe
         self.serverLifetimePipe = nil
         serverLifetimePipe?.fileHandleForWriting.closeFile()
@@ -661,7 +679,8 @@ enum OpenCodeClient {
                     displayName: "\(model.name) (\(provider.name))",
                     pickerDisplayName: model.name,
                     reasoningEfforts: [.automatic] + variants,
-                    supportsAttachments: model.capabilities.input.image
+                    supportsAttachments: model.capabilities.input.image,
+                    supportsTools: model.capabilities.toolcall ?? false
                 ))
                 providerIDsWithModels.insert(provider.id)
             }
@@ -705,6 +724,7 @@ enum OpenCodeClient {
         }
 
         let serverManager = OpenCodeServerManager.shared
+        serverManager.updateSearchConfiguration(configuration.searchTool)
         serverManager.beginChat()
         defer { serverManager.endChat() }
 
@@ -1351,6 +1371,7 @@ enum OpenCodeClient {
     private struct Capabilities: Decodable {
         let input: InputCapabilities
         let output: OutputCapabilities
+        let toolcall: Bool?
     }
 
     private struct InputCapabilities: Decodable {

@@ -13,17 +13,28 @@ nonisolated struct QuickChatWebSource: Codable, Sendable, Equatable {
     }
 }
 
+nonisolated struct QuickChatWebToolResponse: Sendable {
+    let content: String
+    let sources: [QuickChatWebSource]
+    let sessionID: String?
+
+    init(
+        content: String,
+        sources: [QuickChatWebSource],
+        sessionID: String? = nil
+    ) {
+        self.content = content
+        self.sources = sources
+        self.sessionID = sessionID
+    }
+}
+
 nonisolated enum FirecrawlWebClient {
     private static let searchEndpoint = URL(string: "https://api.firecrawl.dev/v2/search")!
     private static let scrapeEndpoint = URL(string: "https://api.firecrawl.dev/v2/scrape")!
     private static let maximumSearchCharacters = 12_000
     private static let maximumScrapeCharacters = 16_000
     private static let maximumResponseBytes = 5_000_000
-
-    struct ToolResponse: Sendable {
-        let content: String
-        let sources: [QuickChatWebSource]
-    }
 
     struct FirecrawlError: LocalizedError, Sendable {
         let message: String
@@ -34,7 +45,7 @@ nonisolated enum FirecrawlWebClient {
         apiKey: String,
         objective: String,
         queries: [String]
-    ) async throws -> ToolResponse {
+    ) async throws -> QuickChatWebToolResponse {
         let batches = await withTaskGroup(of: IndexedSearch.self) { group in
             for (index, query) in queries.enumerated() {
                 group.addTask {
@@ -107,14 +118,14 @@ nonisolated enum FirecrawlWebClient {
             "Search objective: \(objective)\n\n" + sections.joined(separator: "\n\n"),
             maximumCharacters: maximumSearchCharacters
         )
-        return ToolResponse(content: content, sources: mergedSources(sources))
+        return QuickChatWebToolResponse(content: content, sources: mergedSources(sources))
     }
 
     static func scrape(
         apiKey: String,
         urls: [String],
         objective: String
-    ) async throws -> ToolResponse {
+    ) async throws -> QuickChatWebToolResponse {
         let pages = await withTaskGroup(of: IndexedPage.self) { group in
             for (index, url) in urls.enumerated() {
                 group.addTask {
@@ -181,7 +192,7 @@ nonisolated enum FirecrawlWebClient {
             "Page-reading objective: \(objective)\n\n" + sections.joined(separator: "\n\n"),
             maximumCharacters: maximumScrapeCharacters
         )
-        return ToolResponse(content: content, sources: mergedSources(sources))
+        return QuickChatWebToolResponse(content: content, sources: mergedSources(sources))
     }
 
     private static func post<Response: Decodable>(

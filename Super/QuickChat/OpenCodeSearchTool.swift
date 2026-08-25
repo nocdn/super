@@ -6,7 +6,22 @@ enum OpenCodeSearchTool {
     static let readPagesID = "super_web_read_pages"
     static let allowedIDs = Set([searchID, readPagesID])
 
-    static func install(in runtimeDirectory: URL, apiKey: String) throws -> URL {
+    struct Configuration: Codable {
+        let provider: QuickChatSearchProvider
+        let apiKey: String
+        let parallelMode: QuickChatParallelSearchMode
+
+        init(_ configuration: QuickChatSearchConfiguration?) {
+            provider = configuration?.provider ?? .firecrawl
+            apiKey = configuration?.apiKey ?? ""
+            parallelMode = configuration?.parallelMode ?? .fast
+        }
+    }
+
+    static func install(
+        in runtimeDirectory: URL,
+        configuration: Configuration
+    ) throws -> URL {
         let toolDirectory = runtimeDirectory
             .appendingPathComponent("config/opencode/tool", isDirectory: true)
         try FileManager.default.createDirectory(
@@ -17,24 +32,28 @@ enum OpenCodeSearchTool {
         let toolURL = toolDirectory.appendingPathComponent("super_web.js")
         try source.write(to: toolURL, atomically: true, encoding: .utf8)
 
-        let keyURL = runtimeDirectory.appendingPathComponent("firecrawl-api-key")
-        try updateAPIKey(apiKey, at: keyURL)
-        return keyURL
+        let configurationURL = runtimeDirectory.appendingPathComponent("web-search-config.json")
+        try updateConfiguration(configuration, at: configurationURL)
+        return configurationURL
     }
 
-    static func updateAPIKey(_ apiKey: String, at keyURL: URL) throws {
-        let temporaryURL = keyURL
+    static func updateConfiguration(
+        _ configuration: Configuration,
+        at configurationURL: URL
+    ) throws {
+        let temporaryURL = configurationURL
             .deletingLastPathComponent()
-            .appendingPathComponent(".firecrawl-api-key-\(UUID().uuidString)")
+            .appendingPathComponent(".web-search-config-\(UUID().uuidString)")
+        let data = try JSONEncoder().encode(configuration)
         guard FileManager.default.createFile(
             atPath: temporaryURL.path,
-            contents: Data(apiKey.utf8),
+            contents: data,
             attributes: [.posixPermissions: 0o600]
         ) else {
             throw CocoaError(.fileWriteUnknown)
         }
         defer { try? FileManager.default.removeItem(at: temporaryURL) }
-        guard rename(temporaryURL.path, keyURL.path) == 0 else {
+        guard rename(temporaryURL.path, configurationURL.path) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
     }
@@ -42,47 +61,73 @@ enum OpenCodeSearchTool {
     private static let source = #"""
     import { readFile } from "node:fs/promises"
 
-    const SEARCH_ENDPOINT = "https://api.firecrawl.dev/v2/search"
-    const SCRAPE_ENDPOINT = "https://api.firecrawl.dev/v2/scrape"
+    const FIRECRAWL_SEARCH_ENDPOINT = "https://api.firecrawl.dev/v2/search"
+    const FIRECRAWL_SCRAPE_ENDPOINT = "https://api.firecrawl.dev/v2/scrape"
+    const PARALLEL_SEARCH_ENDPOINT = "https://api.parallel.ai/v1/search"
+    const PARALLEL_EXTRACT_ENDPOINT = "https://api.parallel.ai/v1/extract"
     const MAX_RESPONSE_BYTES = 5_000_000
     const MAX_REQUESTS_PER_SESSION = 12
+    const PARALLEL_MODES = new Set(["turbo", "fast", "basic", "advanced"])
     const requestCounts = new Map()
 
+    function contextID(context) {
+      return context?.sessionID || context?.messageID || "unknown"
+    }
+
+    function parallelSessionID(context) {
+      return `super-${contextID(context)}`.slice(0, 1000)
+    }
+
+    function retainBounded(map, key, value) {
+      map.delete(key)
+      map.set(key, value)
+      if (map.size > 256) map.delete(map.keys().next().value)
+    }
+
     function consumeBudget(context, count) {
-      const id = context?.sessionID || context?.messageID || "unknown"
+      const id = contextID(context)
       const used = requestCounts.get(id) || 0
       if (used + count > MAX_REQUESTS_PER_SESSION) {
         throw new Error(`Super's ${MAX_REQUESTS_PER_SESSION}-request web limit was reached for this response.`)
       }
-      requestCounts.delete(id)
-      requestCounts.set(id, used + count)
-      if (requestCounts.size > 256) requestCounts.delete(requestCounts.keys().next().value)
+      retainBounded(requestCounts, id, used + count)
     }
 
-    async function apiKey() {
-      const path = process.env.SUPER_FIRECRAWL_KEY_PATH
-      if (!path) throw new Error("Super did not configure the Firecrawl credential path.")
-      const key = (await readFile(path, "utf8")).trim()
-      if (!key) throw new Error("Add your Firecrawl API key in Super Settings > Quick Chat.")
-      return key
+    async function configuration() {
+      const path = process.env.SUPER_WEB_SEARCH_CONFIG_PATH
+      if (!path) throw new Error("Super did not configure the web search credential path.")
+      let value
+      try {
+        value = JSON.parse(await readFile(path, "utf8"))
+      } catch {
+        throw new Error("Super's web search configuration could not be read.")
+      }
+      if (value?.provider !== "firecrawl" && value?.provider !== "parallel") {
+        throw new Error("Super configured an unsupported web search provider.")
+      }
+      const apiKey = typeof value.apiKey === "string" ? value.apiKey.trim() : ""
+      const providerName = value.provider === "parallel" ? "Parallel" : "Firecrawl"
+      if (!apiKey) throw new Error(`Add your ${providerName} API key in Super Settings > Quick Chat.`)
+      const parallelMode = PARALLEL_MODES.has(value.parallelMode) ? value.parallelMode : "fast"
+      return { provider: value.provider, providerName, apiKey, parallelMode }
     }
 
-    async function post(endpoint, body, context) {
+    async function post(config, endpoint, body, context) {
       const signals = [AbortSignal.timeout(45_000)]
       if (context?.abort) signals.push(context.abort)
+      const headers = { "Content-Type": "application/json" }
+      if (config.provider === "parallel") headers["x-api-key"] = config.apiKey
+      else headers.Authorization = `Bearer ${config.apiKey}`
       const response = await fetch(endpoint, {
         method: "POST",
         signal: AbortSignal.any(signals),
-        headers: {
-          Authorization: `Bearer ${await apiKey()}`,
-          "Content-Type": "application/json",
-        },
+        headers,
         body: JSON.stringify(body),
       })
       const declaredLength = Number(response.headers.get("content-length"))
       if (Number.isFinite(declaredLength) && declaredLength > MAX_RESPONSE_BYTES) {
         await response.body?.cancel()
-        throw new Error("Firecrawl returned too much content.")
+        throw new Error(`${config.providerName} returned too much content.`)
       }
       const reader = response.body?.getReader()
       const chunks = []
@@ -94,7 +139,7 @@ enum OpenCodeSearchTool {
           length += value.byteLength
           if (length > MAX_RESPONSE_BYTES) {
             await reader.cancel()
-            throw new Error("Firecrawl returned too much content.")
+            throw new Error(`${config.providerName} returned too much content.`)
           }
           chunks.push(value)
         }
@@ -108,15 +153,17 @@ enum OpenCodeSearchTool {
       const text = new TextDecoder().decode(bytes)
       if (!response.ok) {
         if (response.status === 401 || response.status === 403) {
-          throw new Error("Firecrawl rejected the API key.")
+          throw new Error(`${config.providerName} rejected the API key.`)
         }
-        if (response.status === 429) throw new Error("Firecrawl's rate limit was reached.")
-        throw new Error(`Firecrawl HTTP ${response.status}: ${text.slice(0, 2048)}`)
+        if (response.status === 429) {
+          throw new Error(`${config.providerName}'s rate limit was reached.`)
+        }
+        throw new Error(`${config.providerName} HTTP ${response.status}: ${text.slice(0, 2048)}`)
       }
       try {
         return JSON.parse(text)
       } catch {
-        throw new Error("Firecrawl returned malformed JSON.")
+        throw new Error(`${config.providerName} returned malformed JSON.`)
       }
     }
 
@@ -134,8 +181,22 @@ enum OpenCodeSearchTool {
       }
     }
 
+    function clean(value) {
+      return typeof value === "string" && value.trim() ? value.trim() : undefined
+    }
+
+    function mergedSources(sources) {
+      const byURL = new Map()
+      for (const source of sources) {
+        if (!byURL.has(source.url) || (!byURL.get(source.url).title && source.title)) {
+          byURL.set(source.url, source)
+        }
+      }
+      return [...byURL.values()]
+    }
+
     export const search = {
-      description: "Search the live public web with Firecrawl when current or externally verifiable information would improve the answer.",
+      description: "Search the live public web with Super's configured search provider when current or externally verifiable information would improve the answer.",
       args: {
         query: {
           type: "string",
@@ -147,23 +208,46 @@ enum OpenCodeSearchTool {
         const query = String(args.query ?? "").trim()
         if (!query) throw new Error("A non-empty search query is required.")
         if (query.length > 500) throw new Error("Search queries must be 500 characters or fewer.")
+        const config = await configuration()
         consumeBudget(context, 1)
-        const response = await post(SEARCH_ENDPOINT, {
-          query,
-          limit: 5,
-          sources: ["web"],
-        }, context)
-        const results = Array.isArray(response?.data?.web) ? response.data.web : []
-        const sources = results.flatMap((result) => {
+
+        let response
+        let results
+        if (config.provider === "parallel") {
+          const body = {
+            objective: query,
+            search_queries: [query.slice(0, 200)],
+            mode: config.parallelMode,
+            max_chars_total: 12000,
+            session_id: parallelSessionID(context),
+          }
+          response = await post(config, PARALLEL_SEARCH_ENDPOINT, body, context)
+          results = Array.isArray(response?.results) ? response.results : []
+        } else {
+          response = await post(config, FIRECRAWL_SEARCH_ENDPOINT, {
+            query,
+            limit: 5,
+            sources: ["web"],
+          }, context)
+          results = Array.isArray(response?.data?.web) ? response.data.web : []
+        }
+
+        const sources = mergedSources(results.flatMap((result) => {
           const url = validURL(result?.url)
-          return url ? [{ url, title: typeof result.title === "string" ? result.title : undefined }] : []
-        })
+          return url ? [{ url, title: clean(result.title) }] : []
+        }))
         const output = results.length
-          ? results.map((result, index) => [
-              `${index + 1}. ${result.title || result.url}`,
-              `URL: ${result.url}`,
-              result.description ? `Summary: ${result.description}` : undefined,
-            ].filter(Boolean).join("\n")).join("\n\n")
+          ? results.map((result, index) => {
+              const excerpts = Array.isArray(result?.excerpts)
+                ? result.excerpts.filter((value) => clean(value)).join("\n")
+                : clean(result?.description)
+              return [
+                `${index + 1}. ${clean(result?.title) || result?.url}`,
+                `URL: ${result?.url}`,
+                clean(result?.publish_date) ? `Published: ${result.publish_date.trim()}` : undefined,
+                excerpts ? `Summary: ${excerpts}` : undefined,
+              ].filter(Boolean).join("\n")
+            }).join("\n\n")
           : "No results found."
         return {
           title: `Search: ${query}`,
@@ -174,7 +258,7 @@ enum OpenCodeSearchTool {
     }
 
     export const read_pages = {
-      description: "Read focused content from up to four public HTTP(S) URLs with Firecrawl after search excerpts are insufficient.",
+      description: "Read focused content from up to four public HTTP(S) URLs with Super's configured search provider after search excerpts are insufficient.",
       args: {
         urls: {
           type: "array",
@@ -196,40 +280,83 @@ enum OpenCodeSearchTool {
         if (!urls.length) throw new Error("At least one valid public HTTP(S) URL is required.")
         const objective = String(args.objective ?? "").trim()
         if (objective.length > 500) throw new Error("Page-reading objectives must be 500 characters or fewer.")
+        const config = await configuration()
         consumeBudget(context, urls.length)
-        const pages = await Promise.all(urls.map(async (url) => {
-          try {
-            const response = await post(SCRAPE_ENDPOINT, {
-              url,
-              formats: ["markdown"],
-              onlyMainContent: true,
-              removeBase64Images: true,
-            }, context)
-            return { url, data: response?.data }
-          } catch (error) {
-            return { url, error: error instanceof Error ? error.message : String(error) }
+
+        let pages
+        let errors = []
+        if (config.provider === "parallel") {
+          const body = {
+            urls,
+            max_chars_total: 16000,
+            session_id: parallelSessionID(context),
           }
-        }))
-        if (!pages.some((page) => page.data)) {
-          throw new Error(pages[0]?.error || "Firecrawl could not read the requested pages.")
+          if (objective) {
+            body.objective = objective
+          }
+          const response = await post(config, PARALLEL_EXTRACT_ENDPOINT, body, context)
+          pages = (Array.isArray(response?.results) ? response.results : []).map((page) => ({
+            success: true,
+            url: validURL(page?.url) || page?.url,
+            title: clean(page?.title),
+            content: clean(page?.full_content)
+              || (Array.isArray(page?.excerpts) ? page.excerpts.filter((value) => clean(value)).join("\n") : undefined),
+          }))
+          errors = Array.isArray(response?.errors) ? response.errors : []
+        } else {
+          pages = await Promise.all(urls.map(async (url) => {
+            try {
+              const response = await post(config, FIRECRAWL_SCRAPE_ENDPOINT, {
+                url,
+                formats: ["markdown"],
+                onlyMainContent: true,
+                removeBase64Images: true,
+              }, context)
+              if (!response?.data) throw new Error("Firecrawl returned malformed page data.")
+              const metadata = response?.data?.metadata || {}
+              return {
+                success: true,
+                url: validURL(metadata.sourceURL || metadata.url || url) || url,
+                title: clean(metadata.title),
+                content: clean(response?.data?.markdown),
+              }
+            } catch (error) {
+              return { url, error: error instanceof Error ? error.message : String(error) }
+            }
+          }))
         }
-        const perPageLimit = Math.max(1000, Math.floor(16000 / pages.length))
+        if (!pages.some((page) => page?.success)) {
+          const firstError = errors[0]
+          const detail = typeof firstError === "string"
+            ? firstError
+            : clean(firstError?.content) || clean(firstError?.error)
+              || clean(firstError?.message) || clean(firstError?.error_type)
+          throw new Error(detail || pages[0]?.error || `${config.providerName} could not read the requested pages.`)
+        }
+
+        const perPageLimit = Math.max(1000, Math.floor(16000 / Math.max(pages.length, 1)))
         const sources = []
         const output = pages.map((page) => {
-          if (!page.data) return `URL: ${page.url}\nError: ${page.error}`
-          const metadata = page.data.metadata || {}
-          const sourceURL = validURL(metadata.sourceURL || metadata.url || page.url) || page.url
-          const title = typeof metadata.title === "string" ? metadata.title : sourceURL
-          sources.push({ url: sourceURL, title })
-          const markdown = typeof page.data.markdown === "string" && page.data.markdown.trim()
-            ? page.data.markdown.trim()
-            : "No readable page content."
-          return `Title: ${title}\nURL: ${sourceURL}\n${clip(markdown, perPageLimit)}`
-        }).join("\n\n")
+          if (page.error) return `URL: ${page.url}\nError: ${page.error}`
+          const sourceURL = validURL(page.url)
+          const title = page.title || sourceURL || page.url
+          if (sourceURL) sources.push({ url: sourceURL, title: page.title })
+          return `Title: ${title}\nURL: ${sourceURL || page.url}\n${clip(page.content || "No readable page content.", perPageLimit)}`
+        })
+        for (const error of errors) {
+          const detail = typeof error === "string"
+            ? error
+            : [
+                clean(error?.url),
+                clean(error?.content) || clean(error?.error)
+                  || clean(error?.message) || clean(error?.error_type),
+              ].filter(Boolean).join(": ")
+          if (detail) output.push(`Error: ${detail}`)
+        }
         return {
           title: `Read ${sources.length} web page${sources.length === 1 ? "" : "s"}`,
-          output: clip(`Objective: ${objective}\n\n${output}`, 16000),
-          metadata: { sources },
+          output: clip(`Objective: ${objective}\n\n${output.join("\n\n")}`, 16000),
+          metadata: { sources: mergedSources(sources) },
         }
       },
     }

@@ -5,7 +5,7 @@ import SwiftUI
 
 private enum SettingsLayout {
     static let windowWidth: CGFloat = 720
-    static let windowHeight: CGFloat = 440
+    static let windowHeight: CGFloat = 500
     static let sidebarWidth: CGFloat = 240
     static let detailHorizontalPadding: CGFloat = 24
     static let detailTopPadding: CGFloat = 12
@@ -322,8 +322,27 @@ private struct QuickChatSettingsView: View {
                     SecureField("API key", text: apiKeyBinding)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 220)
+                        .onSubmit {
+                            preferences.refreshModels(for: preferences.provider)
+                        }
                         .settingsResignsFocusOnCommit()
                         .accessibilityLabel(preferences.provider.apiKeyTitle)
+                }
+
+                HStack {
+                    SettingLabel(
+                        title: "Available \(preferences.provider.displayName) models",
+                        subtitle: preferences.modelStatusText(for: preferences.provider)
+                    )
+                    Spacer()
+                    if preferences.isLoadingModels(for: preferences.provider) {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    Button("Refresh") {
+                        preferences.refreshModels(for: preferences.provider)
+                    }
+                    .disabled(!preferences.canRefreshModels(for: preferences.provider))
                 }
             }
 
@@ -347,7 +366,7 @@ private struct QuickChatSettingsView: View {
                     .pickerStyle(.menu)
                     .labelsHidden()
                     .frame(
-                        width: preferences.provider == .openCode ? 220 : 160,
+                        width: 220,
                         alignment: .trailing
                     )
                 }
@@ -413,6 +432,24 @@ private struct QuickChatSettingsView: View {
                         .frame(width: 220)
                         .settingsResignsFocusOnCommit()
                         .accessibilityLabel(preferences.searchProvider.apiKeyTitle)
+                }
+
+                if preferences.searchProvider == .parallel {
+                    HStack {
+                        SettingLabel(
+                            title: "Parallel mode",
+                            subtitle: preferences.parallelSearchMode.description
+                        )
+                        Spacer()
+                        Picker("Parallel mode", selection: $preferences.parallelSearchMode) {
+                            ForEach(QuickChatParallelSearchMode.allCases) { mode in
+                                Text(mode.displayName).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .frame(width: 160, alignment: .trailing)
+                    }
                 }
 
                 PromptTemplateSetting(

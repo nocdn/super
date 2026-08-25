@@ -40,6 +40,8 @@ final class FeatureStatusItems {
                 self?.setNoSleepItemVisible(enabled)
             }
             .store(in: &cancellables)
+
+        setNoSleepItemVisible(state.noSleepLidCloseEnabled)
     }
 
     func stop() {

@@ -22,12 +22,14 @@ nonisolated enum QuickChatProvider: String, CaseIterable, Identifiable, Codable,
 
 nonisolated enum QuickChatSearchProvider: String, CaseIterable, Identifiable, Codable, Sendable {
     case firecrawl
+    case parallel
 
     var id: Self { self }
 
     var displayName: String {
         switch self {
         case .firecrawl: return "Firecrawl"
+        case .parallel: return "Parallel"
         }
     }
 
@@ -36,10 +38,42 @@ nonisolated enum QuickChatSearchProvider: String, CaseIterable, Identifiable, Co
     }
 }
 
+nonisolated enum QuickChatParallelSearchMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case turbo
+    case fast
+    case basic
+    case advanced
+
+    var id: Self { self }
+
+    var displayName: String {
+        switch self {
+        case .turbo: return "Turbo"
+        case .fast: return "Fast"
+        case .basic: return "Basic"
+        case .advanced: return "Advanced"
+        }
+    }
+
+    var description: String {
+        switch self {
+        case .turbo:
+            return "About 250 ms and $1 per 1,000 requests. Lowest latency for simple lookups."
+        case .fast:
+            return "About 700 ms and $1 per 1,000 requests. Recommended for interactive agents."
+        case .basic:
+            return "About 1 second and $5 per 1,000 requests. Returns extended snippets."
+        case .advanced:
+            return "About 3 seconds and $5 per 1,000 requests. Highest-quality multi-hop search."
+        }
+    }
+}
+
 nonisolated struct QuickChatSearchConfiguration: Sendable {
     let provider: QuickChatSearchProvider
     let apiKey: String
     let prompt: String
+    let parallelMode: QuickChatParallelSearchMode
 }
 
 nonisolated struct QuickChatCapturedPromptContext: Sendable {
@@ -280,19 +314,22 @@ nonisolated struct QuickChatModel: Identifiable, Hashable, Sendable {
     let pickerDisplayName: String
     let reasoningEfforts: [QuickChatReasoningEffort]
     let supportsAttachments: Bool
+    let supportsTools: Bool
 
     init(
         id: String,
         displayName: String,
         pickerDisplayName: String? = nil,
         reasoningEfforts: [QuickChatReasoningEffort] = [],
-        supportsAttachments: Bool = true
+        supportsAttachments: Bool = true,
+        supportsTools: Bool = true
     ) {
         self.id = id
         self.displayName = displayName
         self.pickerDisplayName = pickerDisplayName ?? displayName
         self.reasoningEfforts = reasoningEfforts
         self.supportsAttachments = supportsAttachments
+        self.supportsTools = supportsTools
     }
 }
 
@@ -327,11 +364,13 @@ nonisolated enum QuickChatReasoningEffort: String, CaseIterable, Identifiable, C
 nonisolated enum QuickChatProviderCatalog {
     static let fireworksKimiK3 = QuickChatModel(
         id: "accounts/fireworks/models/kimi-k3",
-        displayName: "Kimi K3"
+        displayName: "Kimi K3",
+        reasoningEfforts: [.max, .high, .low]
     )
     static let openAIGPT56Sol = QuickChatModel(
         id: "gpt-5.6-sol",
-        displayName: "GPT-5.6 Sol"
+        displayName: "GPT-5.6 Sol",
+        reasoningEfforts: [.max, .xhigh, .high, .medium, .low, .none]
     )
 
     static func models(for provider: QuickChatProvider) -> [QuickChatModel] {
@@ -356,13 +395,18 @@ nonisolated enum QuickChatProviderCatalog {
             return [.max, .high, .low]
         case (.openAI, openAIGPT56Sol.id):
             return [.max, .xhigh, .high, .medium, .low, .none]
+        case (.openAI, let modelID) where modelID.lowercased().contains("gpt-5.6"):
+            return [.max, .xhigh, .high, .medium, .low, .none]
+        case (.openAI, let modelID) where isOpenAIReasoningModel(modelID):
+            return modelID.lowercased().contains("-pro")
+                ? [.high]
+                : [.high, .medium, .low]
         case (.openCode, _):
             return [.automatic]
         default:
-            return reasoningEfforts(
-                for: provider,
-                modelID: defaultModelID(for: provider)
-            )
+            // Provider discovery does not expose reasoning capability metadata.
+            // Omitting the parameter is safe for otherwise compatible models.
+            return [.none]
         }
     }
 
@@ -370,11 +414,14 @@ nonisolated enum QuickChatProviderCatalog {
         for provider: QuickChatProvider,
         modelID: String
     ) -> QuickChatReasoningEffort {
+        let preferred: QuickChatReasoningEffort
         switch provider {
-        case .fireworks: return .max
-        case .openAI: return .medium
-        case .openCode: return .automatic
+        case .fireworks: preferred = .max
+        case .openAI: preferred = .medium
+        case .openCode: preferred = .automatic
         }
+        let supported = reasoningEfforts(for: provider, modelID: modelID)
+        return supported.contains(preferred) ? preferred : supported[0]
     }
 
     static func validatedModelID(
@@ -399,6 +446,21 @@ nonisolated enum QuickChatProviderCatalog {
         }
         return candidate
     }
+
+    private static func isOpenAIReasoningModel(_ modelID: String) -> Bool {
+        let value = modelID.lowercased()
+        guard !value.hasPrefix("ft:"), !value.contains("-chat") else {
+            return false
+        }
+        if value.hasPrefix("gpt-5") { return true }
+        guard value.first == "o",
+              let series = value.dropFirst().first,
+              series.isNumber else {
+            return false
+        }
+        let suffix = value.dropFirst(2)
+        return suffix.isEmpty || suffix.first == "-" || suffix.first == "."
+    }
 }
 
 nonisolated struct QuickChatConfiguration: Sendable {
@@ -407,7 +469,9 @@ nonisolated struct QuickChatConfiguration: Sendable {
     let modelID: String
     let reasoningEffort: QuickChatReasoningEffort
     let reasoningVariant: String?
+    let supportsReasoningEffort: Bool
     let supportsAttachments: Bool
+    let supportsTools: Bool
     let systemPrompt: String
     let searchTool: QuickChatSearchConfiguration?
 }

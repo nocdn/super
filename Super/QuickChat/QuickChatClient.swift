@@ -221,6 +221,7 @@ enum QuickChatClient {
     private struct ToolState {
         var searchedQueries: Set<String> = []
         var usedRequests = 0
+        var parallelSessionID = "super-\(UUID().uuidString)"
     }
 
     private struct ToolExecution {
@@ -251,6 +252,16 @@ enum QuickChatClient {
                        searchTool.apiKey.isEmpty {
                         throw StreamError(
                             message: "Add your \(searchTool.provider.displayName) API key in Super Settings → Quick Chat."
+                        )
+                    }
+                    if imageCount > 0, !configuration.supportsAttachments {
+                        throw StreamError(
+                            message: "The selected model does not support image attachments."
+                        )
+                    }
+                    if configuration.searchTool != nil, !configuration.supportsTools {
+                        throw StreamError(
+                            message: "The selected model does not support Quick Chat's web search tools."
                         )
                     }
                     let agentStart = Date()
@@ -617,22 +628,23 @@ enum QuickChatClient {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
 
-        var reasoning: [String: Any] = [
-            "effort": configuration.reasoningEffort.rawValue,
-        ]
-        if includeReasoningSummary {
-            reasoning["summary"] = "auto"
-        }
-
         var body: [String: Any] = [
             "model": configuration.modelID,
             "input": input,
             "stream": true,
             "store": false,
-            "reasoning": reasoning,
-            "include": ["reasoning.encrypted_content"],
             "max_output_tokens": 4_096,
         ]
+        if configuration.supportsReasoningEffort {
+            var reasoning: [String: Any] = [
+                "effort": configuration.reasoningEffort.rawValue,
+            ]
+            if includeReasoningSummary {
+                reasoning["summary"] = "auto"
+            }
+            body["reasoning"] = reasoning
+            body["include"] = ["reasoning.encrypted_content"]
+        }
         if allowsTools {
             body["tools"] = openAIToolDefinitions
             body["tool_choice"] = "auto"
@@ -843,10 +855,12 @@ enum QuickChatClient {
             "messages": messages,
             "stream": true,
             "stream_options": ["include_usage": true],
-            "reasoning_effort": configuration.reasoningEffort.rawValue,
             "temperature": 0.1,
             "max_completion_tokens": 4_096,
         ]
+        if configuration.supportsReasoningEffort {
+            body["reasoning_effort"] = configuration.reasoningEffort.rawValue
+        }
         if allowsTools {
             body["tools"] = fireworksToolDefinitions
             body["tool_choice"] = "auto"
@@ -1167,10 +1181,15 @@ enum QuickChatClient {
                 var accepted: [String] = []
 
                 for rawQuery in requested {
-                    let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let unboundedQuery = rawQuery.trimmingCharacters(
+                        in: .whitespacesAndNewlines
+                    )
+                    guard unboundedQuery.count <= 500 else { continue }
+                    let query = searchConfiguration.provider == .parallel
+                        ? String(unboundedQuery.prefix(200))
+                        : unboundedQuery
                     let normalized = query.lowercased()
                     guard !query.isEmpty,
-                          query.count <= 500,
                           !state.searchedQueries.contains(normalized) else {
                         continue
                     }
@@ -1219,7 +1238,7 @@ enum QuickChatClient {
                 state.usedRequests += accepted.count
 
                 let searchStart = Date()
-                let response: FirecrawlWebClient.ToolResponse
+                let response: QuickChatWebToolResponse
                 switch searchConfiguration.provider {
                 case .firecrawl:
                     response = try await FirecrawlWebClient.search(
@@ -1229,6 +1248,20 @@ enum QuickChatClient {
                             : boundedObjective,
                         queries: accepted
                     )
+                case .parallel:
+                    response = try await ParallelWebClient.search(
+                        apiKey: searchConfiguration.apiKey,
+                        objective: boundedObjective.isEmpty
+                            ? accepted.joined(separator: "; ")
+                            : boundedObjective,
+                        queries: accepted,
+                        mode: searchConfiguration.parallelMode,
+                        sessionID: state.parallelSessionID
+                    )
+                }
+                if searchConfiguration.provider == .parallel,
+                   let sessionID = response.sessionID {
+                    state.parallelSessionID = sessionID
                 }
                 let searchMs = HotkeyLogger.ms(since: searchStart)
                 emit(.sourcesDiscovered(response.sources))
@@ -1257,7 +1290,8 @@ enum QuickChatClient {
                     guard
                         value.count <= 4_096,
                         let url = URL(string: value),
-                        url.scheme == "https" || url.scheme == "http"
+                        (url.scheme == "https" || url.scheme == "http"),
+                        url.host() != nil
                     else {
                         return nil
                     }
@@ -1305,7 +1339,7 @@ enum QuickChatClient {
                 state.usedRequests += urls.count
 
                 let extractStart = Date()
-                let response: FirecrawlWebClient.ToolResponse
+                let response: QuickChatWebToolResponse
                 switch searchConfiguration.provider {
                 case .firecrawl:
                     response = try await FirecrawlWebClient.scrape(
@@ -1315,6 +1349,19 @@ enum QuickChatClient {
                             ? "Read these pages for the user's question."
                             : boundedObjective
                     )
+                case .parallel:
+                    response = try await ParallelWebClient.extract(
+                        apiKey: searchConfiguration.apiKey,
+                        urls: Array(urls),
+                        objective: boundedObjective.isEmpty
+                            ? "Read these pages for the user's question."
+                            : boundedObjective,
+                        sessionID: state.parallelSessionID
+                    )
+                }
+                if searchConfiguration.provider == .parallel,
+                   let sessionID = response.sessionID {
+                    state.parallelSessionID = sessionID
                 }
                 let extractMs = HotkeyLogger.ms(since: extractStart)
                 emit(.sourcesDiscovered(response.sources))

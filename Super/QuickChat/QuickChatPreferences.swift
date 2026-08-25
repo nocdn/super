@@ -18,6 +18,7 @@ final class QuickChatPreferences: ObservableObject {
                 refreshOpenCodeModels()
             } else {
                 stopOpenCode()
+                refreshModels(for: provider)
             }
         }
     }
@@ -43,6 +44,12 @@ final class QuickChatPreferences: ObservableObject {
     @Published private(set) var isLoadingOpenCodeModels = false
     @Published private(set) var openCodeModelsError: String?
     @Published private(set) var openCodeConnectedProviderCount = 0
+    @Published private(set) var fireworksModels: [QuickChatModel] = []
+    @Published private(set) var openAIModels: [QuickChatModel] = []
+    @Published private(set) var isLoadingFireworksModels = false
+    @Published private(set) var isLoadingOpenAIModels = false
+    @Published private(set) var fireworksModelsError: String?
+    @Published private(set) var openAIModelsError: String?
 
     @Published var newChatTimeoutSeconds: Int {
         didSet {
@@ -81,16 +88,31 @@ final class QuickChatPreferences: ObservableObject {
     @Published var isSearchToolEnabled: Bool {
         didSet {
             defaults.set(isSearchToolEnabled, forKey: PreferenceKey.searchToolEnabled)
-            updateOpenCodeSearchAPIKey()
+            updateOpenCodeSearchConfiguration()
         }
     }
     @Published var searchProvider: QuickChatSearchProvider {
-        didSet { defaults.set(searchProvider.rawValue, forKey: PreferenceKey.searchProvider) }
+        didSet {
+            defaults.set(searchProvider.rawValue, forKey: PreferenceKey.searchProvider)
+            updateOpenCodeSearchConfiguration()
+        }
     }
     @Published private(set) var firecrawlAPIKey: String {
         didSet {
             keyStore.setAPIKey(firecrawlAPIKey, for: .firecrawl)
-            updateOpenCodeSearchAPIKey()
+            updateOpenCodeSearchConfiguration()
+        }
+    }
+    @Published private(set) var parallelAPIKey: String {
+        didSet {
+            keyStore.setAPIKey(parallelAPIKey, for: .parallel)
+            updateOpenCodeSearchConfiguration()
+        }
+    }
+    @Published var parallelSearchMode: QuickChatParallelSearchMode {
+        didSet {
+            defaults.set(parallelSearchMode.rawValue, forKey: PreferenceKey.parallelSearchMode)
+            updateOpenCodeSearchConfiguration()
         }
     }
 
@@ -123,6 +145,8 @@ final class QuickChatPreferences: ObservableObject {
     private let keyStore: QuickChatKeyStore
     private var openCodeModelsTask: Task<Void, Never>?
     private var openCodeModelsGeneration = 0
+    private var modelDiscoveryTasks: [QuickChatProvider: Task<Void, Never>] = [:]
+    private var modelDiscoveryGenerations: [QuickChatProvider: Int] = [:]
 
     private init() {
         let defaults = UserDefaults.standard
@@ -134,17 +158,25 @@ final class QuickChatPreferences: ObservableObject {
             rawValue: defaults.string(forKey: PreferenceKey.provider) ?? ""
         ) ?? .fireworks
 
-        let loadedFireworksModelID = QuickChatProviderCatalog.validatedModelID(
+        let loadedFireworksModelID = Self.storedModelID(
             defaults.string(forKey: PreferenceKey.fireworksModel),
-            for: .fireworks
+            provider: .fireworks
         )
-        let loadedOpenAIModelID = QuickChatProviderCatalog.validatedModelID(
+        let loadedOpenAIModelID = Self.storedModelID(
             defaults.string(forKey: PreferenceKey.openAIModel),
-            for: .openAI
+            provider: .openAI
         )
         fireworksModelID = loadedFireworksModelID
         openAIModelID = loadedOpenAIModelID
         openCodeModelID = defaults.string(forKey: PreferenceKey.openCodeModel) ?? ""
+        fireworksModels = Self.initialModels(
+            provider: .fireworks,
+            storedModelID: loadedFireworksModelID
+        )
+        openAIModels = Self.initialModels(
+            provider: .openAI,
+            storedModelID: loadedOpenAIModelID
+        )
         newChatTimeoutSeconds = max(
             1,
             (defaults.object(forKey: PreferenceKey.newChatTimeoutSeconds) as? NSNumber)?.intValue
@@ -164,6 +196,9 @@ final class QuickChatPreferences: ObservableObject {
         searchProvider = QuickChatSearchProvider(
             rawValue: defaults.string(forKey: PreferenceKey.searchProvider) ?? ""
         ) ?? .firecrawl
+        parallelSearchMode = QuickChatParallelSearchMode(
+            rawValue: defaults.string(forKey: PreferenceKey.parallelSearchMode) ?? ""
+        ) ?? .fast
 
         fireworksReasoningEffort = Self.loadReasoningEffort(
             defaults: defaults,
@@ -184,17 +219,22 @@ final class QuickChatPreferences: ObservableObject {
         fireworksAPIKey = keyStore.apiKey(for: .fireworks)
         openAIAPIKey = keyStore.apiKey(for: .openAI)
         firecrawlAPIKey = keyStore.apiKey(for: .firecrawl)
-        updateOpenCodeSearchAPIKey()
+        parallelAPIKey = keyStore.apiKey(for: .parallel)
+        updateOpenCodeSearchConfiguration()
 
         if provider == .openCode {
             refreshOpenCodeModels()
+        } else {
+            refreshModels(for: provider)
         }
     }
 
     var modelsForCurrentProvider: [QuickChatModel] {
         switch provider {
-        case .fireworks, .openAI:
-            return QuickChatProviderCatalog.models(for: provider)
+        case .fireworks:
+            return fireworksModels
+        case .openAI:
+            return openAIModels
         case .openCode:
             return openCodeModels
         }
@@ -230,6 +270,38 @@ final class QuickChatPreferences: ObservableObject {
         return "\(openCodeModels.count) models from \(openCodeConnectedProviderCount) connected \(providerLabel)."
     }
 
+    func modelStatusText(for provider: QuickChatProvider) -> String {
+        let models = models(for: provider)
+        if isLoadingModels(for: provider) {
+            let modelLabel = models.count == 1 ? "model" : "models"
+            return "Loading from \(provider.displayName)... \(models.count) \(modelLabel) currently available."
+        }
+        if let error = modelsError(for: provider) {
+            let modelLabel = models.count == 1 ? "model remains" : "models remain"
+            return "\(error) \(models.count) \(modelLabel) available."
+        }
+        guard !apiKey(for: provider).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            let modelLabel = models.count == 1 ? "fallback model" : "fallback models"
+            return "Add an API key to refresh. \(models.count) \(modelLabel) available."
+        }
+        let modelLabel = models.count == 1 ? "model" : "models"
+        return "\(models.count) \(modelLabel) available."
+    }
+
+    func isLoadingModels(for provider: QuickChatProvider) -> Bool {
+        switch provider {
+        case .fireworks: return isLoadingFireworksModels
+        case .openAI: return isLoadingOpenAIModels
+        case .openCode: return isLoadingOpenCodeModels
+        }
+    }
+
+    func canRefreshModels(for provider: QuickChatProvider) -> Bool {
+        provider != .openCode
+            && !isLoadingModels(for: provider)
+            && !apiKey(for: provider).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     func apiKey(for provider: QuickChatProvider) -> String {
         switch provider {
         case .fireworks: return fireworksAPIKey
@@ -240,8 +312,16 @@ final class QuickChatPreferences: ObservableObject {
 
     func setAPIKey(_ key: String, for provider: QuickChatProvider) {
         switch provider {
-        case .fireworks: fireworksAPIKey = key
-        case .openAI: openAIAPIKey = key
+        case .fireworks:
+            guard fireworksAPIKey != key else { return }
+            fireworksAPIKey = key
+            cancelModelDiscovery(for: provider)
+            resetModelsAfterCredentialChange(for: provider)
+        case .openAI:
+            guard openAIAPIKey != key else { return }
+            openAIAPIKey = key
+            cancelModelDiscovery(for: provider)
+            resetModelsAfterCredentialChange(for: provider)
         case .openCode: break
         }
     }
@@ -249,18 +329,28 @@ final class QuickChatPreferences: ObservableObject {
     func searchAPIKey(for provider: QuickChatSearchProvider) -> String {
         switch provider {
         case .firecrawl: return firecrawlAPIKey
+        case .parallel: return parallelAPIKey
         }
     }
 
     func setSearchAPIKey(_ key: String, for provider: QuickChatSearchProvider) {
         switch provider {
         case .firecrawl: firecrawlAPIKey = key
+        case .parallel: parallelAPIKey = key
         }
     }
 
-    private func updateOpenCodeSearchAPIKey() {
-        OpenCodeServerManager.shared.updateSearchAPIKey(
-            isSearchToolEnabled ? firecrawlAPIKey : ""
+    private func updateOpenCodeSearchConfiguration() {
+        OpenCodeServerManager.shared.updateSearchConfiguration(
+            isSearchToolEnabled
+                ? QuickChatSearchConfiguration(
+                    provider: searchProvider,
+                    apiKey: searchAPIKey(for: searchProvider)
+                        .trimmingCharacters(in: .whitespacesAndNewlines),
+                    prompt: "",
+                    parallelMode: parallelSearchMode
+                )
+                : nil
         )
     }
 
@@ -275,20 +365,20 @@ final class QuickChatPreferences: ObservableObject {
     func setModelID(_ modelID: String, for provider: QuickChatProvider) {
         switch provider {
         case .fireworks:
-            let validated = QuickChatProviderCatalog.validatedModelID(modelID, for: provider)
-            fireworksModelID = validated
-            fireworksReasoningEffort = QuickChatProviderCatalog.validatedReasoningEffort(
+            guard fireworksModels.contains(where: { $0.id == modelID }) else { return }
+            fireworksModelID = modelID
+            fireworksReasoningEffort = validatedReasoningEffort(
                 fireworksReasoningEffort,
                 for: provider,
-                modelID: validated
+                modelID: modelID
             )
         case .openAI:
-            let validated = QuickChatProviderCatalog.validatedModelID(modelID, for: provider)
-            openAIModelID = validated
-            openAIReasoningEffort = QuickChatProviderCatalog.validatedReasoningEffort(
+            guard openAIModels.contains(where: { $0.id == modelID }) else { return }
+            openAIModelID = modelID
+            openAIReasoningEffort = validatedReasoningEffort(
                 openAIReasoningEffort,
                 for: provider,
-                modelID: validated
+                modelID: modelID
             )
         case .openCode:
             guard openCodeModels.contains(where: { $0.id == modelID }) else { return }
@@ -323,6 +413,96 @@ final class QuickChatPreferences: ObservableObject {
         case .fireworks: fireworksReasoningEffort = validated
         case .openAI: openAIReasoningEffort = validated
         case .openCode: openCodeReasoningEffort = validated
+        }
+    }
+
+    func refreshModels(for provider: QuickChatProvider) {
+        guard provider == .fireworks || provider == .openAI,
+              modelDiscoveryTasks[provider] == nil else {
+            return
+        }
+        let apiKey = apiKey(for: provider)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !apiKey.isEmpty else { return }
+
+        let generation = (modelDiscoveryGenerations[provider] ?? 0) &+ 1
+        modelDiscoveryGenerations[provider] = generation
+        setModelsLoading(true, for: provider)
+        setModelsError(nil, for: provider)
+        modelDiscoveryTasks[provider] = Task { [weak self] in
+            guard let self else { return }
+            await self.loadModels(
+                for: provider,
+                apiKey: apiKey,
+                generation: generation
+            )
+        }
+    }
+
+    private func loadModels(
+        for provider: QuickChatProvider,
+        apiKey: String,
+        generation: Int
+    ) async {
+        defer {
+            if modelDiscoveryGenerations[provider] == generation {
+                setModelsLoading(false, for: provider)
+                modelDiscoveryTasks[provider] = nil
+            }
+        }
+
+        do {
+            let discovered = try await QuickChatModelDiscoveryClient.availableModels(
+                for: provider,
+                apiKey: apiKey
+            )
+            try Task.checkCancellation()
+            guard modelDiscoveryGenerations[provider] == generation,
+                  self.apiKey(for: provider)
+                    .trimmingCharacters(in: .whitespacesAndNewlines) == apiKey else {
+                throw CancellationError()
+            }
+            guard !discovered.isEmpty else {
+                throw QuickChatModelDiscoveryClient.DiscoveryError(
+                    message: "\(provider.displayName) returned no compatible chat models."
+                )
+            }
+
+            let updatedModels = discovered
+            setModels(updatedModels, for: provider)
+            let currentID = modelID(for: provider)
+            if !updatedModels.contains(where: { $0.id == currentID }) {
+                let preferredID = QuickChatProviderCatalog.defaultModelID(for: provider)
+                let replacementID = updatedModels.contains(where: { $0.id == preferredID })
+                    ? preferredID
+                    : updatedModels[0].id
+                setModelID(replacementID, for: provider)
+            } else {
+                setReasoningEffort(reasoningEffort(for: provider), for: provider)
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            guard modelDiscoveryGenerations[provider] == generation,
+                  !Task.isCancelled else {
+                return
+            }
+            setModelsError(error.localizedDescription, for: provider)
+        }
+    }
+
+    private func cancelModelDiscovery(for provider: QuickChatProvider) {
+        modelDiscoveryGenerations[provider] = (modelDiscoveryGenerations[provider] ?? 0) &+ 1
+        modelDiscoveryTasks.removeValue(forKey: provider)?.cancel()
+        setModelsLoading(false, for: provider)
+        setModelsError(nil, for: provider)
+    }
+
+    private func resetModelsAfterCredentialChange(for provider: QuickChatProvider) {
+        let fallbackModels = QuickChatProviderCatalog.models(for: provider)
+        setModels(fallbackModels, for: provider)
+        if let fallbackID = fallbackModels.first?.id {
+            setModelID(fallbackID, for: provider)
         }
     }
 
@@ -441,7 +621,11 @@ final class QuickChatPreferences: ObservableObject {
             modelID: usableModelID,
             reasoningEffort: effort,
             reasoningVariant: reasoningVariant,
-            supportsAttachments: selectedModel?.supportsAttachments ?? (provider != .openCode),
+            supportsReasoningEffort: selectedModel?.reasoningEfforts.contains(where: {
+                $0 != .none && $0 != .automatic
+            }) == true,
+            supportsAttachments: selectedModel?.supportsAttachments ?? false,
+            supportsTools: selectedModel?.supportsTools ?? false,
             systemPrompt: QuickChatPromptTemplate.resolve(
                 systemPrompt,
                 context: promptContext
@@ -454,7 +638,8 @@ final class QuickChatPreferences: ObservableObject {
                     prompt: QuickChatPromptTemplate.resolve(
                         searchToolPrompt,
                         context: promptContext
-                    )
+                    ),
+                    parallelMode: parallelSearchMode
                 )
                 : nil
         )
@@ -464,17 +649,13 @@ final class QuickChatPreferences: ObservableObject {
         for provider: QuickChatProvider,
         modelID: String
     ) -> [QuickChatReasoningEffort] {
-        guard provider == .openCode else {
-            return QuickChatProviderCatalog.reasoningEfforts(
-                for: provider,
-                modelID: modelID
-            )
+        if let model = models(for: provider).first(where: { $0.id == modelID }),
+           !model.reasoningEfforts.isEmpty {
+            return model.reasoningEfforts
         }
-        guard let model = openCodeModels.first(where: { $0.id == modelID }),
-              !model.reasoningEfforts.isEmpty else {
-            return [.automatic]
-        }
-        return model.reasoningEfforts
+        return provider == .openCode
+            ? [.automatic]
+            : QuickChatProviderCatalog.reasoningEfforts(for: provider, modelID: modelID)
     }
 
     private func validatedReasoningEffort(
@@ -482,18 +663,55 @@ final class QuickChatPreferences: ObservableObject {
         for provider: QuickChatProvider,
         modelID: String
     ) -> QuickChatReasoningEffort {
-        guard provider == .openCode else {
-            return QuickChatProviderCatalog.validatedReasoningEffort(
-                candidate,
-                for: provider,
-                modelID: modelID
-            )
-        }
         let supported = supportedReasoningEfforts(for: provider, modelID: modelID)
         if let candidate, supported.contains(candidate) {
             return candidate
         }
-        return supported.contains(.automatic) ? .automatic : supported[0]
+        let preferred = QuickChatProviderCatalog.defaultReasoningEffort(
+            for: provider,
+            modelID: modelID
+        )
+        return supported.contains(preferred) ? preferred : supported[0]
+    }
+
+    private func models(for provider: QuickChatProvider) -> [QuickChatModel] {
+        switch provider {
+        case .fireworks: return fireworksModels
+        case .openAI: return openAIModels
+        case .openCode: return openCodeModels
+        }
+    }
+
+    private func modelsError(for provider: QuickChatProvider) -> String? {
+        switch provider {
+        case .fireworks: return fireworksModelsError
+        case .openAI: return openAIModelsError
+        case .openCode: return openCodeModelsError
+        }
+    }
+
+    private func setModels(_ models: [QuickChatModel], for provider: QuickChatProvider) {
+        switch provider {
+        case .fireworks: fireworksModels = models
+        case .openAI: openAIModels = models
+        case .openCode: openCodeModels = models
+        }
+    }
+
+    private func setModelsLoading(_ isLoading: Bool, for provider: QuickChatProvider) {
+        switch provider {
+        case .fireworks: isLoadingFireworksModels = isLoading
+        case .openAI: isLoadingOpenAIModels = isLoading
+        case .openCode: isLoadingOpenCodeModels = isLoading
+        }
+    }
+
+    private func setModelsError(_ error: String?, for provider: QuickChatProvider) {
+        switch provider {
+        case .fireworks: fireworksModelsError = error
+        case .openAI: openAIModelsError = error
+        case .openCode: openCodeModelsError = error
+        }
     }
 
     private static func loadReasoningEffort(
@@ -508,6 +726,40 @@ final class QuickChatPreferences: ObservableObject {
             for: provider,
             modelID: modelID
         )
+    }
+
+    private static func storedModelID(
+        _ candidate: String?,
+        provider: QuickChatProvider
+    ) -> String {
+        let candidate = candidate?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !candidate.isEmpty else {
+            return QuickChatProviderCatalog.defaultModelID(for: provider)
+        }
+        if provider == .openAI,
+           QuickChatModelDiscoveryClient.provisionalModel(
+               for: provider,
+               modelID: candidate
+           ) == nil {
+            return QuickChatProviderCatalog.defaultModelID(for: provider)
+        }
+        return candidate
+    }
+
+    private static func initialModels(
+        provider: QuickChatProvider,
+        storedModelID: String
+    ) -> [QuickChatModel] {
+        var models = QuickChatProviderCatalog.models(for: provider)
+        if !storedModelID.isEmpty,
+           !models.contains(where: { $0.id == storedModelID }),
+           let provisionalModel = QuickChatModelDiscoveryClient.provisionalModel(
+               for: provider,
+               modelID: storedModelID
+           ) {
+            models.append(provisionalModel)
+        }
+        return models
     }
 
     private enum PreferenceKey {
@@ -527,6 +779,7 @@ final class QuickChatPreferences: ObservableObject {
         static let searchToolPrompt = "super.quick-chat.search.prompt"
         static let searchToolEnabled = "super.quick-chat.search.enabled"
         static let searchProvider = "super.quick-chat.search.provider"
+        static let parallelSearchMode = "super.quick-chat.search.parallel.mode"
     }
 
     private struct OpenCodeModelError: LocalizedError {

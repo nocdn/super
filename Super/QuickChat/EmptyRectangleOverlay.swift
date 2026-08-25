@@ -380,11 +380,11 @@ struct EmptyRectangleOverlay: View {
                     .onSubmit {
                         openSelectedHistory()
                     }
-                    .onKeyPress(.upArrow) {
-                        moveHistorySelection(by: -1)
+                    .onKeyPress(.upArrow, phases: [.down, .repeat]) { keyPress in
+                        moveHistorySelection(for: keyPress, by: -1)
                     }
-                    .onKeyPress(.downArrow) {
-                        moveHistorySelection(by: 1)
+                    .onKeyPress(.downArrow, phases: [.down, .repeat]) { keyPress in
+                        moveHistorySelection(for: keyPress, by: 1)
                     }
             }
             .padding(.horizontal, 24)
@@ -541,6 +541,27 @@ struct EmptyRectangleOverlay: View {
         DispatchQueue.main.async {
             chat.requestScrollToBottom()
         }
+    }
+
+    private func moveHistorySelection(
+        for keyPress: KeyPress,
+        by offset: Int
+    ) -> KeyPress.Result {
+        let modifiers = keyPress.modifiers
+        guard modifiers.contains(.command),
+              !modifiers.contains(.control),
+              !modifiers.contains(.option)
+        else {
+            return moveHistorySelection(by: offset)
+        }
+
+        let endpoint = offset < 0 ? filteredHistory.first : filteredHistory.last
+        guard let endpoint else { return .handled }
+
+        lastHistoryPointerLocation = NSEvent.mouseLocation
+        selectedHistoryID = endpoint.id
+        historySelectionScrollGeneration &+= 1
+        return .handled
     }
 
     private func moveHistorySelection(by offset: Int) -> KeyPress.Result {
