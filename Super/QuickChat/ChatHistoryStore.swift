@@ -55,6 +55,33 @@ final class ChatHistoryStore {
         let index: Int
     }
 
+    fileprivate struct LoadedHistory: Sendable {
+        let conversations: [Conversation]
+        let requiresMigrationSave: Bool
+    }
+
+    private nonisolated struct AttachmentMigrationSummary {
+        var inlineImages = 0
+        var externalizedImages = 0
+        var storageFailures = 0
+        var inputBytes = 0
+
+        var requiresSave: Bool {
+            inlineImages > 0
+        }
+    }
+
+    private nonisolated enum HistoryPersistenceError: LocalizedError {
+        case attachmentStorageFailed(Int)
+
+        var errorDescription: String? {
+            switch self {
+            case .attachmentStorageFailed(let count):
+                return "Could not store \(count) Quick Chat image attachment(s)."
+            }
+        }
+    }
+
     private(set) var conversations: [Conversation] = []
     private(set) var isLoading = true
     private(set) var loadFailed = false
@@ -156,16 +183,32 @@ final class ChatHistoryStore {
         persistence.flush()
     }
 
-    fileprivate nonisolated static func save(_ conversations: [Conversation]) -> Bool {
+    fileprivate nonisolated static func save(
+        _ conversations: [Conversation]
+    ) -> [Conversation]? {
         let saveStart = DispatchTime.now().uptimeNanoseconds
         do {
+            var conversations = conversations
+            let migrationStart = DispatchTime.now().uptimeNanoseconds
+            let migration = migrateInlineImagePayloads(in: &conversations)
+            logMigration(
+                migration,
+                milliseconds: milliseconds(since: migrationStart)
+            )
+            guard migration.storageFailures == 0 else {
+                throw HistoryPersistenceError.attachmentStorageFailed(
+                    migration.storageFailures
+                )
+            }
             let directory = Self.storeURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(
                 at: directory,
                 withIntermediateDirectories: true
             )
             let encodeStart = DispatchTime.now().uptimeNanoseconds
-            let data = try JSONEncoder().encode(conversations)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.withoutEscapingSlashes]
+            let data = try encoder.encode(conversations)
             let encodeMilliseconds = Self.milliseconds(since: encodeStart)
             let writeStart = DispatchTime.now().uptimeNanoseconds
             try data.write(to: Self.storeURL, options: .atomic)
@@ -174,22 +217,31 @@ final class ChatHistoryStore {
             log(
                 "perf.ui.history.persist conversations=\(conversations.count) messages=\(messageCount) bytes=\(data.count) encodeMs=\(encodeMilliseconds) writeMs=\(writeMilliseconds) totalMs=\(Self.milliseconds(since: saveStart))"
             )
-            return true
+            return conversations
         } catch {
             log(
                 "failed saving chat history: \(error.localizedDescription)"
             )
-            return false
+            return nil
         }
     }
 
-    fileprivate nonisolated static func load() -> [Conversation]? {
+    fileprivate nonisolated static func load() -> LoadedHistory? {
         let loadStart = DispatchTime.now().uptimeNanoseconds
         let data: Data
         do {
             data = try Data(contentsOf: storeURL)
         } catch where (error as? CocoaError)?.code == .fileReadNoSuchFile {
-            return []
+            let pruning = ChatAttachment.pruneManagedHistoryFiles(keeping: [])
+            if pruning.removed > 0 || pruning.failed > 0 {
+                log(
+                    "history attachment cleanup removed=\(pruning.removed) failed=\(pruning.failed)"
+                )
+            }
+            return LoadedHistory(
+                conversations: [],
+                requiresMigrationSave: false
+            )
         } catch {
             log(
                 "failed reading chat history: \(error.localizedDescription)"
@@ -201,18 +253,89 @@ final class ChatHistoryStore {
             let decodeStart = DispatchTime.now().uptimeNanoseconds
             let loaded = try JSONDecoder().decode([Conversation].self, from: data)
             let decodeMilliseconds = milliseconds(since: decodeStart)
-            let sorted = merged([], with: loaded)
+            var sorted = merged([], with: loaded)
+            let migrationStart = DispatchTime.now().uptimeNanoseconds
+            let migration = migrateInlineImagePayloads(in: &sorted)
+            let migrationMilliseconds = milliseconds(since: migrationStart)
+            logMigration(migration, milliseconds: migrationMilliseconds)
+            let referencedURLs = Set(
+                sorted.flatMap(\.messages)
+                    .flatMap(\.attachments)
+                    .compactMap(\.url)
+            )
+            let pruning = ChatAttachment.pruneManagedHistoryFiles(
+                keeping: referencedURLs
+            )
+            if pruning.removed > 0 || pruning.failed > 0 {
+                log(
+                    "history attachment cleanup removed=\(pruning.removed) failed=\(pruning.failed)"
+                )
+            }
             let messageCount = sorted.reduce(0) { $0 + $1.messages.count }
             log(
-                "perf.ui.history.load conversations=\(sorted.count) messages=\(messageCount) bytes=\(data.count) decodeMs=\(decodeMilliseconds) totalMs=\(milliseconds(since: loadStart))"
+                "perf.ui.history.load conversations=\(sorted.count) messages=\(messageCount) bytes=\(data.count) decodeMs=\(decodeMilliseconds) migrationMs=\(migrationMilliseconds) totalMs=\(milliseconds(since: loadStart))"
             )
-            return sorted
+            return LoadedHistory(
+                conversations: sorted,
+                requiresMigrationSave: migration.requiresSave
+            )
         } catch {
             log(
                 "failed loading chat history: \(error.localizedDescription)"
             )
-            return moveCorruptStoreAside() ? [] : nil
+            return moveCorruptStoreAside()
+                ? LoadedHistory(
+                    conversations: [],
+                    requiresMigrationSave: false
+                )
+                : nil
         }
+    }
+
+    private nonisolated static func migrateInlineImagePayloads(
+        in conversations: inout [Conversation]
+    ) -> AttachmentMigrationSummary {
+        var summary = AttachmentMigrationSummary()
+
+        for conversationIndex in conversations.indices {
+            for messageIndex in conversations[conversationIndex].messages.indices {
+                for attachmentIndex in conversations[conversationIndex]
+                    .messages[messageIndex].attachments.indices {
+                    let attachment = conversations[conversationIndex]
+                        .messages[messageIndex].attachments[attachmentIndex]
+                    guard attachment.hasInlineImagePayload,
+                          let inputBytes = attachment.imageData?.count else {
+                        continue
+                    }
+
+                    summary.inlineImages += 1
+                    summary.inputBytes += inputBytes
+                    do {
+                        let externalized = try attachment.externalizedForHistory()
+                        conversations[conversationIndex]
+                            .messages[messageIndex].attachments[attachmentIndex] = externalized
+                        summary.externalizedImages += 1
+                    } catch {
+                        summary.storageFailures += 1
+                        log(
+                            "history attachment externalization failed id=\(attachment.id.uuidString.prefix(8)) error=\(error.localizedDescription); preserving inline payload"
+                        )
+                    }
+                }
+            }
+        }
+
+        return summary
+    }
+
+    private nonisolated static func logMigration(
+        _ summary: AttachmentMigrationSummary,
+        milliseconds: Int
+    ) {
+        guard summary.inlineImages > 0 else { return }
+        log(
+            "perf.ui.history.attachments inline=\(summary.inlineImages) externalized=\(summary.externalizedImages) storageFailures=\(summary.storageFailures) payloadBytes=\(summary.inputBytes) ms=\(milliseconds)"
+        )
     }
 
     fileprivate nonisolated static func merged(
@@ -389,13 +512,24 @@ private nonisolated final class ChatHistoryPersistence: @unchecked Sendable {
     }
 
     private func performLoad() {
-        let conversations = ChatHistoryStore.load()
+        let loaded = ChatHistoryStore.load()
+        let conversations = loaded?.conversations
 
         condition.lock()
         loadedConversations = conversations
         loadFinished = true
         let completions = loadCompletions
         loadCompletions.removeAll()
+        if loaded?.requiresMigrationSave == true,
+           pendingSave == nil,
+           let conversations {
+            pendingSave = SaveRequest(
+                conversations: conversations,
+                mergingLoadedHistory: false,
+                failedAttempts: 0
+            )
+            saveWorkerRunning = true
+        }
         let shouldDrainSaves = saveWorkerRunning && pendingSave != nil
         condition.broadcast()
         condition.unlock()
@@ -430,7 +564,7 @@ private nonisolated final class ChatHistoryPersistence: @unchecked Sendable {
             let conversations = request.mergingLoadedHistory
                 ? ChatHistoryStore.merged(existing, with: request.conversations)
                 : request.conversations
-            guard ChatHistoryStore.save(conversations) else {
+            guard let savedConversations = ChatHistoryStore.save(conversations) else {
                 condition.lock()
                 let shouldRetry = pendingSave == nil && request.failedAttempts < 1
                 if shouldRetry {
@@ -449,7 +583,7 @@ private nonisolated final class ChatHistoryPersistence: @unchecked Sendable {
             }
 
             condition.lock()
-            loadedConversations = conversations
+            loadedConversations = savedConversations
             condition.unlock()
         }
     }

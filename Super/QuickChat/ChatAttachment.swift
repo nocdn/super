@@ -12,14 +12,14 @@ import PDFKit
 import UniformTypeIdentifiers
 
 struct ChatAttachment: Identifiable, Equatable, Codable, Sendable {
-    private static let maximumExtractedCharacters = 240_000
-    private static let maximumImagePixelSize = 1_800
+    private nonisolated static let maximumExtractedCharacters = 240_000
+    private nonisolated static let maximumImagePixelSize = 1_800
     /// High-quality JPEG for local HEIC→JPEG conversion (full pixel resolution).
-    private static let heicConversionJPEGQuality: CGFloat = 0.95
+    private nonisolated static let heicConversionJPEGQuality: CGFloat = 0.95
     /// Max edge for UI tiles — keeps preview bytes tiny.
-    private static let displayThumbnailMaxPixelSize = 256
+    private nonisolated static let displayThumbnailMaxPixelSize = 256
     /// Quality for the small UI preview JPEG stored on the attachment.
-    private static let displayThumbnailJPEGQuality: CGFloat = 0.72
+    private nonisolated static let displayThumbnailJPEGQuality: CGFloat = 0.72
 
     let id: UUID
     let url: URL?
@@ -43,7 +43,7 @@ struct ChatAttachment: Identifiable, Equatable, Codable, Sendable {
         // compact; UI regenerates previews via AttachmentPreviewCache.
     }
 
-    init(
+    nonisolated init(
         id: UUID = UUID(),
         url: URL? = nil,
         imageData: Data? = nil,
@@ -82,7 +82,7 @@ struct ChatAttachment: Identifiable, Equatable, Codable, Sendable {
         try container.encodeIfPresent(sourceFileURL, forKey: .sourceFileURL)
     }
 
-    init(fileURL: URL) {
+    nonisolated init(fileURL: URL) {
         let normalizedURL = fileURL.standardizedFileURL
         let resourceType = try? normalizedURL.resourceValues(
             forKeys: [.contentTypeKey]
@@ -100,11 +100,12 @@ struct ChatAttachment: Identifiable, Equatable, Codable, Sendable {
         )
     }
 
-    init(pastedImage: NSImage) {
+    init?(pastedImage: NSImage) {
         // Preview is generated off the main actor after append — pasteboard
         // TIFF can be multi‑megabyte and must not decode on the UI thread.
+        guard let imageData = pastedImage.tiffRepresentation else { return nil }
         self.init(
-            imageData: pastedImage.tiffRepresentation,
+            imageData: imageData,
             filename: "Pasted Image.tiff",
             isImage: true,
             sourceFileURL: nil,
@@ -123,7 +124,7 @@ struct ChatAttachment: Identifiable, Equatable, Codable, Sendable {
     }
 
     /// Stable path for “already attached” checks (survives HEIC→JPEG).
-    var dedupeFileURL: URL? {
+    nonisolated var dedupeFileURL: URL? {
         (sourceFileURL ?? url)?.standardizedFileURL
     }
 
@@ -135,7 +136,7 @@ struct ChatAttachment: Identifiable, Equatable, Codable, Sendable {
 
     /// Compact one-line description for `/tmp/super-quick-chat.log`.
     /// Avoids ImageIO when possible so logging itself is cheap on the main actor.
-    var runtimeLogSummary: String {
+    nonisolated var runtimeLogSummary: String {
         var parts: [String] = [
             "id=\(id.uuidString.prefix(8))",
             "name=\(filename)",
@@ -171,7 +172,7 @@ struct ChatAttachment: Identifiable, Equatable, Codable, Sendable {
     }
 
     /// Byte size of the attached payload (file or inline data), if known.
-    var payloadByteCount: Int? {
+    nonisolated var payloadByteCount: Int? {
         if let imageData {
             return imageData.count
         }
@@ -188,7 +189,7 @@ struct ChatAttachment: Identifiable, Equatable, Codable, Sendable {
 
     /// HEIC/HEIF detection kept cheap for main-thread use (extension / UTI /
     /// content type). Full ImageIO UTI sniff only when necessary for inline data.
-    var requiresJPEGConversion: Bool {
+    nonisolated var requiresJPEGConversion: Bool {
         guard isImage else { return false }
 
         let pathExtension = (filename as NSString).pathExtension.lowercased()
@@ -220,6 +221,11 @@ struct ChatAttachment: Identifiable, Equatable, Codable, Sendable {
         }
 
         return false
+    }
+
+    nonisolated var hasInlineImagePayload: Bool {
+        guard isImage, url == nil, let imageData else { return false }
+        return !imageData.isEmpty
     }
 
     /// Off-main: build a small UI preview JPEG and return a copy of this
@@ -277,7 +283,7 @@ struct ChatAttachment: Identifiable, Equatable, Codable, Sendable {
         }
 
         // `AddImageFromSource` re-encodes at full pixel size and copies metadata
-        // from the HEIC/HEIF source (orientation, EXIF, GPS, color profile, …).
+        // from the image source (orientation, EXIF, GPS, color profile, …).
         let options: [CFString: Any] = [
             kCGImageDestinationLossyCompressionQuality: Self.heicConversionJPEGQuality,
         ]
@@ -307,7 +313,110 @@ struct ChatAttachment: Identifiable, Equatable, Codable, Sendable {
         )
     }
 
-    private static let heicFamilyExtensions: Set<String> = [
+    /// Writes inline image bytes to Super-managed Application Support storage
+    /// and returns lightweight metadata for history JSON. Existing file-backed
+    /// attachments are left untouched.
+    nonisolated func externalizedForHistory(
+        in directoryURL: URL? = nil
+    ) throws -> ChatAttachment {
+        guard hasInlineImagePayload, let imageData else { return self }
+
+        let directoryURL = directoryURL ?? Self.managedAttachmentDirectoryURL
+        try FileManager.default.createDirectory(
+            at: directoryURL,
+            withIntermediateDirectories: true
+        )
+        let destinationURL = directoryURL.appendingPathComponent(
+            "\(id.uuidString.lowercased()).\(Self.storageFileExtension(for: self))",
+            isDirectory: false
+        )
+        let existingData = try? Data(
+            contentsOf: destinationURL,
+            options: .mappedIfSafe
+        )
+        if existingData != imageData {
+            try imageData.write(to: destinationURL, options: .atomic)
+        }
+
+        return ChatAttachment(
+            id: id,
+            url: destinationURL,
+            imageData: nil,
+            filename: filename,
+            isImage: isImage,
+            sourceFileURL: sourceFileURL,
+            previewThumbnailData: previewThumbnailData
+        )
+    }
+
+    /// Startup-only garbage collection. At this point no unsaved draft can own
+    /// a managed file, so every unreferenced sidecar is stale.
+    nonisolated static func pruneManagedHistoryFiles(
+        keeping referencedURLs: Set<URL>,
+        in directoryURL: URL? = nil
+    ) -> (removed: Int, failed: Int) {
+        let directoryURL = directoryURL ?? managedAttachmentDirectoryURL
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: directoryURL,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return (0, 0)
+        }
+
+        let referencedPaths = Set(referencedURLs.map { $0.standardizedFileURL.path })
+        var removed = 0
+        var failed = 0
+        for fileURL in files {
+            let isRegularFile = try? fileURL.resourceValues(
+                forKeys: [.isRegularFileKey]
+            ).isRegularFile
+            guard isRegularFile == true,
+                  !referencedPaths.contains(fileURL.standardizedFileURL.path) else {
+                continue
+            }
+            do {
+                try FileManager.default.removeItem(at: fileURL)
+                removed += 1
+            } catch {
+                failed += 1
+            }
+        }
+        return (removed, failed)
+    }
+
+    private nonisolated static let managedAttachmentDirectoryURL: URL = {
+        let root = FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        ).first ?? FileManager.default.temporaryDirectory
+        let directoryName = Bundle.main.bundleIdentifier ?? "bartoszbak.org.Super"
+        return root
+            .appendingPathComponent(directoryName, isDirectory: true)
+            .appendingPathComponent("QuickChatAttachments", isDirectory: true)
+    }()
+
+    private nonisolated static func storageFileExtension(
+        for attachment: ChatAttachment
+    ) -> String {
+        if let uti = imageTypeIdentifier(
+            url: attachment.url,
+            imageData: attachment.imageData
+        ), let type = UTType(uti), let preferred = type.preferredFilenameExtension {
+            return preferred.lowercased()
+        }
+        let filenameExtension = (attachment.filename as NSString)
+            .pathExtension
+            .lowercased()
+        let isSafe = !filenameExtension.isEmpty
+            && filenameExtension.count <= 12
+            && filenameExtension.unicodeScalars.allSatisfy {
+                CharacterSet.alphanumerics.contains($0)
+            }
+        return isSafe ? filenameExtension : "img"
+    }
+
+    private nonisolated static let heicFamilyExtensions: Set<String> = [
         "heic", "heif", "hif", "heics",
     ]
 
@@ -471,7 +580,7 @@ struct ChatAttachment: Identifiable, Equatable, Codable, Sendable {
             case .noSource:
                 return "No image data available to convert."
             case .unableToReadSource:
-                return "Could not read the HEIC/HEIF image."
+                return "Could not read the image."
             case .unableToCreateDestination:
                 return "Could not create a JPEG destination."
             case .finalizeFailed:

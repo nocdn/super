@@ -219,9 +219,9 @@ final class ChatSession {
             return
         }
 
-        let heicRemaining = attachments.filter(\.requiresJPEGConversion).count
+        let conversionsRemaining = attachments.filter(\.requiresJPEGConversion).count
         HotkeyLogger.log(
-            "chat.sendUserMessage textChars=\(text.count) attachments=\(attachments.count) stillNeedsJPEG=\(heicRemaining) conversation=\(conversationID.uuidString.prefix(8))"
+            "chat.sendUserMessage textChars=\(text.count) attachments=\(attachments.count) stillNeedsJPEG=\(conversionsRemaining) conversation=\(conversationID.uuidString.prefix(8))"
         )
         for attachment in attachments {
             // Cheap summary on the main actor; avoid ImageIO during send setup.
@@ -229,9 +229,9 @@ final class ChatSession {
                 "chat.sendUserMessage.attachment \(attachment.runtimeLogSummary)"
             )
         }
-        if heicRemaining > 0 {
+        if conversionsRemaining > 0 {
             HotkeyLogger.log(
-                "chat.sendUserMessage.warning sending \(heicRemaining) attachment(s) that still require JPEG conversion"
+                "chat.sendUserMessage.warning sending \(conversionsRemaining) attachment(s) that still require JPEG conversion"
             )
         }
 

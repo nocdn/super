@@ -31,6 +31,7 @@ final class QuickChatController {
 
         if enabled {
             HotkeyLogger.log("Quick Chat enabled from Super")
+            panel.prewarm()
             if QuickChatPreferences.shared.provider == .openCode {
                 QuickChatPreferences.shared.refreshOpenCodeModels()
             }

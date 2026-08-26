@@ -126,6 +126,7 @@ struct EmptyRectangleOverlay: View {
     @State private var historySearch = ""
     @State private var selectedHistoryID: UUID?
     @State private var historySelectionScrollGeneration = 0
+    @State private var historyScrollPosition = ScrollPosition(edge: .top)
     @State private var lastHistoryPointerLocation: NSPoint?
     @State private var pendingHistoryDeletion: PendingHistoryDeletion?
     @State private var newChatNoticePhase = NewChatNoticePhase.hidden
@@ -426,6 +427,8 @@ struct EmptyRectangleOverlay: View {
                     }
                 }
                 .scrollIndicators(.never)
+                .scrollPosition($historyScrollPosition)
+                .defaultScrollAnchor(.top, for: .initialOffset)
                 .verticalScrollFade()
                 .onChange(of: historySelectionScrollGeneration) { _, _ in
                     guard let selectedID = selectedHistoryID else { return }
@@ -526,11 +529,21 @@ struct EmptyRectangleOverlay: View {
         historySearch = ""
         isShowingHistory = true
         selectedHistoryID = filteredHistory.first?.id
+        positionHistoryAtTop()
         lastHistoryPointerLocation = NSEvent.mouseLocation
         HotkeyLogger.log(
             "history opened conversations=\(historyStore.conversations.count)"
         )
         focusHistorySearch()
+    }
+
+    private func positionHistoryAtTop() {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        transaction.animation = nil
+        withTransaction(transaction) {
+            historyScrollPosition.scrollTo(edge: .top)
+        }
     }
 
     private func closeHistory(reason: String) {
@@ -2715,7 +2728,10 @@ private enum AttachmentPasteboardPayload {
         guard let image = NSImage(pasteboard: pasteboard) else {
             return nil
         }
-        return .image(ChatAttachment(pastedImage: image))
+        guard let attachment = ChatAttachment(pastedImage: image) else {
+            return nil
+        }
+        return .image(attachment)
     }
 }
 
@@ -3773,27 +3789,10 @@ private enum QuickChatContentTransitionStyle {
     )
 }
 
-private struct QuickChatContentTransformTransitionModifier: ViewModifier {
-    let isVisible: Bool
-
-    func body(content: Content) -> some View {
-        content
-            .scaleEffect(isVisible ? 1 : 0.98)
-            .blur(radius: isVisible ? 0 : 2)
-    }
-}
-
 private extension AnyTransition {
     static var quickChatContent: AnyTransition {
         .opacity
             .animation(QuickChatContentTransitionStyle.opacityAnimation)
-            .combined(
-                with: .modifier(
-                    active: QuickChatContentTransformTransitionModifier(isVisible: false),
-                    identity: QuickChatContentTransformTransitionModifier(isVisible: true)
-                )
-                .animation(QuickChatContentTransitionStyle.defaultAnimation)
-            )
     }
 
     static var sendButtonIcon: AnyTransition {
@@ -3822,6 +3821,14 @@ final class OverlayPanelController {
 
     var isVisible: Bool {
         panel?.isVisible == true
+    }
+
+    func prewarm() {
+        let startedAt = Date()
+        _ = makePanelIfNeeded()
+        HotkeyLogger.log(
+            "perf.ui.panel.prewarm ms=\(HotkeyLogger.ms(since: startedAt))"
+        )
     }
 
     func show() {
