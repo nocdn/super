@@ -4,39 +4,62 @@ import Foundation
 ///
 /// Reads stay unprivileged (`pmset -g`). Writes go through Super’s SMAppService
 /// LaunchDaemon so administrator approval happens once at helper install.
-final class NoSleepLidCloseController {
+nonisolated final class NoSleepLidCloseController: @unchecked Sendable {
     private let pmsetPath = "/usr/bin/pmset"
 
     /// Whether the system will stay awake when the lid closes (`SleepDisabled == 1`).
     func isSleepDisabled() -> Bool {
         do {
-            let output = try runUnprivileged(executable: pmsetPath, arguments: ["-g"])
-            return Self.parseSleepDisabled(from: output)
+            return try sleepDisabledState()
         } catch {
-            SuperLog.error("could not read pmset SleepDisabled state", error: error)
+            NSLog("Super could not read pmset SleepDisabled state: %@", error.localizedDescription)
             return false
         }
+    }
+
+    /// Throwing variant used when a failed read must not be mistaken for normal sleep.
+    func sleepDisabledState() throws -> Bool {
+        let output = try runUnprivileged(executable: pmsetPath, arguments: ["-g"])
+        guard let state = Self.parseSleepDisabled(from: output) else {
+            throw NoSleepLidCloseError.unexpectedOutput(
+                executable: pmsetPath,
+                output: output
+            )
+        }
+        return state
     }
 
     /// Enables or disables lid-close sleep. Installs the privileged helper on first use.
     /// The helper checks pmset's exit status and Super's periodic state refresh
     /// catches drift, so no extra verification round trip runs here.
     func setSleepDisabled(_ sleepDisabled: Bool) throws {
-        SuperLog.info("setting SleepDisabled via privileged helper; value=\(sleepDisabled ? 1 : 0)")
         try SuperPrivilegedHelperClient.shared.setSleepDisabled(sleepDisabled)
     }
 
     /// Best-effort restore of normal lid sleep without showing an install prompt.
     @discardableResult
     func tryRestoreSleepWithoutPrompt() -> Bool {
-        guard isSleepDisabled() else {
+        let initialState: Bool?
+        do {
+            initialState = try sleepDisabledState()
+        } catch {
+            initialState = nil
+            NSLog("Super could not read SleepDisabled before restore: %@", error.localizedDescription)
+        }
+        guard initialState != false else {
             return true
         }
 
-        SuperLog.info("attempting non-interactive SleepDisabled restore via privileged helper")
-        let restored = SuperPrivilegedHelperClient.shared.tryRestoreSleepWithoutInstall() && !isSleepDisabled()
-        SuperLog.info("non-interactive SleepDisabled restore finished; restored=\(restored)")
-        return restored
+        guard SuperPrivilegedHelperClient.shared.tryRestoreSleepWithoutInstall() else {
+            return false
+        }
+
+        do {
+            return try !sleepDisabledState()
+        } catch {
+            NSLog("Super could not verify SleepDisabled restore: %@", error.localizedDescription)
+            return false
+        }
     }
 
     private func runUnprivileged(executable: String, arguments: [String]) throws -> String {
@@ -69,26 +92,33 @@ final class NoSleepLidCloseController {
         return stdout
     }
 
-    /// Parses `SleepDisabled` from `pmset -g` output. Missing key means sleep is allowed.
-    static func parseSleepDisabled(from output: String) -> Bool {
+    /// Parses only an explicit `SleepDisabled 0` or `SleepDisabled 1` result.
+    static func parseSleepDisabled(from output: String) -> Bool? {
         for line in output.split(whereSeparator: \.isNewline) {
             let parts = line.split(whereSeparator: \.isWhitespace)
             guard parts.count >= 2, parts[0] == "SleepDisabled" else {
                 continue
             }
-            return parts[1] == "1"
+            switch parts[1] {
+            case "0": return false
+            case "1": return true
+            default: return nil
+            }
         }
-        return false
+        return nil
     }
 }
 
-enum NoSleepLidCloseError: LocalizedError {
+nonisolated enum NoSleepLidCloseError: LocalizedError {
     case commandFailed(executable: String, exitCode: Int32, stderr: String)
+    case unexpectedOutput(executable: String, output: String)
 
     var errorDescription: String? {
         switch self {
         case let .commandFailed(executable, exitCode, stderr):
             return "\(executable) failed (exit \(exitCode)): \(stderr)"
+        case let .unexpectedOutput(executable, output):
+            return "\(executable) did not report an explicit SleepDisabled state: \(output)"
         }
     }
 }

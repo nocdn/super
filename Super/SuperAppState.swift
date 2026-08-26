@@ -14,7 +14,7 @@ final class SuperAppState: ObservableObject {
     @Published private(set) var stableMouseEnabled: Bool
     @Published private(set) var windowManagementEnabled: Bool
     @Published private(set) var brightScreenEnabled: Bool
-    /// Reflects the live kernel `SleepDisabled` flag (lid-close sleep suppressed when true).
+    /// Reflects the live kernel flag after launch has restored normal lid-close sleep.
     @Published private(set) var noSleepLidCloseEnabled: Bool
     @Published private(set) var noSleepLidCloseIsBusy: Bool
     @Published private(set) var maxFanSpeedEnabled: Bool
@@ -48,6 +48,8 @@ final class SuperAppState: ObservableObject {
     private var noSleepLidCloseRefreshTimer: Timer?
     private var settingsCancellables = Set<AnyCancellable>()
     private var noSleepLidCloseEnabledBySuper = false
+    private var noSleepLidCloseLaunchRestorePending = true
+    private var noSleepLidCloseLaunchRestoreInProgress = false
     private var hasRequestedAccessibilityPermission = false
     private var hasRequestedInputMonitoringPermission = false
     private var hasRequestedPrivilegedHelperInstall = false
@@ -90,7 +92,6 @@ final class SuperAppState: ObservableObject {
         folderCopyMonitorController: FolderCopyMonitorController = FolderCopyMonitorController()
     ) {
         let initialPermissionState = Self.currentRequiredPermissionState()
-        let initialNoSleepLidCloseEnabled = noSleepLidCloseController.isSleepDisabled()
 
         self.miniBrowserController = miniBrowserController
         self.quickChatController = quickChatController ?? QuickChatController()
@@ -145,10 +146,10 @@ final class SuperAppState: ObservableObject {
             self.purePasteEnabled = UserDefaults.standard.bool(forKey: purePasteDefaultsKey)
         }
 
-        // Read the live kernel state so manually applied pmset changes are reflected
-        // as soon as the menu appears.
-        self.noSleepLidCloseEnabled = initialNoSleepLidCloseEnabled
-        self.noSleepLidCloseIsBusy = false
+        // No Sleep is session-only. Every launch starts with the safe state and
+        // keeps the control locked until normal lid-close sleep is confirmed.
+        self.noSleepLidCloseEnabled = false
+        self.noSleepLidCloseIsBusy = true
         self.maxFanSpeedEnabled = false
         self.maxFanSpeedIsBusy = false
 
@@ -190,6 +191,7 @@ final class SuperAppState: ObservableObject {
         self.noSleepLidCloseReminderController.setInitialReminderDelay(
             settings.noSleepLidCloseReminderDelay.timeInterval
         )
+        self.noSleepLidCloseReminderController.setNoSleepEnabled(false)
         self.maxFanSpeedReminderController.setInitialReminderDelay(
             settings.maxFanSpeedReminderDelay.timeInterval
         )
@@ -259,11 +261,11 @@ final class SuperAppState: ObservableObject {
         // Carbon hotkeys registered during SuperAppState.init (before NSApplication is ready)
         // can appear registered but never fire.
         DispatchQueue.main.async { [weak self] in
+            self?.restoreNormalLidSleepOnLaunch()
             self?.requestRequiredPermissionsIfNeeded()
             self?.applyFeatureActivation(reason: "launch")
             self?.globalHotKeyController.start()
             self?.schedulePermissionRefresh()
-            self?.refreshNoSleepLidCloseFromSystem(reason: "launch")
             self?.scheduleNoSleepLidCloseRefresh()
             self?.refreshPrivilegedHelperStatus()
             self?.requestPrivilegedHelperInstallIfReady()
@@ -529,34 +531,49 @@ final class SuperAppState: ObservableObject {
         }
 
         noSleepLidCloseIsBusy = true
+        let controller = noSleepLidCloseController
         Task.detached(priority: .userInitiated) { [weak self] in
-            guard let self else { return }
-
             // pmset reads take ~100ms; keep them off the main thread so the
             // toggle reacts instantly instead of blocking the click.
-            let currentlyEnabled = self.noSleepLidCloseController.isSleepDisabled()
+            let currentlyEnabled: Bool?
+            let readFailure: Error?
+            do {
+                currentlyEnabled = try controller.sleepDisabledState()
+                readFailure = nil
+            } catch {
+                currentlyEnabled = nil
+                readFailure = error
+            }
             guard currentlyEnabled != isEnabled else {
-                SuperLog.info("no sleep lid close already at requested state; isEnabled=\(isEnabled)")
-                await MainActor.run {
-                    self.noSleepLidCloseEnabled = currentlyEnabled
-                    self.noSleepLidCloseReminderController.setNoSleepEnabled(currentlyEnabled)
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    SuperLog.info("no sleep lid close already at requested state; isEnabled=\(isEnabled)")
+                    self.noSleepLidCloseEnabled = isEnabled
+                    self.noSleepLidCloseReminderController.setNoSleepEnabled(isEnabled)
                     self.noSleepLidCloseIsBusy = false
                 }
                 return
             }
 
-            SuperLog.info("no sleep lid close toggle requested; isEnabled=\(isEnabled); currentlyEnabled=\(currentlyEnabled)")
-            var failure: Error?
-
+            let failure: Error?
             do {
-                try self.noSleepLidCloseController.setSleepDisabled(isEnabled)
-                SuperLog.info("no sleep lid close privileged change succeeded; requested=\(isEnabled)")
+                try controller.setSleepDisabled(isEnabled)
+                failure = nil
             } catch {
                 failure = error
-                SuperLog.error("no sleep lid close privileged change failed", error: error)
             }
 
-            await MainActor.run {
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if let readFailure {
+                    SuperLog.error("could not read no sleep lid close state before toggle", error: readFailure)
+                }
+                SuperLog.info("no sleep lid close toggle requested; isEnabled=\(isEnabled); currentlyEnabled=\(currentlyEnabled.map { String($0) } ?? "unknown")")
+                if let failure {
+                    SuperLog.error("no sleep lid close privileged change failed", error: failure)
+                } else {
+                    SuperLog.info("no sleep lid close privileged change succeeded; requested=\(isEnabled)")
+                }
                 // Off represents intent, not a promise that pmset has
                 // acknowledged the transition; the periodic refresh timer
                 // re-syncs with the kernel flag.
@@ -898,12 +915,76 @@ final class SuperAppState: ObservableObject {
         }
     }
 
+    /// No Sleep is deliberately session-only. A crash can leave the kernel flag
+    /// set, so keep retrying the already-installed helper until a successful
+    /// `pmset` read confirms that normal lid-close sleep has been restored.
+    private func restoreNormalLidSleepOnLaunch() {
+        guard noSleepLidCloseLaunchRestorePending,
+              !noSleepLidCloseLaunchRestoreInProgress else {
+            return
+        }
+
+        noSleepLidCloseLaunchRestoreInProgress = true
+        noSleepLidCloseIsBusy = true
+        noSleepLidCloseEnabled = false
+        noSleepLidCloseEnabledBySuper = false
+        noSleepLidCloseReminderController.setNoSleepEnabled(false)
+        SuperLog.info("restoring normal lid-close sleep on launch")
+
+        let controller = noSleepLidCloseController
+        Task.detached(priority: .utility) { [weak self] in
+            let restoreRequestSucceeded = controller.tryRestoreSleepWithoutPrompt()
+            let actual: Bool?
+            let verificationError: String?
+            do {
+                actual = try controller.sleepDisabledState()
+                verificationError = nil
+            } catch {
+                actual = nil
+                verificationError = error.localizedDescription
+            }
+
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if let verificationError {
+                    SuperLog.error("could not confirm normal lid-close sleep after launch restore: \(verificationError)")
+                }
+                self.noSleepLidCloseLaunchRestoreInProgress = false
+                self.noSleepLidCloseEnabled = false
+                self.noSleepLidCloseEnabledBySuper = false
+                self.noSleepLidCloseReminderController.setNoSleepEnabled(false)
+
+                if actual == false {
+                    self.noSleepLidCloseLaunchRestorePending = false
+                    self.noSleepLidCloseIsBusy = false
+                    SuperLog.info("normal lid-close sleep confirmed after launch restore")
+                } else {
+                    self.noSleepLidCloseIsBusy = true
+                    SuperLog.warning(
+                        "normal lid-close sleep is not confirmed; launch restore will retry; requestSucceeded=\(restoreRequestSucceeded); actual=\(actual.map { String($0) } ?? "unknown")"
+                    )
+                }
+                self.refreshPrivilegedHelperStatus()
+            }
+        }
+    }
+
     private func refreshNoSleepLidCloseFromSystem(reason: String) {
+        if noSleepLidCloseLaunchRestorePending {
+            restoreNormalLidSleepOnLaunch()
+            return
+        }
         guard !noSleepLidCloseIsBusy else {
             return
         }
 
-        let actual = noSleepLidCloseController.isSleepDisabled()
+        let actual: Bool
+        do {
+            actual = try noSleepLidCloseController.sleepDisabledState()
+        } catch {
+            SuperLog.error("could not refresh no sleep lid close state; reason=\(reason)", error: error)
+            return
+        }
         if actual != noSleepLidCloseEnabled {
             SuperLog.info("no sleep lid close state refreshed; reason=\(reason); previous=\(noSleepLidCloseEnabled); actual=\(actual)")
             noSleepLidCloseEnabled = actual

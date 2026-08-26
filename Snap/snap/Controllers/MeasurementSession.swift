@@ -118,6 +118,7 @@ final class MeasurementSession: NSObject, ObservableObject {
     private var selectionRectAnimation: RectDisplayAnimation?
     private var selectionFadeAnimation: ScalarDisplayAnimation?
     private var snapChromeAnimation: ScalarDisplayAnimation?
+    private var rayCapAnimation: ScalarDisplayAnimation?
     private var transientChromeAnimation: ScalarDisplayAnimation?
     private var persistentChromeAnimation: ScalarDisplayAnimation?
     private var retiringSelectionAnimation: ScalarDisplayAnimation?
@@ -125,6 +126,7 @@ final class MeasurementSession: NSObject, ObservableObject {
     private var persistentChromeAnimationCompletion: (() -> Void)?
     /// Keeps detection active while measure mode waits for drawable ray geometry.
     private var isSnapChromeRevealPending = false
+    private var isRayCapRevealPending = false
     private var isEscapeTransitioning = false
 
     // Stability: stop half-second flicker when the pointer is idle.
@@ -173,6 +175,7 @@ final class MeasurementSession: NSObject, ObservableObject {
         AppState.shared.toleranceScrubDisplayValue = nil
         isLiveMeasurementActive = true
         isSnapChromeRevealPending = !isRestoredSelectionMode
+        isRayCapRevealPending = false
         resetStability()
         HotkeyManager.shared.setEscapeEnabled(true)
         HotkeyManager.shared.setToleranceAdjustmentEnabled(!isRestoredSelectionMode)
@@ -236,12 +239,14 @@ final class MeasurementSession: NSObject, ObservableObject {
         selectionRectAnimation = nil
         selectionFadeAnimation = nil
         snapChromeAnimation = nil
+        rayCapAnimation = nil
         transientChromeAnimation = nil
         persistentChromeAnimation = nil
         retiringSelectionAnimation = nil
         transientChromeAnimationCompletion = nil
         persistentChromeAnimationCompletion = nil
         isSnapChromeRevealPending = false
+        isRayCapRevealPending = false
         isEscapeTransitioning = false
         clearExpandableSelection()
         removeMouseMonitors()
@@ -361,15 +366,18 @@ final class MeasurementSession: NSObject, ObservableObject {
         selectionRectAnimation = nil
         selectionFadeAnimation = nil
         snapChromeAnimation = nil
+        rayCapAnimation = nil
         transientChromeAnimation = nil
         retiringSelectionAnimation = nil
         transientChromeAnimationCompletion = nil
         isSnapChromeRevealPending = false
+        isRayCapRevealPending = false
         clearExpandableSelection()
         removeMouseMonitors()
 
         let state = AppState.shared
         state.overlayFrame = nil
+        state.rayCapVisibility = 1
         state.isDraggingSelection = false
         state.dragStart = nil
         state.dragCurrent = nil
@@ -1313,6 +1321,20 @@ final class MeasurementSession: NSObject, ObservableObject {
         guard state.showsRayCaps != shouldShowRayCaps else { return false }
 
         state.showsRayCaps = shouldShowRayCaps
+        if shouldShowRayCaps {
+            if let frame = state.overlayFrame,
+               frame.includesRayCaps,
+               frame.bounds != nil {
+                animateRayCaps(to: 1)
+            } else {
+                isRayCapRevealPending = true
+                rayCapAnimation = nil
+                state.rayCapVisibility = 0
+            }
+        } else {
+            isRayCapRevealPending = false
+            animateRayCaps(to: 0)
+        }
         pendingDetection = nil
         lastDetectionCursor = CGPoint(
             x: CGFloat.greatestFiniteMagnitude,
@@ -1525,6 +1547,12 @@ final class MeasurementSession: NSObject, ObservableObject {
         published.cursorGlobal = NSEvent.mouseLocation
         let state = AppState.shared
         state.overlayFrame = published
+        if request.includeRayCaps,
+           published.bounds != nil,
+           isRayCapRevealPending {
+            isRayCapRevealPending = false
+            animateRayCaps(to: 1)
+        }
         if isSnapChromeRevealPending,
            published.bounds != nil,
            !state.isDraggingSelection,
@@ -1836,6 +1864,29 @@ final class MeasurementSession: NSObject, ObservableObject {
         overlayRenderRequested = true
     }
 
+    private func animateRayCaps(to target: CGFloat) {
+        let state = AppState.shared
+        let initial = state.rayCapVisibility
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            || abs(initial - target) <= 0.001 {
+            state.rayCapVisibility = target
+            rayCapAnimation = nil
+            overlayRenderRequested = true
+            return
+        }
+        if rayCapAnimation?.destination == target {
+            return
+        }
+        rayCapAnimation = ScalarDisplayAnimation(
+            source: initial,
+            destination: target,
+            startedAt: CACurrentMediaTime(),
+            duration: MotionSpec.rayCapToggle,
+            curve: target > initial ? .easeOut : .easeIn
+        )
+        overlayRenderRequested = true
+    }
+
     private func animateTransientChrome(to target: CGFloat, completion: (() -> Void)? = nil) {
         let initial = AppState.shared.transientChromeOpacity
         transientChromeAnimationCompletion = nil
@@ -1929,6 +1980,16 @@ final class MeasurementSession: NSObject, ObservableObject {
             if sample.finished {
                 snapChromeAnimation = nil
                 state.snapChromeOpacity = animation.destination
+            }
+        }
+
+        if let animation = rayCapAnimation {
+            let sample = animation.sample(at: timestamp)
+            state.rayCapVisibility = sample.value
+            changed = true
+            if sample.finished {
+                rayCapAnimation = nil
+                state.rayCapVisibility = animation.destination
             }
         }
 

@@ -18,6 +18,7 @@ struct OverlayRenderSnapshot: Equatable {
     /// When set, live size pill shows continuous-scrub feedback instead of WxH.
     var toleranceScrubDisplayValue: Int?
     var showsRayCaps: Bool
+    var rayCapVisibility: CGFloat
     var isDraggingSelection: Bool
     var dragStart: CGPoint?
     var dragCurrent: CGPoint?
@@ -42,6 +43,7 @@ struct OverlayRenderSnapshot: Equatable {
         measurementTolerance = state.measurementTolerance
         toleranceScrubDisplayValue = state.toleranceScrubDisplayValue
         showsRayCaps = state.showsRayCaps
+        rayCapVisibility = state.rayCapVisibility
         isDraggingSelection = state.isDraggingSelection
         dragStart = state.dragStart
         dragCurrent = state.dragCurrent
@@ -306,8 +308,9 @@ final class OverlayView: NSView {
                     showingScrubFeedback: scrubValue != nil
                 ),
                 toleranceScrubDisplayValue: scrubValue,
-                drawCaps: state.showsRayCaps && frame.includesRayCaps
+                drawCaps: false
             )
+
             context?.restoreGState()
 
             // Prefer the live size pill only when snap chrome is fully visible;
@@ -315,6 +318,23 @@ final class OverlayView: NSView {
             if sizePillRect == nil || snapAlpha >= 0.99 {
                 sizePillRect = liveSizePill
             }
+        }
+
+        if snapAlpha > 0.001,
+           state.rayCapVisibility > 0.001,
+           (frame.includesRayCaps || !state.showsRayCaps),
+           let capBounds = frame.bounds {
+            let context = NSGraphicsContext.current?.cgContext
+            context?.saveGState()
+            context?.setAlpha(snapAlpha * state.rayCapVisibility)
+            MeasurementChromeRenderer.drawSnapRayCaps(
+                cursor: cursor,
+                box: localRect(capBounds.rect),
+                color: accent,
+                lineWidth: rayLineWidth,
+                progress: state.rayCapVisibility
+            )
+            context?.restoreGState()
         }
 
         // Object detect: thin outline only (same fade as the rays).

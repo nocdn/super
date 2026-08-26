@@ -1428,12 +1428,20 @@ struct EmptyRectangleOverlay: View {
     ) -> Binding<Bool> {
         Binding(
             get: {
-                agentActivityExpansionOverrides[message.id]
+                if message.agentActivities.isEmpty,
+                   message.agentWorkEndedAt == nil {
+                    return true
+                }
+                return agentActivityExpansionOverrides[message.id]
                     ?? (!quickChatPreferences.alwaysCollapsesAgentWork
                         && (message.agentWorkEndedAt == nil
                             || !quickChatPreferences.automaticallyCollapsesAgentWork))
             },
-            set: { agentActivityExpansionOverrides[message.id] = $0 }
+            set: {
+                guard !message.agentActivities.isEmpty
+                        || message.agentWorkEndedAt != nil else { return }
+                agentActivityExpansionOverrides[message.id] = $0
+            }
         )
     }
 
@@ -3319,16 +3327,6 @@ private enum AgentWorkPhase: Equatable {
         }
     }
 
-    var pastLabel: String {
-        switch self {
-        case .preparingOpenCode: return "Prepared"
-        case .preparing: return "Prepared"
-        case .reasoning: return "Reasoned"
-        case .searching: return "Searched"
-        case .reading: return "Read"
-        }
-    }
-
     static func current(
         activities: [QuickChatClient.AgentActivity],
         isPreparingOpenCode: Bool
@@ -3463,17 +3461,17 @@ private struct AgentActivityPanel: View {
         finished: Bool,
         seconds: Int
     ) -> some View {
-        let verb = finished ? phase.pastLabel : phase.progressiveLabel
-        let accessibilityTitle = "\(verb) for \(seconds)s"
+        let timingLabel = finished ? "Answered in " : "\(phase.progressiveLabel) for "
+        let accessibilityTitle = "\(timingLabel)\(seconds)s"
 
         return Button {
             setExpanded(!isExpanded)
         } label: {
             HStack(spacing: 7) {
                 HStack(spacing: 0) {
-                    Text("\(verb) for ")
+                    Text(timingLabel)
                         .contentTransition(.numericText())
-                        .animation(.easeOut(duration: 0.22), value: verb)
+                        .animation(.easeOut(duration: 0.22), value: timingLabel)
                     Text("\(seconds)")
                         .monospacedDigit()
                         .contentTransition(.numericText(value: Double(seconds)))

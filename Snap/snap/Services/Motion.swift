@@ -93,6 +93,7 @@ enum Motion {
 @MainActor
 enum MotionSpec {
     static var chromeFade: CFTimeInterval { Motion.duration(0.10) }
+    static var rayCapToggle: CFTimeInterval { Motion.duration(0.06) }
     static var selectionSnap: CFTimeInterval { Motion.duration(0.15) }
     static var textRecognitionSelectionFade: CFTimeInterval { Motion.duration(0.10) }
     static var ocrFadeIn: CFTimeInterval { Motion.duration(0.12) }

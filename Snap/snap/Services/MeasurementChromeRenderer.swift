@@ -75,7 +75,24 @@ nonisolated enum MeasurementChromeRenderer {
             lineWidth: lineWidth
         )
         guard drawCaps else { return }
-        let cap = MeasurementRayStyle.capHalfLength
+        drawSnapRayCaps(
+            cursor: cursor,
+            box: box,
+            color: color,
+            lineWidth: lineWidth
+        )
+    }
+
+    static func drawSnapRayCaps(
+        cursor: CGPoint,
+        box: CGRect,
+        color: NSColor,
+        lineWidth: CGFloat = rayLineWidth,
+        progress: CGFloat = 1
+    ) {
+        let progress = min(1, max(0, progress))
+        guard progress > 0.001 else { return }
+        let cap = MeasurementRayStyle.capHalfLength * progress
         strokeHorizontalCap(at: CGPoint(x: cursor.x, y: box.maxY), half: cap, color: color, lineWidth: lineWidth)
         strokeHorizontalCap(at: CGPoint(x: cursor.x, y: box.minY), half: cap, color: color, lineWidth: lineWidth)
         strokeVerticalCap(at: CGPoint(x: box.minX, y: cursor.y), half: cap, color: color, lineWidth: lineWidth)

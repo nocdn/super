@@ -54,6 +54,9 @@ final class AppState: ObservableObject {
     /// Option temporarily restores the original thin-ray detection and hides
     /// the perpendicular endpoint caps.
     var showsRayCaps = true
+    /// Display-linked visual progress for the live endpoint caps. Detector mode
+    /// still follows `showsRayCaps` immediately.
+    var rayCapVisibility: CGFloat = 1
     var isDraggingSelection = false
     var dragStart: CGPoint?
     var dragCurrent: CGPoint?
@@ -175,6 +178,7 @@ final class AppState: ObservableObject {
         measurementTolerance = AppSettings.shared.initialMeasurementTolerance
         toleranceScrubDisplayValue = nil
         showsRayCaps = true
+        rayCapVisibility = 1
         isDraggingSelection = false
         dragStart = nil
         dragCurrent = nil
