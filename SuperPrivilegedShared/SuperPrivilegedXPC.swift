@@ -32,6 +32,7 @@ public protocol SuperPrivilegedHelping {
     func applyMaxFans(withReply reply: @escaping (NSError?) -> Void)
     func restoreFans(withReply reply: @escaping (NSError?) -> Void)
     func heartbeat(withReply reply: @escaping (NSError?) -> Void)
+    func artifactIdentifier(withReply reply: @escaping (String?, NSError?) -> Void)
 }
 
 public enum SuperPrivilegedXPCError {

@@ -23,6 +23,12 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
     private var notifier: io_object_t = 0
     private var heartbeatWatchdog: DispatchSourceTimer?
     private var signalSources: [DispatchSourceSignal] = []
+    private let runningArtifactIdentifier: String
+
+    private init(runningArtifactIdentifier: String) {
+        self.runningArtifactIdentifier = runningArtifactIdentifier
+        super.init()
+    }
 
     static func run() {
         if geteuid() != 0 {
@@ -30,7 +36,14 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
             exit(1)
         }
 
-        let daemon = SuperPrivilegedDaemon()
+        guard let artifactIdentifier = SuperPrivilegedCodeSigning.currentProcessArtifactIdentifier(
+            expectedIdentifier: SuperPrivilegedXPC.helperBundleIdentifier
+        ) else {
+            NSLog("SuperPrivilegedHelper could not capture its launch-time code identity")
+            exit(EX_CONFIG)
+        }
+
+        let daemon = SuperPrivilegedDaemon(runningArtifactIdentifier: artifactIdentifier)
         daemon.installSignalHandlers()
         daemon.adoptLeftoverHardwareState()
         daemon.startHeartbeatWatchdog()
@@ -230,6 +243,10 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
                 NSLog("SuperPrivilegedHelper heartbeat fan re-apply failed: %@", error.localizedDescription)
             }
         }
+    }
+
+    func artifactIdentifier(withReply reply: @escaping (String?, NSError?) -> Void) {
+        reply(runningArtifactIdentifier, nil)
     }
 
     private func markFansForRestore() {

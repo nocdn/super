@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import ServiceManagement
 import SuperPrivilegedShared
@@ -11,7 +12,9 @@ enum SuperPrivilegedHelperError: LocalizedError, Sendable {
     case notEnabled
     case unreachable
     case unauthorizedHelper
+    case staleHelper
     case timeout
+    case registrationTimeout
     case connectionInterrupted(Error)
 
     var errorDescription: String? {
@@ -21,7 +24,8 @@ enum SuperPrivilegedHelperError: LocalizedError, Sendable {
         case .requiresApproval:
             return "Allow Super Privileged Helper in the system notification or in System Settings → General → Login Items & Extensions. Super will keep checking until it is on."
         case .registrationFailed(let error):
-            return "Could not install Super’s privileged helper: \(error.localizedDescription)"
+            let error = error as NSError
+            return "Could not install Super’s privileged helper: \(error.localizedDescription) [\(error.domain) \(error.code)]"
         case .unsupportedSigningIdentity:
             return "Super’s signing identity cannot install the privileged helper. Use Super’s Apple Development build or an ad-hoc Debug build."
         case .manualInstallationFailed(let detail):
@@ -32,8 +36,12 @@ enum SuperPrivilegedHelperError: LocalizedError, Sendable {
             return "Super’s privileged helper is installed but not responding."
         case .unauthorizedHelper:
             return "The running privileged helper is not Super’s signed helper."
+        case .staleHelper:
+            return "The running privileged helper does not match this Super build."
         case .timeout:
             return "Timed out talking to Super’s privileged helper."
+        case .registrationTimeout:
+            return "Timed out updating Super’s privileged helper registration."
         case .connectionInterrupted(let error):
             return "Lost the connection to Super’s privileged helper: \(error.localizedDescription)"
         }
@@ -61,11 +69,22 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
     nonisolated(unsafe) private var activeHolds: Set<Hold> = []
     nonisolated(unsafe) private var heartbeatTimer: DispatchSourceTimer?
 
-    nonisolated private static let cdHashDefaultsKey = "super.privileged-helper.signing-identity"
+    nonisolated private static let helperFingerprintDefaultsKey = "super.privileged-helper.signing-identity"
+    nonisolated private static let pendingHelperFingerprintDefaultsKey =
+        "super.privileged-helper.pending-signing-identity"
     nonisolated private static let xpcTimeout: TimeInterval = 90
     nonisolated private static let startupTimeout: TimeInterval = 15
+    nonisolated private static let startupAttemptTimeout: TimeInterval = 2
+    nonisolated private static let serviceManagementTimeout: TimeInterval = 30
+    nonisolated private static let serviceManagementRegistrationRetryTimeout: TimeInterval = 90
     nonisolated private static let approvalTimeout: TimeInterval = 180
     nonisolated private static let approvalPollInterval: TimeInterval = 0.5
+    nonisolated private static let clientOperationTimeout = approvalTimeout
+        + serviceManagementTimeout
+        + serviceManagementRegistrationRetryTimeout
+        + startupTimeout
+        + xpcTimeout
+        + 5
     nonisolated static let resetProcessArgument = "--reset-privileged-helper"
     nonisolated static let reloadProcessArgument = "--reload-privileged-helper"
     nonisolated private static let manualHelperPath =
@@ -209,7 +228,8 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
                     try uninstallManualHelper()
                 }
                 try unregisterServiceManagementIfNeeded()
-                UserDefaults.standard.removeObject(forKey: cdHashDefaultsKey)
+                UserDefaults.standard.removeObject(forKey: helperFingerprintDefaultsKey)
+                UserDefaults.standard.removeObject(forKey: pendingHelperFingerprintDefaultsKey)
                 SuperLog.info("privileged helper registration reset by run.sh")
                 print("Privileged helper registration reset")
                 return 0
@@ -221,13 +241,33 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
                     try uninstallManualHelper()
                 }
                 let service = SMAppService.daemon(plistName: SuperPrivilegedXPC.plistName)
-                let bundledIdentity = bundledHelperSigningIdentity()
-                let storedIdentity = UserDefaults.standard.string(forKey: cdHashDefaultsKey)
-                let identityChanged = bundledIdentity != storedIdentity
+                guard let bundledFingerprint = bundledHelperArtifactFingerprint(),
+                      let bundledIdentifier = bundledHelperArtifactIdentifier() else {
+                    throw SuperPrivilegedHelperError.missingHelperBinary
+                }
+                let storedFingerprint = UserDefaults.standard.string(
+                    forKey: helperFingerprintDefaultsKey
+                )
+                let pendingFingerprint = UserDefaults.standard.string(
+                    forKey: pendingHelperFingerprintDefaultsKey
+                )
+                let artifactChanged = bundledFingerprint != storedFingerprint
+                    && bundledFingerprint != pendingFingerprint
+                let shouldRecoverRegistration = (storedFingerprint != nil || pendingFingerprint != nil)
+                    && service.status == .notRegistered
 
-                if service.status == .enabled, !identityChanged {
+                if service.status == .enabled, !artifactChanged {
                     do {
-                        try shared.ping()
+                        try shared.verifyRunningHelper(
+                            expectedArtifactIdentifier: bundledIdentifier
+                        )
+                        UserDefaults.standard.set(
+                            bundledFingerprint,
+                            forKey: helperFingerprintDefaultsKey
+                        )
+                        UserDefaults.standard.removeObject(
+                            forKey: pendingHelperFingerprintDefaultsKey
+                        )
                         SuperLog.info("privileged helper reload skipped; already enabled and reachable")
                         print("Privileged helper already enabled")
                         return 0
@@ -238,28 +278,37 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
                     }
                 }
 
-                guard service.status == .enabled || identityChanged else {
+                guard service.status == .enabled
+                        || artifactChanged
+                        || shouldRecoverRegistration else {
                     SuperLog.info("privileged helper reload skipped; status=\(service.status.logDescription)")
                     print("Privileged helper reload skipped (\(service.status.logDescription))")
                     return 0
                 }
 
-                if service.status == .enabled {
-                    do {
-                        try service.unregister()
-                    } catch {
-                        SuperLog.warning("privileged helper unregister failed; \(error.localizedDescription)")
-                    }
+                let isReRegistering = service.status == .enabled
+                    || service.status == .requiresApproval
+                    || shouldRecoverRegistration
+                if isReRegistering {
+                    shared.invalidateConnection()
+                    try unregisterAndWait(service)
                 }
-                // register() often throws "operation not permitted" while Login
-                // Items is already approved. That is not a failure — do not leave
-                // a working helper unregistered.
-                try shared.registerIgnoringPendingApproval(service)
-                if let bundledIdentity {
-                    UserDefaults.standard.set(bundledIdentity, forKey: cdHashDefaultsKey)
-                }
+                try shared.registerIgnoringPendingApproval(
+                    service,
+                    pendingFingerprint: bundledFingerprint,
+                    retryAfterUnregister: isReRegistering
+                )
                 if service.status == .enabled {
-                    try shared.waitUntilReachable()
+                    try shared.waitUntilReachable(
+                        expectedArtifactIdentifier: bundledIdentifier
+                    )
+                    UserDefaults.standard.set(
+                        bundledFingerprint,
+                        forKey: helperFingerprintDefaultsKey
+                    )
+                    UserDefaults.standard.removeObject(
+                        forKey: pendingHelperFingerprintDefaultsKey
+                    )
                 }
                 SuperLog.info("privileged helper reloaded by run.sh; status=\(service.status.logDescription)")
                 print("Privileged helper reloaded (\(service.status.logDescription))")
@@ -334,52 +383,120 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
         }
 
         let service = SMAppService.daemon(plistName: SuperPrivilegedXPC.plistName)
-        let bundledIdentity = Self.bundledHelperSigningIdentity()
-        let storedIdentity = UserDefaults.standard.string(forKey: Self.cdHashDefaultsKey)
+        guard let bundledFingerprint = Self.bundledHelperArtifactFingerprint(),
+              let bundledIdentifier = Self.bundledHelperArtifactIdentifier() else {
+            throw SuperPrivilegedHelperError.missingHelperBinary
+        }
+        let storedFingerprint = UserDefaults.standard.string(
+            forKey: Self.helperFingerprintDefaultsKey
+        )
+        let pendingFingerprint = UserDefaults.standard.string(
+            forKey: Self.pendingHelperFingerprintDefaultsKey
+        )
 
         switch service.status {
         case .enabled:
-            if let bundledIdentity, bundledIdentity != storedIdentity {
-                SuperLog.info("privileged helper signing identity changed; re-registering")
+            if bundledFingerprint == storedFingerprint
+                || bundledFingerprint == pendingFingerprint {
+                var runningHelperIsCurrent = false
                 do {
-                    try perform { helper, reply in
-                        helper.restoreFans(withReply: reply)
-                    }
+                    try waitUntilReachable(
+                        expectedArtifactIdentifier: bundledIdentifier
+                    )
+                    runningHelperIsCurrent = true
                 } catch {
-                    SuperLog.warning("could not restore fans before helper re-register; \(error.localizedDescription)")
+                    SuperLog.warning(
+                        "privileged helper is enabled but stale or unreachable; re-registering; \(error.localizedDescription)"
+                    )
                 }
-                do {
-                    try perform { helper, reply in
-                        helper.setSleepDisabled(false, withReply: reply)
-                    }
-                } catch {
-                    SuperLog.warning("could not restore SleepDisabled before helper re-register; \(error.localizedDescription)")
+                if runningHelperIsCurrent {
+                    try reapplyActiveHolds()
+                    UserDefaults.standard.set(
+                        bundledFingerprint,
+                        forKey: Self.helperFingerprintDefaultsKey
+                    )
+                    UserDefaults.standard.removeObject(
+                        forKey: Self.pendingHelperFingerprintDefaultsKey
+                    )
+                    return
                 }
-                do {
-                    try service.unregister()
-                } catch {
-                    SuperLog.warning("privileged helper unregister failed; \(error.localizedDescription)")
-                }
-                try registerIgnoringPendingApproval(service)
+            } else {
+                SuperLog.info("privileged helper artifact changed; re-registering")
             }
+            do {
+                try perform(timeout: Self.startupAttemptTimeout) { helper, reply in
+                    helper.restoreFans(withReply: reply)
+                }
+            } catch {
+                SuperLog.warning("could not restore fans before helper re-register; \(error.localizedDescription)")
+            }
+            do {
+                try perform(timeout: Self.startupAttemptTimeout) { helper, reply in
+                    helper.setSleepDisabled(false, withReply: reply)
+                }
+            } catch {
+                SuperLog.warning("could not restore SleepDisabled before helper re-register; \(error.localizedDescription)")
+            }
+            invalidateConnection()
+            try Self.unregisterAndWait(service)
+            try registerIgnoringPendingApproval(
+                service,
+                pendingFingerprint: bundledFingerprint,
+                retryAfterUnregister: true
+            )
         case .requiresApproval:
-            SuperLog.info("privileged helper already waiting for Login Items approval")
-        case .notRegistered, .notFound:
+            if bundledFingerprint != storedFingerprint
+                && bundledFingerprint != pendingFingerprint {
+                SuperLog.info("pending privileged helper artifact changed; re-registering")
+                invalidateConnection()
+                try Self.unregisterAndWait(service)
+                try registerIgnoringPendingApproval(
+                    service,
+                    pendingFingerprint: bundledFingerprint,
+                    retryAfterUnregister: true
+                )
+            } else {
+                SuperLog.info("privileged helper already waiting for Login Items approval")
+            }
+        case .notRegistered:
             SuperLog.info("registering privileged helper via SMAppService.daemon; status=\(service.status.logDescription)")
-            try registerIgnoringPendingApproval(service)
+            let isRecoveringRegistration = storedFingerprint != nil || pendingFingerprint != nil
+            if isRecoveringRegistration {
+                invalidateConnection()
+                try Self.unregisterAndWait(service)
+            }
+            try registerIgnoringPendingApproval(
+                service,
+                pendingFingerprint: bundledFingerprint,
+                retryAfterUnregister: isRecoveringRegistration
+            )
+        case .notFound:
+            SuperLog.info("registering privileged helper via SMAppService.daemon; status=\(service.status.logDescription)")
+            try registerIgnoringPendingApproval(
+                service,
+                pendingFingerprint: bundledFingerprint
+            )
         @unknown default:
             SuperLog.info("registering privileged helper for unknown status \(service.status.rawValue)")
-            try registerIgnoringPendingApproval(service)
+            try registerIgnoringPendingApproval(
+                service,
+                pendingFingerprint: bundledFingerprint
+            )
         }
 
         if service.status != .enabled {
             try waitUntilEnabled()
         }
 
-        if let bundledIdentity {
-            UserDefaults.standard.set(bundledIdentity, forKey: Self.cdHashDefaultsKey)
-        }
-        try waitUntilReachable()
+        try waitUntilReachable(expectedArtifactIdentifier: bundledIdentifier)
+        try reapplyActiveHolds()
+        UserDefaults.standard.set(
+            bundledFingerprint,
+            forKey: Self.helperFingerprintDefaultsKey
+        )
+        UserDefaults.standard.removeObject(
+            forKey: Self.pendingHelperFingerprintDefaultsKey
+        )
     }
 
     nonisolated private func installManuallyIfNeeded() throws {
@@ -397,17 +514,65 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
         try waitUntilReachable()
     }
 
-    /// `register()` often throws as soon as macOS posts the Login Items prompt.
-    /// That is not a failure — wait for the user to allow the helper.
-    nonisolated private func registerIgnoringPendingApproval(_ service: SMAppService) throws {
-        do {
-            try service.register()
-        } catch {
-            SuperLog.warning(
-                "SMAppService.register returned an error while the system prompt may still be up; status=\(service.status.logDescription); \(error.localizedDescription)"
+    /// A pending approval is a valid registration outcome. Any error that leaves
+    /// the service unregistered is a real failure and must remain retryable.
+    nonisolated private func registerIgnoringPendingApproval(
+        _ service: SMAppService,
+        pendingFingerprint: String,
+        retryAfterUnregister: Bool = false
+    ) throws {
+        let retryDeadline = Date().addingTimeInterval(
+            Self.serviceManagementRegistrationRetryTimeout
+        )
+        var retryCount = 0
+
+        while true {
+            do {
+                try service.register()
+                break
+            } catch {
+                let status = service.status
+                let expectedError = status == .enabled
+                    ? Self.isServiceManagementError(error, code: kSMErrorAlreadyRegistered)
+                    : status == .requiresApproval
+                        && Self.isServiceManagementError(error, code: kSMErrorLaunchDeniedByUser)
+                if expectedError {
+                    SuperLog.warning(
+                        "SMAppService.register returned an expected status error; status=\(status.logDescription); \(error.localizedDescription)"
+                    )
+                    break
+                }
+
+                let remaining = retryDeadline.timeIntervalSinceNow
+                if retryAfterUnregister,
+                   status == .notRegistered,
+                   Self.isTransientPostUnregisterRegistrationError(error),
+                   remaining > 0 {
+                    let nsError = error as NSError
+                    let delay = min(
+                        pow(2, Double(min(retryCount, 4))) * 0.5,
+                        remaining
+                    )
+                    let delayDescription = String(format: "%.1f", delay)
+                    SuperLog.warning(
+                        "SMAppService.register is still settling after unregister; retrying in \(delayDescription)s; domain=\(nsError.domain) code=\(nsError.code)"
+                    )
+                    Thread.sleep(forTimeInterval: delay)
+                    retryCount += 1
+                    continue
+                }
+                throw SuperPrivilegedHelperError.registrationFailed(error)
+            }
+        }
+
+        let status = service.status
+        if status == .requiresApproval {
+            UserDefaults.standard.set(
+                pendingFingerprint,
+                forKey: Self.pendingHelperFingerprintDefaultsKey
             )
         }
-        if service.status == .notFound {
+        if status == .notRegistered || status == .notFound {
             throw SuperPrivilegedHelperError.notEnabled
         }
     }
@@ -435,13 +600,26 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
         throw SuperPrivilegedHelperError.notEnabled
     }
 
-    nonisolated private func waitUntilReachable() throws {
+    nonisolated private func waitUntilReachable(
+        expectedArtifactIdentifier: String? = nil
+    ) throws {
         let deadline = Date().addingTimeInterval(Self.startupTimeout)
         var lastError: Error = SuperPrivilegedHelperError.unreachable
         while Date() < deadline {
             invalidateConnection()
             do {
-                try ping()
+                let timeout = min(
+                    Self.startupAttemptTimeout,
+                    deadline.timeIntervalSinceNow
+                )
+                if let expectedArtifactIdentifier {
+                    try verifyRunningHelper(
+                        expectedArtifactIdentifier: expectedArtifactIdentifier,
+                        timeout: timeout
+                    )
+                } else {
+                    try ping(timeout: timeout)
+                }
                 return
             } catch {
                 lastError = error
@@ -451,13 +629,42 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
         throw lastError
     }
 
-    nonisolated private func ping() throws {
-        try perform { helper, reply in
+    nonisolated private func ping(timeout: TimeInterval = startupTimeout) throws {
+        try perform(timeout: timeout) { helper, reply in
             helper.heartbeat(withReply: reply)
         }
     }
 
+    nonisolated private func verifyRunningHelper(
+        expectedArtifactIdentifier: String,
+        timeout: TimeInterval = startupTimeout
+    ) throws {
+        let completion = ArtifactIdentifierCompletion()
+        let helper = try remoteProxy { error in
+            completion.finish(.failure(error))
+        }
+        helper.artifactIdentifier { identifier, error in
+            if let error {
+                completion.finish(.failure(error))
+            } else if let identifier {
+                completion.finish(.success(identifier))
+            } else {
+                completion.finish(.failure(SuperPrivilegedHelperError.unauthorizedHelper))
+            }
+        }
+        do {
+            let runningIdentifier = try completion.wait(timeout: timeout)
+            guard runningIdentifier == expectedArtifactIdentifier else {
+                throw SuperPrivilegedHelperError.staleHelper
+            }
+        } catch {
+            invalidateConnection()
+            throw error
+        }
+    }
+
     nonisolated private func perform(
+        timeout: TimeInterval = xpcTimeout,
         _ body: @escaping (SuperPrivilegedHelping, @escaping (NSError?) -> Void) -> Void
     ) throws {
         let semaphore = DispatchSemaphore(value: 0)
@@ -481,7 +688,7 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
             finish(error)
         }
 
-        if semaphore.wait(timeout: .now() + Self.xpcTimeout) == .timedOut {
+        if semaphore.wait(timeout: .now() + max(timeout, 0)) == .timedOut {
             invalidateConnection()
             throw SuperPrivilegedHelperError.timeout
         }
@@ -495,9 +702,12 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
         errorHandler: @escaping (Error) -> Void
     ) throws -> SuperPrivilegedHelping {
         let connection = try liveConnection()
-        let proxy = connection.remoteObjectProxyWithErrorHandler { error in
-            self.invalidateConnection()
+        let proxy = connection.remoteObjectProxyWithErrorHandler { [weak self, weak connection] error in
             errorHandler(SuperPrivilegedHelperError.connectionInterrupted(error))
+            self?.clientQueue.async {
+                guard let self, self.connection === connection else { return }
+                self.invalidateConnection()
+            }
         }
         guard let helper = proxy as? SuperPrivilegedHelping else {
             invalidateConnection()
@@ -524,15 +734,17 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
             throw SuperPrivilegedHelperError.unauthorizedHelper
         }
         connection.setCodeSigningRequirement(requirement)
-        connection.invalidationHandler = { [weak self] in
+        connection.invalidationHandler = { [weak self, weak connection] in
             self?.clientQueue.async {
-                self?.connection = nil
+                guard let self, self.connection === connection else { return }
+                self.connection = nil
             }
         }
-        connection.interruptionHandler = { [weak self] in
+        connection.interruptionHandler = { [weak self, weak connection] in
             SuperLog.warning("privileged helper XPC connection interrupted")
             self?.clientQueue.async {
-                self?.invalidateConnection()
+                guard let self, self.connection === connection else { return }
+                self.invalidateConnection()
             }
         }
         connection.resume()
@@ -557,6 +769,23 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
 
         clientQueue.async {
             self.setHeartbeatTimerEnabled(shouldHeartbeat)
+        }
+    }
+
+    nonisolated private func reapplyActiveHolds() throws {
+        stateLock.lock()
+        let holds = activeHolds
+        stateLock.unlock()
+
+        if holds.contains(.fans) {
+            try perform { helper, reply in
+                helper.applyMaxFans(withReply: reply)
+            }
+        }
+        if holds.contains(.sleep) {
+            try perform { helper, reply in
+                helper.setSleepDisabled(true, withReply: reply)
+            }
         }
     }
 
@@ -670,21 +899,67 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
         guard manualInstallationIsCurrent else {
             throw SuperPrivilegedHelperError.notEnabled
         }
-        if let identity = bundledHelperSigningIdentity() {
-            UserDefaults.standard.set(identity, forKey: cdHashDefaultsKey)
+        if let fingerprint = bundledHelperArtifactFingerprint() {
+            UserDefaults.standard.set(
+                fingerprint,
+                forKey: helperFingerprintDefaultsKey
+            )
+            UserDefaults.standard.removeObject(
+                forKey: pendingHelperFingerprintDefaultsKey
+            )
         }
     }
 
     nonisolated private static func uninstallManualHelper() throws {
         try runAdministratorScript(manualUninstallScript, arguments: [])
         shared.invalidateConnection()
-        UserDefaults.standard.removeObject(forKey: cdHashDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: helperFingerprintDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: pendingHelperFingerprintDefaultsKey)
     }
 
     nonisolated private static func unregisterServiceManagementIfNeeded() throws {
         let service = SMAppService.daemon(plistName: SuperPrivilegedXPC.plistName)
-        if service.status == .enabled || service.status == .requiresApproval {
-            try service.unregister()
+        if service.status != .notFound {
+            try unregisterAndWait(service)
+        }
+    }
+
+    nonisolated private static func unregisterAndWait(_ service: SMAppService) throws {
+        let initialStatus = service.status
+        let completion = ServiceManagementCompletion()
+        service.unregister { error in
+            completion.finish(error)
+        }
+        do {
+            try completion.wait(timeout: serviceManagementTimeout)
+        } catch {
+            guard initialStatus == .notRegistered,
+                  isServiceManagementError(error, code: kSMErrorJobNotFound) else {
+                throw SuperPrivilegedHelperError.registrationFailed(error)
+            }
+        }
+    }
+
+    nonisolated private static func isServiceManagementError(
+        _ error: Error,
+        code: Int
+    ) -> Bool {
+        let error = error as NSError
+        return error.domain == SMAppServiceErrorDomain && error.code == code
+    }
+
+    nonisolated private static func isTransientPostUnregisterRegistrationError(
+        _ error: Error
+    ) -> Bool {
+        let error = error as NSError
+        let errors = [
+            error,
+            error.userInfo[NSUnderlyingErrorKey] as? NSError,
+        ].compactMap { $0 }
+        return errors.contains { candidate in
+            candidate.code == Int(EPERM)
+                && (candidate.domain == SMAppServiceErrorDomain
+                    || candidate.domain == NSPOSIXErrorDomain)
         }
     }
 
@@ -818,6 +1093,87 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
         )
     }
 
+    nonisolated private static func bundledHelperArtifactFingerprint() -> String? {
+        guard let identifier = bundledHelperArtifactIdentifier() else {
+            return nil
+        }
+        let plistURL = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Library/LaunchDaemons")
+            .appendingPathComponent(SuperPrivilegedXPC.plistName)
+        guard let plistData = try? Data(contentsOf: plistURL) else {
+            return nil
+        }
+        return "\(identifier):\(plistData.base64EncodedString())"
+    }
+
+    nonisolated private static func bundledHelperArtifactIdentifier() -> String? {
+        guard let helperURL = bundledHelperURL() else {
+            return nil
+        }
+        return SuperPrivilegedCodeSigning.artifactIdentifier(
+            executableURL: helperURL,
+            expectedIdentifier: SuperPrivilegedXPC.helperBundleIdentifier
+        )
+    }
+
+    nonisolated private final class ServiceManagementCompletion: @unchecked Sendable {
+        private let semaphore = DispatchSemaphore(value: 0)
+        private let lock = NSLock()
+        private var error: Error?
+        private var didFinish = false
+
+        func finish(_ error: Error?) {
+            lock.lock()
+            guard !didFinish else {
+                lock.unlock()
+                return
+            }
+            didFinish = true
+            self.error = error
+            lock.unlock()
+            semaphore.signal()
+        }
+
+        func wait(timeout: TimeInterval) throws {
+            guard semaphore.wait(timeout: .now() + timeout) == .success else {
+                throw SuperPrivilegedHelperError.registrationTimeout
+            }
+            lock.lock()
+            let error = self.error
+            lock.unlock()
+            if let error {
+                throw error
+            }
+        }
+    }
+
+    nonisolated private final class ArtifactIdentifierCompletion: @unchecked Sendable {
+        private let semaphore = DispatchSemaphore(value: 0)
+        private let lock = NSLock()
+        private var result: Result<String, Error>?
+
+        func finish(_ result: Result<String, Error>) {
+            lock.lock()
+            guard self.result == nil else {
+                lock.unlock()
+                return
+            }
+            self.result = result
+            lock.unlock()
+            semaphore.signal()
+        }
+
+        func wait(timeout: TimeInterval) throws -> String {
+            guard semaphore.wait(timeout: .now() + max(timeout, 0)) == .success else {
+                throw SuperPrivilegedHelperError.timeout
+            }
+            lock.lock()
+            let result = self.result
+            lock.unlock()
+            return try (result ?? .failure(SuperPrivilegedHelperError.timeout)).get()
+        }
+    }
+
     nonisolated private func executeOnClientQueue(_ body: @escaping () throws -> Void) throws {
         let resultLock = NSLock()
         var result: Result<Void, Error>?
@@ -828,7 +1184,7 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
                 result = value
                 resultLock.unlock()
             }
-            let deadline = Date().addingTimeInterval(Self.approvalTimeout + Self.xpcTimeout + Self.startupTimeout + 5)
+            let deadline = Date().addingTimeInterval(Self.clientOperationTimeout)
             while Date() < deadline {
                 resultLock.lock()
                 let snapshot = result
@@ -850,7 +1206,7 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
             resultLock.unlock()
             semaphore.signal()
         }
-        if semaphore.wait(timeout: .now() + Self.approvalTimeout + Self.xpcTimeout + Self.startupTimeout + 5) == .timedOut {
+        if semaphore.wait(timeout: .now() + Self.clientOperationTimeout) == .timedOut {
             throw SuperPrivilegedHelperError.timeout
         }
         resultLock.lock()

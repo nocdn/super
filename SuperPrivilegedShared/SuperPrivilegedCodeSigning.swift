@@ -47,6 +47,53 @@ public enum SuperPrivilegedCodeSigning {
         )?.designatedRequirement
     }
 
+    /// Changes whenever the signed executable changes, even when its stable
+    /// designated requirement continues to match the same Developer ID team.
+    public static func artifactIdentifier(
+        executableURL: URL,
+        expectedIdentifier: String
+    ) -> String? {
+        guard let identifier = signingDetails(
+            executableURL: executableURL,
+            expectedIdentifier: expectedIdentifier
+        )?.uniqueIdentifier else {
+            return nil
+        }
+        return identifier.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Captures the caller's signed artifact while its launch-time executable
+    /// is still present. Daemons should retain this value for their lifetime.
+    public static func currentProcessArtifactIdentifier(
+        expectedIdentifier: String
+    ) -> String? {
+        var code: SecCode?
+        guard SecCodeCopySelf([], &code) == errSecSuccess,
+              let code,
+              SecCodeCheckValidity(code, [], nil) == errSecSuccess else {
+            return nil
+        }
+
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess,
+              let staticCode else {
+            return nil
+        }
+
+        var information: CFDictionary?
+        guard SecCodeCopySigningInformation(
+            staticCode,
+            SecCSFlags(rawValue: kSecCSSigningInformation),
+            &information
+        ) == errSecSuccess,
+              let information = information as? [String: Any],
+              information[kSecCodeInfoIdentifier as String] as? String == expectedIdentifier,
+              let identifier = information[kSecCodeInfoUnique as String] as? Data else {
+            return nil
+        }
+        return identifier.map { String(format: "%02x", $0) }.joined()
+    }
+
     public static func teamIdentifier(
         executableURL: URL,
         expectedIdentifier: String
@@ -100,7 +147,7 @@ public enum SuperPrivilegedCodeSigning {
     private static func signingDetails(
         executableURL: URL,
         expectedIdentifier: String
-    ) -> (teamID: String?, designatedRequirement: String)? {
+    ) -> (teamID: String?, designatedRequirement: String, uniqueIdentifier: Data?)? {
         var staticCode: SecStaticCode?
         guard SecStaticCodeCreateWithPath(executableURL as CFURL, [], &staticCode) == errSecSuccess,
               let staticCode,
@@ -132,7 +179,12 @@ public enum SuperPrivilegedCodeSigning {
         }
 
         let teamID = information[kSecCodeInfoTeamIdentifier as String] as? String
-        return (teamID?.isEmpty == false ? teamID : nil, designatedRequirement)
+        let uniqueIdentifier = information[kSecCodeInfoUnique as String] as? Data
+        return (
+            teamID?.isEmpty == false ? teamID : nil,
+            designatedRequirement,
+            uniqueIdentifier
+        )
     }
 
     private static func isAuthorized(

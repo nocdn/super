@@ -47,8 +47,9 @@ Usage: ./run.sh [super|snap|ecosystem|both|all] [--reset]
 Environment:
   CONFIG            Xcode configuration (default: Debug)
   INSTALL_DIR       Install directory (default: /Applications)
-  DEVELOPMENT_TEAM  Apple Team ID (default: 7CAU3XFRLQ). If no usable signing
-                    identity is found, falls back to ad-hoc signing.
+  DEVELOPMENT_TEAM  Apple Team ID (default: 7CAU3XFRLQ).
+  ALLOW_ADHOC       Set to 1 to explicitly allow unstable ad-hoc signing when
+                    no matching Apple identity is available (default: 0).
 EOF
 }
 
@@ -98,24 +99,58 @@ BUILD_ARGS=(
 # Prefer a real Apple identity so TCC keys grants to Team ID + bundle ID.
 # Ad-hoc (-) changes identity every binary rewrite and forces re-prompts.
 choose_signing_args() {
-  local identities
+  local identities developer_id_hash
   identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
 
-  if printf '%s\n' "${identities}" | grep -Eq 'Apple Development:|Developer ID Application:|Mac Developer:|Apple Distribution:'; then
+  developer_id_hash="$(
+    printf '%s\n' "${identities}" | awk -v team="${DEVELOPMENT_TEAM}" '
+      index($0, "Developer ID Application:") && index($0, "(" team ")") {
+        print $2
+        exit
+      }
+    '
+  )"
+  if [[ -n "${developer_id_hash}" ]]; then
+    SIGNING_ARGS=(
+      CODE_SIGN_STYLE=Manual
+      "CODE_SIGN_IDENTITY=${developer_id_hash}"
+      "DEVELOPMENT_TEAM=${DEVELOPMENT_TEAM}"
+    )
+    SIGNING_DESC="Developer ID Application / team ${DEVELOPMENT_TEAM}"
+    EXPECTED_SIGNING_TEAM="${DEVELOPMENT_TEAM}"
+    return
+  fi
+
+  if printf '%s\n' "${identities}" | grep -Eq "(Apple Development:|Mac Developer:|Apple Distribution:).*\\(${DEVELOPMENT_TEAM}\\)"; then
     SIGNING_ARGS=(
       CODE_SIGN_STYLE=Automatic
       "DEVELOPMENT_TEAM=${DEVELOPMENT_TEAM}"
     )
     SIGNING_DESC="Automatic / team ${DEVELOPMENT_TEAM}"
+    EXPECTED_SIGNING_TEAM="${DEVELOPMENT_TEAM}"
     return
   fi
 
-  SIGNING_ARGS=(
-    CODE_SIGN_STYLE=Manual
-    "CODE_SIGN_IDENTITY=-"
-    "DEVELOPMENT_TEAM="
-  )
-  SIGNING_DESC="ad-hoc (no Apple Development / Developer ID identity found)"
+  if [[ "${ALLOW_ADHOC:-0}" != "1" ]]; then
+    echo "error: no usable Apple signing identity found for team ${DEVELOPMENT_TEAM}" >&2
+    echo "Install the matching identity, or explicitly set ALLOW_ADHOC=1 (TCC permissions will not persist)." >&2
+    return 1
+  fi
+
+  SIGNING_ARGS=(CODE_SIGN_STYLE=Manual "CODE_SIGN_IDENTITY=-" "DEVELOPMENT_TEAM=")
+  SIGNING_DESC="ad-hoc (explicitly allowed; TCC permissions will not persist)"
+  EXPECTED_SIGNING_TEAM=""
+}
+
+verify_signing_team() {
+  local item="$1"
+  local actual_team
+  [[ -z "${EXPECTED_SIGNING_TEAM}" ]] && return 0
+  actual_team="$(codesign -dv --verbose=2 "${item}" 2>&1 | awk -F= '/^TeamIdentifier=/{print $2; exit}')"
+  if [[ "${actual_team}" != "${EXPECTED_SIGNING_TEAM}" ]]; then
+    echo "error: unexpected signing team for ${item}: ${actual_team:-none} (expected ${EXPECTED_SIGNING_TEAM})" >&2
+    return 1
+  fi
 }
 
 # Snapshot of what TCC binds grants to (not the CDHash).
@@ -279,6 +314,12 @@ if [[ -z "${BUILT_APP}" || ! -d "${BUILT_APP}" ]]; then
   exit 1
 fi
 codesign --verify --deep --strict "${BUILT_APP}"
+verify_signing_team "${BUILT_APP}"
+verify_signing_team "${BUILT_APP}/Contents/MacOS/SuperPrivilegedHelper"
+BUILT_FINDER_EXTENSION="${BUILT_APP}/Contents/PlugIns/${FINDER_EXTENSION_NAME}"
+if [[ -d "${BUILT_FINDER_EXTENSION}" ]]; then
+  verify_signing_team "${BUILT_FINDER_EXTENSION}"
+fi
 echo "==> codesign identity:"
 codesign -dv --verbose=2 "${BUILT_APP}" 2>&1 | grep -E '^(Authority|TeamIdentifier|Identifier|Signature)=' || true
 
@@ -300,6 +341,15 @@ install_app "${BUILT_APP}" "${INSTALLED_APP}"
 
 mkdir -p "${IDENTITY_STATE_DIR}"
 maybe_flag_identity_change_reset "${INSTALLED_APP}"
+
+# Keep TCC and the recorded app identity consistent even if privileged-helper
+# maintenance fails later in this run.
+if [[ "${RESET_PERMISSIONS}" -eq 1 ]]; then
+  reset_tcc
+else
+  echo "==> Keeping existing TCC permissions (pass --reset if Settings shows Super enabled but features still fail)."
+fi
+commit_identity_state
 
 EXECUTABLE_NAME="$(
   plutil -extract CFBundleExecutable raw -o - "${INSTALLED_APP}/Contents/Info.plist"
@@ -330,14 +380,6 @@ fi
 /usr/bin/pluginkit -e use -i "${FINDER_EXTENSION_ID}" >/dev/null 2>&1 || true
 # Nudge Finder so it reloads embedded extensions after install.
 /usr/bin/killall Finder >/dev/null 2>&1 || true
-
-if [[ "${RESET_PERMISSIONS}" -eq 1 ]]; then
-  reset_tcc
-else
-  echo "==> Keeping existing TCC permissions (pass --reset if Settings shows Super enabled but features still fail)."
-fi
-
-commit_identity_state
 
 echo "==> Launching ${INSTALLED_APP}"
 open -n "${INSTALLED_APP}"
