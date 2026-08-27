@@ -54,7 +54,9 @@ final class QuickChatController {
     }
 
     func applicationDidResignActive() {
-        guard isEnabled, panel.isVisible || monitor.isOverlayVisible else { return }
+        guard isEnabled,
+              panel.isVisible || monitor.isOverlayVisible,
+              panel.shouldDismissAfterApplicationResign() else { return }
         HotkeyLogger.log("applicationDidResignActive — hiding Quick Chat")
         monitor.setOverlayVisible(false)
     }

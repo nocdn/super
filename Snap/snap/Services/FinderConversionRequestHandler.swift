@@ -12,7 +12,8 @@ import Foundation
 final class FinderConversionRequestHandler {
     static let shared = FinderConversionRequestHandler()
 
-    private var activeConversions: [UUID: Task<Void, Never>] = [:]
+    private var pendingRequests: [Request] = []
+    private var worker: Task<Void, Never>?
 
     private init() {}
 
@@ -24,72 +25,113 @@ final class FinderConversionRequestHandler {
 
             SnapLog.info(
                 .capture,
-                "Finder conversion requested: \(request.sourceURL.lastPathComponent) → \(request.targetFormat.displayName)"
+                "Finder conversion requested: \(request.sourceURLs.count) item(s) → \(request.targetFormat.displayName)"
             )
-            let id = UUID()
-            let task = Task { [weak self] in
-                defer { self?.activeConversions[id] = nil }
-                do {
-                    let outcome = try await FinderMediaConversionService.convertCopy(
-                        sourceURL: request.sourceURL,
-                        to: request.targetFormat
-                    )
-                    SnapLog.info(
-                        .capture,
-                        "Finder conversion completed: \(outcome.convertedURL.path)"
-                    )
-                    NSWorkspace.shared.activateFileViewerSelecting([
-                        outcome.convertedURL,
-                    ])
-                } catch {
-                    SnapLog.error(
-                        .capture,
-                        "Finder conversion failed: \(error.localizedDescription)"
-                    )
-                    Self.presentFailure(
-                        sourceURL: request.sourceURL,
-                        error: error
-                    )
-                }
-            }
-            activeConversions[id] = task
+            pendingRequests.append(request)
         }
+        startWorkerIfNeeded()
     }
 
     private static func request(from url: URL) -> Request? {
-        guard url.scheme?.lowercased() == "snapsnap",
-              url.host?.lowercased() == "convert",
-              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              let sourceValue = components.queryItems?
-                .first(where: { $0.name == "source" })?.value,
-              let sourceURL = URL(string: sourceValue),
-              sourceURL.isFileURL,
-              let formatValue = components.queryItems?
-                .first(where: { $0.name == "format" })?.value,
+        guard let payload = FinderConversionRequest.parse(url),
               let targetFormat = FinderMediaConversionService.Format(
-                rawValue: formatValue.lowercased()
-              ) else {
+                rawValue: payload.targetFormat
+              ),
+              payload.sourceURLs.allSatisfy({
+                  FinderMediaConversionService.targetFormats(for: $0)
+                    .contains(targetFormat)
+              }) else {
             return nil
         }
 
         return Request(
-            sourceURL: sourceURL.standardizedFileURL,
+            sourceURLs: payload.sourceURLs,
             targetFormat: targetFormat
         )
     }
 
-    private static func presentFailure(sourceURL: URL, error: Error) {
-        NSApp.activate(ignoringOtherApps: true)
+    private func startWorkerIfNeeded() {
+        guard worker == nil, !pendingRequests.isEmpty else { return }
+        worker = Task { [weak self] in
+            await self?.processPendingRequests()
+        }
+    }
+
+    private func processPendingRequests() async {
+        while !pendingRequests.isEmpty {
+            let request = pendingRequests.removeFirst()
+            await process(request)
+        }
+        worker = nil
+    }
+
+    private func process(_ request: Request) async {
+        let total = request.sourceURLs.count
+        FinderConversionProgressPresenter.shared.show(total: total)
+
+        var convertedURLs: [URL] = []
+        var failures: [Failure] = []
+        for (index, sourceURL) in request.sourceURLs.enumerated() {
+            do {
+                let outcome = try await FinderMediaConversionService.convertCopy(
+                    sourceURL: sourceURL,
+                    to: request.targetFormat
+                )
+                convertedURLs.append(outcome.convertedURL)
+                SnapLog.info(
+                    .capture,
+                    "Finder conversion completed: \(outcome.convertedURL.path)"
+                )
+            } catch {
+                failures.append(
+                    Failure(
+                        sourceURL: sourceURL,
+                        description: error.localizedDescription
+                    )
+                )
+                SnapLog.error(
+                    .capture,
+                    "Finder conversion failed for \(sourceURL.lastPathComponent): \(error.localizedDescription)"
+                )
+            }
+            FinderConversionProgressPresenter.shared.update(completed: index + 1)
+        }
+
+        await FinderConversionProgressPresenter.shared.finish()
+        if !failures.isEmpty {
+            Self.presentFailures(failures, total: total)
+        }
+        if !convertedURLs.isEmpty {
+            NSWorkspace.shared.activateFileViewerSelecting(convertedURLs)
+        }
+    }
+
+    private static func presentFailures(_ failures: [Failure], total: Int) {
+        let focusRestoration = ApplicationFocusRestoration.capture()
+        defer { focusRestoration.restore() }
+        SnapApplicationActivation.activateForTransientUI(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Couldn’t convert \(sourceURL.lastPathComponent)"
-        alert.informativeText = error.localizedDescription
+        alert.messageText = failures.count == total
+            ? "Couldn’t convert the selected items"
+            : "Couldn’t convert \(failures.count) of \(total) items"
+        let displayedFailures = failures.prefix(5).map {
+            "\($0.sourceURL.lastPathComponent): \($0.description)"
+        }
+        let remainingCount = failures.count - displayedFailures.count
+        alert.informativeText = displayedFailures.joined(separator: "\n")
+            + (remainingCount > 0 ? "\n…and \(remainingCount) more." : "")
         alert.addButton(withTitle: "OK")
         alert.runModal()
     }
 
     private struct Request {
-        let sourceURL: URL
+        let sourceURLs: [URL]
         let targetFormat: FinderMediaConversionService.Format
+    }
+
+    private struct Failure {
+        let sourceURL: URL
+        let description: String
     }
 }

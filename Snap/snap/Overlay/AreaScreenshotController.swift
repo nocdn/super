@@ -199,7 +199,7 @@ final class AreaScreenshotController: NSObject {
         currentPoint = nil
         activeScreen = nil
 
-        NSApp.activate()
+        SnapApplicationActivation.activateForTransientUI()
 
         for screen in NSScreen.screens {
             let window = AreaSelectWindow(

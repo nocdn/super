@@ -149,7 +149,7 @@ final class OverlayWindowController: NSObject {
         interactionWindow.ignoresMouseEvents = false
         interactionWindow.orderFrontRegardless()
         if focus {
-            NSApp.activate()
+            SnapApplicationActivation.activateForTransientUI()
             interactionWindow.makeKey()
         }
     }

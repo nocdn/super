@@ -1813,7 +1813,7 @@ final class MeasurementSession: NSObject, ObservableObject {
 
     private func activateApplicationForMeasurement() {
         focusRestoration = ApplicationFocusRestoration.capture()
-        NSApp.activate()
+        SnapApplicationActivation.activateForTransientUI()
     }
 
     @discardableResult

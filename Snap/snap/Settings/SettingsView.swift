@@ -52,6 +52,7 @@ struct SettingsView: View {
                 .labelsHidden()
             }
         }
+        .settingsAvoidsInitialTextFieldFocus()
     }
 }
 

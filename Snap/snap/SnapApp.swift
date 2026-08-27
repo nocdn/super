@@ -72,6 +72,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationDidResignActive(_ notification: Notification) {
+        SnapApplicationActivation.restoreBackgroundSettingsWindow()
+    }
+
     func applicationDidChangeScreenParameters(_ notification: Notification) {
         Task {
             await ScreenCaptureService.shared.invalidateColorPickerFilters()
@@ -100,5 +104,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         // Clicking the app in Finder just focuses the menu extra; never open a window.
         return false
+    }
+}
+
+@MainActor
+enum SnapApplicationActivation {
+    private static var backgroundSettingsWindow: NSWindow?
+
+    static func activateForTransientUI(ignoringOtherApps: Bool = false) {
+        // Keep Settings out until Snap resigns so it cannot become the main
+        // window and block restoration of the previously active application.
+        if backgroundSettingsWindow == nil,
+           let settingsWindow = NSApp.windows.first(where: {
+               $0.title == "Snap Snap Settings"
+                   && $0.isVisible
+                   && !$0.isMiniaturized
+                   && (!NSApp.isActive || !$0.isKeyWindow)
+           }) {
+            settingsWindow.orderOut(nil)
+            backgroundSettingsWindow = settingsWindow
+        }
+
+        if ignoringOtherApps {
+            NSApp.activate(ignoringOtherApps: true)
+        } else {
+            NSApp.activate()
+        }
+    }
+
+    static func restoreBackgroundSettingsWindow() {
+        guard let settingsWindow = backgroundSettingsWindow else { return }
+        backgroundSettingsWindow = nil
+        guard !settingsWindow.isKeyWindow,
+              !settingsWindow.isMiniaturized else { return }
+        settingsWindow.orderBack(nil)
     }
 }

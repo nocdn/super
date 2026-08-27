@@ -103,9 +103,7 @@ struct SuperSettingsView: View {
             detail
         }
         .frame(width: SettingsLayout.windowWidth, height: SettingsLayout.windowHeight)
-        .onAppear {
-            SettingsFocus.resignAfterCommit()
-        }
+        .settingsAvoidsInitialTextFieldFocus()
     }
 
     private var sidebar: some View {

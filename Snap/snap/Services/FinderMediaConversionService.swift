@@ -75,7 +75,7 @@ nonisolated enum FinderMediaConversionService {
     static func convertCopy(
         sourceURL: URL,
         to targetFormat: Format,
-        framesPerSecond: Int = 15
+        framesPerSecond: Int? = nil
     ) async throws -> Outcome {
         let source = sourceURL.standardizedFileURL
         guard FileManager.default.fileExists(atPath: source.path),
@@ -94,27 +94,47 @@ nonisolated enum FinderMediaConversionService {
             beside: source,
             pathExtension: targetFormat.rawValue
         )
+        let ffmpegExecutableURL = ffmpegURL
+        let conversionDestination: URL
+        if targetFormat == .gif, ffmpegExecutableURL != nil {
+            conversionDestination = destination
+                .deletingLastPathComponent()
+                .appendingPathComponent(
+                    ".snap-\(UUID().uuidString).\(targetFormat.rawValue)"
+                )
+        } else {
+            conversionDestination = destination
+        }
+
         var didFinish = false
         defer {
             if !didFinish {
-                try? FileManager.default.removeItem(at: destination)
+                try? FileManager.default.removeItem(at: conversionDestination)
             }
         }
 
-        if let ffmpegURL {
+        if let ffmpegExecutableURL {
             try await runFFmpeg(
-                executableURL: ffmpegURL,
+                executableURL: ffmpegExecutableURL,
                 sourceURL: source,
-                destinationURL: destination,
+                destinationURL: conversionDestination,
                 targetFormat: targetFormat,
                 framesPerSecond: framesPerSecond
+                    ?? FinderGIFConversionSettings.defaultFramesPerSecond
             )
         } else {
             try await convertWithSystemFrameworks(
                 sourceURL: source,
-                destinationURL: destination,
+                destinationURL: conversionDestination,
                 targetFormat: targetFormat,
-                framesPerSecond: framesPerSecond
+                framesPerSecond: framesPerSecond ?? 15
+            )
+        }
+
+        if conversionDestination != destination {
+            try FileManager.default.moveItem(
+                at: conversionDestination,
+                to: destination
             )
         }
 
@@ -140,6 +160,19 @@ nonisolated enum FinderMediaConversionService {
         targetFormat: Format,
         framesPerSecond: Int
     ) async throws {
+        if targetFormat == .gif {
+            try await runProcess(
+                executableURL: executableURL,
+                arguments: FinderGIFConversionSettings.ffmpegArguments(
+                    sourcePath: sourceURL.path,
+                    destinationPath: destinationURL.path,
+                    framesPerSecond: framesPerSecond
+                ),
+                failure: ConversionError.ffmpegFailed
+            )
+            return
+        }
+
         var arguments = [
             "-nostdin",
             "-hide_banner",
@@ -161,10 +194,7 @@ nonisolated enum FinderMediaConversionService {
                 "-movflags", "+faststart",
             ]
         case .gif:
-            arguments += [
-                "-vf", "fps=\(max(1, framesPerSecond))",
-                "-loop", "0",
-            ]
+            assertionFailure("GIF conversion should use its dedicated arguments")
         case .webm:
             arguments += [
                 "-map", "0:v:0",

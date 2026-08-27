@@ -440,7 +440,7 @@ final class ColorPickerSession: NSObject {
     }
 
     private func present() {
-        NSApp.activate()
+        SnapApplicationActivation.activateForTransientUI()
         for screen in NSScreen.screens {
             let window = ColorPickerOverlayWindow(screen: screen, owner: self)
             windows.append(window)

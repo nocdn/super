@@ -5119,7 +5119,7 @@ private final class PreviewQuickLookPresenter: NSResponder, QLPreviewPanelDataSo
         hostWindow = window
         window.nextResponder = self
 
-        NSApp.activate(ignoringOtherApps: true)
+        SnapApplicationActivation.activateForTransientUI(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
 
         guard let panel = QLPreviewPanel.shared() else {

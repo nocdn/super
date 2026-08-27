@@ -198,8 +198,9 @@ private enum SettingsWindowPresenter {
 
     static func bringToFront(attempt: Int = 0) {
         if let window = NSApp.windows.first(where: { $0.title == windowTitle }) {
+            SnapApplicationActivation.restoreBackgroundSettingsWindow()
             NSApp.activate(ignoringOtherApps: true)
-            window.makeKeyAndOrderFront(nil)
+            SettingsFocus.presentWindow(window)
             return
         }
 

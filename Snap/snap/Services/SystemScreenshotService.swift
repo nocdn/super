@@ -54,7 +54,7 @@ enum SystemScreenshotService {
         if AppSettings.shared.freezeScreenWhileSelectingArea {
             // Capture the desktop in the same inactive-app state shown during
             // selection, rather than visually replaying the prior focus state.
-            NSApp.activate()
+            SnapApplicationActivation.activateForTransientUI()
             frozenDisplays = await captureFrozenDisplays()
         } else {
             frozenDisplays = []

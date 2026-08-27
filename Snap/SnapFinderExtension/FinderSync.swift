@@ -12,16 +12,6 @@ final class FinderSync: FIFinderSync {
         subsystem: "bartoszbak.org.snap.finder",
         category: "conversion"
     )
-    private static let videoSourceExtensions: Set<String> = [
-        "mp4", "mov", "m4v", "gif", "webm", "mkv", "avi",
-    ]
-    private static let audioSourceExtensions: Set<String> = [
-        "mp3", "wav", "wave", "m4a", "aac", "flac", "aiff", "aif",
-        "caf", "ogg", "oga", "opus", "wma",
-    ]
-    private static let videoTargets = ["mp4", "mov", "m4v", "gif", "webm"]
-    private static let audioTargets = ["mp3", "wav", "m4a", "aac", "flac", "aiff"]
-
     override init() {
         super.init()
         // Finder applies this directory recursively, making the conversion
@@ -34,10 +24,7 @@ final class FinderSync: FIFinderSync {
     override func menu(for menuKind: FIMenuKind) -> NSMenu? {
         guard menuKind == .contextualMenuForItems,
               let selectedURLs = FIFinderSyncController.default().selectedItemURLs(),
-              selectedURLs.count == 1,
-              let sourceURL = selectedURLs.first,
-              !sourceURL.hasDirectoryPath,
-              let menuConfiguration = Self.menuConfiguration(for: sourceURL) else {
+              let menuConfiguration = Self.menuConfiguration(for: selectedURLs) else {
             return nil
         }
 
@@ -46,7 +33,7 @@ final class FinderSync: FIFinderSync {
 
         if menuConfiguration.includesAudioExtraction {
             let audioMenu = NSMenu(title: "audio")
-            addFormatItems(Self.audioTargets, to: audioMenu)
+            addFormatItems(menuConfiguration.audioTargets, to: audioMenu)
             let audioItem = NSMenuItem(title: "audio", action: nil, keyEquivalent: "")
             audioItem.submenu = audioMenu
             submenu.addItem(audioItem)
@@ -60,23 +47,34 @@ final class FinderSync: FIFinderSync {
     }
 
     @objc private func convert(_ sender: NSMenuItem) {
-        guard let target = sender.representedObject as? String,
-              let sourceURL = FIFinderSyncController.default().selectedItemURLs()?.first,
-              var components = URLComponents(string: "snapsnap://convert") else {
+        let targetIndex = sender.tag - 1
+        guard FinderConversionMenuCatalog.conversionTargets.indices.contains(targetIndex) else {
+            Self.logger.error("Conversion menu action had invalid tag: \(sender.tag)")
+            return
+        }
+        let target = FinderConversionMenuCatalog.conversionTargets[targetIndex]
+        guard let selectedURLs = FIFinderSyncController.default().selectedItemURLs(),
+              let menuConfiguration = Self.menuConfiguration(for: selectedURLs),
+              menuConfiguration.allTargets.contains(target) else {
+            Self.logger.error("Conversion menu action could not resolve a compatible selection")
+            return
+        }
+        guard var components = URLComponents(string: "snapsnap://convert") else {
             return
         }
 
-        components.queryItems = [
-            URLQueryItem(name: "source", value: sourceURL.absoluteString),
-            URLQueryItem(name: "format", value: target),
-        ]
+        components.queryItems = selectedURLs.map {
+            URLQueryItem(name: "source", value: $0.absoluteString)
+        } + [URLQueryItem(name: "format", value: target)]
         guard let requestURL = components.url else { return }
         Self.logger.info(
-            "Opening conversion request for \(sourceURL.lastPathComponent, privacy: .public) as \(target, privacy: .public)"
+            "Opening conversion request for \(selectedURLs.count) item(s) as \(target, privacy: .public)"
         )
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = false
         NSWorkspace.shared.open(
             requestURL,
-            configuration: NSWorkspace.OpenConfiguration()
+            configuration: configuration
         ) { _, error in
             if let error {
                 Self.logger.error(
@@ -88,38 +86,29 @@ final class FinderSync: FIFinderSync {
 
     private func addFormatItems(_ targets: [String], to menu: NSMenu) {
         for target in targets {
+            guard let targetIndex = FinderConversionMenuCatalog.conversionTargets
+                .firstIndex(of: target) else {
+                continue
+            }
             let item = NSMenuItem(
                 title: ".\(target)",
                 action: #selector(convert(_:)),
                 keyEquivalent: ""
             )
             item.target = self
-            item.representedObject = target
+            // Finder preserves tags when it copies extension-provided menu items.
+            item.tag = targetIndex + 1
             menu.addItem(item)
         }
     }
 
-    private static func menuConfiguration(
-        for sourceURL: URL
-    ) -> MenuConfiguration? {
-        let sourceExtension = sourceURL.pathExtension.lowercased()
-        if videoSourceExtensions.contains(sourceExtension) {
-            return MenuConfiguration(
-                primaryTargets: videoTargets.filter { $0 != sourceExtension },
-                includesAudioExtraction: true
-            )
-        }
-        if audioSourceExtensions.contains(sourceExtension) {
-            return MenuConfiguration(
-                primaryTargets: audioTargets.filter { $0 != sourceExtension },
-                includesAudioExtraction: false
-            )
-        }
-        return nil
+    private static func menuConfiguration(for sourceURLs: [URL]) -> MenuConfiguration? {
+        guard !sourceURLs.isEmpty,
+              sourceURLs.allSatisfy({ !$0.hasDirectoryPath }) else { return nil }
+        return FinderConversionMenuCatalog.configuration(
+            forPathExtensions: sourceURLs.map(\.pathExtension)
+        )
     }
 
-    private struct MenuConfiguration {
-        let primaryTargets: [String]
-        let includesAudioExtraction: Bool
-    }
+    private typealias MenuConfiguration = FinderConversionMenuCatalog.Configuration
 }

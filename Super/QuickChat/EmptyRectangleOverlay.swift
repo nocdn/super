@@ -91,6 +91,7 @@ struct EmptyRectangleOverlay: View {
 
     var composerFocus: OverlayComposerFocus
     var onRequestDismiss: () -> Void
+    var onPreservePanelForExternalLink: (Bool) -> Void
 
     @State private var chat = ChatSession()
     @State private var historyStore = ChatHistoryStore()
@@ -2460,7 +2461,13 @@ struct EmptyRectangleOverlay: View {
     ) {
         let keepsPanelOpen = overrideKeepsPanelOpen
             ?? NSEvent.modifierFlags.contains(.command)
+        if keepsPanelOpen {
+            onPreservePanelForExternalLink(true)
+        }
         guard NSWorkspace.shared.open(url) else {
+            if keepsPanelOpen {
+                onPreservePanelForExternalLink(false)
+            }
             HotkeyLogger.log("failed to open \(source) link host=\(url.host() ?? "?")")
             return
         }
@@ -3538,13 +3545,13 @@ private final class CommandModifierCaptureView: NSView {
     }
 
     private func startMonitoring() {
-        guard eventMonitor == nil else { return }
+        guard eventMonitor == nil, let window else { return }
         eventMonitor = NSEvent.addLocalMonitorForEvents(
             matching: .flagsChanged
         ) { [weak self] event in
             guard let self,
                   self.window?.isVisible == true,
-                  NSApp.isActive else {
+                  self.window?.isKeyWindow == true else {
                 return event
             }
             self.updateCommandState(
@@ -3553,8 +3560,8 @@ private final class CommandModifierCaptureView: NSView {
             return event
         }
         resignObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.didResignActiveNotification,
-            object: nil,
+            forName: NSWindow.didResignKeyNotification,
+            object: window,
             queue: .main
         ) { [weak self] _ in
             self?.updateCommandState(false)
@@ -4739,12 +4746,31 @@ private final class KeyablePanel: NSPanel {
 @MainActor
 final class OverlayPanelController {
     private var panel: NSPanel?
+    private var panelDidBecomeKeyObserver: NSObjectProtocol?
+    private var panelDidResignKeyObserver: NSObjectProtocol?
+    private var externalLinkFocusPolicy = ExternalLinkFocusPolicy.none
+    private var externalLinkFocusArmTask: Task<Void, Never>?
+    private var externalLinkFocusArmGeneration = 0
     private let composerFocus = OverlayComposerFocus()
     private var lastForeignPromptContext = QuickChatCapturedPromptContext.empty
     var onRequestDismiss: (() -> Void)?
 
     var isVisible: Bool {
         panel?.isVisible == true
+    }
+
+    func shouldDismissAfterApplicationResign() -> Bool {
+        !preservesVisibilityForFocusLoss()
+    }
+
+    deinit {
+        externalLinkFocusArmTask?.cancel()
+        if let panelDidBecomeKeyObserver {
+            NotificationCenter.default.removeObserver(panelDidBecomeKeyObserver)
+        }
+        if let panelDidResignKeyObserver {
+            NotificationCenter.default.removeObserver(panelDidResignKeyObserver)
+        }
     }
 
     func prewarm() {
@@ -4762,7 +4788,8 @@ final class OverlayPanelController {
         }
         let panel = makePanelIfNeeded()
         positionCentered(panel)
-        NSApp.activate(ignoringOtherApps: true)
+        // This is a nonactivating panel, so the user's current app and any
+        // background Super Settings window keep their existing ordering.
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         panel.level = .floating
         panel.orderFrontRegardless()
@@ -4775,6 +4802,7 @@ final class OverlayPanelController {
 
     func hide() {
         HotkeyLogger.log("OverlayPanelController.hide() isVisible=\(panel?.isVisible == true)")
+        setPreservesVisibilityAfterExternalLink(false)
         composerFocus.prepareForPanelHide()
         panel?.childWindows?.forEach { $0.orderOut(nil) }
         panel?.orderOut(nil)
@@ -4801,6 +4829,9 @@ final class OverlayPanelController {
                 composerFocus: composerFocus,
                 onRequestDismiss: { [weak self] in
                     self?.onRequestDismiss?()
+                },
+                onPreservePanelForExternalLink: { [weak self] preserves in
+                    self?.setPreservesVisibilityAfterExternalLink(preserves)
                 }
             )
         )
@@ -4828,6 +4859,36 @@ final class OverlayPanelController {
         panel.titlebarAppearsTransparent = true
         panel.isReleasedWhenClosed = false
         panel.worksWhenModal = true
+        panelDidBecomeKeyObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: panel,
+            queue: .main
+        ) { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.setPreservesVisibilityAfterExternalLink(false)
+            }
+        }
+        // A nonactivating panel does not produce an app-resign notification
+        // when the user clicks away, so dismiss it when the panel loses key.
+        panelDidResignKeyObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification,
+            object: panel,
+            queue: .main
+        ) { [weak self, weak panel] _ in
+            DispatchQueue.main.async {
+                guard let self,
+                      let panel,
+                      panel.isVisible,
+                      !panel.isKeyWindow,
+                      panel.attachedSheet == nil,
+                      NSApp.modalWindow == nil,
+                      panel.childWindows?.contains(where: \.isKeyWindow) != true else {
+                    return
+                }
+                guard !self.preservesVisibilityForFocusLoss() else { return }
+                self.onRequestDismiss?()
+            }
+        }
 
         if let contentView = panel.contentView {
             contentView.wantsLayer = true
@@ -4839,6 +4900,54 @@ final class OverlayPanelController {
 
         self.panel = panel
         return panel
+    }
+
+    private func setPreservesVisibilityAfterExternalLink(_ preserves: Bool) {
+        externalLinkFocusArmGeneration &+= 1
+        externalLinkFocusArmTask?.cancel()
+        externalLinkFocusArmTask = nil
+        guard preserves else {
+            externalLinkFocusPolicy = .none
+            return
+        }
+
+        externalLinkFocusPolicy = .armed
+        let generation = externalLinkFocusArmGeneration
+        externalLinkFocusArmTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(1))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled,
+                  let self,
+                  externalLinkFocusArmGeneration == generation else { return }
+            externalLinkFocusArmTask = nil
+            if externalLinkFocusPolicy == .armed {
+                externalLinkFocusPolicy = .none
+            }
+        }
+    }
+
+    private func preservesVisibilityForFocusLoss() -> Bool {
+        switch externalLinkFocusPolicy {
+        case .none:
+            return false
+        case .armed:
+            externalLinkFocusArmGeneration &+= 1
+            externalLinkFocusArmTask?.cancel()
+            externalLinkFocusArmTask = nil
+            externalLinkFocusPolicy = .preserving
+            return true
+        case .preserving:
+            return true
+        }
+    }
+
+    private enum ExternalLinkFocusPolicy {
+        case none
+        case armed
+        case preserving
     }
 
     private func positionCentered(_ panel: NSPanel) {
@@ -5367,6 +5476,7 @@ private final class InlineMessageTextView: NSTextView {
 #Preview {
     EmptyRectangleOverlay(
         composerFocus: OverlayComposerFocus(),
-        onRequestDismiss: {}
+        onRequestDismiss: {},
+        onPreservePanelForExternalLink: { _ in }
     )
 }

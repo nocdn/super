@@ -74,7 +74,7 @@ enum WindowConfiguration {
             CaptureExclusionRegistry.shared.register(window, role: captureRole)
         }
         if policy.activation == .activateApplication {
-            NSApp.activate()
+            SnapApplicationActivation.activateForTransientUI()
         }
     }
 }
