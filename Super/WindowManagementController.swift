@@ -138,7 +138,7 @@ final class WindowManagementController {
         guard eventHotKeyID.signature == WindowManagementAction.signature,
               let action = WindowManagementAction(rawValue: eventHotKeyID.id)
         else {
-            // Let other Super hotkey handlers (Bright Screen, Mini browser) receive this event.
+            // Let other Super hotkey handlers (Extra brightness, Mini browser) receive this event.
             return OSStatus(eventNotHandledErr) // eventNotHandledErr is Int in Swift Carbon headers
         }
 

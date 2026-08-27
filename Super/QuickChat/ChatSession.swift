@@ -130,6 +130,11 @@ final class ChatSession {
     private(set) var conversationID = UUID()
     /// Per-chat override initialized from the selected provider's saved default.
     private(set) var reasoningEffort: QuickChatReasoningEffort
+    private var searchActivation = QuickChatSearchActivationState()
+
+    var isSearchEnabled: Bool {
+        searchActivation.isEnabled
+    }
 
     /// Bumped when the transcript should scroll to the latest message.
     private(set) var scrollTick: Int = 0
@@ -205,16 +210,24 @@ final class ChatSession {
         isGenerating = false
         hasReasoningEffortOverride = false
         reasoningEffort = QuickChatPreferences.shared.currentDefaultReasoningEffort
+        searchActivation.reset()
         chatStartedAt = nil
         bumpScroll()
         HotkeyLogger.log("startNewChat() — transcript cleared")
     }
 
-    func loadConversation(id: UUID, messages: [ChatMessage]) {
+    func loadConversation(
+        id: UUID,
+        messages: [ChatMessage],
+        isSearchEnabled: Bool
+    ) {
         cancelStreamTask()
         discardStreamingAssistant()
         activeAssistantID = nil
         conversationID = id
+        searchActivation = QuickChatSearchActivationState(
+            isEnabled: isSearchEnabled
+        )
         chatStartedAt = messages.first?.timestamp
         self.messages = messages.map { message in
             var restored = message
@@ -256,7 +269,8 @@ final class ChatSession {
 
     func sendUserMessage(
         _ raw: String,
-        attachments: [ChatAttachment] = []
+        attachments: [ChatAttachment] = [],
+        intent: QuickChatSubmitIntent = .standard
     ) {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || !attachments.isEmpty else { return }
@@ -284,6 +298,7 @@ final class ChatSession {
         if messages.isEmpty {
             chatStartedAt = Date()
         }
+        searchActivation.accept(intent)
 
         messages.append(
             ChatMessage(
@@ -439,6 +454,7 @@ final class ChatSession {
         discardStreamingAssistant()
         let assistantID = UUID()
         let e2eStart = Date()
+        let allowsWebSearch = searchActivation.isEnabled
         streamMutationCount = 0
         streamMutationTotalNanoseconds = 0
         streamMutationMaximumNanoseconds = 0
@@ -511,7 +527,8 @@ final class ChatSession {
                 assistantID: assistantID,
                 history: history,
                 e2eStart: e2eStart,
-                promptContext: promptContext
+                promptContext: promptContext,
+                allowsWebSearch: allowsWebSearch
             )
         }
     }
@@ -635,7 +652,8 @@ final class ChatSession {
         assistantID: UUID,
         history: [QuickChatClient.Message],
         e2eStart: Date,
-        promptContext: QuickChatPromptRuntimeContext
+        promptContext: QuickChatPromptRuntimeContext,
+        allowsWebSearch: Bool
     ) async {
         let streamStart = Date()
         var firstActivityAt: Date?
@@ -651,7 +669,8 @@ final class ChatSession {
             )
             let configuration = QuickChatPreferences.shared.configuration(
                 promptContext: promptContext,
-                reasoningEffortOverride: reasoningEffort
+                reasoningEffortOverride: reasoningEffort,
+                allowsWebSearch: allowsWebSearch
             )
             let stream = QuickChatClient.streamChat(
                 messages: history,

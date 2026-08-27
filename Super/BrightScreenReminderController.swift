@@ -56,7 +56,7 @@ final class BrightScreenReminderController: NSObject {
         initialReminderDelay = delay
         guard brightScreenEnabled == true else { return }
 
-        SuperLog.info("bright screen reminder delay changed; delaySeconds=\(Int(delay))")
+        SuperLog.info("extra brightness reminder delay changed; delaySeconds=\(Int(delay))")
         clearReminder()
         requestAuthorizationAndScheduleInitialReminder()
     }
@@ -106,12 +106,12 @@ final class BrightScreenReminderController: NSObject {
                 self.authorizationRequestInFlight = false
 
                 if let error {
-                    SuperLog.error("could not request bright screen reminder notification permission", error: error)
+                    SuperLog.error("could not request extra brightness reminder notification permission", error: error)
                     return
                 }
 
                 guard granted else {
-                    SuperLog.warning("bright screen reminder notification permission was not granted")
+                    SuperLog.warning("extra brightness reminder notification permission was not granted")
                     return
                 }
 
@@ -129,7 +129,7 @@ final class BrightScreenReminderController: NSObject {
         let currentStateGeneration = stateGeneration
         let currentScheduleGeneration = scheduleGeneration
         let content = UNMutableNotificationContent()
-        content.title = "Bright Screen is still enabled"
+        content.title = "Extra brightness is still enabled"
         content.body = "It's been on for a while. Do you want to disable it?"
         content.sound = .default
         content.categoryIdentifier = Self.categoryIdentifier
@@ -157,12 +157,12 @@ final class BrightScreenReminderController: NSObject {
                 }
 
                 if let error {
-                    SuperLog.error("could not schedule bright screen reminder", error: error)
+                    SuperLog.error("could not schedule extra brightness reminder", error: error)
                     return
                 }
 
                 self.userDefaults.set(true, forKey: Self.reminderScheduledDefaultsKey)
-                SuperLog.info("bright screen reminder scheduled; reason=\(reason); delaySeconds=\(Int(delay))")
+                SuperLog.info("extra brightness reminder scheduled; reason=\(reason); delaySeconds=\(Int(delay))")
             }
         }
     }
@@ -172,20 +172,20 @@ final class BrightScreenReminderController: NSObject {
         notificationCenter.removePendingNotificationRequests(withIdentifiers: [Self.notificationIdentifier])
         notificationCenter.removeDeliveredNotifications(withIdentifiers: [Self.notificationIdentifier])
         userDefaults.removeObject(forKey: Self.reminderScheduledDefaultsKey)
-        SuperLog.info("bright screen reminder cleared")
+        SuperLog.info("extra brightness reminder cleared")
     }
 
     private func handleNotificationResponse(_ response: UNNotificationResponse) -> Bool {
         switch response.actionIdentifier {
         case Self.disableActionIdentifier:
             DispatchQueue.main.async { [weak self] in
-                SuperLog.info("bright screen reminder requested disable")
+                SuperLog.info("extra brightness reminder requested disable")
                 self?.onDisableRequested?()
             }
             return true
         case Self.snoozeActionIdentifier:
             DispatchQueue.main.async { [weak self] in
-                SuperLog.info("bright screen reminder requested snooze")
+                SuperLog.info("extra brightness reminder requested snooze")
                 self?.onSnoozeRequested?()
             }
             return true

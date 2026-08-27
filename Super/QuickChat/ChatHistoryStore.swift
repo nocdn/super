@@ -16,6 +16,37 @@ final class ChatHistoryStore {
         let startedAt: Date
         var updatedAt: Date
         var messages: [ChatMessage]
+        var isSearchEnabled: Bool
+
+        init(
+            id: UUID,
+            startedAt: Date,
+            updatedAt: Date,
+            messages: [ChatMessage],
+            isSearchEnabled: Bool = false
+        ) {
+            self.id = id
+            self.startedAt = startedAt
+            self.updatedAt = updatedAt
+            self.messages = messages
+            self.isSearchEnabled = isSearchEnabled
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case id, startedAt, updatedAt, messages, isSearchEnabled
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            id = try container.decode(UUID.self, forKey: .id)
+            startedAt = try container.decode(Date.self, forKey: .startedAt)
+            updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+            messages = try container.decode([ChatMessage].self, forKey: .messages)
+            isSearchEnabled = try container.decodeIfPresent(
+                Bool.self,
+                forKey: .isSearchEnabled
+            ) ?? false
+        }
 
         var title: String {
             guard let firstUserMessage = messages.first(where: { $0.role == .user }) else {
@@ -94,7 +125,11 @@ final class ChatHistoryStore {
         }
     }
 
-    func upsert(id: UUID, messages: [ChatMessage]) {
+    func upsert(
+        id: UUID,
+        messages: [ChatMessage],
+        isSearchEnabled: Bool
+    ) {
         let persistableMessages = messages.filter { message in
             guard message.role == .user || message.role == .assistant else {
                 return false
@@ -112,13 +147,15 @@ final class ChatHistoryStore {
         if let index = conversations.firstIndex(where: { $0.id == id }) {
             conversations[index].messages = persistableMessages
             conversations[index].updatedAt = updatedAt
+            conversations[index].isSearchEnabled = isSearchEnabled
         } else {
             conversations.append(
                 Conversation(
                     id: id,
                     startedAt: firstUserDate,
                     updatedAt: updatedAt,
-                    messages: persistableMessages
+                    messages: persistableMessages,
+                    isSearchEnabled: isSearchEnabled
                 )
             )
         }

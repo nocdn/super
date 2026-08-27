@@ -21,7 +21,7 @@ nonisolated enum SuperShortcutAction: String, CaseIterable, Identifiable, Sendab
         case .toggleMiniBrowser:
             return "Mini browser"
         case .toggleBrightScreen:
-            return "Bright Screen"
+            return "Extra brightness"
         case .toggleNoSleepLidClose:
             return "No sleep on lid close"
         case .toggleMaxFanSpeed:

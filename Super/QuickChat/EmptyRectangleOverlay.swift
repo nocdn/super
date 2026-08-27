@@ -137,6 +137,8 @@ struct EmptyRectangleOverlay: View {
     /// Armed while generating: current draft will send when the model finishes,
     /// unless the draft is edited or Escape is pressed.
     @State private var isSendQueued = false
+    @State private var queuedSubmitIntent: QuickChatSubmitIntent?
+    @State private var isCommandHeld = false
     /// When true, content-size growth should keep the transcript at the bottom.
     /// Cleared when the user scrolls away; re-armed near the bottom / on send.
     @State private var isPinnedToBottom = true
@@ -253,6 +255,12 @@ struct EmptyRectangleOverlay: View {
                     _ = deleteSelectedHistory()
                 }
             )
+            CommandModifierCapture(
+                presentationGeneration: composerFocus.generation,
+                onChange: { isHeld in
+                    isCommandHeld = isHeld
+                }
+            )
         }
         .onAppear {
             chat.updateCapturedPromptContext(composerFocus.promptContext)
@@ -283,6 +291,7 @@ struct EmptyRectangleOverlay: View {
         }
         .onChange(of: composerFocus.dismissalGeneration) { _, _ in
             presentedSourcesMessageID = nil
+            isCommandHeld = false
             cancelNewChatNotice()
             performanceMonitor.cancel()
             cancelStreamingBottomFollow()
@@ -290,7 +299,7 @@ struct EmptyRectangleOverlay: View {
         .onChange(of: draftMessage) { _, _ in
             // Any edit while queued cancels the pending send.
             if isSendQueued {
-                isSendQueued = false
+                clearQueuedSend()
                 HotkeyLogger.log("queued send cancelled (draft edited)")
             }
         }
@@ -299,7 +308,7 @@ struct EmptyRectangleOverlay: View {
         // must not cancel an intentional queue.
         .onChange(of: draftAttachments.map(\.id)) { oldIDs, newIDs in
             if isSendQueued, oldIDs != newIDs {
-                isSendQueued = false
+                clearQueuedSend()
                 HotkeyLogger.log("queued send cancelled (attachments edited)")
             }
         }
@@ -628,7 +637,7 @@ struct EmptyRectangleOverlay: View {
             discardUserMessageEdit()
         }
         persistCurrentConversation()
-        isSendQueued = false
+        clearQueuedSend()
         pendingHistoryDeletion = nil
         presentedSourcesMessageID = nil
         resetPromptHistoryNavigation()
@@ -640,7 +649,8 @@ struct EmptyRectangleOverlay: View {
         performanceMonitor.beginTranscriptLoad(messages: conversation.messages)
         chat.loadConversation(
             id: conversation.id,
-            messages: conversation.messages
+            messages: conversation.messages,
+            isSearchEnabled: conversation.isSearchEnabled
         )
         isShowingHistory = false
         pinTranscriptToBottom()
@@ -705,7 +715,8 @@ struct EmptyRectangleOverlay: View {
     private func persistCurrentConversation() {
         historyStore.upsert(
             id: chat.conversationID,
-            messages: chat.historySnapshot()
+            messages: chat.historySnapshot(),
+            isSearchEnabled: chat.isSearchEnabled
         )
     }
 
@@ -1567,6 +1578,7 @@ struct EmptyRectangleOverlay: View {
             .font(Self.chatBodyFont)
             .foregroundStyle(.primary)
             .textual.structuredTextStyle(.gitHub)
+            .textual.codeBlockStyle(QuickChatCodeBlockStyle())
             .textual.tableStyle(.overflow(relativeWidth: 1.8))
             .textual.overflowMode(.scroll)
             .textual.textSelection(.enabled)
@@ -1617,7 +1629,9 @@ struct EmptyRectangleOverlay: View {
                     onHeightChange: updateComposerInputHeight,
                     onPasteAttachments: pasteAttachments,
                     onUserEdit: handleComposerUserEdit,
-                    onSubmit: handlePrimarySendAction,
+                    onSubmit: { intent in
+                        handlePrimarySendAction(intent: intent)
+                    },
                     onPreviousPrompt: recallPreviousPrompt,
                     onNextPrompt: recallNextPrompt,
                     onEscape: { _ = handleEscapeKey() }
@@ -1627,9 +1641,17 @@ struct EmptyRectangleOverlay: View {
 
                 // A bit more space than the leading + inset so Max sits farther from send.
                 HStack(alignment: .center, spacing: 12) {
-                    composerModelButton
+                    HStack(spacing: 6) {
+                        SearchToolIndicator(
+                            isVisible: quickChatPreferences.isSearchToolEnabled
+                                && (chat.isSearchEnabled || isCommandHeld)
+                        )
+                        composerModelButton
+                    }
 
-                    Button(action: handlePrimarySendAction) {
+                    Button {
+                        handlePrimarySendAction(intent: .standard)
+                    } label: {
                         sendButtonLabel
                     }
                     .buttonStyle(.plain)
@@ -1674,6 +1696,45 @@ struct EmptyRectangleOverlay: View {
             ),
             dismissalGeneration: composerFocus.dismissalGeneration
         )
+    }
+
+    private struct SearchToolIndicator: View {
+        let isVisible: Bool
+
+        @State private var isPopoverPresented = false
+
+        var body: some View {
+            Image(systemName: "globe")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(EmptyRectangleOverlay.reasoningEffortLabelColor)
+                .opacity(isVisible ? 1 : 0)
+                .scaleEffect(isVisible ? 1 : 0.62)
+                .blur(radius: isVisible ? 0 : 3)
+                .frame(width: 14, height: 20)
+                .contentShape(Rectangle())
+                .allowsHitTesting(isVisible)
+                .accessibilityHidden(!isVisible)
+                .accessibilityLabel("Search tool enabled")
+                .onHover { hovering in
+                    isPopoverPresented = hovering && isVisible
+                }
+                .popover(
+                    isPresented: $isPopoverPresented,
+                    attachmentAnchor: .rect(.bounds),
+                    arrowEdge: .bottom
+                ) {
+                    Text("Search tool enabled")
+                        .font(.system(size: 13))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                }
+                .animation(.smooth(duration: 0.18), value: isVisible)
+                .onChange(of: isVisible) { _, visible in
+                    if !visible {
+                        isPopoverPresented = false
+                    }
+                }
+        }
     }
 
     private struct ComposerModelButton: View {
@@ -1838,7 +1899,7 @@ struct EmptyRectangleOverlay: View {
 
     private func handleEscapeKey() -> KeyPress.Result {
         if isSendQueued {
-            isSendQueued = false
+            clearQueuedSend()
             HotkeyLogger.log("queued send cancelled (Escape pressed)")
             return .handled
         }
@@ -1867,7 +1928,7 @@ struct EmptyRectangleOverlay: View {
 
     private func handleComposerUserEdit() {
         if isSendQueued {
-            isSendQueued = false
+            clearQueuedSend()
             HotkeyLogger.log("queued send cancelled (draft edited)")
         }
         if promptHistoryIndex != nil {
@@ -1880,6 +1941,11 @@ struct EmptyRectangleOverlay: View {
         composerHasMarkedText = false
         composerResetGeneration &+= 1
         updateComposerInputHeight(ComposerTextScrollView.minimumHeight)
+    }
+
+    private func clearQueuedSend() {
+        isSendQueued = false
+        queuedSubmitIntent = nil
     }
 
     private func finalizeComposerMarkedText() {
@@ -2430,7 +2496,7 @@ struct EmptyRectangleOverlay: View {
             discardUserMessageEdit()
         }
         persistCurrentConversation()
-        isSendQueued = false
+        clearQueuedSend()
         presentedSourcesMessageID = nil
         pendingHistoryDeletion = nil
         isShowingHistory = false
@@ -2506,36 +2572,50 @@ struct EmptyRectangleOverlay: View {
         startNewChat(reason: "auto inactivity", showsNotice: false)
     }
 
-    private func handlePrimarySendAction() {
+    private func handlePrimarySendAction(
+        intent requestedIntent: QuickChatSubmitIntent
+    ) {
         guard !isProviderInitializing else { return }
+        let canEnableSearch = quickChatPreferences.isSearchToolEnabled
+            && (chat.isSearchEnabled || isCommandHeld)
+        let intent = requestedIntent != .enableSearch || canEnableSearch
+            ? requestedIntent
+            : .standard
         switch sendButtonMode {
         case .stop:
             chat.stopGeneration()
             focusComposer()
         case .queued:
-            // Already queued — no-op (edit/Esc cancel).
-            break
+            if intent == .enableSearch {
+                queuedSubmitIntent = .enableSearch
+                HotkeyLogger.log("queued send upgraded to enable search")
+            }
         case .send:
             if let textView = composerTextEditorController.textView,
                textView.hasMarkedText() {
                 textView.commitMarkedTextForSubmission()
                 DispatchQueue.main.async {
-                    submitComposerContent()
+                    submitComposerContent(intent: intent)
                 }
                 return
             }
-            submitComposerContent()
+            submitComposerContent(intent: intent)
         }
     }
 
-    private func submitComposerContent() {
+    private func submitComposerContent(intent: QuickChatSubmitIntent) {
         // Conversion gates immediate send; queue is only for "model busy".
         guard hasComposerContent, !isPreparingAttachments else { return }
         if chat.isGenerating {
             isSendQueued = true
+            queuedSubmitIntent = intent
             HotkeyLogger.log("send queued while generating")
         } else {
-            dispatchSend(trimmedDraft, attachments: draftAttachments)
+            dispatchSend(
+                trimmedDraft,
+                attachments: draftAttachments,
+                intent: intent
+            )
         }
     }
 
@@ -2548,6 +2628,8 @@ struct EmptyRectangleOverlay: View {
             return
         }
         isSendQueued = false
+        let intent = queuedSubmitIntent ?? .standard
+        queuedSubmitIntent = nil
         let text = trimmedDraft
         let attachments = draftAttachments
         guard !text.isEmpty || !attachments.isEmpty else {
@@ -2555,12 +2637,13 @@ struct EmptyRectangleOverlay: View {
             return
         }
         HotkeyLogger.log("flushing queued send")
-        dispatchSend(text, attachments: attachments)
+        dispatchSend(text, attachments: attachments, intent: intent)
     }
 
     private func dispatchSend(
         _ text: String,
-        attachments: [ChatAttachment]
+        attachments: [ChatAttachment],
+        intent: QuickChatSubmitIntent
     ) {
         // Sending always re-pins so the user sees their message and the reply.
         pinTranscriptToBottom()
@@ -2582,7 +2665,11 @@ struct EmptyRectangleOverlay: View {
         revealedDraftAttachmentIDs = []
         cancelAllAttachmentConversions()
         // Clearing draft would cancel a queue via onChange — queue already cleared.
-        chat.sendUserMessage(text, attachments: attachments)
+        chat.sendUserMessage(
+            text,
+            attachments: attachments,
+            intent: intent
+        )
         persistCurrentConversation()
         focusComposer()
     }
@@ -2626,6 +2713,130 @@ struct EmptyRectangleOverlay: View {
     }
 }
 
+private struct QuickChatCodeBlockStyle: StructuredText.CodeBlockStyle {
+    private static let background = DynamicColor(
+        light: Color(red: 247 / 255, green: 247 / 255, blue: 249 / 255),
+        dark: Color(red: 37 / 255, green: 38 / 255, blue: 42 / 255)
+    )
+
+    func makeBody(configuration: Configuration) -> some View {
+        Overflow {
+            configuration.label
+                .textual.lineSpacing(.fontScaled(0.225))
+                .textual.fontScale(0.85)
+                .fixedSize(horizontal: false, vertical: true)
+                .monospaced()
+                .padding(16)
+                .background(
+                    CodeBlockInteractionSurface(configuresScroller: true)
+                )
+        }
+        .background(Self.background)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        // Textual excludes the rectangular overflow frame from its outer
+        // selection overlay. Keep the clipped corners inside this panel.
+        .background(CodeBlockInteractionSurface(configuresScroller: false))
+        .textual.blockSpacing(.init(top: 0, bottom: 16))
+    }
+}
+
+private struct CodeBlockInteractionSurface: NSViewRepresentable {
+    let configuresScroller: Bool
+
+    func makeNSView(context: Context) -> CodeBlockInteractionView {
+        let view = CodeBlockInteractionView()
+        view.configuresScroller = configuresScroller
+        view.scheduleScrollerConfiguration()
+        return view
+    }
+
+    func updateNSView(
+        _ nsView: CodeBlockInteractionView,
+        context: Context
+    ) {
+        nsView.configuresScroller = configuresScroller
+        nsView.scheduleScrollerConfiguration()
+    }
+}
+
+private final class CodeBlockInteractionView: NSView {
+    var configuresScroller = false
+    private weak var configuredScrollView: NSScrollView?
+    private var isScrollerConfigurationScheduled = false
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        scheduleScrollerConfiguration()
+    }
+
+    override func mouseDown(with event: NSEvent) {}
+
+    func scheduleScrollerConfiguration() {
+        guard configuresScroller,
+              !(configuredScrollView?.horizontalScroller is ThinCodeBlockScroller),
+              !isScrollerConfigurationScheduled else { return }
+        isScrollerConfigurationScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.isScrollerConfigurationScheduled = false
+            guard self.configuresScroller else { return }
+            self.configureEnclosingScroller()
+        }
+    }
+
+    private func configureEnclosingScroller() {
+        var ancestor = superview
+        while let view = ancestor {
+            if let scrollView = view as? NSScrollView,
+               let existingScroller = scrollView.horizontalScroller {
+                if existingScroller is ThinCodeBlockScroller {
+                    configuredScrollView = scrollView
+                    return
+                }
+
+                let scroller = ThinCodeBlockScroller(frame: existingScroller.frame)
+                scroller.controlSize = existingScroller.controlSize
+                scroller.knobStyle = existingScroller.knobStyle
+                scrollView.horizontalScroller = scroller
+                scrollView.tile()
+                configuredScrollView = scrollView
+                return
+            }
+            ancestor = view.superview
+        }
+    }
+}
+
+private final class ThinCodeBlockScroller: NSScroller {
+    override class var isCompatibleWithOverlayScrollers: Bool { true }
+
+    override func drawKnobSlot(in slotRect: NSRect, highlight flag: Bool) {}
+
+    override func drawKnob() {
+        var knobRect = rect(for: .knob).insetBy(dx: 1, dy: 0)
+        guard knobRect.width > 0, knobRect.height > 0 else { return }
+
+        let thickness: CGFloat = 3
+        knobRect.origin.y = knobRect.midY - thickness / 2
+        knobRect.size.height = thickness
+
+        NSColor.tertiaryLabelColor
+            .withAlphaComponent(isHighlighted ? 0.78 : 0.58)
+            .setFill()
+        NSBezierPath(
+            roundedRect: knobRect,
+            xRadius: thickness / 2,
+            yRadius: thickness / 2
+        ).fill()
+    }
+}
+
 private final class ComposerTextEditorController {
     weak var textView: ComposerNSTextView?
 }
@@ -2642,7 +2853,7 @@ private struct ComposerTextEditor: NSViewRepresentable {
     let onHeightChange: (CGFloat) -> Void
     let onPasteAttachments: () -> Bool
     let onUserEdit: () -> Void
-    let onSubmit: () -> Void
+    let onSubmit: (QuickChatSubmitIntent) -> Void
     let onPreviousPrompt: () -> Bool
     let onNextPrompt: () -> Bool
     let onEscape: () -> Void
@@ -2988,7 +3199,7 @@ private final class ComposerNSTextView: NSTextView {
     var isNavigatingPromptHistory = false
     var onFocusChange: ((Bool) -> Void)?
     var onPasteAttachments: (() -> Bool)?
-    var onSubmit: (() -> Void)?
+    var onSubmit: ((QuickChatSubmitIntent) -> Void)?
     var onPreviousPrompt: (() -> Bool)?
     var onNextPrompt: (() -> Bool)?
     var onEscape: (() -> Void)?
@@ -3093,7 +3304,9 @@ private final class ComposerNSTextView: NSTextView {
             if modifiers == .shift {
                 insertNewline(nil)
             } else if modifiers.isEmpty {
-                onSubmit?()
+                onSubmit?(.standard)
+            } else if modifiers == .command {
+                onSubmit?(.enableSearch)
             } else {
                 super.keyDown(with: event)
             }
@@ -3251,6 +3464,109 @@ private struct HistoryBackspaceCapture: NSViewRepresentable {
         coordinator: ()
     ) {
         nsView.stopMonitoring()
+    }
+}
+
+private struct CommandModifierCapture: NSViewRepresentable {
+    let presentationGeneration: Int
+    let onChange: (Bool) -> Void
+
+    func makeNSView(context: Context) -> CommandModifierCaptureView {
+        let view = CommandModifierCaptureView()
+        view.onChange = onChange
+        view.resetForPresentation(generation: presentationGeneration)
+        return view
+    }
+
+    func updateNSView(
+        _ nsView: CommandModifierCaptureView,
+        context: Context
+    ) {
+        nsView.onChange = onChange
+        nsView.resetForPresentation(generation: presentationGeneration)
+    }
+
+    static func dismantleNSView(
+        _ nsView: CommandModifierCaptureView,
+        coordinator: ()
+    ) {
+        nsView.stopMonitoring()
+    }
+}
+
+private final class CommandModifierCaptureView: NSView {
+    var onChange: (Bool) -> Void = { _ in }
+
+    private var eventMonitor: Any?
+    private var resignObserver: NSObjectProtocol?
+    private var presentationGeneration: Int?
+    private var gestureState = QuickChatCommandSearchGestureState()
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow !== window {
+            stopMonitoring()
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil else { return }
+        startMonitoring()
+    }
+
+    func resetForPresentation(generation: Int) {
+        guard presentationGeneration != generation else { return }
+        presentationGeneration = generation
+        gestureState.resetForPresentation(
+            commandIsHeld: NSEvent.modifierFlags.contains(.command)
+        )
+        onChange(false)
+    }
+
+    func stopMonitoring() {
+        if let eventMonitor {
+            NSEvent.removeMonitor(eventMonitor)
+            self.eventMonitor = nil
+        }
+        if let resignObserver {
+            NotificationCenter.default.removeObserver(resignObserver)
+            self.resignObserver = nil
+        }
+        gestureState.resetForPresentation(commandIsHeld: false)
+        onChange(false)
+    }
+
+    private func startMonitoring() {
+        guard eventMonitor == nil else { return }
+        eventMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: .flagsChanged
+        ) { [weak self] event in
+            guard let self,
+                  self.window?.isVisible == true,
+                  NSApp.isActive else {
+                return event
+            }
+            self.updateCommandState(
+                event.modifierFlags.contains(.command)
+            )
+            return event
+        }
+        resignObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.updateCommandState(false)
+        }
+    }
+
+    private func updateCommandState(_ isHeld: Bool) {
+        let oldValue = gestureState.isCommandHeldForSearch
+        gestureState.update(commandIsHeld: isHeld)
+        let newValue = gestureState.isCommandHeldForSearch
+        guard oldValue != newValue else { return }
+        onChange(newValue)
     }
 }
 

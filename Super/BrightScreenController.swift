@@ -3,7 +3,7 @@ import CoreGraphics
 import MetalKit
 import QuartzCore
 
-/// Ports Bright Screen's XDR brightness boost into Super.
+/// Implements the XDR display boost used by Extra brightness.
 /// Uses a 1x1 EDR engagement Metal window + gamma table scaling so SDR content
 /// can use the full MacBook Pro display headroom.
 final class BrightScreenController {
@@ -52,7 +52,7 @@ final class BrightScreenController {
     }
 
     func prepareForTermination() {
-        SuperLog.info("Bright Screen preparing for termination; restoring display state immediately")
+        SuperLog.info("Extra brightness preparing for termination; restoring display state immediately")
         emergencyRestore()
     }
 
@@ -81,27 +81,27 @@ final class BrightScreenController {
             object: nil
         )
 
-        SuperLog.info("Bright Screen installed display/wake/sleep observers")
+        SuperLog.info("Extra brightness installed display/wake/sleep observers")
     }
 
     @objc private func screenConfigurationDidChange(_ notification: Notification) {
-        SuperLog.info("Bright Screen received screen-parameter notification; scheduling debounced display update")
+        SuperLog.info("Extra brightness received screen-parameter notification; scheduling debounced display update")
         scheduleScreenUpdate()
     }
 
     @objc private func workspaceDidWake(_ notification: Notification) {
-        SuperLog.info("Bright Screen received wake notification; refreshing active displays")
+        SuperLog.info("Extra brightness received wake notification; refreshing active displays")
         handleWake()
     }
 
     @objc private func screensDidSleep(_ notification: Notification) {
-        SuperLog.info("Bright Screen screens will/did sleep; restoring ColorSync display settings")
+        SuperLog.info("Extra brightness screens will/did sleep; restoring ColorSync display settings")
         restoreColorSyncForSleep()
     }
 
     private func scheduleScreenUpdate() {
         guard isEnabled else {
-            SuperLog.info("Bright Screen screen update ignored because brightness is disabled")
+            SuperLog.info("Extra brightness screen update ignored because brightness is disabled")
             return
         }
 
@@ -115,7 +115,7 @@ final class BrightScreenController {
 
     private func handleWake() {
         guard isEnabled else {
-            SuperLog.info("Bright Screen wake ignored because brightness is disabled")
+            SuperLog.info("Extra brightness wake ignored because brightness is disabled")
             return
         }
 
@@ -145,12 +145,12 @@ final class BrightScreenController {
 
         displayStates.removeAll()
         CGDisplayRestoreColorSyncSettings()
-        SuperLog.info("Bright Screen emergency restore completed")
+        SuperLog.info("Extra brightness emergency restore completed")
     }
 
     private func enable() {
         guard !isEnabled else {
-            SuperLog.info("Bright Screen enable ignored because brightness is already enabled")
+            SuperLog.info("Extra brightness enable ignored because brightness is already enabled")
             return
         }
 
@@ -161,7 +161,7 @@ final class BrightScreenController {
         isEnabled = true
         disableCleanupTask?.cancel()
 
-        SuperLog.info("Bright Screen enable requested: using tiny EDR engagement window + gamma table scaling")
+        SuperLog.info("Extra brightness enable requested: using tiny EDR engagement window + gamma table scaling")
         ScreenDiagnostics.logScreens(reason: "before enable")
 
         refreshActiveDisplays(reason: "enable")
@@ -170,7 +170,7 @@ final class BrightScreenController {
 
     private func disableSmoothly() {
         guard isEnabled || !displayStates.isEmpty else {
-            SuperLog.info("Bright Screen disable ignored because brightness is already disabled")
+            SuperLog.info("Extra brightness disable ignored because brightness is already disabled")
             return
         }
 
@@ -182,7 +182,7 @@ final class BrightScreenController {
         monitorTask = nil
         screenUpdateDebounceTask = nil
 
-        SuperLog.info("Bright Screen disable requested: fading gamma factor back to 1.0 before closing EDR engagement windows")
+        SuperLog.info("Extra brightness disable requested: fading gamma factor back to 1.0 before closing EDR engagement windows")
         ScreenDiagnostics.logScreens(reason: "before disable")
 
         for displayID in Array(displayStates.keys) {
@@ -204,7 +204,7 @@ final class BrightScreenController {
             self.displayStates.removeAll()
             CGDisplayRestoreColorSyncSettings()
             ScreenDiagnostics.logScreens(reason: "after disable cleanup")
-            SuperLog.info("Bright Screen disable cleanup completed")
+            SuperLog.info("Extra brightness disable cleanup completed")
         }
     }
 
@@ -215,7 +215,7 @@ final class BrightScreenController {
         let activeDisplayIDs = Set(screens.compactMap { $0.brightScreenDisplayID })
         let trackedDisplayIDs = Set(displayStates.keys)
 
-        SuperLog.info("Bright Screen refreshing active displays; reason=\(reason), xdrScreenCount=\(screens.count), trackedDisplayCount=\(trackedDisplayIDs.count)")
+        SuperLog.info("Extra brightness refreshing active displays; reason=\(reason), xdrScreenCount=\(screens.count), trackedDisplayCount=\(trackedDisplayIDs.count)")
 
         for removedDisplayID in trackedDisplayIDs.subtracting(activeDisplayIDs) {
             tearDownDisplay(removedDisplayID)
@@ -230,7 +230,7 @@ final class BrightScreenController {
 
     private func enableDisplay(_ screen: NSScreen) {
         guard let displayID = screen.brightScreenDisplayID else {
-            SuperLog.warning("Bright Screen skipping screen without CGDirectDisplayID: \(screen.localizedName)")
+            SuperLog.warning("Extra brightness skipping screen without CGDirectDisplayID: \(screen.localizedName)")
             return
         }
 
@@ -242,9 +242,9 @@ final class BrightScreenController {
             CGDisplayRestoreColorSyncSettings()
             if let baseline = GammaTable.createCleanBaseline(displayID: displayID) {
                 displayStates[displayID]?.baselineGammaTable = baseline
-                SuperLog.info("Bright Screen captured baseline gamma table for display \(displayID), max=\(BrightScreenFormat.decimal(Double(baseline.maximumValue)))")
+                SuperLog.info("Extra brightness captured baseline gamma table for display \(displayID), max=\(BrightScreenFormat.decimal(Double(baseline.maximumValue)))")
             } else {
-                SuperLog.error("Bright Screen failed to capture baseline gamma table for display \(displayID)")
+                SuperLog.error("Extra brightness failed to capture baseline gamma table for display \(displayID)")
             }
         }
 
@@ -260,7 +260,7 @@ final class BrightScreenController {
     private func tearDownDisplay(_ displayID: CGDirectDisplayID) {
         guard var state = displayStates[displayID] else { return }
 
-        SuperLog.info("Bright Screen tearing down display \(displayID)")
+        SuperLog.info("Extra brightness tearing down display \(displayID)")
         state.fadeTask?.cancel()
         state.baselineGammaTable?.setTable(for: displayID, factor: 1.0)
         state.overlayController?.close()
@@ -392,7 +392,7 @@ final class BrightScreenController {
             guard abs(state.appliedFactor - targetFactor) <= factorEpsilon else { continue }
 
             if gammaTable.reapplyIfLastValuesDrifted(displayID: displayID, factor: state.appliedFactor, tolerance: gammaTableTolerance) {
-                SuperLog.info("Bright Screen gamma table drift detected and reapplied for display \(displayID), factor=\(BrightScreenFormat.decimal(Double(state.appliedFactor)))")
+                SuperLog.info("Extra brightness gamma table drift detected and reapplied for display \(displayID), factor=\(BrightScreenFormat.decimal(Double(state.appliedFactor)))")
             }
         }
     }
@@ -403,7 +403,7 @@ final class BrightScreenController {
         }
 
         displayStates[displayID]?.lastLoggedFactor = factor
-        SuperLog.info("Bright Screen gamma factor for display \(displayID): \(BrightScreenFormat.decimal(Double(factor))), Current Max EDR: \(BrightScreenFormat.decimal(maxEDR)), reason=\(reason)")
+        SuperLog.info("Extra brightness gamma factor for display \(displayID): \(BrightScreenFormat.decimal(Double(factor))), Current Max EDR: \(BrightScreenFormat.decimal(maxEDR)), reason=\(reason)")
     }
 
     private func xdrScreens() -> [NSScreen] {
@@ -442,13 +442,13 @@ private final class GammaTable {
             return nil
         }
 
-        SuperLog.info("Bright Screen new baseline created for display \(displayID), max value \(BrightScreenFormat.decimal(Double(currentTable.maximumValue)))")
+        SuperLog.info("Extra brightness new baseline created for display \(displayID), max value \(BrightScreenFormat.decimal(Double(currentTable.maximumValue)))")
 
         guard currentTable.appearsBoosted else {
             return currentTable
         }
 
-        SuperLog.warning("Bright Screen captured gamma table already appears boosted; restoring ColorSync settings and recapturing")
+        SuperLog.warning("Extra brightness captured gamma table already appears boosted; restoring ColorSync settings and recapturing")
         CGDisplayRestoreColorSyncSettings()
 
         guard let restoredTable = createFromCurrentGammaTable(displayID: displayID) else {
@@ -459,7 +459,7 @@ private final class GammaTable {
             return restoredTable
         }
 
-        SuperLog.warning("Bright Screen restored gamma table still appears boosted; normalizing captured table")
+        SuperLog.warning("Extra brightness restored gamma table still appears boosted; normalizing captured table")
         return restoredTable.normalizedByMaximum()
     }
 
@@ -471,12 +471,12 @@ private final class GammaTable {
 
         let result = CGGetDisplayTransferByTable(displayID, tableSize, &red, &green, &blue, &sampleCount)
         guard result == .success else {
-            SuperLog.error("Bright Screen CGGetDisplayTransferByTable failed for display \(displayID): \(result.rawValue)")
+            SuperLog.error("Extra brightness CGGetDisplayTransferByTable failed for display \(displayID): \(result.rawValue)")
             return nil
         }
 
         guard sampleCount > 0 else {
-            SuperLog.error("Bright Screen CGGetDisplayTransferByTable returned zero samples for display \(displayID)")
+            SuperLog.error("Extra brightness CGGetDisplayTransferByTable returned zero samples for display \(displayID)")
             return nil
         }
 
@@ -497,7 +497,7 @@ private final class GammaTable {
 
         let result = CGSetDisplayTransferByTable(displayID, Self.tableSize, &newRedTable, &newGreenTable, &newBlueTable)
         if result != .success {
-            SuperLog.error("Bright Screen CGSetDisplayTransferByTable failed for display \(displayID): \(result.rawValue)")
+            SuperLog.error("Extra brightness CGSetDisplayTransferByTable failed for display \(displayID): \(result.rawValue)")
         }
     }
 
@@ -548,7 +548,7 @@ private final class EDREngagementWindowController: NSWindowController, NSWindowD
         let window = EDREngagementWindow()
         super.init(window: window)
         window.delegate = self
-        window.title = "Super Bright Screen EDR Engagement \(screen.brightScreenDisplayID.map(String.init) ?? "unknown")"
+        window.title = "Super Extra brightness EDR Engagement \(screen.brightScreenDisplayID.map(String.init) ?? "unknown")"
     }
 
     required init?(coder: NSCoder) {
@@ -564,7 +564,7 @@ private final class EDREngagementWindowController: NSWindowController, NSWindowD
         window.orderFrontRegardless()
         window.edrView?.draw()
 
-        SuperLog.info("Bright Screen opened 1x1 EDR engagement window for screen \(trackedScreen.localizedName) at \(BrightScreenFormat.rect(window.frame))")
+        SuperLog.info("Extra brightness opened 1x1 EDR engagement window for screen \(trackedScreen.localizedName) at \(BrightScreenFormat.rect(window.frame))")
     }
 
     func update(screen: NSScreen) {
@@ -577,7 +577,7 @@ private final class EDREngagementWindowController: NSWindowController, NSWindowD
     }
 
     override func close() {
-        SuperLog.info("Bright Screen closing EDR engagement window for screen \(trackedScreen.localizedName)")
+        SuperLog.info("Extra brightness closing EDR engagement window for screen \(trackedScreen.localizedName)")
         window?.orderOut(nil)
         window?.contentView = nil
         window?.close()
@@ -631,7 +631,7 @@ private final class EDREngagementWindow: NSWindow {
     func installMetalView() {
         if edrView != nil { return }
         guard let device = MTLCreateSystemDefaultDevice() else {
-            SuperLog.error("Bright Screen MTLCreateSystemDefaultDevice returned nil; cannot create EDR engagement view")
+            SuperLog.error("Extra brightness MTLCreateSystemDefaultDevice returned nil; cannot create EDR engagement view")
             return
         }
 
@@ -672,7 +672,7 @@ private final class EDREngagementMetalView: MTKView, MTKViewDelegate {
             metalLayer.isOpaque = false
         }
 
-        SuperLog.info("Bright Screen configured 1x1 EDR engagement MTKView")
+        SuperLog.info("Extra brightness configured 1x1 EDR engagement MTKView")
     }
 
     required init(coder: NSCoder) {
@@ -698,7 +698,7 @@ private final class EDREngagementMetalView: MTKView, MTKViewDelegate {
 
         if drawCount == 1 {
             commandBuffer.addCompletedHandler { [weak self] _ in
-                SuperLog.info("Bright Screen first EDR engagement frame completed")
+                SuperLog.info("Extra brightness first EDR engagement frame completed")
                 DispatchQueue.main.async {
                     self?.preferredFramesPerSecond = 8
                 }
@@ -716,13 +716,13 @@ private final class EDREngagementMetalView: MTKView, MTKViewDelegate {
 
 private enum ScreenDiagnostics {
     static func logScreens(reason: String) {
-        SuperLog.info("Bright Screen screen diagnostics started: \(reason), screenCount=\(NSScreen.screens.count)")
+        SuperLog.info("Extra brightness screen diagnostics started: \(reason), screenCount=\(NSScreen.screens.count)")
 
         for (index, screen) in NSScreen.screens.enumerated() {
-            SuperLog.info("Bright Screen Screen[\(index)] \(describe(screen))")
+            SuperLog.info("Extra brightness Screen[\(index)] \(describe(screen))")
         }
 
-        SuperLog.info("Bright Screen screen diagnostics finished: \(reason)")
+        SuperLog.info("Extra brightness screen diagnostics finished: \(reason)")
     }
 
     static func describe(_ screen: NSScreen) -> String {

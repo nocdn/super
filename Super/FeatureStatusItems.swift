@@ -1,11 +1,11 @@
 import AppKit
 import Combine
 
-/// Temporary menu-bar icons shown while max fan speed / no-sleep are enabled.
+/// Temporary menu-bar icons shown while safety-sensitive features are enabled.
 /// Mirrors Snap's RecordingStopStatusItem: a separate NSStatusItem appears next
 /// to Super's main icon while the feature is on; left-clicking it disables the
-/// feature through the exact same code path as the main menu toggle (including
-/// the confirmation popover), which also removes the icon.
+/// feature through the exact same code path as the main menu toggle, which also
+/// removes the icon.
 @MainActor
 final class FeatureStatusItems {
     static let shared = FeatureStatusItems()
@@ -14,6 +14,7 @@ final class FeatureStatusItems {
     /// main MenuBarExtra button to anchor to.
     static let buttonIdentifier = NSUserInterfaceItemIdentifier("super.feature-status-item")
 
+    private var extraBrightnessStatusItem: NSStatusItem?
     private var maxFanStatusItem: NSStatusItem?
     private var noSleepStatusItem: NSStatusItem?
     private var cancellables: Set<AnyCancellable> = []
@@ -26,6 +27,13 @@ final class FeatureStatusItems {
         started = true
 
         let state = SuperAppState.shared
+        state.$brightScreenEnabled
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] enabled in
+                self?.setExtraBrightnessItemVisible(enabled)
+            }
+            .store(in: &cancellables)
         state.$maxFanSpeedEnabled
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
@@ -41,12 +49,17 @@ final class FeatureStatusItems {
             }
             .store(in: &cancellables)
 
+        setExtraBrightnessItemVisible(state.brightScreenEnabled)
         setNoSleepItemVisible(state.noSleepLidCloseEnabled)
     }
 
     func stop() {
         cancellables.removeAll()
         started = false
+        if let extraBrightnessStatusItem {
+            NSStatusBar.system.removeStatusItem(extraBrightnessStatusItem)
+            self.extraBrightnessStatusItem = nil
+        }
         if let maxFanStatusItem {
             NSStatusBar.system.removeStatusItem(maxFanStatusItem)
             self.maxFanStatusItem = nil
@@ -54,6 +67,25 @@ final class FeatureStatusItems {
         if let noSleepStatusItem {
             NSStatusBar.system.removeStatusItem(noSleepStatusItem)
             self.noSleepStatusItem = nil
+        }
+    }
+
+    private func setExtraBrightnessItemVisible(_ visible: Bool) {
+        if visible {
+            guard extraBrightnessStatusItem == nil else { return }
+            extraBrightnessStatusItem = makeStatusItem(
+                symbolName: "sun.max",
+                pointSize: 14,
+                toolTip: "Extra brightness is enabled — click to disable",
+                action: #selector(extraBrightnessItemClicked(_:))
+            )
+            if extraBrightnessStatusItem != nil {
+                SuperLog.info("extra brightness status item shown")
+            }
+        } else if let extraBrightnessStatusItem {
+            NSStatusBar.system.removeStatusItem(extraBrightnessStatusItem)
+            self.extraBrightnessStatusItem = nil
+            SuperLog.info("extra brightness status item removed")
         }
     }
 
@@ -136,6 +168,11 @@ final class FeatureStatusItems {
     @objc private func maxFanItemClicked(_ sender: Any?) {
         SuperLog.info("max fan status item clicked; disabling max fan speed")
         SuperAppState.shared.setMaxFanSpeedEnabled(false)
+    }
+
+    @objc private func extraBrightnessItemClicked(_ sender: Any?) {
+        SuperLog.info("extra brightness status item clicked; disabling extra brightness")
+        SuperAppState.shared.setBrightScreenEnabled(false)
     }
 
     @objc private func noSleepItemClicked(_ sender: Any?) {

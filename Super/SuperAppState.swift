@@ -357,14 +357,18 @@ final class SuperAppState: ObservableObject {
         windowManagementController.setEnabled(isEnabled)
     }
 
-    /// Bright Screen only needs CoreGraphics/Metal display access; it is not gated on
+    /// Extra brightness only needs CoreGraphics/Metal display access; it is not gated on
     /// Accessibility / Input Monitoring like the other Super features.
     func setBrightScreenEnabled(_ isEnabled: Bool) {
-        SuperLog.info("bright screen toggle requested; isEnabled=\(isEnabled)")
+        SuperLog.info("extra brightness toggle requested; isEnabled=\(isEnabled)")
         brightScreenEnabled = isEnabled
         UserDefaults.standard.set(isEnabled, forKey: brightScreenDefaultsKey)
         brightScreenController.setEnabled(isEnabled)
         brightScreenReminderController.setBrightScreenEnabled(isEnabled)
+        MenuBarConfirmationPopover.shared.show(
+            feature: "Extra brightness",
+            isEnabled: isEnabled
+        )
     }
 
     func setClipboardJSEnabled(_ isEnabled: Bool) {
@@ -858,7 +862,7 @@ final class SuperAppState: ObservableObject {
     private func applyFeatureActivation(reason: String) {
         SuperLog.info("app state applying feature activation; reason=\(reason); permissionsGranted=\(featurePermissionsGranted); stableMouseEnabled=\(stableMouseEnabled); brightScreenEnabled=\(brightScreenEnabled); clipboardJSEnabled=\(clipboardJSEnabled)")
 
-        // Bright Screen and Clipboard JS do not require Accessibility / Input Monitoring.
+        // Extra brightness and Clipboard JS do not require Accessibility / Input Monitoring.
         brightScreenController.setEnabled(brightScreenEnabled)
         brightScreenReminderController.setBrightScreenEnabled(brightScreenEnabled)
         clipboardJSController.setEnabled(clipboardJSEnabled)
@@ -1182,7 +1186,7 @@ extension SuperAppState: SuperGlobalHotKeyControllerDelegate {
     }
 
     func toggleBrightScreenFromShortcut() {
-        SuperLog.info("bright screen shortcut requested toggle; currentlyEnabled=\(brightScreenEnabled)")
+        SuperLog.info("extra brightness shortcut requested toggle; currentlyEnabled=\(brightScreenEnabled)")
         setBrightScreenEnabled(!brightScreenEnabled)
     }
 

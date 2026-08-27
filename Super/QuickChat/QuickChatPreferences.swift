@@ -588,7 +588,8 @@ final class QuickChatPreferences: ObservableObject {
 
     func configuration(
         promptContext runtimePromptContext: QuickChatPromptRuntimeContext,
-        reasoningEffortOverride: QuickChatReasoningEffort? = nil
+        reasoningEffortOverride: QuickChatReasoningEffort? = nil,
+        allowsWebSearch: Bool
     ) -> QuickChatConfiguration {
         let modelID = currentModelID
         let effort = validatedReasoningEffort(
@@ -598,13 +599,14 @@ final class QuickChatPreferences: ObservableObject {
         )
         let selectedModel = modelsForCurrentProvider.first(where: { $0.id == modelID })
         let usableModelID = provider == .openCode && selectedModel == nil ? "" : modelID
+        let includesSearchTool = allowsWebSearch && isSearchToolEnabled
         let fullUserName = NSFullUserName().trimmingCharacters(in: .whitespacesAndNewlines)
         let promptContext = QuickChatPromptTemplate.Context(
             date: Date(),
             provider: provider.displayName,
             model: selectedModel?.displayName ?? modelID,
             reasoningEffort: effort.title,
-            searchProvider: isSearchToolEnabled ? searchProvider.displayName : "Disabled",
+            searchProvider: includesSearchTool ? searchProvider.displayName : "Disabled",
             runtime: runtimePromptContext,
             userName: fullUserName.isEmpty ? NSUserName() : fullUserName,
             computerName: Host.current().localizedName
@@ -630,7 +632,7 @@ final class QuickChatPreferences: ObservableObject {
                 systemPrompt,
                 context: promptContext
             ),
-            searchTool: isSearchToolEnabled
+            searchTool: includesSearchTool
                 ? QuickChatSearchConfiguration(
                     provider: searchProvider,
                     apiKey: searchAPIKey(for: searchProvider)

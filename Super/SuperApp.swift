@@ -92,7 +92,7 @@ private struct SuperMenuBarContent: View {
         .help("Enables Option-H/L/K/J/U/O/N/Comma, Option-Space, and Option-G window placement shortcuts.")
 
         Toggle(
-            "Bright Screen",
+            "Extra brightness",
             isOn: Binding(
                 get: { appState.brightScreenEnabled },
                 set: { appState.setBrightScreenEnabled($0) }
@@ -254,7 +254,7 @@ private enum SettingsWindowPresenter {
     }
 }
 
-/// Restores display color state when Super quits so a Bright Screen boost cannot stick.
+/// Restores display color state when Super quits so the Extra brightness boost cannot stick.
 final class SuperAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidResignActive(_ notification: Notification) {
         SuperAppState.shared.applicationDidResignActive()

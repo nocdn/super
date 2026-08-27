@@ -39,7 +39,7 @@ enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
         case .middleClick: return "Middle Click"
         case .stableMouse: return "Stable Mouse"
         case .windowManagement: return "Window Management"
-        case .brightScreen: return "Bright Screen"
+        case .brightScreen: return "Extra brightness"
         case .noSleepLidClose: return "No Sleep"
         case .maxFanSpeed: return "Max Fan Speed"
         case .clipboardJS: return "Clipboard JS"
@@ -404,7 +404,7 @@ private struct QuickChatSettingsView: View {
             SwitchSettingRow(
                 isOn: $preferences.isSearchToolEnabled,
                 title: "Search tool",
-                subtitle: "Allows the model to search and read the live web."
+                subtitle: "Makes web search available with Command-Return in Quick Chat."
             )
 
             if preferences.isSearchToolEnabled {
@@ -581,7 +581,7 @@ private struct BrightScreenSettingsView: View {
                     get: { appState.brightScreenEnabled },
                     set: { appState.setBrightScreenEnabled($0) }
                 ),
-                title: "Enable Bright Screen",
+                title: "Enable Extra brightness",
                 subtitle: "Increases the brightness of supported built-in displays."
             )
 
