@@ -73,6 +73,7 @@ struct EmptyRectangleOverlay: View {
     private static let userBubbleHorizontalPadding: CGFloat = 12
     /// Leaves room in the 400 pt user row for two actions and their gaps.
     private static let maximumUserBubbleWidth: CGFloat = 350
+    private static let userMessageActionSlotWidth: CGFloat = 38
     private static let editedAttachmentLayoutAnimation = Animation.smooth(
         duration: 0.30,
         extraBounce: 0
@@ -95,6 +96,10 @@ struct EmptyRectangleOverlay: View {
     @State private var historyStore = ChatHistoryStore()
     @ObservedObject private var quickChatPreferences = QuickChatPreferences.shared
     @State private var draftMessage = ""
+    @State private var composerInputHeight: CGFloat = 26
+    @State private var composerHasMarkedText = false
+    @State private var composerResetGeneration = 0
+    @State private var composerTextEditorController = ComposerTextEditorController()
     @State private var draftAttachments: [ChatAttachment] = []
     @State private var revealedDraftAttachmentIDs: Set<UUID> = []
     /// Attachments currently being converted (e.g. HEIC → JPEG).
@@ -120,8 +125,6 @@ struct EmptyRectangleOverlay: View {
     @State private var editingUserBubbleMinimumSize = CGSize.zero
     @State private var userBubbleSizes: [UUID: CGSize] = [:]
     @State private var presentedSourcesMessageID: UUID?
-    @State private var isComposerModelPopoverPresented = false
-    @State private var isHoveringComposerModelButton = false
     @State private var isShowingHistory = false
     @State private var historySearch = ""
     @State private var selectedHistoryID: UUID?
@@ -144,7 +147,7 @@ struct EmptyRectangleOverlay: View {
     @State private var isForceStickScheduled = false
     @State private var streamFollowTask: Task<Void, Never>?
     @State private var streamFollowGeneration = 0
-    @FocusState private var isInputFocused: Bool
+    @State private var isInputFocused = false
     @FocusState private var isHistorySearchFocused: Bool
 
     /// Stable bottom sentinel for intentional `scrollTo` (send / load / re-pin).
@@ -160,7 +163,7 @@ struct EmptyRectangleOverlay: View {
     }
 
     private var hasComposerContent: Bool {
-        !trimmedDraft.isEmpty || !draftAttachments.isEmpty
+        !trimmedDraft.isEmpty || composerHasMarkedText || !draftAttachments.isEmpty
     }
 
     private var contentIdentity: ContentIdentity {
@@ -280,7 +283,6 @@ struct EmptyRectangleOverlay: View {
         }
         .onChange(of: composerFocus.dismissalGeneration) { _, _ in
             presentedSourcesMessageID = nil
-            isComposerModelPopoverPresented = false
             cancelNewChatNotice()
             performanceMonitor.cancel()
             cancelStreamingBottomFollow()
@@ -310,17 +312,7 @@ struct EmptyRectangleOverlay: View {
             }
         }
         .onKeyPress(.escape) {
-            if editingUserMessageID != nil {
-                discardUserMessageEdit()
-                return .handled
-            }
-            if isShowingHistory {
-                closeHistory(reason: "Escape")
-                return .handled
-            }
-            HotkeyLogger.log("Escape pressed — hiding overlay")
-            dismissOverlay()
-            return .handled
+            handleEscapeKey()
         }
     }
 
@@ -523,6 +515,7 @@ struct EmptyRectangleOverlay: View {
             return
         }
 
+        finalizeComposerMarkedText()
         persistCurrentConversation()
         presentedSourcesMessageID = nil
         cancelNewChatNotice()
@@ -639,7 +632,7 @@ struct EmptyRectangleOverlay: View {
         pendingHistoryDeletion = nil
         presentedSourcesMessageID = nil
         resetPromptHistoryNavigation()
-        draftMessage = ""
+        clearComposerDraft()
         draftAttachments = []
         revealedDraftAttachmentIDs = []
         cancelAllAttachmentConversions()
@@ -790,13 +783,16 @@ struct EmptyRectangleOverlay: View {
     private var chatTranscript: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 22) {
+                VStack(alignment: .leading, spacing: 22) {
                     if chat.messages.isEmpty || newChatNoticePhase != .hidden {
                         transcriptStatus
                     }
 
                     ForEach(chat.messages) { message in
-                        messageRow(message)
+                        messageRow(
+                            message,
+                            streamingAssistant: chat.streamingAssistant
+                        )
                             .id(message.id)
                             .onAppear {
                                 performanceMonitor.noteTranscriptRowAppeared(message.id)
@@ -814,14 +810,6 @@ struct EmptyRectangleOverlay: View {
                 .padding(.top, 22)
                 .padding(.bottom, 16)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background {
-                    TranscriptScrollViewConfigurator(
-                        estimatedContentHeight: max(
-                            Self.size.height,
-                            CGFloat(chat.messages.count) * 230
-                        )
-                    )
-                }
                 .animation(
                     Self.editedAttachmentLayoutAnimation,
                     value: editingUserMessageID
@@ -833,8 +821,7 @@ struct EmptyRectangleOverlay: View {
             }
             .scrollIndicators(.automatic)
             // A semantic bottom position follows streaming growth until the user
-            // scrolls. Unlike a global size-change anchor, it does not compensate
-            // when lazy rows above correct their estimated heights.
+            // scrolls, without globally anchoring unrelated size changes.
             .scrollPosition($transcriptScrollPosition)
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             .verticalScrollFade()
@@ -1057,7 +1044,10 @@ struct EmptyRectangleOverlay: View {
     }
 
     @ViewBuilder
-    private func messageRow(_ message: ChatMessage) -> some View {
+    private func messageRow(
+        _ message: ChatMessage,
+        streamingAssistant: QuickChatStreamingAssistant?
+    ) -> some View {
         switch message.role {
         case .user:
             HStack {
@@ -1075,6 +1065,10 @@ struct EmptyRectangleOverlay: View {
                     if !message.content.isEmpty || editingUserMessageID == message.id {
                         HStack(alignment: .center, spacing: 12) {
                             userMessageActions(message)
+                                .frame(
+                                    width: Self.userMessageActionSlotWidth,
+                                    alignment: .trailing
+                                )
                             userMessageBubble(message)
                         }
                     } else if !attachments.isEmpty {
@@ -1092,8 +1086,23 @@ struct EmptyRectangleOverlay: View {
         case .assistant:
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .top) {
-                    assistantBody(message)
-                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                    Group {
+                        if let streamingAssistant,
+                           streamingAssistant.id == message.id {
+                            StreamingAssistantBody(
+                                assistant: streamingAssistant,
+                                expansionOverrides: $agentActivityExpansionOverrides,
+                                automaticallyCollapsesAgentWork: quickChatPreferences
+                                    .automaticallyCollapsesAgentWork,
+                                alwaysCollapsesAgentWork: quickChatPreferences
+                                    .alwaysCollapsesAgentWork,
+                                onOpenLink: openSourceLink
+                            )
+                        } else {
+                            assistantBody(message)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
                     Spacer(minLength: 24)
                 }
                 .padding(.trailing, 12)
@@ -1187,6 +1196,9 @@ struct EmptyRectangleOverlay: View {
     @ViewBuilder
     private func userMessageActions(_ message: ChatMessage) -> some View {
         if editingUserMessageID == message.id {
+            let retriesResponse = !hasUserMessageEditChanges
+                && chat.shouldRetryUnchangedEdit(of: message.id)
+            let canSubmit = hasUserMessageEditChanges || retriesResponse
             HStack(spacing: 12 * AssistantActionStyle.spacingScale) {
                 Button {
                     submitUserMessageEdit(message.id)
@@ -1198,11 +1210,17 @@ struct EmptyRectangleOverlay: View {
                     isProviderInitializing
                         || !convertingEditedAttachmentIDs.isEmpty
                 )
-                .help("Submit edit")
-                .accessibilityLabel("Submit edited message")
-                .opacity(hasUserMessageEditChanges ? 1 : 0)
-                .allowsHitTesting(hasUserMessageEditChanges)
-                .accessibilityHidden(!hasUserMessageEditChanges)
+                .help(
+                    retriesResponse ? "Retry assistant response" : "Submit edit"
+                )
+                .accessibilityLabel(
+                    retriesResponse
+                        ? "Retry assistant response"
+                        : "Submit edited message"
+                )
+                .opacity(canSubmit ? 1 : 0)
+                .allowsHitTesting(canSubmit)
+                .accessibilityHidden(!canSubmit)
 
                 Button {
                     discardUserMessageEdit()
@@ -1316,6 +1334,7 @@ struct EmptyRectangleOverlay: View {
     }
 
     private func beginEditingUserMessage(_ message: ChatMessage) {
+        finalizeComposerMarkedText()
         cancelEditedAttachmentTasks()
         withAnimation(Self.editedAttachmentLayoutAnimation) {
             editingUserMessageID = message.id
@@ -1329,21 +1348,29 @@ struct EmptyRectangleOverlay: View {
     }
 
     private func submitUserMessageEdit(_ messageID: UUID) {
-        guard hasUserMessageEditChanges,
-              !isProviderInitializing,
+        if !hasUserMessageEditChanges,
+           !chat.shouldRetryUnchangedEdit(of: messageID) {
+            discardUserMessageEdit()
+            return
+        }
+        guard !isProviderInitializing,
               convertingEditedAttachmentIDs.isEmpty else {
             return
         }
         cancelEditedAttachmentTasks()
-        withAnimation(Self.editedAttachmentLayoutAnimation) {
+        let didSubmit = withAnimation(Self.editedAttachmentLayoutAnimation) {
             guard chat.editUserMessage(
                 messageID,
                 content: editedUserMessage,
                 attachments: editedUserAttachments
-            ) else { return }
+            ) else { return false }
             persistCurrentConversation()
             resetUserMessageEditState()
             pinTranscriptToBottom()
+            return true
+        }
+        if didSubmit {
+            focusComposer()
         }
     }
 
@@ -1353,7 +1380,18 @@ struct EmptyRectangleOverlay: View {
                 != originalUserAttachments.map(\.id)
     }
 
+    private var preservedOriginalEditingBubbleSize: CGSize? {
+        QuickChatUserMessageEditSizing.preservedSize(
+            capturedSize: editingUserBubbleMinimumSize,
+            originalText: originalUserMessage,
+            editedText: editedUserMessage
+        )
+    }
+
     private var editingUserBubbleWidth: CGFloat {
+        if let preservedOriginalEditingBubbleSize {
+            return preservedOriginalEditingBubbleSize.width
+        }
         let text = editedUserMessage.isEmpty ? " " : editedUserMessage
         let bounds = (text as NSString).boundingRect(
             with: CGSize(
@@ -1374,6 +1412,9 @@ struct EmptyRectangleOverlay: View {
     }
 
     private var editingUserBubbleHeight: CGFloat {
+        if let preservedOriginalEditingBubbleSize {
+            return preservedOriginalEditingBubbleSize.height
+        }
         let text = editedUserMessage.isEmpty ? " " : editedUserMessage
         let contentWidth = max(
             1,
@@ -1398,6 +1439,7 @@ struct EmptyRectangleOverlay: View {
         withAnimation(Self.editedAttachmentLayoutAnimation) {
             resetUserMessageEditState()
         }
+        focusComposer()
     }
 
     private func resetUserMessageEditState() {
@@ -1433,6 +1475,68 @@ struct EmptyRectangleOverlay: View {
             } else if !message.content.isEmpty {
                 markdownResponse(message.content)
             }
+        }
+    }
+
+    private struct StreamingAssistantBody: View {
+        let assistant: QuickChatStreamingAssistant
+        @Binding var expansionOverrides: [UUID: Bool]
+        let automaticallyCollapsesAgentWork: Bool
+        let alwaysCollapsesAgentWork: Bool
+        let onOpenLink: (URL) -> Void
+
+        var body: some View {
+            let message = assistant.displayedMessage
+            VStack(alignment: .leading, spacing: 0) {
+                AgentActivityPanel(
+                    isExpanded: expandedBinding(for: message),
+                    activities: message.agentActivities,
+                    workStartedAt: message.agentWorkStartedAt ?? message.timestamp,
+                    workEndedAt: message.agentWorkEndedAt,
+                    isPreparingOpenCode: message.isPreparingOpenCode == true,
+                    automaticallyCollapses: automaticallyCollapsesAgentWork,
+                    alwaysCollapses: alwaysCollapsesAgentWork,
+                    hasResponse: message.isError || !message.content.isEmpty,
+                    onOpenLink: onOpenLink
+                )
+
+                if message.isError {
+                    Text(verbatim: message.content)
+                        .font(EmptyRectangleOverlay.chatBodyFont)
+                        .foregroundStyle(.red.opacity(0.9))
+                        .textSelection(.enabled)
+                } else if !message.content.isEmpty {
+                    // Rich Markdown is parsed once after completion. Keeping the
+                    // live row plain makes each frame-coalesced append inexpensive.
+                    Text(verbatim: message.content)
+                        .font(EmptyRectangleOverlay.chatBodyFont)
+                        .foregroundStyle(.primary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                }
+            }
+        }
+
+        private func expandedBinding(for message: ChatMessage) -> Binding<Bool> {
+            Binding(
+                get: {
+                    if message.agentActivities.isEmpty,
+                       message.agentWorkEndedAt == nil {
+                        return true
+                    }
+                    return expansionOverrides[message.id]
+                        ?? (!alwaysCollapsesAgentWork
+                            && (message.agentWorkEndedAt == nil
+                                || !automaticallyCollapsesAgentWork))
+                },
+                set: { isExpanded in
+                    guard !message.agentActivities.isEmpty
+                            || message.agentWorkEndedAt != nil else {
+                        return
+                    }
+                    expansionOverrides[message.id] = isExpanded
+                }
+            )
         }
     }
 
@@ -1490,7 +1594,7 @@ struct EmptyRectangleOverlay: View {
                 )
             }
 
-            HStack(alignment: .center, spacing: 7) {
+            ComposerControlRowLayout(spacing: 7) {
                 Button(action: attachTapped) {
                     Image(systemName: "plus")
                         .font(.system(size: 14, weight: .semibold))
@@ -1502,22 +1606,24 @@ struct EmptyRectangleOverlay: View {
                 .help("Add files")
                 .accessibilityLabel("Add files")
 
-                TextField("Message", text: $draftMessage)
-                    .textFieldStyle(.plain)
-                    .font(Self.chatBodyFont)
-                    .lineLimit(1)
-                    .frame(height: 26)
-                    .focused($isInputFocused)
-                    // Always typeable — generation never locks the field.
-                    .onSubmit {
-                        handlePrimarySendAction()
-                    }
-                    .onKeyPress(.upArrow) {
-                        recallPreviousPrompt()
-                    }
-                    .onKeyPress(.downArrow) {
-                        recallNextPrompt()
-                    }
+                ComposerTextEditor(
+                    text: $draftMessage,
+                    isFocused: isInputFocused,
+                    isNavigatingPromptHistory: promptHistoryIndex != nil,
+                    resetGeneration: composerResetGeneration,
+                    controller: composerTextEditorController,
+                    onFocusChange: { isInputFocused = $0 },
+                    onMarkedTextChange: { composerHasMarkedText = $0 },
+                    onHeightChange: updateComposerInputHeight,
+                    onPasteAttachments: pasteAttachments,
+                    onUserEdit: handleComposerUserEdit,
+                    onSubmit: handlePrimarySendAction,
+                    onPreviousPrompt: recallPreviousPrompt,
+                    onNextPrompt: recallNextPrompt,
+                    onEscape: { _ = handleEscapeKey() }
+                )
+                .frame(maxWidth: .infinity)
+                .frame(height: composerInputHeight)
 
                 // A bit more space than the leading + inset so Max sits farther from send.
                 HStack(alignment: .center, spacing: 12) {
@@ -1541,9 +1647,7 @@ struct EmptyRectangleOverlay: View {
             .regular.interactive(),
             in: RoundedRectangle(cornerRadius: 22, style: .continuous)
         )
-        .onPasteCommand(of: [.fileURL, .image]) { _ in
-            pasteAttachments()
-        }
+        .animation(nil, value: draftMessage)
     }
 
     private var sendButtonHelp: String {
@@ -1562,42 +1666,60 @@ struct EmptyRectangleOverlay: View {
     private static let reasoningEffortLabelColor = Color.primary.opacity(0.42)
 
     private var composerModelButton: some View {
-        Button {
-            isComposerModelPopoverPresented.toggle()
-        } label: {
-            Text(chat.reasoningEffort.title)
-                .font(Self.chatBodyFont)
-                .contentTransition(.numericText())
-                .animation(.easeOut(duration: 0.22), value: chat.reasoningEffort)
-                .foregroundStyle(
-                    isHoveringComposerModelButton
-                        ? Color.primary
-                        : Self.reasoningEffortLabelColor
-                )
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .fixedSize()
-        .onHover { hovering in
-            isHoveringComposerModelButton = hovering
-        }
-        .popover(
-            isPresented: $isComposerModelPopoverPresented,
-            attachmentAnchor: .rect(.bounds),
-            arrowEdge: .bottom
-        ) {
-            ComposerModelPopover(
-                preferences: quickChatPreferences,
-                reasoningEffort: Binding(
-                    get: { chat.reasoningEffort },
-                    set: { chat.setReasoningEffort($0) }
-                )
-            )
-        }
-        .help("Provider, model, and reasoning effort")
-        .accessibilityLabel(
-            "Chat model settings, reasoning effort \(chat.reasoningEffort.title)"
+        ComposerModelButton(
+            preferences: quickChatPreferences,
+            reasoningEffort: Binding(
+                get: { chat.reasoningEffort },
+                set: { chat.setReasoningEffort($0) }
+            ),
+            dismissalGeneration: composerFocus.dismissalGeneration
         )
+    }
+
+    private struct ComposerModelButton: View {
+        @ObservedObject var preferences: QuickChatPreferences
+        @Binding var reasoningEffort: QuickChatReasoningEffort
+        let dismissalGeneration: Int
+
+        @State private var isPresented = false
+        @State private var isHovering = false
+
+        var body: some View {
+            Button {
+                isPresented.toggle()
+            } label: {
+                Text(reasoningEffort.title)
+                    .font(EmptyRectangleOverlay.chatBodyFont)
+                    .contentTransition(.numericText())
+                    .animation(.easeOut(duration: 0.22), value: reasoningEffort)
+                    .foregroundStyle(
+                        isHovering
+                            ? Color.primary
+                            : EmptyRectangleOverlay.reasoningEffortLabelColor
+                    )
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .onHover { isHovering = $0 }
+            .popover(
+                isPresented: $isPresented,
+                attachmentAnchor: .rect(.bounds),
+                arrowEdge: .bottom
+            ) {
+                ComposerModelPopover(
+                    preferences: preferences,
+                    reasoningEffort: $reasoningEffort
+                )
+            }
+            .help("Provider, model, and reasoning effort")
+            .accessibilityLabel(
+                "Chat model settings, reasoning effort \(reasoningEffort.title)"
+            )
+            .onChange(of: dismissalGeneration) { _, _ in
+                isPresented = false
+            }
+        }
     }
 
     private struct ComposerModelPopover: View {
@@ -1714,6 +1836,58 @@ struct EmptyRectangleOverlay: View {
 
     // MARK: - Actions
 
+    private func handleEscapeKey() -> KeyPress.Result {
+        if isSendQueued {
+            isSendQueued = false
+            HotkeyLogger.log("queued send cancelled (Escape pressed)")
+            return .handled
+        }
+        if editingUserMessageID != nil {
+            discardUserMessageEdit()
+            return .handled
+        }
+        if isShowingHistory {
+            closeHistory(reason: "Escape")
+            return .handled
+        }
+        HotkeyLogger.log("Escape pressed — hiding overlay")
+        dismissOverlay()
+        return .handled
+    }
+
+    private func updateComposerInputHeight(_ height: CGFloat) {
+        guard abs(composerInputHeight - height) > 0.5 else { return }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        transaction.animation = nil
+        withTransaction(transaction) {
+            composerInputHeight = height
+        }
+    }
+
+    private func handleComposerUserEdit() {
+        if isSendQueued {
+            isSendQueued = false
+            HotkeyLogger.log("queued send cancelled (draft edited)")
+        }
+        if promptHistoryIndex != nil {
+            resetPromptHistoryNavigation()
+        }
+    }
+
+    private func clearComposerDraft() {
+        draftMessage = ""
+        composerHasMarkedText = false
+        composerResetGeneration &+= 1
+        updateComposerInputHeight(ComposerTextScrollView.minimumHeight)
+    }
+
+    private func finalizeComposerMarkedText() {
+        guard let textView = composerTextEditorController.textView,
+              textView.hasMarkedText() else { return }
+        textView.commitMarkedTextForSubmission()
+    }
+
     private func focusComposer() {
         isHistorySearchFocused = false
         isInputFocused = false
@@ -1737,7 +1911,9 @@ struct EmptyRectangleOverlay: View {
             return
         }
         addFileURLs(panel.urls)
-        focusComposer()
+        if !isInputFocused {
+            focusComposer()
+        }
     }
 
     private func handlePasteShortcut() {
@@ -1755,7 +1931,11 @@ struct EmptyRectangleOverlay: View {
             NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil)
             return
         }
-        focusComposer()
+        if isShowingHistory {
+            closeHistory(reason: "attachment paste")
+        } else if !isInputFocused {
+            focusComposer()
+        }
     }
 
     @discardableResult
@@ -2228,6 +2408,7 @@ struct EmptyRectangleOverlay: View {
     }
 
     private func dismissOverlay() {
+        finalizeComposerMarkedText()
         presentedSourcesMessageID = nil
         onRequestDismiss()
     }
@@ -2254,7 +2435,7 @@ struct EmptyRectangleOverlay: View {
         pendingHistoryDeletion = nil
         isShowingHistory = false
         resetPromptHistoryNavigation()
-        draftMessage = ""
+        clearComposerDraft()
         draftAttachments = []
         revealedDraftAttachmentIDs = []
         cancelAllAttachmentConversions()
@@ -2335,14 +2516,26 @@ struct EmptyRectangleOverlay: View {
             // Already queued — no-op (edit/Esc cancel).
             break
         case .send:
-            // Conversion gates immediate send; queue is only for "model busy".
-            guard hasComposerContent, !isPreparingAttachments else { return }
-            if chat.isGenerating {
-                isSendQueued = true
-                HotkeyLogger.log("send queued while generating")
-            } else {
-                dispatchSend(trimmedDraft, attachments: draftAttachments)
+            if let textView = composerTextEditorController.textView,
+               textView.hasMarkedText() {
+                textView.commitMarkedTextForSubmission()
+                DispatchQueue.main.async {
+                    submitComposerContent()
+                }
+                return
             }
+            submitComposerContent()
+        }
+    }
+
+    private func submitComposerContent() {
+        // Conversion gates immediate send; queue is only for "model busy".
+        guard hasComposerContent, !isPreparingAttachments else { return }
+        if chat.isGenerating {
+            isSendQueued = true
+            HotkeyLogger.log("send queued while generating")
+        } else {
+            dispatchSend(trimmedDraft, attachments: draftAttachments)
         }
     }
 
@@ -2384,7 +2577,7 @@ struct EmptyRectangleOverlay: View {
             promptHistory.append(text)
         }
         resetPromptHistoryNavigation()
-        draftMessage = ""
+        clearComposerDraft()
         draftAttachments = []
         revealedDraftAttachmentIDs = []
         cancelAllAttachmentConversions()
@@ -2395,8 +2588,8 @@ struct EmptyRectangleOverlay: View {
     }
 
     /// Shell-style history: first Up snapshots the current draft, then walks older.
-    private func recallPreviousPrompt() -> KeyPress.Result {
-        guard !promptHistory.isEmpty else { return .ignored }
+    private func recallPreviousPrompt() -> Bool {
+        guard !promptHistory.isEmpty else { return false }
 
         if let currentIndex = promptHistoryIndex {
             promptHistoryIndex = max(0, currentIndex - 1)
@@ -2405,14 +2598,14 @@ struct EmptyRectangleOverlay: View {
             promptHistoryIndex = promptHistory.count - 1
         }
 
-        guard let promptHistoryIndex else { return .ignored }
+        guard let promptHistoryIndex else { return false }
         draftMessage = promptHistory[promptHistoryIndex]
-        return .handled
+        return true
     }
 
     /// Down walks newer; moving past newest restores the pre-navigation draft.
-    private func recallNextPrompt() -> KeyPress.Result {
-        guard let currentIndex = promptHistoryIndex else { return .ignored }
+    private func recallNextPrompt() -> Bool {
+        guard let currentIndex = promptHistoryIndex else { return false }
 
         if currentIndex < promptHistory.count - 1 {
             promptHistoryIndex = currentIndex + 1
@@ -2424,7 +2617,7 @@ struct EmptyRectangleOverlay: View {
             draftMessage = draftBeforeHistoryNavigation
             draftBeforeHistoryNavigation = ""
         }
-        return .handled
+        return true
     }
 
     private func resetPromptHistoryNavigation() {
@@ -2433,188 +2626,603 @@ struct EmptyRectangleOverlay: View {
     }
 }
 
-private struct TranscriptScrollViewConfigurator: NSViewRepresentable {
-    let estimatedContentHeight: CGFloat
+private final class ComposerTextEditorController {
+    weak var textView: ComposerNSTextView?
+}
 
-    func makeNSView(context: Context) -> TranscriptScrollViewProbe {
-        let probe = TranscriptScrollViewProbe()
-        probe.estimatedContentHeight = estimatedContentHeight
-        return probe
+private struct ComposerTextEditor: NSViewRepresentable {
+    @Binding var text: String
+
+    let isFocused: Bool
+    let isNavigatingPromptHistory: Bool
+    let resetGeneration: Int
+    let controller: ComposerTextEditorController
+    let onFocusChange: (Bool) -> Void
+    let onMarkedTextChange: (Bool) -> Void
+    let onHeightChange: (CGFloat) -> Void
+    let onPasteAttachments: () -> Bool
+    let onUserEdit: () -> Void
+    let onSubmit: () -> Void
+    let onPreviousPrompt: () -> Bool
+    let onNextPrompt: () -> Bool
+    let onEscape: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(
+            text: $text,
+            modelText: text,
+            resetGeneration: resetGeneration,
+            controller: controller
+        )
+    }
+
+    func makeNSView(context: Context) -> ComposerTextScrollView {
+        let scrollView = ComposerTextScrollView()
+        controller.textView = scrollView.textView
+        context.coordinator.scrollView = scrollView
+        scrollView.textView.delegate = context.coordinator
+        context.coordinator.isApplyingExternalText = true
+        scrollView.textView.string = text
+        context.coordinator.isApplyingExternalText = false
+        scrollView.textView.setSelectedRange(
+            NSRange(location: (text as NSString).length, length: 0)
+        )
+        updateConfiguration(
+            scrollView,
+            coordinator: context.coordinator
+        )
+        scrollView.invalidateTextLayout()
+        return scrollView
     }
 
     func updateNSView(
-        _ nsView: TranscriptScrollViewProbe,
+        _ scrollView: ComposerTextScrollView,
         context: Context
     ) {
-        nsView.estimatedContentHeight = estimatedContentHeight
-        nsView.configureEnclosingScrollView()
-    }
-}
+        let modelTextChanged = context.coordinator.modelText != text
+        let resetRequested = context.coordinator.resetGeneration
+            != resetGeneration
+        context.coordinator.text = $text
+        updateConfiguration(
+            scrollView,
+            coordinator: context.coordinator
+        )
 
-private final class TranscriptScrollViewProbe: NSView {
-    var estimatedContentHeight: CGFloat = 0 {
-        didSet {
-            guard oldValue != estimatedContentHeight,
-                  let scroller = configuredScrollView?.verticalScroller
-                    as? ThinTranscriptScroller else { return }
-            scroller.estimatedContentHeight = estimatedContentHeight
+        let shouldReplaceText = (
+            scrollView.textView.string != text || resetRequested
+        ) && (
+            !scrollView.textView.hasMarkedText()
+                || modelTextChanged
+                || resetRequested
+        )
+        if shouldReplaceText {
+            context.coordinator.isApplyingExternalText = true
+            if scrollView.textView.hasMarkedText() {
+                scrollView.textView.discardMarkedTextForReplacement()
+            }
+            scrollView.textView.string = text
+            context.coordinator.isApplyingExternalText = false
+            scrollView.textView.setSelectedRange(
+                NSRange(location: (text as NSString).length, length: 0)
+            )
+            scrollView.textView.needsDisplay = true
+            scrollView.invalidateTextLayout()
+            scrollView.scrollSelectionToVisible()
+        }
+        context.coordinator.modelText = text
+        context.coordinator.resetGeneration = resetGeneration
+        scrollView.synchronizeFocus(isFocused)
+    }
+
+    static func dismantleNSView(
+        _ scrollView: ComposerTextScrollView,
+        coordinator: Coordinator
+    ) {
+        scrollView.textView.delegate = nil
+        scrollView.clearCallbacks()
+        if coordinator.controller?.textView === scrollView.textView {
+            coordinator.onMarkedTextChange?(false)
+            coordinator.controller?.textView = nil
+        }
+        coordinator.scrollView = nil
+    }
+
+    private func updateConfiguration(
+        _ scrollView: ComposerTextScrollView,
+        coordinator: Coordinator
+    ) {
+        coordinator.onUserEdit = onUserEdit
+        coordinator.onMarkedTextChange = onMarkedTextChange
+        scrollView.onHeightChange = onHeightChange
+        scrollView.textView.isNavigatingPromptHistory = isNavigatingPromptHistory
+        scrollView.textView.onFocusChange = onFocusChange
+        scrollView.textView.onPasteAttachments = onPasteAttachments
+        scrollView.textView.onSubmit = onSubmit
+        scrollView.textView.onPreviousPrompt = onPreviousPrompt
+        scrollView.textView.onNextPrompt = onNextPrompt
+        scrollView.textView.onEscape = onEscape
+        scrollView.textView.onMarkedTextChange = {
+            [weak coordinator, weak scrollView] textView, isMarked in
+            coordinator?.onMarkedTextChange?(isMarked)
+            if isMarked {
+                coordinator?.onUserEdit?()
+            } else {
+                coordinator?.synchronizeText(from: textView)
+            }
+            textView.needsDisplay = true
+            scrollView?.invalidateTextLayout()
         }
     }
 
-    private weak var configuredScrollView: NSScrollView?
-    private var isConfigurationScheduled = false
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var text: Binding<String>
+        var modelText: String
+        var resetGeneration: Int
+        weak var controller: ComposerTextEditorController?
+        weak var scrollView: ComposerTextScrollView?
+        var onUserEdit: (() -> Void)?
+        var onMarkedTextChange: ((Bool) -> Void)?
+        var isApplyingExternalText = false
+
+        init(
+            text: Binding<String>,
+            modelText: String,
+            resetGeneration: Int,
+            controller: ComposerTextEditorController
+        ) {
+            self.text = text
+            self.modelText = modelText
+            self.resetGeneration = resetGeneration
+            self.controller = controller
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard let textView = notification.object as? NSTextView else { return }
+            if !textView.hasMarkedText() {
+                synchronizeText(from: textView)
+            }
+            textView.needsDisplay = true
+            scrollView?.invalidateTextLayout()
+        }
+
+        func synchronizeText(from textView: NSTextView) {
+            guard !isApplyingExternalText,
+                  text.wrappedValue != textView.string else { return }
+            text.wrappedValue = textView.string
+            modelText = textView.string
+            onUserEdit?()
+        }
+    }
+}
+
+private final class ComposerTextScrollView: NSScrollView {
+    static let minimumHeight: CGFloat = 26
+    private static let maximumLineCount = 4
+
+    let textView = ComposerNSTextView()
+    var onHeightChange: ((CGFloat) -> Void)?
+
+    private var needsTextLayout = true
+    private var lastMeasuredWidth: CGFloat?
+    private var pendingHeight: CGFloat?
+    private var lastReportedHeight: CGFloat?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+
+        drawsBackground = false
+        contentView.drawsBackground = false
+        borderType = .noBorder
+        scrollerStyle = .overlay
+        hasHorizontalScroller = false
+        hasVerticalScroller = false
+        autohidesScrollers = true
+        horizontalScrollElasticity = .none
+        verticalScrollElasticity = .none
+
+        let font = NSFont.systemFont(ofSize: 14)
+        let lineHeight = NSLayoutManager().defaultLineHeight(for: font)
+        textView.font = font
+        textView.textColor = .labelColor
+        textView.drawsBackground = false
+        textView.isRichText = false
+        textView.importsGraphics = false
+        textView.allowsUndo = true
+        textView.isHorizontallyResizable = false
+        textView.isVerticallyResizable = true
+        textView.autoresizingMask = [.width]
+        textView.minSize = NSSize(width: 0, height: Self.minimumHeight)
+        textView.maxSize = NSSize(
+            width: CGFloat.greatestFiniteMagnitude,
+            height: CGFloat.greatestFiniteMagnitude
+        )
+        textView.textContainerInset = NSSize(
+            width: 0,
+            height: max(0, (Self.minimumHeight - lineHeight) / 2)
+        )
+        textView.textContainer?.lineFragmentPadding = 0
+        textView.textContainer?.widthTracksTextView = true
+        textView.textContainer?.heightTracksTextView = false
+        textView.setAccessibilityLabel("Message")
+        documentView = textView
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layout() {
+        super.layout()
+        updateTextLayout()
+    }
+
+    func invalidateTextLayout() {
+        needsTextLayout = true
+        updateTextLayout()
+    }
+
+    func updateTextLayout() {
+        let width = contentSize.width
+        guard width > 0,
+               let font = textView.font,
+               let textContainer = textView.textContainer,
+               let layoutManager = textView.layoutManager else { return }
+        let widthChanged = lastMeasuredWidth.map { abs($0 - width) > 0.5 } ?? true
+        guard needsTextLayout || widthChanged else { return }
+        needsTextLayout = false
+        lastMeasuredWidth = width
+
+        if abs(textView.frame.width - width) > 0.5 {
+            textView.setFrameSize(
+                NSSize(width: width, height: max(textView.frame.height, contentSize.height))
+            )
+        }
+        textContainer.containerSize = NSSize(
+            width: width,
+            height: CGFloat.greatestFiniteMagnitude
+        )
+        layoutManager.ensureLayout(for: textContainer)
+
+        let lineHeight = layoutManager.defaultLineHeight(for: font)
+        var contentBottom = layoutManager.usedRect(for: textContainer).maxY
+        var lineFragmentBottoms: [CGFloat] = []
+        var glyphIndex = 0
+        while glyphIndex < layoutManager.numberOfGlyphs,
+              lineFragmentBottoms.count < Self.maximumLineCount {
+            var effectiveRange = NSRange()
+            let lineRect = layoutManager.lineFragmentRect(
+                forGlyphAt: glyphIndex,
+                effectiveRange: &effectiveRange
+            )
+            lineFragmentBottoms.append(lineRect.maxY)
+            let nextGlyphIndex = NSMaxRange(effectiveRange)
+            guard nextGlyphIndex > glyphIndex else { break }
+            glyphIndex = nextGlyphIndex
+        }
+
+        if layoutManager.extraLineFragmentTextContainer === textContainer {
+            let extraLineRect = layoutManager.extraLineFragmentRect
+            contentBottom = max(contentBottom, extraLineRect.maxY)
+            if lineFragmentBottoms.count < Self.maximumLineCount {
+                lineFragmentBottoms.append(extraLineRect.maxY)
+            }
+        }
+
+        let contentHeight = ceil(max(lineHeight, contentBottom))
+        let verticalInsets = textView.textContainerInset.height * 2
+        let fullHeight = ceil(contentHeight + verticalInsets)
+        let maximumHeight = lineFragmentBottoms.count == Self.maximumLineCount
+            ? ceil(
+                lineFragmentBottoms[Self.maximumLineCount - 1]
+                    + verticalInsets
+            )
+            : fullHeight
+        let viewportHeight = min(
+            maximumHeight,
+            max(Self.minimumHeight, fullHeight)
+        )
+        let documentHeight = max(viewportHeight, fullHeight)
+
+        if abs(textView.frame.height - documentHeight) > 0.5 {
+            textView.setFrameSize(NSSize(width: width, height: documentHeight))
+        }
+        scheduleHeightChange(viewportHeight)
+    }
+
+    func scrollSelectionToVisible() {
+        DispatchQueue.main.async { [weak textView] in
+            guard let textView else { return }
+            textView.scrollRangeToVisible(textView.selectedRange())
+        }
+    }
+
+    func synchronizeFocus(_ focused: Bool) {
+        textView.shouldBeFocused = focused
+        DispatchQueue.main.async { [weak textView] in
+            guard let textView, let window = textView.window else { return }
+            if textView.shouldBeFocused {
+                if window.firstResponder !== textView {
+                    window.makeFirstResponder(textView)
+                }
+            } else if window.firstResponder === textView {
+                window.makeFirstResponder(nil)
+            }
+        }
+    }
+
+    func clearCallbacks() {
+        onHeightChange = nil
+        textView.onFocusChange = nil
+        textView.onPasteAttachments = nil
+        textView.onSubmit = nil
+        textView.onPreviousPrompt = nil
+        textView.onNextPrompt = nil
+        textView.onEscape = nil
+        textView.onMarkedTextChange = nil
+    }
+
+    private func scheduleHeightChange(_ height: CGFloat) {
+        if let lastReportedHeight,
+           abs(lastReportedHeight - height) <= 0.5 {
+            pendingHeight = nil
+            return
+        }
+        if let pendingHeight, abs(pendingHeight - height) <= 0.5 {
+            return
+        }
+        pendingHeight = height
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  let pendingHeight = self.pendingHeight,
+                  abs(pendingHeight - height) <= 0.5 else { return }
+            self.pendingHeight = nil
+            self.lastReportedHeight = height
+            self.onHeightChange?(height)
+        }
+    }
+}
+
+private final class ComposerNSTextView: NSTextView {
+    var shouldBeFocused = false
+    var isNavigatingPromptHistory = false
+    var onFocusChange: ((Bool) -> Void)?
+    var onPasteAttachments: (() -> Bool)?
+    var onSubmit: (() -> Void)?
+    var onPreviousPrompt: (() -> Bool)?
+    var onNextPrompt: (() -> Bool)?
+    var onEscape: (() -> Void)?
+    var onMarkedTextChange: ((ComposerNSTextView, Bool) -> Void)?
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        configureEnclosingScrollView()
+        guard shouldBeFocused else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.shouldBeFocused else { return }
+            self.window?.makeFirstResponder(self)
+        }
     }
 
-    override func viewDidMoveToSuperview() {
-        super.viewDidMoveToSuperview()
-        configureEnclosingScrollView()
+    override func becomeFirstResponder() -> Bool {
+        let becameFirstResponder = super.becomeFirstResponder()
+        if becameFirstResponder {
+            onFocusChange?(true)
+        }
+        return becameFirstResponder
     }
 
-    func configureEnclosingScrollView() {
-        let currentScrollView = containingScrollView()
-        if let configuredScrollView,
-           let currentScrollView,
-           configuredScrollView === currentScrollView,
-           configuredScrollView.scrollerStyle == .overlay,
-           configuredScrollView.verticalScroller is ThinTranscriptScroller {
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        if resigned {
+            onFocusChange?(false)
+        }
+        return resigned
+    }
+
+    override func didChangeText() {
+        super.didChangeText()
+        needsDisplay = true
+    }
+
+    override func setMarkedText(
+        _ string: Any,
+        selectedRange: NSRange,
+        replacementRange: NSRange
+    ) {
+        super.setMarkedText(
+            string,
+            selectedRange: selectedRange,
+            replacementRange: replacementRange
+        )
+        onMarkedTextChange?(self, hasMarkedText())
+    }
+
+    override func unmarkText() {
+        super.unmarkText()
+        onMarkedTextChange?(self, hasMarkedText())
+    }
+
+    override func insertText(_ insertString: Any, replacementRange: NSRange) {
+        let wasMarked = hasMarkedText()
+        super.insertText(insertString, replacementRange: replacementRange)
+        if wasMarked {
+            onMarkedTextChange?(self, hasMarkedText())
+        }
+    }
+
+    func commitMarkedTextForSubmission() {
+        guard hasMarkedText() else { return }
+        super.unmarkText()
+        onMarkedTextChange?(self, false)
+        inputContext?.discardMarkedText()
+    }
+
+    func discardMarkedTextForReplacement() {
+        guard hasMarkedText() else { return }
+        inputContext?.discardMarkedText()
+        super.unmarkText()
+        onMarkedTextChange?(self, false)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard string.isEmpty, !hasMarkedText(), let font else { return }
+        ("Message" as NSString).draw(
+            at: NSPoint(x: 0, y: textContainerInset.height),
+            withAttributes: [
+                .font: font,
+                .foregroundColor: NSColor.placeholderTextColor,
+            ]
+        )
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if hasMarkedText() {
+            super.keyDown(with: event)
             return
         }
-        guard !isConfigurationScheduled else { return }
-        isConfigurationScheduled = true
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.isConfigurationScheduled = false
-            guard let scrollView = self.containingScrollView() else {
+
+        let modifiers = event.modifierFlags.intersection([
+            .shift,
+            .control,
+            .option,
+            .command,
+        ])
+        switch event.keyCode {
+        case 36, 76:
+            if modifiers == .shift {
+                insertNewline(nil)
+            } else if modifiers.isEmpty {
+                onSubmit?()
+            } else {
+                super.keyDown(with: event)
+            }
+        case 126:
+            guard modifiers.isEmpty else {
+                super.keyDown(with: event)
                 return
             }
-            scrollView.scrollerStyle = .overlay
-            scrollView.hasVerticalScroller = true
-            if !(scrollView.verticalScroller is ThinTranscriptScroller) {
-                let scroller = ThinTranscriptScroller()
-                scroller.controlSize = .mini
-                scroller.knobStyle = .default
-                scroller.estimatedContentHeight = estimatedContentHeight
-                scroller.owningScrollView = scrollView
-                scrollView.verticalScroller = scroller
-                scrollView.reflectScrolledClipView(scrollView.contentView)
-            } else if let scroller = scrollView.verticalScroller
-                as? ThinTranscriptScroller {
-                scroller.estimatedContentHeight = estimatedContentHeight
-                scroller.owningScrollView = scrollView
+            let selection = selectedRange()
+            let textLength = (string as NSString).length
+            let canContinueHistory = isNavigatingPromptHistory
+                && NSMaxRange(selection) == textLength
+            if selection.length == 0,
+               (canContinueHistory || selection.location == 0),
+               onPreviousPrompt?() == true {
+                return
             }
-            self.configuredScrollView = scrollView
+            super.keyDown(with: event)
+        case 125:
+            guard modifiers.isEmpty else {
+                super.keyDown(with: event)
+                return
+            }
+            let selection = selectedRange()
+            let textLength = (string as NSString).length
+            if selection.length == 0,
+               NSMaxRange(selection) == textLength,
+               onNextPrompt?() == true {
+                return
+            }
+            super.keyDown(with: event)
+        case 48:
+            guard let window else {
+                super.keyDown(with: event)
+                return
+            }
+            if modifiers.isEmpty {
+                window.selectNextKeyView(self)
+            } else if modifiers == .shift {
+                window.selectPreviousKeyView(self)
+            } else {
+                super.keyDown(with: event)
+            }
+        case 53:
+            onEscape?()
+        default:
+            super.keyDown(with: event)
         }
     }
 
-    private func containingScrollView() -> NSScrollView? {
-        var candidate: NSView? = self
-        while let view = candidate {
-            if let scrollView = view as? NSScrollView {
-                return scrollView
-            }
-            candidate = view.superview
-        }
-        return nil
+    override func paste(_ sender: Any?) {
+        guard onPasteAttachments?() != true else { return }
+        super.paste(sender)
     }
 }
 
-private final class ThinTranscriptScroller: NSScroller {
-    private static let knobWidth: CGFloat = 4
+/// Keeps the attachment button on the first input line while pinning the model
+/// and send controls to the composer's bottom edge as the input grows.
+private struct ComposerControlRowLayout: Layout {
+    let spacing: CGFloat
 
-    weak var owningScrollView: NSScrollView? {
-        didSet {
-            applyStableKnobProportion()
-        }
-    }
-    var estimatedContentHeight: CGFloat = 0 {
-        didSet {
-            guard oldValue != estimatedContentHeight else { return }
-            applyStableKnobProportion()
-            needsDisplay = true
-        }
-    }
-    override var knobProportion: CGFloat {
-        get { super.knobProportion }
-        set {
-            actualKnobProportion = newValue
-            applyStableKnobProportion()
-        }
-    }
-    private var actualKnobProportion: CGFloat = 1
-    private var isPointerInside = false
-    private var hoverTrackingArea: NSTrackingArea?
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        guard subviews.count == 3 else { return .zero }
 
-    override class var isCompatibleWithOverlayScrollers: Bool {
-        self == ThinTranscriptScroller.self
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let hoverTrackingArea {
-            removeTrackingArea(hoverTrackingArea)
-        }
-        let trackingArea = NSTrackingArea(
-            rect: .zero,
-            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-            owner: self,
-            userInfo: nil
+        let leadingSize = subviews[0].sizeThatFits(.unspecified)
+        let trailingSize = subviews[2].sizeThatFits(.unspecified)
+        let idealInputSize = subviews[1].sizeThatFits(.unspecified)
+        let width = proposal.width
+            ?? leadingSize.width + idealInputSize.width + trailingSize.width
+                + spacing * 2
+        let inputWidth = max(
+            0,
+            width - leadingSize.width - trailingSize.width - spacing * 2
         )
-        addTrackingArea(trackingArea)
-        hoverTrackingArea = trackingArea
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        isPointerInside = true
-        needsDisplay = true
-        super.mouseEntered(with: event)
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        isPointerInside = false
-        needsDisplay = true
-        super.mouseExited(with: event)
-    }
-
-    override func drawKnob() {
-        let hitRect = super.rect(for: .knob)
-        guard !hitRect.isEmpty else { return }
-
-        let knobRect = NSRect(
-            x: hitRect.midX - Self.knobWidth / 2,
-            y: hitRect.minY,
-            width: Self.knobWidth,
-            height: hitRect.height
+        let inputSize = subviews[1].sizeThatFits(
+            ProposedViewSize(width: inputWidth, height: nil)
         )
-        NSColor.tertiaryLabelColor.withAlphaComponent(
-            isPointerInside ? 0.42 : 0.16
-        ).setFill()
-        NSBezierPath(
-            roundedRect: knobRect,
-            xRadius: Self.knobWidth / 2,
-            yRadius: Self.knobWidth / 2
-        ).fill()
+
+        return CGSize(
+            width: width,
+            height: max(
+                leadingSize.height,
+                max(inputSize.height, trailingSize.height)
+            )
+        )
     }
 
-    override func drawKnobSlot(in slotRect: NSRect, highlight flag: Bool) {
-        // The transcript uses a floating thumb without a track or gutter.
-    }
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        guard subviews.count == 3 else { return }
 
-    private func applyStableKnobProportion() {
-        guard actualKnobProportion < 1,
-              let scrollView = owningScrollView,
-              estimatedContentHeight > 0 else {
-            super.knobProportion = actualKnobProportion
-            return
-        }
+        let leadingSize = subviews[0].sizeThatFits(.unspecified)
+        let trailingSize = subviews[2].sizeThatFits(.unspecified)
+        let inputWidth = max(
+            0,
+            bounds.width - leadingSize.width - trailingSize.width - spacing * 2
+        )
 
-        let viewportHeight = scrollView.contentView.bounds.height
-        super.knobProportion = min(
-            1,
-            viewportHeight / max(viewportHeight, estimatedContentHeight)
+        subviews[0].place(
+            at: bounds.origin,
+            anchor: .topLeading,
+            proposal: ProposedViewSize(
+                width: leadingSize.width,
+                height: leadingSize.height
+            )
+        )
+        subviews[1].place(
+            at: CGPoint(
+                x: bounds.minX + leadingSize.width + spacing,
+                y: bounds.minY
+            ),
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: inputWidth, height: nil)
+        )
+        subviews[2].place(
+            at: CGPoint(x: bounds.maxX, y: bounds.maxY),
+            anchor: .bottomTrailing,
+            proposal: ProposedViewSize(
+                width: trailingSize.width,
+                height: trailingSize.height
+            )
         )
     }
 }
@@ -4372,17 +4980,11 @@ private struct InlineMessageEditor: NSViewRepresentable {
         textView.onPasteAttachments = onPasteAttachments
         textView.onSubmit = onSubmit
         textView.onCancel = onCancel
-
-        guard !context.coordinator.didRequestFocus else { return }
-        context.coordinator.didRequestFocus = true
-        DispatchQueue.main.async {
-            textView.window?.makeFirstResponder(textView)
-        }
+        textView.requestInitialFocus()
     }
 
     final class Coordinator: NSObject, NSTextViewDelegate {
         @Binding private var text: String
-        var didRequestFocus = false
 
         init(text: Binding<String>) {
             _text = text
@@ -4400,8 +5002,32 @@ private final class InlineMessageTextView: NSTextView {
     var onPasteAttachments: (() -> Bool)?
     var onSubmit: (() -> Void)?
     var onCancel: (() -> Void)?
+    private var didRequestInitialFocus = false
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        requestInitialFocus()
+    }
+
+    func requestInitialFocus() {
+        guard !didRequestInitialFocus, window != nil else { return }
+        didRequestInitialFocus = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let window = self.window else { return }
+            window.makeFirstResponder(self)
+            let end = (self.string as NSString).length
+            let endRange = NSRange(location: end, length: 0)
+            self.setSelectedRange(endRange)
+            self.scrollRangeToVisible(endRange)
+        }
+    }
 
     override func keyDown(with event: NSEvent) {
+        if hasMarkedText() {
+            super.keyDown(with: event)
+            return
+        }
+
         switch event.keyCode {
         case 36, 76:
             if event.modifierFlags.contains(.shift) {

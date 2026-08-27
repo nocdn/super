@@ -103,6 +103,9 @@ struct SuperSettingsView: View {
             detail
         }
         .frame(width: SettingsLayout.windowWidth, height: SettingsLayout.windowHeight)
+        .onAppear {
+            SettingsFocus.resignAfterCommit()
+        }
     }
 
     private var sidebar: some View {

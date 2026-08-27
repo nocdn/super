@@ -234,7 +234,12 @@ private enum SettingsWindowPresenter {
         NSApp.activate(ignoringOtherApps: true)
 
         if let window = NSApp.windows.first(where: { $0.title == windowTitle }) {
+            window.initialFirstResponder = nil
             window.makeKeyAndOrderFront(nil)
+            DispatchQueue.main.async { [weak window] in
+                guard let window, window.isKeyWindow else { return }
+                window.makeFirstResponder(nil)
+            }
             return
         }
 

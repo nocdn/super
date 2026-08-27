@@ -89,6 +89,38 @@ struct ChatMessage: Identifiable, Codable, Sendable {
 
 @MainActor
 @Observable
+final class QuickChatStreamingAssistant {
+    let id: UUID
+    private(set) var displayedMessage: ChatMessage
+    @ObservationIgnored private var buffer: QuickChatStreamPublicationBuffer<ChatMessage>
+
+    init(message: ChatMessage) {
+        id = message.id
+        displayedMessage = message
+        buffer = QuickChatStreamPublicationBuffer(message)
+    }
+
+    var materializedMessage: ChatMessage {
+        buffer.value
+    }
+
+    @discardableResult
+    func update<Result>(
+        _ body: (inout ChatMessage) -> Result
+    ) -> Result {
+        buffer.update(body)
+    }
+
+    @discardableResult
+    func publishPending() -> Bool {
+        guard let message = buffer.flush() else { return false }
+        displayedMessage = message
+        return true
+    }
+}
+
+@MainActor
+@Observable
 final class ChatSession {
     /// Keep the original conservative aggregate image budget used by testing-chat.
     private nonisolated static let maximumImagePayloadCharacters = 9_000_000
@@ -103,8 +135,13 @@ final class ChatSession {
     private(set) var scrollTick: Int = 0
     /// Cumulative streamed transcript publications, sampled by scroll diagnostics.
     @ObservationIgnored private(set) var streamedTranscriptUpdateCount: Int = 0
+    /// Ephemeral high-frequency state observed only by the active assistant row.
+    private(set) var streamingAssistant: QuickChatStreamingAssistant?
 
     private var streamTask: Task<Void, Never>?
+    @ObservationIgnored private var streamPublicationTask: Task<Void, Never>?
+    @ObservationIgnored private var streamPublicationSchedule =
+        QuickChatStreamPublicationSchedule()
     /// The assistant message currently receiving stream tokens (if any).
     private var activeAssistantID: UUID?
     private var hasReasoningEffortOverride = false
@@ -115,6 +152,8 @@ final class ChatSession {
     @ObservationIgnored private var streamMutationMaximumNanoseconds: UInt64 = 0
     @ObservationIgnored private var streamMutationShortestGapNanoseconds: UInt64?
     @ObservationIgnored private var previousStreamMutationStartedAt: UInt64?
+
+    private static let streamPublicationInterval = Duration.milliseconds(16)
 
     init() {
         reasoningEffort = QuickChatPreferences.shared.currentDefaultReasoningEffort
@@ -159,6 +198,7 @@ final class ChatSession {
     /// Clears the transcript and cancels any in-flight generation (⌘N).
     func startNewChat() {
         cancelStreamTask()
+        discardStreamingAssistant()
         activeAssistantID = nil
         conversationID = UUID()
         messages.removeAll()
@@ -172,6 +212,7 @@ final class ChatSession {
 
     func loadConversation(id: UUID, messages: [ChatMessage]) {
         cancelStreamTask()
+        discardStreamingAssistant()
         activeAssistantID = nil
         conversationID = id
         chatStartedAt = messages.first?.timestamp
@@ -194,7 +235,12 @@ final class ChatSession {
     }
 
     func historySnapshot() -> [ChatMessage] {
-        messages.compactMap { message in
+        let liveMessage = streamingAssistant?.materializedMessage
+        return messages.compactMap { storedMessage in
+            var message = storedMessage
+            if let liveMessage, liveMessage.id == storedMessage.id {
+                message = liveMessage
+            }
             if message.role == .assistant,
                message.isStreaming,
                message.content.isEmpty {
@@ -255,22 +301,12 @@ final class ChatSession {
         HotkeyLogger.log("stopGeneration()")
         cancelStreamTask()
 
-        if let id = activeAssistantID,
-           let index = messages.firstIndex(where: { $0.id == id }) {
-            var message = messages[index]
-            message.isStreaming = false
-            message.timestamp = Date()
-            message.tokens = []
-            message.isPreparingOpenCode = false
-            cancelActiveActivities(in: &message)
-            message.agentWorkEndedAt = message.agentWorkEndedAt ?? Date()
-            if message.content.isEmpty, message.agentActivities.isEmpty {
-                messages.remove(at: index)
-            } else {
-                messages[index] = message
-            }
-        } else if let index = messages.firstIndex(where: { $0.isStreaming }) {
-            var message = messages[index]
+        let assistantID = activeAssistantID
+            ?? messages.first(where: { $0.isStreaming })?.id
+        if let assistantID,
+           let index = messages.firstIndex(where: { $0.id == assistantID }) {
+            var message = materializedStreamingMessage(for: assistantID)
+                ?? messages[index]
             message.isStreaming = false
             message.timestamp = Date()
             message.tokens = []
@@ -284,6 +320,7 @@ final class ChatSession {
             }
         }
 
+        discardStreamingAssistant()
         activeAssistantID = nil
         isGenerating = false
         bumpScroll()
@@ -314,6 +351,33 @@ final class ChatSession {
         )
     }
 
+    /// Missing or failed replies can be retried by submitting an unchanged edit.
+    func shouldRetryUnchangedEdit(of messageID: UUID) -> Bool {
+        guard let userIndex = messages.firstIndex(where: {
+            $0.id == messageID && $0.role == .user
+        }) else { return false }
+
+        let nextIndex = messages.index(after: userIndex)
+        guard nextIndex < messages.endIndex else {
+            return QuickChatUserTurnReplyState.missing.shouldRetryUnchangedEdit(
+                hasLaterMessages: false
+            )
+        }
+
+        let nextMessage = messages[nextIndex]
+        guard nextMessage.role == .assistant else { return false }
+
+        let replyState = QuickChatUserTurnReplyState.assistant(
+            isStreaming: nextMessage.isStreaming,
+            isError: nextMessage.isError,
+            content: nextMessage.content
+        )
+        let hasLaterMessages = messages.index(after: nextIndex) < messages.endIndex
+        return replyState.shouldRetryUnchangedEdit(
+            hasLaterMessages: hasLaterMessages
+        )
+    }
+
     /// Replaces a user turn, drops the old response and later turns, then regenerates.
     @discardableResult
     func editUserMessage(
@@ -333,6 +397,7 @@ final class ChatSession {
         if isGenerating {
             HotkeyLogger.log("edit user message cancelling active generation")
             cancelStreamTask()
+            discardStreamingAssistant()
             activeAssistantID = nil
             isGenerating = false
         }
@@ -359,6 +424,7 @@ final class ChatSession {
         if isGenerating {
             HotkeyLogger.log("regenerate cancelling active generation")
             cancelStreamTask()
+            discardStreamingAssistant()
             activeAssistantID = nil
             isGenerating = false
         }
@@ -369,6 +435,8 @@ final class ChatSession {
     }
 
     private func startAssistantStream() {
+        cancelStreamTask()
+        discardStreamingAssistant()
         let assistantID = UUID()
         let e2eStart = Date()
         streamMutationCount = 0
@@ -376,18 +444,18 @@ final class ChatSession {
         streamMutationMaximumNanoseconds = 0
         streamMutationShortestGapNanoseconds = nil
         previousStreamMutationStartedAt = nil
-        activeAssistantID = assistantID
-        messages.append(
-            ChatMessage(
-                id: assistantID,
-                role: .assistant,
-                content: "",
-                tokens: [],
-                agentWorkStartedAt: e2eStart,
-                isPreparingOpenCode: QuickChatPreferences.shared.provider == .openCode,
-                isStreaming: true
-            )
+        let assistantMessage = ChatMessage(
+            id: assistantID,
+            role: .assistant,
+            content: "",
+            tokens: [],
+            agentWorkStartedAt: e2eStart,
+            isPreparingOpenCode: QuickChatPreferences.shared.provider == .openCode,
+            isStreaming: true
         )
+        activeAssistantID = assistantID
+        messages.append(assistantMessage)
+        streamingAssistant = QuickChatStreamingAssistant(message: assistantMessage)
         isGenerating = true
         bumpScroll()
 
@@ -419,7 +487,6 @@ final class ChatSession {
         HotkeyLogger.log(
             "perf.e2e.start assistant=\(assistantID.uuidString.prefix(8)) conversation=\(conversationID.uuidString.prefix(8)) historyMessages=\(conversationSnapshot.count) lastUserAttachments=\(userAttachmentCount)"
         )
-        cancelStreamTask()
         streamTask = Task { [weak self] in
             let prepStart = Date()
             let history = await Task.detached(priority: .userInitiated) {
@@ -452,6 +519,11 @@ final class ChatSession {
     private func cancelStreamTask() {
         streamTask?.cancel()
         streamTask = nil
+    }
+
+    private func discardStreamingAssistant() {
+        cancelStreamPublication()
+        streamingAssistant = nil
     }
 
     private nonisolated static func apiMessages(
@@ -670,17 +742,221 @@ final class ChatSession {
     }
 
     private func appendToken(_ piece: String, to assistantID: UUID) {
-        let mutationStartedAt = DispatchTime.now().uptimeNanoseconds
-        guard let index = messages.firstIndex(where: { $0.id == assistantID }) else { return }
+        guard !piece.isEmpty,
+              let assistant = activeStreamingAssistant(for: assistantID) else {
+            return
+        }
+        assistant.update { message in
+            message.content += piece
+        }
+        scheduleStreamPublication(for: assistantID)
+    }
 
-        // Content only — per-token fade arrays are unused by the UI and caused
-        // extra animated invalidations on every stream chunk (scroll stutter).
-        var message = messages[index]
-        message.content += piece
-        messages[index] = message
+    private func setResponseMetrics(
+        _ metrics: QuickChatResponseMetrics,
+        in assistantID: UUID
+    ) {
+        guard let assistant = activeStreamingAssistant(for: assistantID) else { return }
+        assistant.update { message in
+            message.responseMetrics = metrics
+        }
+        scheduleStreamPublication(for: assistantID)
+    }
+
+    private func finishAgentWorkIfNeeded(in assistantID: UUID) {
+        guard let assistant = activeStreamingAssistant(for: assistantID),
+              assistant.materializedMessage.agentWorkEndedAt == nil else {
+            return
+        }
+        assistant.update { message in
+            message.agentWorkEndedAt = Date()
+        }
+        scheduleStreamPublication(for: assistantID)
+    }
+
+    private func finishOpenCodePreparation(in assistantID: UUID) {
+        guard let assistant = activeStreamingAssistant(for: assistantID),
+              assistant.materializedMessage.isPreparingOpenCode == true else {
+            return
+        }
+        assistant.update { message in
+            message.isPreparingOpenCode = false
+        }
+        scheduleStreamPublication(for: assistantID)
+    }
+
+    /// Appends streamed CoT text. Starts a new reasoning step when none is active
+    /// (e.g. after tools finish and the model thinks again). Returns whether this
+    /// created a new reasoning activity.
+    @discardableResult
+    private func appendReasoningDelta(
+        _ piece: String,
+        to assistantID: UUID
+    ) -> Bool {
+        guard !piece.isEmpty,
+              let assistant = activeStreamingAssistant(for: assistantID) else {
+            return false
+        }
+        let createdActivity = assistant.update { message in
+            if let activityIndex = message.agentActivities.firstIndex(where: {
+                $0.kind == .reasoning && $0.status == .active
+            }) {
+                message.agentActivities[activityIndex].content += piece
+                return false
+            }
+
+            message.agentActivities.append(
+                QuickChatClient.AgentActivity(
+                    id: "reasoning-\(UUID().uuidString)",
+                    kind: .reasoning,
+                    title: "Reasoning",
+                    details: [],
+                    content: piece,
+                    status: .active
+                )
+            )
+            return true
+        }
+        scheduleStreamPublication(for: assistantID)
+        return createdActivity
+    }
+
+    private func finishActiveReasoningActivities(in assistantID: UUID) {
+        guard let assistant = activeStreamingAssistant(for: assistantID),
+              assistant.materializedMessage.agentActivities.contains(where: {
+                  $0.kind == .reasoning && $0.status == .active
+              }) else {
+            return
+        }
+        assistant.update { message in
+            for activityIndex in message.agentActivities.indices
+            where message.agentActivities[activityIndex].kind == .reasoning
+                && message.agentActivities[activityIndex].status == .active
+            {
+                message.agentActivities[activityIndex].status = .completed
+            }
+        }
+        scheduleStreamPublication(for: assistantID)
+    }
+
+    private func appendActivity(
+        _ activity: QuickChatClient.AgentActivity,
+        to assistantID: UUID
+    ) {
+        guard let assistant = activeStreamingAssistant(for: assistantID) else { return }
+        assistant.update { message in
+            if let activityIndex = message.agentActivities.firstIndex(where: {
+                $0.id == activity.id
+            }) {
+                message.agentActivities[activityIndex] = activity
+            } else {
+                message.agentActivities.append(activity)
+            }
+        }
+        scheduleStreamPublication(for: assistantID)
+    }
+
+    private func finishActivity(
+        _ activityID: String,
+        status: QuickChatClient.ActivityStatus,
+        in assistantID: UUID
+    ) {
+        guard let assistant = activeStreamingAssistant(for: assistantID),
+              let activityIndex = assistant.materializedMessage.agentActivities.firstIndex(
+                  where: { $0.id == activityID }
+              ) else {
+            return
+        }
+        assistant.update { message in
+            message.agentActivities[activityIndex].status = status
+        }
+        scheduleStreamPublication(for: assistantID)
+    }
+
+    private func appendSources(
+        _ discoveredSources: [QuickChatWebSource],
+        to assistantID: UUID
+    ) {
+        guard !discoveredSources.isEmpty,
+              let assistant = activeStreamingAssistant(for: assistantID) else {
+            return
+        }
+        assistant.update { message in
+            var indexByURL = Dictionary(
+                uniqueKeysWithValues: message.sources.enumerated().map {
+                    ($0.element.url.absoluteString, $0.offset)
+                }
+            )
+            for source in discoveredSources {
+                let key = source.url.absoluteString
+                if let index = indexByURL[key] {
+                    if message.sources[index].title?.isEmpty != false,
+                       source.title?.isEmpty == false {
+                        message.sources[index].title = source.title
+                    }
+                } else {
+                    indexByURL[key] = message.sources.count
+                    message.sources.append(source)
+                }
+            }
+        }
+        scheduleStreamPublication(for: assistantID)
+    }
+
+    private func activeStreamingAssistant(
+        for assistantID: UUID
+    ) -> QuickChatStreamingAssistant? {
+        guard activeAssistantID == assistantID,
+              let streamingAssistant,
+              streamingAssistant.id == assistantID else {
+            return nil
+        }
+        return streamingAssistant
+    }
+
+    private func materializedStreamingMessage(
+        for assistantID: UUID
+    ) -> ChatMessage? {
+        guard let streamingAssistant,
+              streamingAssistant.id == assistantID else {
+            return nil
+        }
+        return streamingAssistant.materializedMessage
+    }
+
+    private func scheduleStreamPublication(for assistantID: UUID) {
+        guard activeStreamingAssistant(for: assistantID) != nil,
+              streamPublicationTask == nil,
+              let generation = streamPublicationSchedule.schedule() else {
+            return
+        }
+
+        streamPublicationTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: Self.streamPublicationInterval)
+            } catch {
+                return
+            }
+            guard let self,
+                  !Task.isCancelled,
+                  self.streamPublicationSchedule.consume(
+                      generation: generation
+                  ) else {
+                return
+            }
+            self.streamPublicationTask = nil
+            guard self.activeAssistantID == assistantID else { return }
+            self.publishPendingStreamContent(for: assistantID)
+        }
+    }
+
+    private func publishPendingStreamContent(for assistantID: UUID) {
+        guard let assistant = activeStreamingAssistant(for: assistantID) else { return }
+        let mutationStartedAt = DispatchTime.now().uptimeNanoseconds
+        guard assistant.publishPending() else { return }
+
         streamedTranscriptUpdateCount &+= 1
         streamMutationCount += 1
-
         let duration = DispatchTime.now().uptimeNanoseconds - mutationStartedAt
         streamMutationTotalNanoseconds += duration
         streamMutationMaximumNanoseconds = max(streamMutationMaximumNanoseconds, duration)
@@ -694,148 +970,10 @@ final class ChatSession {
         previousStreamMutationStartedAt = mutationStartedAt
     }
 
-    private func setResponseMetrics(
-        _ metrics: QuickChatResponseMetrics,
-        in assistantID: UUID
-    ) {
-        guard let index = messages.firstIndex(where: { $0.id == assistantID }) else { return }
-        var message = messages[index]
-        message.responseMetrics = metrics
-        messages[index] = message
-    }
-
-    private func finishAgentWorkIfNeeded(in assistantID: UUID) {
-        guard let index = messages.firstIndex(where: { $0.id == assistantID }) else { return }
-        guard messages[index].agentWorkEndedAt == nil else { return }
-        var message = messages[index]
-        message.agentWorkEndedAt = Date()
-        messages[index] = message
-        streamedTranscriptUpdateCount &+= 1
-    }
-
-    private func finishOpenCodePreparation(in assistantID: UUID) {
-        guard let index = messages.firstIndex(where: { $0.id == assistantID }),
-              messages[index].isPreparingOpenCode == true else {
-            return
-        }
-        var message = messages[index]
-        message.isPreparingOpenCode = false
-        messages[index] = message
-        streamedTranscriptUpdateCount &+= 1
-    }
-
-    /// Appends streamed CoT text. Starts a new reasoning step when none is active
-    /// (e.g. after tools finish and the model thinks again). Returns whether this
-    /// created a new reasoning activity.
-    @discardableResult
-    private func appendReasoningDelta(
-        _ piece: String,
-        to assistantID: UUID
-    ) -> Bool {
-        guard let index = messages.firstIndex(where: { $0.id == assistantID }) else {
-            return false
-        }
-        var message = messages[index]
-        if let activityIndex = message.agentActivities.firstIndex(where: {
-            $0.kind == .reasoning && $0.status == .active
-        }) {
-            message.agentActivities[activityIndex].content += piece
-            messages[index] = message
-            streamedTranscriptUpdateCount &+= 1
-            return false
-        }
-
-        let activity = QuickChatClient.AgentActivity(
-            id: "reasoning-\(UUID().uuidString)",
-            kind: .reasoning,
-            title: "Reasoning",
-            details: [],
-            content: piece,
-            status: .active
-        )
-        message.agentActivities.append(activity)
-        messages[index] = message
-        streamedTranscriptUpdateCount &+= 1
-        return true
-    }
-
-    private func finishActiveReasoningActivities(in assistantID: UUID) {
-        guard let index = messages.firstIndex(where: { $0.id == assistantID }) else { return }
-        var message = messages[index]
-        var changed = false
-        for activityIndex in message.agentActivities.indices
-        where message.agentActivities[activityIndex].kind == .reasoning
-            && message.agentActivities[activityIndex].status == .active
-        {
-            message.agentActivities[activityIndex].status = .completed
-            changed = true
-        }
-        guard changed else { return }
-        messages[index] = message
-        streamedTranscriptUpdateCount &+= 1
-    }
-
-    private func appendActivity(
-        _ activity: QuickChatClient.AgentActivity,
-        to assistantID: UUID
-    ) {
-        guard let index = messages.firstIndex(where: { $0.id == assistantID }) else { return }
-        var message = messages[index]
-        if let activityIndex = message.agentActivities.firstIndex(where: { $0.id == activity.id }) {
-            message.agentActivities[activityIndex] = activity
-        } else {
-            message.agentActivities.append(activity)
-        }
-        messages[index] = message
-        streamedTranscriptUpdateCount &+= 1
-    }
-
-    private func finishActivity(
-        _ activityID: String,
-        status: QuickChatClient.ActivityStatus,
-        in assistantID: UUID
-    ) {
-        guard
-            let messageIndex = messages.firstIndex(where: { $0.id == assistantID }),
-            let activityIndex = messages[messageIndex].agentActivities.firstIndex(
-                where: { $0.id == activityID }
-            )
-        else { return }
-
-        var message = messages[messageIndex]
-        message.agentActivities[activityIndex].status = status
-        messages[messageIndex] = message
-        streamedTranscriptUpdateCount &+= 1
-    }
-
-    private func appendSources(
-        _ discoveredSources: [QuickChatWebSource],
-        to assistantID: UUID
-    ) {
-        guard let messageIndex = messages.firstIndex(where: { $0.id == assistantID }) else {
-            return
-        }
-
-        var message = messages[messageIndex]
-        var indexByURL = Dictionary(
-            uniqueKeysWithValues: message.sources.enumerated().map {
-                ($0.element.url.absoluteString, $0.offset)
-            }
-        )
-        for source in discoveredSources {
-            let key = source.url.absoluteString
-            if let index = indexByURL[key] {
-                if message.sources[index].title?.isEmpty != false,
-                   source.title?.isEmpty == false {
-                    message.sources[index].title = source.title
-                }
-            } else {
-                indexByURL[key] = message.sources.count
-                message.sources.append(source)
-            }
-        }
-        messages[messageIndex] = message
-        streamedTranscriptUpdateCount &+= 1
+    private func cancelStreamPublication() {
+        streamPublicationSchedule.cancel()
+        streamPublicationTask?.cancel()
+        streamPublicationTask = nil
     }
 
     private func finishStreaming(
@@ -850,9 +988,11 @@ final class ChatSession {
         guard activeAssistantID == assistantID || messages.contains(where: { $0.id == assistantID && $0.isStreaming }) else {
             return
         }
+        cancelStreamPublication()
         var agentWorkMs = -1
         if let index = messages.firstIndex(where: { $0.id == assistantID }) {
-            var message = messages[index]
+            var message = materializedStreamingMessage(for: assistantID)
+                ?? messages[index]
             message.isStreaming = false
             message.isPreparingOpenCode = false
             message.timestamp = Date()
@@ -869,6 +1009,9 @@ final class ChatSession {
                 message.tokens = []
             }
             messages[index] = message
+        }
+        if streamingAssistant?.id == assistantID {
+            streamingAssistant = nil
         }
         if activeAssistantID == assistantID {
             activeAssistantID = nil
@@ -887,8 +1030,14 @@ final class ChatSession {
     }
 
     private func failStreaming(assistantID: UUID, message: String) {
+        guard activeAssistantID == assistantID
+                || messages.contains(where: { $0.id == assistantID && $0.isStreaming }) else {
+            return
+        }
+        cancelStreamPublication()
         if let index = messages.firstIndex(where: { $0.id == assistantID }) {
-            var msg = messages[index]
+            var msg = materializedStreamingMessage(for: assistantID)
+                ?? messages[index]
             msg.isStreaming = false
             msg.isPreparingOpenCode = false
             msg.timestamp = Date()
@@ -901,6 +1050,9 @@ final class ChatSession {
             msg.content = message.isEmpty ? "Something went wrong." : message
             msg.tokens = []
             messages[index] = msg
+        }
+        if streamingAssistant?.id == assistantID {
+            streamingAssistant = nil
         }
         if activeAssistantID == assistantID {
             activeAssistantID = nil
