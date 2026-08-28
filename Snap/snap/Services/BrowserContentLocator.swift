@@ -84,6 +84,21 @@ enum BrowserContentLocator {
         return knownBrowserBundleIDs.contains(bundleID)
     }
 
+    /// Reads the focused window without prompting when Accessibility is available.
+    static func focusedWindowFrame(pid: pid_t) -> CGRect? {
+        guard PermissionService.isAccessibilityTrusted else { return nil }
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, 0.1)
+        guard let focused = copyElement(
+            appElement,
+            attribute: kAXFocusedWindowAttribute as String
+        ) else {
+            return nil
+        }
+        AXUIElementSetMessagingTimeout(focused, 0.1)
+        return appKitFrame(of: focused)
+    }
+
     /// Returns webpage content bounds for the given process/window, or nil if
     /// Accessibility is denied, the tree has no web area, or bounds are invalid.
     ///

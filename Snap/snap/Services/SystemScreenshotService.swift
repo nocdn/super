@@ -543,29 +543,25 @@ enum SystemScreenshotService {
         id windowID: CGWindowID,
         preferredPID: pid_t?
     ) async throws -> WindowCaptureTarget? {
-        let content = try await SCShareableContent.excludingDesktopWindows(
-            false,
-            onScreenWindowsOnly: true
-        )
-        if let match = content.windows.first(where: { $0.windowID == windowID && $0.isOnScreen }) {
-            let frame = ScreenGeometry.appKitRect(fromQuartz: match.frame)
-            return WindowCaptureTarget(window: match, appKitFrame: frame)
-        }
-        // Fallback: frontmost for the same PID.
-        if let preferredPID {
-            if let match = content.windows
-                .filter({
-                    $0.isOnScreen
-                        && $0.owningApplication?.processID == preferredPID
-                        && $0.frame.width >= 40
-                        && $0.frame.height >= 40
-                })
-                .sorted(by: { $0.frame.width * $0.frame.height > $1.frame.width * $1.frame.height })
-                .first {
-                return WindowCaptureTarget(
-                    window: match,
-                    appKitFrame: ScreenGeometry.appKitRect(fromQuartz: match.frame)
+        for attempt in 0..<3 {
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(
+                    false,
+                    onScreenWindowsOnly: true
                 )
+                if let match = content.windows.first(where: {
+                    $0.windowID == windowID && $0.isOnScreen
+                }),
+                preferredPID.map({ match.owningApplication?.processID == $0 }) ?? true {
+                    let frame = ScreenGeometry.appKitRect(fromQuartz: match.frame)
+                    return WindowCaptureTarget(window: match, appKitFrame: frame)
+                }
+            } catch {
+                if error is CancellationError || attempt == 2 { throw error }
+            }
+
+            if attempt < 2 {
+                try await Task.sleep(for: .milliseconds(16))
             }
         }
         return nil
@@ -774,13 +770,34 @@ enum SystemScreenshotService {
             config.showsCursor = effectiveShowsCursor
             config.ignoreShadows = true
             config.ignoreClipping = true
-            config.includeChildWindows = true
+            // Hidden Chromium child surfaces can expand an exact-window capture
+            // into a mostly empty, desktop-wide canvas.
+            config.includeChildWindows = false
             let output = try await SCScreenshotManager.captureScreenshot(
                 contentFilter: filter,
                 configuration: config
             )
             if let image = output.sdrImage {
-                captured = image
+                if WindowCaptureGeometry.hasExpectedImageSize(
+                    actualWidth: image.width,
+                    actualHeight: image.height,
+                    expectedWidth: width,
+                    expectedHeight: height
+                ) {
+                    captured = image
+                } else {
+                    SnapLog.warning(
+                        .capture,
+                        "window capture size mismatch expected=\(width)×\(height) "
+                            + "actual=\(image.width)×\(image.height); falling back"
+                    )
+                    captured = try await captureWindowWithStreamConfiguration(
+                        filter: filter,
+                        width: width,
+                        height: height,
+                        showsCursor: effectiveShowsCursor
+                    )
+                }
             } else {
                 SnapLog.debug(
                     .capture,
@@ -800,6 +817,20 @@ enum SystemScreenshotService {
                 height: height,
                 showsCursor: effectiveShowsCursor
             )
+        }
+
+        guard WindowCaptureGeometry.hasExpectedImageSize(
+            actualWidth: captured.width,
+            actualHeight: captured.height,
+            expectedWidth: width,
+            expectedHeight: height
+        ) else {
+            SnapLog.warning(
+                .capture,
+                "window capture rejected size expected=\(width)×\(height) "
+                    + "actual=\(captured.width)×\(captured.height)"
+            )
+            throw ScreenshotError.invalidWindowCaptureDimensions
         }
 
         let patches = try await colorPickerPatches(
@@ -837,7 +868,7 @@ enum SystemScreenshotService {
             config.ignoreGlobalClipSingleWindow = true
         }
         if #available(macOS 14.2, *) {
-            config.includeChildWindows = true
+            config.includeChildWindows = false
         }
         return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
     }
@@ -1076,66 +1107,98 @@ enum SystemScreenshotService {
     }
 
     private static func frontmostCapturableWindow() async throws -> WindowCaptureTarget? {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let ourPID = ProcessInfo.processInfo.processIdentifier
-        let targetPID = FrontmostAppTracker.shared.targetPID(excluding: ourPID)
-
-        guard let list = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements],
-            kCGNullWindowID
-        ) as? [[String: Any]] else {
+        guard let targetPID = FrontmostAppTracker.shared.targetPID(excluding: ourPID) else {
             return nil
         }
+        let displayFrames = NSScreen.screens.map(\.frame)
+        var focusedWindowFrame: CGRect?
+        var didResolveFocusedWindow = false
 
-        for entry in list {
-            guard let layer = entry[kCGWindowLayer as String] as? Int, layer == 0 else { continue }
-            guard let pid = entry[kCGWindowOwnerPID as String] as? pid_t, pid != ourPID else { continue }
-            if let targetPID, pid != targetPID { continue }
-            guard let windowID = entry[kCGWindowNumber as String] as? CGWindowID else { continue }
-            if let bounds = entry[kCGWindowBounds as String] as? [String: Any] {
-                let w = (bounds["Width"] as? NSNumber)?.doubleValue ?? 0
-                let h = (bounds["Height"] as? NSNumber)?.doubleValue ?? 0
-                if w < 40 || h < 40 { continue }
+        for attempt in 0..<3 {
+            let content: SCShareableContent
+            do {
+                content = try await SCShareableContent.excludingDesktopWindows(
+                    false,
+                    onScreenWindowsOnly: true
+                )
+            } catch {
+                if error is CancellationError || attempt == 2 { throw error }
+                try await Task.sleep(for: .milliseconds(16))
+                continue
             }
-            if let match = content.windows.first(where: { $0.windowID == windowID && $0.isOnScreen }) {
-                return WindowCaptureTarget(
-                    window: match,
-                    appKitFrame: appKitWindowFrame(from: entry, fallback: match.frame)
+            let list = CGWindowListCopyWindowInfo(
+                [.optionOnScreenOnly, .excludeDesktopElements],
+                kCGNullWindowID
+            ) as? [[String: Any]] ?? []
+
+            let shareableWindows = content.windows.reduce(into: [CGWindowID: SCWindow]()) {
+                $0[$1.windowID] = $1
+            }
+            let candidates = list.enumerated().compactMap { index, entry -> WindowCaptureCandidate? in
+                guard let windowID = entry[kCGWindowNumber as String] as? CGWindowID,
+                      let ownerPID = entry[kCGWindowOwnerPID as String] as? pid_t,
+                      let cgLayer = entry[kCGWindowLayer as String] as? Int,
+                      let bounds = entry[kCGWindowBounds as String] as? [String: Any],
+                      let quartzFrame = CGRect(
+                          dictionaryRepresentation: bounds as CFDictionary
+                      ),
+                      let window = shareableWindows[windowID] else {
+                    return nil
+                }
+                let title = window.title ?? entry[kCGWindowName as String] as? String
+                return WindowCaptureCandidate(
+                    windowID: windowID,
+                    ownerPID: ownerPID,
+                    cgLayer: cgLayer,
+                    shareableOwnerPID: window.owningApplication?.processID,
+                    shareableLayer: window.windowLayer,
+                    alpha: CGFloat(
+                        (entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
+                    ),
+                    cgFrame: ScreenGeometry.appKitRect(fromQuartz: quartzFrame),
+                    shareableFrame: ScreenGeometry.appKitRect(fromQuartz: window.frame),
+                    isOnScreen: window.isOnScreen,
+                    isActive: window.isActive,
+                    hasTitle: !(title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+                    zOrder: index
                 )
             }
-        }
 
-        // If we filtered by PID and found nothing, retry without PID filter.
-        if targetPID != nil {
-            for entry in list {
-                guard let layer = entry[kCGWindowLayer as String] as? Int, layer == 0 else { continue }
-                guard let pid = entry[kCGWindowOwnerPID as String] as? pid_t, pid != ourPID else { continue }
-                guard let windowID = entry[kCGWindowNumber as String] as? CGWindowID else { continue }
-                if let match = content.windows.first(where: { $0.windowID == windowID && $0.isOnScreen }) {
-                    return WindowCaptureTarget(
-                        window: match,
-                        appKitFrame: appKitWindowFrame(from: entry, fallback: match.frame)
-                    )
-                }
+            if !didResolveFocusedWindow,
+               candidates.filter({
+                   $0.ownerPID == targetPID && $0.shareableOwnerPID == targetPID
+               }).count > 1 {
+                focusedWindowFrame = BrowserContentLocator.focusedWindowFrame(pid: targetPID)
+                didResolveFocusedWindow = true
+            }
+
+            let selected = WindowCaptureSelection.select(
+                targetPID: targetPID,
+                candidates: candidates,
+                focusedWindowFrame: focusedWindowFrame,
+                displayFrames: displayFrames
+            )
+            if let selected, let window = shareableWindows[selected.windowID] {
+                SnapLog.debug(
+                    .capture,
+                    "window target id=\(selected.windowID) pid=\(targetPID) "
+                        + "frame=\(SnapLog.r(selected.shareableFrame)) "
+                        + "active=\(selected.isActive)"
+                )
+                return WindowCaptureTarget(
+                    window: window,
+                    appKitFrame: selected.shareableFrame
+                )
+            }
+
+            if attempt < 2 {
+                try await Task.sleep(for: .milliseconds(16))
             }
         }
-        return nil
-    }
 
-    private static func appKitWindowFrame(
-        from entry: [String: Any],
-        fallback: CGRect
-    ) -> CGRect {
-        guard let bounds = entry[kCGWindowBounds as String] as? [String: Any],
-              let x = (bounds["X"] as? NSNumber)?.doubleValue,
-              let y = (bounds["Y"] as? NSNumber)?.doubleValue,
-              let width = (bounds["Width"] as? NSNumber)?.doubleValue,
-              let height = (bounds["Height"] as? NSNumber)?.doubleValue else {
-            return ScreenGeometry.appKitRect(fromQuartz: fallback)
-        }
-        return ScreenGeometry.appKitRect(
-            fromQuartz: CGRect(x: x, y: y, width: width, height: height)
-        )
+        SnapLog.warning(.capture, "window capture: no valid window for pid=\(targetPID)")
+        return nil
     }
 
     enum ScreenshotError: LocalizedError {
@@ -1143,6 +1206,7 @@ enum SystemScreenshotService {
         case invalidRegion
         case loupeUnavailable
         case imageCompositingFailed
+        case invalidWindowCaptureDimensions
 
         var errorDescription: String? {
             switch self {
@@ -1150,6 +1214,7 @@ enum SystemScreenshotService {
             case .invalidRegion: return "Invalid capture region"
             case .loupeUnavailable: return "The color picker loupe was not available for capture"
             case .imageCompositingFailed: return "Could not composite the color picker loupe"
+            case .invalidWindowCaptureDimensions: return "Window capture returned an invalid size"
             }
         }
     }
