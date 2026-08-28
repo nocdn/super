@@ -29,6 +29,7 @@ struct SnapApp: App {
         Window("Snap Snap Settings", id: "settings") {
             SettingsView()
         }
+        .handlesExternalEvents(matching: [])
         .defaultLaunchBehavior(.suppressed)
         .windowToolbarStyle(.unified(showsTitle: false))
         .windowResizability(.contentSize)
