@@ -128,7 +128,7 @@ private struct FinderContextMenuSettingRow: View {
             )
             Spacer()
             Text(isEnabled ? "On" : "Off")
-                .foregroundStyle(isEnabled ? .green : .secondary)
+                .foregroundStyle(isEnabled ? .settingsStatusGranted : .secondary)
             Button(isEnabled ? "Manage…" : "Enable…") {
                 FIFinderSyncController.showExtensionManagementInterface()
             }

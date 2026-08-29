@@ -9,6 +9,7 @@ import SwiftUI
 
 private enum SettingsLayout {
     static let windowWidth: CGFloat = 520
+    static let windowHeight: CGFloat = 540
     static let horizontalPadding: CGFloat = 24
     static let contentWidth = windowWidth - (horizontalPadding * 2)
 }
@@ -17,27 +18,33 @@ struct SettingsView: View {
     @State private var selectedTab = 0
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            switch selectedTab {
-            case 0:
-                CalendarSettingsView()
-            case 1:
-                RemindersSettingsView()
-            case 2:
-                NotesSettingsView()
-            case 3:
-                GeneralSettingsView()
-            default:
-                EmptyView()
+        ScrollView {
+            Group {
+                switch selectedTab {
+                case 0:
+                    CalendarSettingsView()
+                case 1:
+                    RemindersSettingsView()
+                case 2:
+                    NotesSettingsView()
+                case 3:
+                    GeneralSettingsView()
+                default:
+                    EmptyView()
+                }
             }
+            .frame(
+                minWidth: SettingsLayout.contentWidth,
+                maxWidth: .infinity,
+                alignment: .topLeading
+            )
+            .padding(SettingsLayout.horizontalPadding)
         }
         .frame(
-            minWidth: SettingsLayout.contentWidth,
-            maxWidth: .infinity,
-            alignment: .leading
+            width: SettingsLayout.windowWidth,
+            height: SettingsLayout.windowHeight,
+            alignment: .top
         )
-        .fixedSize(horizontal: false, vertical: true)
-        .padding(SettingsLayout.horizontalPadding)
         .toolbar {
             ToolbarItem(placement: .principal) {
                 Picker("Tab", selection: $selectedTab) {
@@ -50,6 +57,7 @@ struct SettingsView: View {
                 .labelsHidden()
             }
         }
+        .settingsAvoidsInitialTextFieldFocus()
     }
 }
 
@@ -278,7 +286,7 @@ private struct GeneralSettingsView: View {
                 )
                 Spacer()
                 Text(mcpServer.status.displayName)
-                    .foregroundStyle(mcpServer.status == .running ? .green : .secondary)
+                    .foregroundStyle(mcpServer.status == .running ? .settingsStatusGranted : .secondary)
                 if mcpServer.status.isRunning {
                     Button("Stop") {
                         mcpServer.stop()
@@ -520,7 +528,7 @@ private struct CloudflareTunnelStatusRow: View {
             Spacer()
 
             Text(service.status.displayName)
-                .foregroundStyle(service.status.isHealthy ? .green : .secondary)
+                .foregroundStyle(service.status.isHealthy ? .settingsStatusGranted : .secondary)
 
             if service.status == .cloudflaredMissing {
                 Button("Install Guide…") {
@@ -674,7 +682,7 @@ private struct PermissionSettingRow: View {
             Spacer()
 
             Text(status.displayName)
-                .foregroundStyle(status.isFullyAuthorized ? .green : .secondary)
+                .foregroundStyle(status.isFullyAuthorized ? .settingsStatusGranted : .secondary)
 
             Button(actionTitle) {
                 if shouldOpenSettings {

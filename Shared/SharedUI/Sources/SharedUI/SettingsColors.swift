@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 public enum SettingsColors {
     /// Blue used for `{placeholder}` tokens in file names and prompts.
@@ -11,4 +12,18 @@ public enum SettingsColors {
 
     /// Pink used for the inner `{date-{ … }}` format string.
     public static let dateFormat = NSColor.systemPink
+
+    /// Darker green for granted, running, and other healthy status labels.
+    public static let statusGranted = NSColor(
+        srgbRed: 0.12,
+        green: 0.47,
+        blue: 0.24,
+        alpha: 1
+    )
+}
+
+public extension ShapeStyle where Self == Color {
+    static var settingsStatusGranted: Color {
+        Color(nsColor: SettingsColors.statusGranted)
+    }
 }
