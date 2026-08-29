@@ -43,7 +43,7 @@ final class PermissionService: ObservableObject {
     @Published private(set) var remindersStatus: EcosystemPermissionStatus = .notDetermined
     @Published private(set) var notesStatus: EcosystemPermissionStatus = .notDetermined
 
-    private let eventStore = EKEventStore()
+    private let eventStore = EventStoreService.store
     private let notesBundleIdentifier = "com.apple.Notes"
 
     private init() {

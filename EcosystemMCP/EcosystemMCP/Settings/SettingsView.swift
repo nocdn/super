@@ -219,8 +219,10 @@ private struct GeneralSettingsView: View {
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var loginItemService = LoginItemService.shared
     @ObservedObject private var tunnelService = CloudflareTunnelService.shared
+    @ObservedObject private var mcpServer = MCPServerService.shared
     @State private var tunnelToken = ""
     @State private var tunnelTokenError: String?
+    @State private var clientTokenNotice: String?
 
     private var launchAtLoginBinding: Binding<Bool> {
         Binding(
@@ -269,6 +271,25 @@ private struct GeneralSettingsView: View {
                 subtitle: "Starts the MCP listener whenever Ecosystem MCP is running."
             )
 
+            HStack {
+                SettingLabel(
+                    title: "MCP server",
+                    subtitle: mcpServer.lastMessage ?? mcpServer.localEndpoint
+                )
+                Spacer()
+                Text(mcpServer.status.displayName)
+                    .foregroundStyle(mcpServer.status == .running ? .green : .secondary)
+                if mcpServer.status.isRunning {
+                    Button("Stop") {
+                        mcpServer.stop()
+                    }
+                } else {
+                    Button("Start") {
+                        mcpServer.start()
+                    }
+                }
+            }
+
             SettingsMenuRow(
                 title: "Network access",
                 subtitle: networkAccessSubtitle,
@@ -293,6 +314,8 @@ private struct GeneralSettingsView: View {
                 subtitle: authenticationSubtitle
             )
             .disabled(settings.cloudflareTunnelEnabled)
+
+            MCPClientTokenRow(notice: $clientTokenNotice)
 
             SwitchSettingRow(
                 isOn: $settings.auditToolCalls,
@@ -372,6 +395,12 @@ private struct GeneralSettingsView: View {
         .onChange(of: settings.startCloudflareTunnelOnLaunch) { _, _ in
             tunnelService.settingsDidChange()
         }
+        .onChange(of: settings.serverPort) { _, _ in
+            mcpServer.restartIfNeeded()
+        }
+        .onChange(of: settings.serverNetworkAccess) { _, _ in
+            mcpServer.restartIfNeeded()
+        }
     }
 
     private var localOrigin: String {
@@ -423,6 +452,58 @@ private struct GeneralSettingsView: View {
             tunnelToken = ""
         } catch {
             tunnelTokenError = error.localizedDescription
+        }
+    }
+}
+
+private struct MCPClientTokenRow: View {
+    @Binding var notice: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                SettingLabel(
+                    title: "Client token",
+                    subtitle: "Bearer token for MCP clients. Stored privately in Application Support."
+                )
+                Spacer()
+                Button("Copy") {
+                    copyToken()
+                }
+                Button("Regenerate") {
+                    regenerateToken()
+                }
+            }
+
+            if let notice {
+                Text(notice)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+        }
+    }
+
+    private func copyToken() {
+        do {
+            let token = try MCPAuthTokenStore.loadOrCreate()
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(token, forType: .string)
+            notice = "Copied to the clipboard."
+        } catch {
+            notice = error.localizedDescription
+        }
+    }
+
+    private func regenerateToken() {
+        do {
+            let token = try MCPAuthTokenStore.regenerate()
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(token, forType: .string)
+            notice = "Generated a new token and copied it."
+            MCPServerService.shared.restartIfNeeded()
+        } catch {
+            notice = error.localizedDescription
         }
     }
 }
