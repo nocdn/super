@@ -39,11 +39,30 @@ final class FinderSync: FIFinderSync {
             submenu.addItem(audioItem)
         }
 
+        let customItem = NSMenuItem(
+            title: "Custom…",
+            action: #selector(convertCustom(_:)),
+            keyEquivalent: ""
+        )
+        customItem.target = self
+        submenu.addItem(customItem)
+
         let convertItem = NSMenuItem(title: "Convert to", action: nil, keyEquivalent: "")
         convertItem.submenu = submenu
         let menu = NSMenu(title: "")
         menu.addItem(convertItem)
         return menu
+    }
+
+    @objc private func convertCustom(_ sender: NSMenuItem) {
+        guard let selectedURLs = FIFinderSyncController.default().selectedItemURLs(),
+              Self.menuConfiguration(for: selectedURLs) != nil else {
+            return
+        }
+        openConversionRequest(
+            selectedURLs: selectedURLs,
+            format: FinderConversionMenuCatalog.customConversionFormat
+        )
     }
 
     @objc private func convert(_ sender: NSMenuItem) {
@@ -59,16 +78,20 @@ final class FinderSync: FIFinderSync {
             Self.logger.error("Conversion menu action could not resolve a compatible selection")
             return
         }
+        openConversionRequest(selectedURLs: selectedURLs, format: target)
+    }
+
+    private func openConversionRequest(selectedURLs: [URL], format: String) {
         guard var components = URLComponents(string: "snapsnap://convert") else {
             return
         }
 
         components.queryItems = selectedURLs.map {
             URLQueryItem(name: "source", value: $0.absoluteString)
-        } + [URLQueryItem(name: "format", value: target)]
+        } + [URLQueryItem(name: "format", value: format)]
         guard let requestURL = components.url else { return }
         Self.logger.info(
-            "Opening conversion request for \(selectedURLs.count) item(s) as \(target, privacy: .public)"
+            "Opening conversion request for \(selectedURLs.count) item(s) as \(format, privacy: .public)"
         )
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = false

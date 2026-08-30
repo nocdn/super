@@ -18,6 +18,9 @@ nonisolated enum FinderConversionMenuCatalog {
     static let audioTargets = ["mp3", "wav", "m4a", "aac", "flac", "aiff"]
     static let conversionTargets = videoTargets + audioTargets
 
+    /// Sentinel format value that opens the app's custom conversion window.
+    static let customConversionFormat = "custom"
+
     private static let videoSourceExtensions: Set<String> = [
         "mp4", "mov", "m4v", "gif", "webm", "mkv", "avi",
     ]

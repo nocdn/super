@@ -331,15 +331,7 @@ private struct GeneralSettingsView: View {
                 subtitle: "Records tool name, client, result, and timing without logging private payload contents."
             )
 
-            HStack(spacing: 10) {
-                Text("Cloudflare Tunnel")
-                    .font(.headline)
-                    .fontWeight(.medium)
-
-                Rectangle()
-                    .fill(Color(nsColor: .separatorColor))
-                    .frame(height: 1)
-            }
+            SettingsSectionHeader(title: "Cloudflare Tunnel")
 
             SwitchSettingRow(
                 isOn: $settings.cloudflareTunnelEnabled,

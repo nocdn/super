@@ -9,7 +9,7 @@ import FinderSync
 import SwiftUI
 
 private enum SettingsLayout {
-    static let windowWidth: CGFloat = 520
+    static let windowWidth: CGFloat = 540
     static let horizontalPadding: CGFloat = 24
     static let contentWidth = windowWidth - (horizontalPadding * 2)
 }
@@ -27,16 +27,14 @@ struct SettingsView: View {
             case 2:
                 RecordingSettingsView()
             case 3:
-                OCRSettingsView()
+                ExtractSettingsView()
             case 4:
-                ColorPickerSettingsView()
-            case 5:
                 GeneralSettingsView()
             default:
                 EmptyView()
             }
         }
-        .frame(width: SettingsLayout.contentWidth, alignment: .leading)
+        .frame(width: SettingsLayout.contentWidth, alignment: .topLeading)
         .padding(SettingsLayout.horizontalPadding)
         .toolbar {
             ToolbarItem(placement: .principal) {
@@ -44,9 +42,8 @@ struct SettingsView: View {
                     Text("Measure").tag(0)
                     Text("Pictures").tag(1)
                     Text("Record").tag(2)
-                    Text("OCR").tag(3)
-                    Text("Color").tag(4)
-                    Text("General").tag(5)
+                    Text("Extract").tag(3)
+                    Text("General").tag(4)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
@@ -111,7 +108,7 @@ private struct GeneralSettingsView: View {
                 .padding(.leading, 16)
             }
         }
-        .frame(width: SettingsLayout.contentWidth, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -192,7 +189,7 @@ private struct MeasuringSettingsView: View {
                 )
             }
         }
-        .frame(width: SettingsLayout.contentWidth, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func settingRow(
@@ -259,7 +256,7 @@ private struct PicturesSettingsView: View {
                 defaultTemplate: MediaFilenameTemplate.captureDefault
             )
         }
-        .frame(width: SettingsLayout.contentWidth, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -334,7 +331,7 @@ private struct RecordingSettingsView: View {
                 }
             }
         }
-        .frame(width: SettingsLayout.contentWidth, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// Labels use the main display’s point size (e.g. `2x · 3024 × 1964`).
@@ -369,11 +366,13 @@ private struct PreviewPlacementSettingRow: View {
     }
 }
 
-private struct OCRSettingsView: View {
+private struct ExtractSettingsView: View {
     @ObservedObject private var settings = AppSettings.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
+            SettingsSectionHeader(title: "OCR")
+
             SnapKeyboardShortcutSettingRow(action: .recognizeText)
 
             SettingsMenuRow(
@@ -410,16 +409,9 @@ private struct OCRSettingsView: View {
                 subtitle: "Treats commas as decimals and periods as thousands, for example 1.234,56."
             )
             .disabled(!settings.ocrSumNumbersWithControl)
-        }
-        .frame(width: SettingsLayout.contentWidth, alignment: .leading)
-    }
-}
 
-private struct ColorPickerSettingsView: View {
-    @ObservedObject private var settings = AppSettings.shared
+            SettingsSectionHeader(title: "Color picker")
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
             SnapKeyboardShortcutSettingRow(action: .pickColor)
 
             SwitchSettingRow(
@@ -458,6 +450,6 @@ private struct ColorPickerSettingsView: View {
                 }
             }
         }
-        .frame(width: SettingsLayout.contentWidth, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
