@@ -12,6 +12,7 @@ nonisolated enum FinderMediaConversionService {
     enum MediaKind: Sendable {
         case video
         case audio
+        case image
     }
 
     enum Format: String, CaseIterable, Sendable {
@@ -26,6 +27,7 @@ nonisolated enum FinderMediaConversionService {
         case aac
         case flac
         case aiff
+        case jpg
 
         var kind: MediaKind {
             switch self {
@@ -33,6 +35,8 @@ nonisolated enum FinderMediaConversionService {
                 return .video
             case .mp3, .wav, .m4a, .aac, .flac, .aiff:
                 return .audio
+            case .jpg:
+                return .image
             }
         }
 
@@ -59,6 +63,9 @@ nonisolated enum FinderMediaConversionService {
         }
         if audioSourceExtensions.contains(pathExtension) {
             return .audio
+        }
+        if pathExtension == "heic" {
+            return .image
         }
         return nil
     }
@@ -106,6 +113,16 @@ nonisolated enum FinderMediaConversionService {
             beside: source,
             pathExtension: targetFormat.rawValue
         )
+        if targetFormat == .jpg {
+            try await Task.detached(priority: .userInitiated) {
+                try FinderImageConversionService.convertHEICToJPEG(
+                    sourceURL: source,
+                    destinationURL: destination
+                )
+            }.value
+            return Outcome(sourceURL: source, convertedURL: destination)
+        }
+
         let ffmpegExecutableURL = ffmpegURL
         let conversionDestination: URL
         if targetFormat == .gif, ffmpegExecutableURL != nil {
@@ -251,6 +268,8 @@ nonisolated enum FinderMediaConversionService {
             arguments += ["-vn", "-c:a", "flac"]
         case .aiff:
             arguments += ["-vn", "-c:a", "pcm_s16be"]
+        case .jpg:
+            throw ConversionError.unsupportedConversion
         }
 
         arguments += ["-n", destinationURL.path]
@@ -269,6 +288,8 @@ nonisolated enum FinderMediaConversionService {
         options: FinderConversionOptions?
     ) async throws {
         switch targetFormat {
+        case .jpg:
+            throw ConversionError.unsupportedConversion
         case .gif:
             _ = try await GIFRecordingExporter.convert(
                 mp4URL: sourceURL,

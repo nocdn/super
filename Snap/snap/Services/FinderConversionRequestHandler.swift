@@ -25,7 +25,8 @@ final class FinderConversionRequestHandler {
 
             if payload.targetFormat == FinderConversionRequest.customFormatValue {
                 guard payload.sourceURLs.allSatisfy({
-                    FinderMediaConversionService.kind(for: $0) != nil
+                    let kind = FinderMediaConversionService.kind(for: $0)
+                    return kind == .video || kind == .audio
                 }) else {
                     continue
                 }

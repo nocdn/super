@@ -9,6 +9,7 @@ nonisolated enum FinderConversionMenuCatalog {
     struct Configuration: Equatable, Sendable {
         let primaryTargets: [String]
         let audioTargets: [String]
+        var directActionTitle: String? = nil
 
         var includesAudioExtraction: Bool { !audioTargets.isEmpty }
         var allTargets: [String] { primaryTargets + audioTargets }
@@ -16,7 +17,7 @@ nonisolated enum FinderConversionMenuCatalog {
 
     static let videoTargets = ["mp4", "mov", "m4v", "gif", "webm"]
     static let audioTargets = ["mp3", "wav", "m4a", "aac", "flac", "aiff"]
-    static let conversionTargets = videoTargets + audioTargets
+    static let conversionTargets = videoTargets + audioTargets + ["jpg"]
 
     /// Sentinel format value that opens the app's custom conversion window.
     static let customConversionFormat = "custom"
@@ -33,6 +34,13 @@ nonisolated enum FinderConversionMenuCatalog {
         guard !pathExtensions.isEmpty else { return nil }
 
         let pathExtensions = pathExtensions.map { $0.lowercased() }
+        if pathExtensions.allSatisfy({ $0 == "heic" }) {
+            return Configuration(
+                primaryTargets: ["jpg"],
+                audioTargets: [],
+                directActionTitle: "Convert to JPEG"
+            )
+        }
         let sourceKinds = pathExtensions.compactMap { pathExtension -> MediaKind? in
             if videoSourceExtensions.contains(pathExtension) { return .video }
             if audioSourceExtensions.contains(pathExtension) { return .audio }

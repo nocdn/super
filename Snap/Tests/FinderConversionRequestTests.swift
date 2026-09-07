@@ -67,6 +67,25 @@ private enum FinderConversionRequestTests {
             ),
             equals: nil
         )
+        for extensions in [["heic"], ["HEIC"], ["heic", "HEIC"]] {
+            let configuration = FinderConversionMenuCatalog.configuration(
+                forPathExtensions: extensions
+            )
+            expect(configuration?.directActionTitle, equals: "Convert to JPEG")
+            expect(configuration?.allTargets, equals: ["jpg"])
+            expect(configuration?.includesAudioExtraction, equals: false)
+        }
+        for extensions in [[String](), ["heic", "mp4"], ["HEIC", "jpg"]] {
+            expect(
+                FinderConversionMenuCatalog.configuration(forPathExtensions: extensions),
+                equals: nil
+            )
+        }
+        let heicURL = URL(fileURLWithPath: "/tmp/photo & portrait.HEIC")
+        let jpegRequest = parse(sourceValues: [heicURL.absoluteString], formatValues: ["JPG"])
+        expect(jpegRequest?.sourceURLs, equals: [heicURL])
+        expect(jpegRequest?.targetFormat, equals: "jpg")
+        expect(FinderConversionMenuCatalog.conversionTargets.contains("jpg"), equals: true)
         expect(
             FinderGIFConversionSettings.ffmpegArguments(
                 sourcePath: "/tmp/input.mp4",

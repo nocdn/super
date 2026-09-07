@@ -28,6 +28,13 @@ final class FinderSync: FIFinderSync {
             return nil
         }
 
+        let menu = NSMenu(title: "")
+        if let title = menuConfiguration.directActionTitle {
+            addFormatItems(menuConfiguration.primaryTargets, to: menu)
+            menu.items.first?.title = title
+            return menu
+        }
+
         let submenu = NSMenu(title: "Convert to")
         addFormatItems(menuConfiguration.primaryTargets, to: submenu)
 
@@ -49,14 +56,14 @@ final class FinderSync: FIFinderSync {
 
         let convertItem = NSMenuItem(title: "Convert to", action: nil, keyEquivalent: "")
         convertItem.submenu = submenu
-        let menu = NSMenu(title: "")
         menu.addItem(convertItem)
         return menu
     }
 
     @objc private func convertCustom(_ sender: NSMenuItem) {
         guard let selectedURLs = FIFinderSyncController.default().selectedItemURLs(),
-              Self.menuConfiguration(for: selectedURLs) != nil else {
+              let menuConfiguration = Self.menuConfiguration(for: selectedURLs),
+              menuConfiguration.directActionTitle == nil else {
             return
         }
         openConversionRequest(
