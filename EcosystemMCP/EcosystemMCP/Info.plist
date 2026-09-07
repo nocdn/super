@@ -28,11 +28,15 @@
 	<string>Ecosystem MCP uses Automation to let approved MCP clients work with your Apple Notes.</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>Ecosystem MCP needs Calendar access so approved MCP clients can find and manage your events.</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>Ecosystem MCP needs Calendar access so approved MCP clients can find and manage your events.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>Ecosystem MCP needs Reminders access so approved MCP clients can find and manage your reminders.</string>
+	<key>NSRemindersUsageDescription</key>
 	<string>Ecosystem MCP needs Reminders access so approved MCP clients can find and manage your reminders.</string>
 </dict>
 </plist>

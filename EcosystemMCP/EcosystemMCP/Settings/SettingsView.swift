@@ -9,6 +9,7 @@ import SwiftUI
 
 private enum SettingsLayout {
     static let windowWidth: CGFloat = 520
+    static let windowHeight: CGFloat = 540
     static let horizontalPadding: CGFloat = 24
     static let contentWidth = windowWidth - (horizontalPadding * 2)
 }
@@ -17,27 +18,33 @@ struct SettingsView: View {
     @State private var selectedTab = 0
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            switch selectedTab {
-            case 0:
-                CalendarSettingsView()
-            case 1:
-                RemindersSettingsView()
-            case 2:
-                NotesSettingsView()
-            case 3:
-                GeneralSettingsView()
-            default:
-                EmptyView()
+        ScrollView {
+            Group {
+                switch selectedTab {
+                case 0:
+                    CalendarSettingsView()
+                case 1:
+                    RemindersSettingsView()
+                case 2:
+                    NotesSettingsView()
+                case 3:
+                    GeneralSettingsView()
+                default:
+                    EmptyView()
+                }
             }
+            .frame(
+                minWidth: SettingsLayout.contentWidth,
+                maxWidth: .infinity,
+                alignment: .topLeading
+            )
+            .padding(SettingsLayout.horizontalPadding)
         }
         .frame(
-            minWidth: SettingsLayout.contentWidth,
-            maxWidth: .infinity,
-            alignment: .leading
+            width: SettingsLayout.windowWidth,
+            height: SettingsLayout.windowHeight,
+            alignment: .top
         )
-        .fixedSize(horizontal: false, vertical: true)
-        .padding(SettingsLayout.horizontalPadding)
         .toolbar {
             ToolbarItem(placement: .principal) {
                 Picker("Tab", selection: $selectedTab) {
@@ -50,6 +57,7 @@ struct SettingsView: View {
                 .labelsHidden()
             }
         }
+        .settingsAvoidsInitialTextFieldFocus()
     }
 }
 
@@ -219,8 +227,10 @@ private struct GeneralSettingsView: View {
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var loginItemService = LoginItemService.shared
     @ObservedObject private var tunnelService = CloudflareTunnelService.shared
+    @ObservedObject private var mcpServer = MCPServerService.shared
     @State private var tunnelToken = ""
     @State private var tunnelTokenError: String?
+    @State private var clientTokenNotice: String?
 
     private var launchAtLoginBinding: Binding<Bool> {
         Binding(
@@ -269,6 +279,25 @@ private struct GeneralSettingsView: View {
                 subtitle: "Starts the MCP listener whenever Ecosystem MCP is running."
             )
 
+            HStack {
+                SettingLabel(
+                    title: "MCP server",
+                    subtitle: mcpServer.lastMessage ?? mcpServer.localEndpoint
+                )
+                Spacer()
+                Text(mcpServer.status.displayName)
+                    .foregroundStyle(mcpServer.status == .running ? .settingsStatusGranted : .secondary)
+                if mcpServer.status.isRunning {
+                    Button("Stop") {
+                        mcpServer.stop()
+                    }
+                } else {
+                    Button("Start") {
+                        mcpServer.start()
+                    }
+                }
+            }
+
             SettingsMenuRow(
                 title: "Network access",
                 subtitle: networkAccessSubtitle,
@@ -294,21 +323,15 @@ private struct GeneralSettingsView: View {
             )
             .disabled(settings.cloudflareTunnelEnabled)
 
+            MCPClientTokenRow(notice: $clientTokenNotice)
+
             SwitchSettingRow(
                 isOn: $settings.auditToolCalls,
                 title: "Audit tool calls",
                 subtitle: "Records tool name, client, result, and timing without logging private payload contents."
             )
 
-            HStack(spacing: 10) {
-                Text("Cloudflare Tunnel")
-                    .font(.headline)
-                    .fontWeight(.medium)
-
-                Rectangle()
-                    .fill(Color(nsColor: .separatorColor))
-                    .frame(height: 1)
-            }
+            SettingsSectionHeader(title: "Cloudflare Tunnel")
 
             SwitchSettingRow(
                 isOn: $settings.cloudflareTunnelEnabled,
@@ -372,6 +395,12 @@ private struct GeneralSettingsView: View {
         .onChange(of: settings.startCloudflareTunnelOnLaunch) { _, _ in
             tunnelService.settingsDidChange()
         }
+        .onChange(of: settings.serverPort) { _, _ in
+            mcpServer.restartIfNeeded()
+        }
+        .onChange(of: settings.serverNetworkAccess) { _, _ in
+            mcpServer.restartIfNeeded()
+        }
     }
 
     private var localOrigin: String {
@@ -427,6 +456,58 @@ private struct GeneralSettingsView: View {
     }
 }
 
+private struct MCPClientTokenRow: View {
+    @Binding var notice: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                SettingLabel(
+                    title: "Client token",
+                    subtitle: "Bearer token for MCP clients. Stored privately in Application Support."
+                )
+                Spacer()
+                Button("Copy") {
+                    copyToken()
+                }
+                Button("Regenerate") {
+                    regenerateToken()
+                }
+            }
+
+            if let notice {
+                Text(notice)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+        }
+    }
+
+    private func copyToken() {
+        do {
+            let token = try MCPAuthTokenStore.loadOrCreate()
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(token, forType: .string)
+            notice = "Copied to the clipboard."
+        } catch {
+            notice = error.localizedDescription
+        }
+    }
+
+    private func regenerateToken() {
+        do {
+            let token = try MCPAuthTokenStore.regenerate()
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(token, forType: .string)
+            notice = "Generated a new token and copied it."
+            MCPServerService.shared.restartIfNeeded()
+        } catch {
+            notice = error.localizedDescription
+        }
+    }
+}
+
 private struct CloudflareTunnelStatusRow: View {
     @ObservedObject var service: CloudflareTunnelService
 
@@ -439,7 +520,7 @@ private struct CloudflareTunnelStatusRow: View {
             Spacer()
 
             Text(service.status.displayName)
-                .foregroundStyle(service.status.isHealthy ? .green : .secondary)
+                .foregroundStyle(service.status.isHealthy ? .settingsStatusGranted : .secondary)
 
             if service.status == .cloudflaredMissing {
                 Button("Install Guide…") {
@@ -593,7 +674,7 @@ private struct PermissionSettingRow: View {
             Spacer()
 
             Text(status.displayName)
-                .foregroundStyle(status.isFullyAuthorized ? .green : .secondary)
+                .foregroundStyle(status.isFullyAuthorized ? .settingsStatusGranted : .secondary)
 
             Button(actionTitle) {
                 if shouldOpenSettings {

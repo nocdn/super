@@ -43,8 +43,10 @@ final class PermissionService: ObservableObject {
     @Published private(set) var remindersStatus: EcosystemPermissionStatus = .notDetermined
     @Published private(set) var notesStatus: EcosystemPermissionStatus = .notDetermined
 
-    private let eventStore = EKEventStore()
+    private let eventStore = EventStoreService.store
     private let notesBundleIdentifier = "com.apple.Notes"
+    private var activationPolicyToRestore: NSApplication.ActivationPolicy?
+    private var permissionPromptCount = 0
 
     private init() {
         refresh()
@@ -57,24 +59,38 @@ final class PermissionService: ObservableObject {
     }
 
     func requestCalendarAccess() {
-        Task {
-            do {
-                _ = try await eventStore.requestFullAccessToEvents()
-            } catch {
-                NSLog("Ecosystem MCP: Calendar permission request failed: %@", error.localizedDescription)
+        beginTCCPrompt(for: "Calendar")
+        let store = eventStore
+        DispatchQueue.main.async {
+            store.requestFullAccessToEvents { granted, error in
+                Task { @MainActor in
+                    let service = PermissionService.shared
+                    service.finishTCCPrompt(
+                        domain: "Calendar",
+                        granted: granted,
+                        error: error,
+                        fallback: { service.openCalendarPrivacySettings() }
+                    )
+                }
             }
-            refresh()
         }
     }
 
     func requestRemindersAccess() {
-        Task {
-            do {
-                _ = try await eventStore.requestFullAccessToReminders()
-            } catch {
-                NSLog("Ecosystem MCP: Reminders permission request failed: %@", error.localizedDescription)
+        beginTCCPrompt(for: "Reminders")
+        let store = eventStore
+        DispatchQueue.main.async {
+            store.requestFullAccessToReminders { granted, error in
+                Task { @MainActor in
+                    let service = PermissionService.shared
+                    service.finishTCCPrompt(
+                        domain: "Reminders",
+                        granted: granted,
+                        error: error,
+                        fallback: { service.openRemindersPrivacySettings() }
+                    )
+                }
             }
-            refresh()
         }
     }
 
@@ -141,6 +157,68 @@ final class PermissionService: ObservableObject {
             await MainActor.run {
                 self.notesStatus = status
             }
+        }
+    }
+
+    private func beginTCCPrompt(for domain: String) {
+        let status: EKAuthorizationStatus = domain == "Reminders"
+            ? EKEventStore.authorizationStatus(for: .reminder)
+            : EKEventStore.authorizationStatus(for: .event)
+        NSLog(
+            "Ecosystem MCP: requesting %@ access; status=%@ activationPolicy=%d",
+            domain,
+            String(describing: status),
+            NSApp.activationPolicy().rawValue
+        )
+
+        permissionPromptCount += 1
+        if activationPolicyToRestore == nil {
+            activationPolicyToRestore = NSApp.activationPolicy()
+        }
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        if let window = NSApp.windows.first(where: { $0.title == "Ecosystem MCP Settings" }) {
+            window.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    private func finishTCCPrompt(
+        domain: String,
+        granted: Bool,
+        error: Error?,
+        fallback: () -> Void
+    ) {
+        if let error {
+            NSLog(
+                "Ecosystem MCP: %@ permission request failed: %@",
+                domain,
+                error.localizedDescription
+            )
+        } else {
+            NSLog(
+                "Ecosystem MCP: %@ permission request finished; granted=%@",
+                domain,
+                granted ? "yes" : "no"
+            )
+        }
+
+        permissionPromptCount = max(permissionPromptCount - 1, 0)
+        if permissionPromptCount == 0, let policy = activationPolicyToRestore {
+            NSApp.setActivationPolicy(policy)
+            activationPolicyToRestore = nil
+        }
+
+        refresh()
+
+        let status = domain == "Reminders" ? remindersStatus : calendarStatus
+        if !granted, status == .notDetermined {
+            NSLog(
+                "Ecosystem MCP: %@ prompt did not determine access; opening Privacy settings",
+                domain
+            )
+            fallback()
         }
     }
 

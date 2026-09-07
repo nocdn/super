@@ -72,10 +72,20 @@ nonisolated enum FinderMediaConversionService {
         }
     }
 
+    /// Whether a source can become the target format. Unlike
+    /// `targetFormats(for:)` this allows re-encoding into the source's own
+    /// format, which custom conversions use to change quality or resolution.
+    static func isTarget(_ format: Format, compatibleWith sourceURL: URL) -> Bool {
+        guard let sourceKind = kind(for: sourceURL) else { return false }
+        return format.kind == sourceKind
+            || (sourceKind == .video && format.kind == .audio)
+    }
+
     static func convertCopy(
         sourceURL: URL,
         to targetFormat: Format,
-        framesPerSecond: Int? = nil
+        framesPerSecond: Int? = nil,
+        options: FinderConversionOptions? = nil
     ) async throws -> Outcome {
         let source = sourceURL.standardizedFileURL
         guard FileManager.default.fileExists(atPath: source.path),
@@ -86,8 +96,10 @@ nonisolated enum FinderMediaConversionService {
         guard sourceKind == targetFormat.kind || extractsAudio else {
             throw ConversionError.incompatibleTargetFormat
         }
-        guard source.pathExtension.lowercased() != targetFormat.rawValue else {
-            throw ConversionError.sameFormat
+        if options == nil {
+            guard source.pathExtension.lowercased() != targetFormat.rawValue else {
+                throw ConversionError.sameFormat
+            }
         }
 
         let destination = try MediaFileStore.availableRecordingURL(
@@ -119,15 +131,18 @@ nonisolated enum FinderMediaConversionService {
                 sourceURL: source,
                 destinationURL: conversionDestination,
                 targetFormat: targetFormat,
-                framesPerSecond: framesPerSecond
-                    ?? FinderGIFConversionSettings.defaultFramesPerSecond
+                framesPerSecond: options?.framesPerSecond
+                    ?? framesPerSecond
+                    ?? FinderGIFConversionSettings.defaultFramesPerSecond,
+                options: options
             )
         } else {
             try await convertWithSystemFrameworks(
                 sourceURL: source,
                 destinationURL: conversionDestination,
                 targetFormat: targetFormat,
-                framesPerSecond: framesPerSecond ?? 15
+                framesPerSecond: options?.framesPerSecond ?? framesPerSecond ?? 15,
+                options: options
             )
         }
 
@@ -158,7 +173,8 @@ nonisolated enum FinderMediaConversionService {
         sourceURL: URL,
         destinationURL: URL,
         targetFormat: Format,
-        framesPerSecond: Int
+        framesPerSecond: Int,
+        options: FinderConversionOptions?
     ) async throws {
         if targetFormat == .gif {
             try await runProcess(
@@ -166,7 +182,8 @@ nonisolated enum FinderMediaConversionService {
                 arguments: FinderGIFConversionSettings.ffmpegArguments(
                     sourcePath: sourceURL.path,
                     destinationPath: destinationURL.path,
-                    framesPerSecond: framesPerSecond
+                    framesPerSecond: framesPerSecond,
+                    options: options
                 ),
                 failure: ConversionError.ffmpegFailed
             )
@@ -183,34 +200,53 @@ nonisolated enum FinderMediaConversionService {
 
         switch targetFormat {
         case .mp4, .mov, .m4v:
+            let padFilter = "pad=ceil(iw/2)*2:ceil(ih/2)*2"
+            if let scaleFilter = options?.scaleFilter {
+                arguments += ["-vf", "\(scaleFilter),\(padFilter)"]
+            } else {
+                arguments += ["-vf", padFilter]
+            }
+            if let options {
+                arguments += ["-b:v", "\(options.videoBitrateKbps)k"]
+            }
             arguments += [
                 "-map", "0:v:0",
                 "-map", "0:a?",
-                "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
                 "-c:v", "h264_videotoolbox",
                 "-allow_sw", "1",
                 "-c:a", "aac",
-                "-b:a", "192k",
+                "-b:a", options.map { "\($0.audioBitrateKbps)k" } ?? "192k",
                 "-movflags", "+faststart",
             ]
         case .gif:
             assertionFailure("GIF conversion should use its dedicated arguments")
         case .webm:
+            if let scaleFilter = options?.scaleFilter {
+                arguments += ["-vf", scaleFilter]
+            }
             arguments += [
                 "-map", "0:v:0",
                 "-map", "0:a?",
                 "-c:v", "libvpx-vp9",
-                "-crf", "30",
+                "-crf", options.map { "\($0.webmConstantRateFactor)" } ?? "30",
                 "-b:v", "0",
                 "-c:a", "libopus",
-                "-b:a", "128k",
+                "-b:a", options.map { "\($0.audioBitrateKbps)k" } ?? "128k",
             ]
         case .mp3:
-            arguments += ["-vn", "-c:a", "libmp3lame", "-q:a", "2"]
+            arguments += [
+                "-vn",
+                "-c:a", "libmp3lame",
+                "-q:a", options.map { "\($0.mp3Quality)" } ?? "2",
+            ]
         case .wav:
             arguments += ["-vn", "-c:a", "pcm_s16le"]
         case .m4a, .aac:
-            arguments += ["-vn", "-c:a", "aac", "-b:a", "256k"]
+            arguments += [
+                "-vn",
+                "-c:a", "aac",
+                "-b:a", options.map { "\($0.audioBitrateKbps)k" } ?? "256k",
+            ]
         case .flac:
             arguments += ["-vn", "-c:a", "flac"]
         case .aiff:
@@ -229,7 +265,8 @@ nonisolated enum FinderMediaConversionService {
         sourceURL: URL,
         destinationURL: URL,
         targetFormat: Format,
-        framesPerSecond: Int
+        framesPerSecond: Int,
+        options: FinderConversionOptions?
     ) async throws {
         switch targetFormat {
         case .gif:
@@ -249,7 +286,8 @@ nonisolated enum FinderMediaConversionService {
                 try await exportMovie(
                     sourceURL: sourceURL,
                     destinationURL: destinationURL,
-                    fileType: targetFormat.avFileType
+                    fileType: targetFormat.avFileType,
+                    presetName: exportPresetName(forMaxHeight: options?.maxHeight)
                 )
             }
         case .webm:
@@ -260,20 +298,35 @@ nonisolated enum FinderMediaConversionService {
             try await runAFConvert(
                 sourceURL: sourceURL,
                 destinationURL: destinationURL,
-                targetFormat: targetFormat
+                targetFormat: targetFormat,
+                options: options
             )
+        }
+    }
+
+    private static func exportPresetName(forMaxHeight maxHeight: Int?) -> String {
+        switch maxHeight {
+        case .some(let height) where height <= 480:
+            return AVAssetExportPreset640x480
+        case .some(let height) where height <= 720:
+            return AVAssetExportPreset1280x720
+        case .some(let height) where height <= 1080:
+            return AVAssetExportPreset1920x1080
+        default:
+            return AVAssetExportPresetHighestQuality
         }
     }
 
     private static func exportMovie(
         sourceURL: URL,
         destinationURL: URL,
-        fileType: AVFileType
+        fileType: AVFileType,
+        presetName: String = AVAssetExportPresetHighestQuality
     ) async throws {
         let asset = AVURLAsset(url: sourceURL)
         guard let exporter = AVAssetExportSession(
             asset: asset,
-            presetName: AVAssetExportPresetHighestQuality
+            presetName: presetName
         ), exporter.supportedFileTypes.contains(fileType) else {
             throw ConversionError.unsupportedConversion
         }
@@ -283,7 +336,8 @@ nonisolated enum FinderMediaConversionService {
     private static func runAFConvert(
         sourceURL: URL,
         destinationURL: URL,
-        targetFormat: Format
+        targetFormat: Format,
+        options: FinderConversionOptions?
     ) async throws {
         let encoding: (file: String, data: String)
         switch targetFormat {
@@ -301,14 +355,20 @@ nonisolated enum FinderMediaConversionService {
             throw ConversionError.unsupportedConversion
         }
 
+        var arguments = [
+            sourceURL.path,
+            destinationURL.path,
+            "-f", encoding.file,
+            "-d", encoding.data,
+        ]
+        if targetFormat == .m4a || targetFormat == .aac,
+           let options {
+            arguments += ["-b", String(options.audioBitrateKbps * 1000)]
+        }
+
         try await runProcess(
             executableURL: URL(fileURLWithPath: "/usr/bin/afconvert"),
-            arguments: [
-                sourceURL.path,
-                destinationURL.path,
-                "-f", encoding.file,
-                "-d", encoding.data,
-            ],
+            arguments: arguments,
             failure: ConversionError.afconvertFailed
         )
     }

@@ -29,6 +29,10 @@ private enum FinderConversionRequestTests {
             parse(sourceValues: [first.absoluteString], formatValues: ["gif", "mp4"]),
             equals: nil
         )
+        expect(
+            parse(sourceValues: [first.absoluteString], formatValues: ["custom"])?.targetFormat,
+            equals: FinderConversionRequest.customFormatValue
+        )
 
         expect(
             FinderConversionMenuCatalog.configuration(
@@ -79,6 +83,105 @@ private enum FinderConversionRequestTests {
                 "-loop", "0",
                 "/tmp/output.gif",
             ]
+        )
+
+        expect(
+            FinderGIFConversionSettings.ffmpegArguments(
+                sourcePath: "/tmp/input.mp4",
+                destinationPath: "/tmp/output.gif",
+                framesPerSecond: 25,
+                options: FinderConversionOptions(
+                    quality: 100,
+                    framesPerSecond: 25,
+                    maxHeight: 720
+                )
+            ),
+            equals: [
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-y",
+                "-i", "/tmp/input.mp4",
+                "-filter_complex",
+                "fps=25,scale=-2:min(trunc(ih/2)*2\\,720):flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle",
+                "-loop", "0",
+                "/tmp/output.gif",
+            ]
+        )
+
+        // Custom GIF at the original resolution keeps the source untouched.
+        expect(
+            FinderGIFConversionSettings.ffmpegArguments(
+                sourcePath: "/tmp/input.mp4",
+                destinationPath: "/tmp/output.gif",
+                framesPerSecond: 30,
+                options: FinderConversionOptions(
+                    quality: 50,
+                    framesPerSecond: 30,
+                    maxHeight: nil
+                )
+            ),
+            equals: [
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-y",
+                "-i", "/tmp/input.mp4",
+                "-filter_complex",
+                "fps=30,split[s0][s1];[s0]palettegen=max_colors=128:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle",
+                "-loop", "0",
+                "/tmp/output.gif",
+            ]
+        )
+
+        let defaultOptions = FinderConversionOptions()
+        expect(defaultOptions.quality, equals: 70)
+        expect(defaultOptions.framesPerSecond, equals: 50)
+        expect(defaultOptions.maxHeight, equals: nil as Int?)
+        expect(defaultOptions.scaleFilter, equals: nil as String?)
+
+        let maximumOptions = FinderConversionOptions(
+            quality: 100,
+            framesPerSecond: 50,
+            maxHeight: 1080
+        )
+        expect(maximumOptions.videoBitrateKbps, equals: 20000)
+        expect(maximumOptions.webmConstantRateFactor, equals: 10)
+        expect(maximumOptions.mp3Quality, equals: 0)
+        expect(maximumOptions.audioBitrateKbps, equals: 320)
+        expect(maximumOptions.gifMaxColors, equals: 256)
+        expect(
+            maximumOptions.scaleFilter,
+            equals: "scale=-2:min(trunc(ih/2)*2\\,1080):flags=lanczos"
+        )
+
+        let minimumOptions = FinderConversionOptions(
+            quality: 0,
+            framesPerSecond: 1,
+            maxHeight: -20
+        )
+        expect(minimumOptions.quality, equals: 0)
+        expect(minimumOptions.framesPerSecond, equals: 5)
+        expect(minimumOptions.videoBitrateKbps, equals: 2000)
+        expect(minimumOptions.webmConstantRateFactor, equals: 63)
+        expect(minimumOptions.mp3Quality, equals: 9)
+        expect(minimumOptions.audioBitrateKbps, equals: 96)
+        expect(minimumOptions.gifMaxColors, equals: 4)
+
+        // Quality 70 defaults; the midpoint matches the stock GIF palette.
+        expect(defaultOptions.videoBitrateKbps, equals: 10800)
+        expect(defaultOptions.webmConstantRateFactor, equals: 26)
+        expect(defaultOptions.mp3Quality, equals: 3)
+        expect(defaultOptions.audioBitrateKbps, equals: 256)
+        expect(FinderConversionOptions(quality: 50).gifMaxColors, equals: 128)
+
+        expect(
+            FinderConversionResolution.allCases.map(\.displayName),
+            equals: ["480p", "720p", "1080p", "2K", "4K", "Original"]
+        )
+        expect(
+            FinderConversionResolution.allCases.map(\.maxHeight),
+            equals: [480, 720, 1080, 1440, 2160, nil] as [Int?]
         )
 
         print("Finder conversion request tests passed")

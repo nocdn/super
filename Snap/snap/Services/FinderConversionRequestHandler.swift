@@ -19,7 +19,27 @@ final class FinderConversionRequestHandler {
 
     func handle(_ urls: [URL]) {
         for requestURL in urls {
-            guard let request = Self.request(from: requestURL) else {
+            guard let payload = FinderConversionRequest.parse(requestURL) else {
+                continue
+            }
+
+            if payload.targetFormat == FinderConversionRequest.customFormatValue {
+                guard payload.sourceURLs.allSatisfy({
+                    FinderMediaConversionService.kind(for: $0) != nil
+                }) else {
+                    continue
+                }
+                SnapLog.info(
+                    .capture,
+                    "Finder custom conversion requested: \(payload.sourceURLs.count) item(s)"
+                )
+                FinderCustomConversionWindowController.shared.present(
+                    sourceURLs: payload.sourceURLs
+                )
+                continue
+            }
+
+            guard let request = Self.request(fromPayload: payload) else {
                 continue
             }
 
@@ -32,21 +52,43 @@ final class FinderConversionRequestHandler {
         startWorkerIfNeeded()
     }
 
-    private static func request(from url: URL) -> Request? {
-        guard let payload = FinderConversionRequest.parse(url),
-              let targetFormat = FinderMediaConversionService.Format(
-                rawValue: payload.targetFormat
-              ),
-              payload.sourceURLs.allSatisfy({
-                  FinderMediaConversionService.targetFormats(for: $0)
+    /// Enqueues a conversion configured by the custom conversion window.
+    func convert(
+        sourceURLs: [URL],
+        to targetFormat: FinderMediaConversionService.Format,
+        options: FinderConversionOptions?
+    ) {
+        SnapLog.info(
+            .capture,
+            "Finder conversion requested: \(sourceURLs.count) item(s) → \(targetFormat.displayName)"
+        )
+        pendingRequests.append(
+            Request(
+                sourceURLs: sourceURLs,
+                targetFormat: targetFormat,
+                options: options
+            )
+        )
+        startWorkerIfNeeded()
+    }
+
+    private static func request(
+        fromPayload payload: FinderConversionRequest
+    ) -> Request? {
+        guard let targetFormat = FinderMediaConversionService.Format(
+            rawValue: payload.targetFormat
+        ),
+            payload.sourceURLs.allSatisfy({
+                FinderMediaConversionService.targetFormats(for: $0)
                     .contains(targetFormat)
-              }) else {
+            }) else {
             return nil
         }
 
         return Request(
             sourceURLs: payload.sourceURLs,
-            targetFormat: targetFormat
+            targetFormat: targetFormat,
+            options: nil
         )
     }
 
@@ -75,7 +117,8 @@ final class FinderConversionRequestHandler {
             do {
                 let outcome = try await FinderMediaConversionService.convertCopy(
                     sourceURL: sourceURL,
-                    to: request.targetFormat
+                    to: request.targetFormat,
+                    options: request.options
                 )
                 convertedURLs.append(outcome.convertedURL)
                 SnapLog.info(
@@ -128,6 +171,7 @@ final class FinderConversionRequestHandler {
     private struct Request {
         let sourceURLs: [URL]
         let targetFormat: FinderMediaConversionService.Format
+        var options: FinderConversionOptions?
     }
 
     private struct Failure {

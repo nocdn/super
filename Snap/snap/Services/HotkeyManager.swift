@@ -26,6 +26,9 @@ final class HotkeyManager {
     private var toleranceUpHotKey: EventHotKeyRef?
     private var toleranceDownHotKey: EventHotKeyRef?
     private var postSelectionHotKeys: [UInt32: EventHotKeyRef] = [:]
+#if DEBUG
+    private var customConversionTestHotKey: EventHotKeyRef?
+#endif
     private var measurementNeedsEscape = false
     private var previewNeedsEscape = false
     private var previewQuickLookEnabled = false
@@ -50,6 +53,9 @@ final class HotkeyManager {
     private static let postSelectionRecordHotKeyID: UInt32 = 11
     private static let postSelectionSaveHotKeyID: UInt32 = 12
     private static let postSelectionAnnotatedHotKeyID: UInt32 = 13
+#if DEBUG
+    private static let customConversionTestHotKeyID: UInt32 = 21
+#endif
 
     private init() {}
 
@@ -58,6 +64,9 @@ final class HotkeyManager {
         isStarted = true
         installCarbonEventHandler()
         registerConfiguredHotKeys()
+#if DEBUG
+        registerCustomConversionTestHotKey()
+#endif
         // Global monitor does not receive events when this app is active; local covers that.
         globalMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.keyDown, .keyUp, .flagsChanged]
@@ -118,6 +127,9 @@ final class HotkeyManager {
         updateToleranceRegistration()
         updatePostSelectionShortcutRegistration()
         updateAlternateRecordingFormatRegistration()
+#if DEBUG
+        unregisterCustomConversionTestHotKey()
+#endif
         unregisterConfiguredHotKeys()
 
         if let globalMonitor {
@@ -387,6 +399,10 @@ final class HotkeyManager {
         guard nativeSystemSelectorDepth == 0 else { return noErr }
 
         switch eventHotKeyID.id {
+#if DEBUG
+        case Self.customConversionTestHotKeyID:
+            presentCustomConversionTestWindow()
+#endif
         case Self.escapeHotKeyID:
             if nativeSystemSelectorDepth > 0 || !handleEscapePress() {
                 return OSStatus(eventNotHandledErr)
@@ -558,6 +574,77 @@ final class HotkeyManager {
         }
         configuredHotKeys.removeAll()
     }
+
+#if DEBUG
+    private func registerCustomConversionTestHotKey() {
+        guard customConversionTestHotKey == nil else { return }
+        customConversionTestHotKey = registerCarbonHotKey(
+            keyCode: UInt32(kVK_ANSI_C),
+            modifiers: UInt32(cmdKey | optionKey | controlKey),
+            id: Self.customConversionTestHotKeyID,
+            label: "⌃⌥⌘C custom conversion test window"
+        )
+    }
+
+    private func unregisterCustomConversionTestHotKey() {
+        guard let customConversionTestHotKey else { return }
+        UnregisterEventHotKey(customConversionTestHotKey)
+        self.customConversionTestHotKey = nil
+    }
+
+    private func presentCustomConversionTestWindow() {
+        Task {
+            let sourceURL = await Task.detached(priority: .userInitiated) {
+                Self.latestVideoInDownloads()
+            }.value
+            guard let sourceURL else {
+                NSSound.beep()
+                SnapLog.warning(.hotkey, "⌃⌥⌘C found no video in Downloads")
+                return
+            }
+            SnapLog.info(
+                .hotkey,
+                "⌃⌥⌘C opening custom conversion for \(sourceURL.lastPathComponent)"
+            )
+            FinderCustomConversionWindowController.shared.present(
+                sourceURLs: [sourceURL]
+            )
+        }
+    }
+
+    private nonisolated static func latestVideoInDownloads() -> URL? {
+        let fileManager = FileManager.default
+        guard let downloadsURL = fileManager.urls(
+            for: .downloadsDirectory,
+            in: .userDomainMask
+        ).first else { return nil }
+
+        let keys: Set<URLResourceKey> = [
+            .isRegularFileKey,
+            .addedToDirectoryDateKey,
+            .creationDateKey,
+            .contentModificationDateKey,
+        ]
+        guard let urls = try? fileManager.contentsOfDirectory(
+            at: downloadsURL,
+            includingPropertiesForKeys: Array(keys),
+            options: [.skipsHiddenFiles]
+        ) else { return nil }
+
+        let latest = urls.compactMap { url -> (url: URL, date: Date)? in
+            guard FinderMediaConversionService.kind(for: url) == .video,
+                  let values = try? url.resourceValues(forKeys: keys),
+                  values.isRegularFile == true else { return nil }
+            let date = values.addedToDirectoryDate
+                ?? values.creationDate
+                ?? values.contentModificationDate
+                ?? .distantPast
+            return (url, date)
+        }
+        .max { lhs, rhs in lhs.date < rhs.date }
+        return latest?.url
+    }
+#endif
 
     private func perform(_ action: AppShortcutAction) {
         let shortcut = AppSettings.shared.shortcut(for: action)?.displayString ?? "Unassigned"

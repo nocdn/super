@@ -11,12 +11,29 @@ struct MenuBarContent: View {
     @ObservedObject private var permissions = PermissionService.shared
     @ObservedObject private var tunnelService = CloudflareTunnelService.shared
     @ObservedObject private var settings = AppSettings.shared
+    @ObservedObject private var mcpServer = MCPServerService.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text("Calendar: \(permissions.calendarStatus.displayName)")
             Text("Reminders: \(permissions.remindersStatus.displayName)")
             Text("Notes: \(permissions.notesStatus.displayName)")
+
+            Divider()
+
+            Text("MCP: \(mcpServer.status.displayName)")
+            if mcpServer.status.isRunning {
+                Button("Stop MCP Server") {
+                    mcpServer.stop()
+                }
+            } else {
+                Button("Start MCP Server") {
+                    mcpServer.start()
+                }
+            }
+            Button("Copy MCP URL") {
+                mcpServer.copyEndpointToPasteboard()
+            }
 
             Divider()
 

@@ -26,6 +26,7 @@ struct EcosystemMCPApp: App {
             SettingsView()
         }
         .defaultLaunchBehavior(.suppressed)
+        .defaultSize(width: 520, height: 540)
         .windowToolbarStyle(.unified(showsTitle: false))
         .windowResizability(.contentSize)
     }
@@ -39,6 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         _ = LoginItemService.shared
         PermissionService.shared.refresh()
         CloudflareTunnelService.shared.startOnLaunchIfNeeded()
+        MCPServerService.shared.startOnLaunchIfNeeded()
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -49,6 +51,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         CloudflareTunnelService.shared.stop()
+        MCPServerService.shared.stop()
     }
 
     func applicationShouldHandleReopen(

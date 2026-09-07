@@ -6,6 +6,10 @@
 import Foundation
 
 nonisolated struct FinderConversionRequest: Equatable, Sendable {
+    /// Sentinel target format that opens the custom conversion window instead
+    /// of converting immediately.
+    static let customFormatValue = "custom"
+
     let sourceURLs: [URL]
     let targetFormat: String
 
