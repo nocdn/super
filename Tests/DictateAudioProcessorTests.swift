@@ -1,0 +1,893 @@
+import AudioToolbox
+@preconcurrency import AVFoundation
+import Foundation
+
+@main
+private enum DictateAudioProcessorTests {
+    static func main() async throws {
+        accumulatorDownmixesAndCapsCapture()
+        sealSnapshotsLimitReachedAfterWaitingForAppend()
+        chunkRolloverUsesSpareAndRefillsOffCallback()
+        try sparePoolExhaustionFailsClosed()
+        try sealedCaptureTransfersAudioOnlyOnce()
+        unsupportedCaptureSampleRatesFailClosedWithoutTrapping()
+        try acceptsQuietContinuousSpeechWithoutEdgeSilence()
+        try wavHeaderUsesPCM16AndClipsSamples()
+        try trimsOnlyEdgeSilenceAndProducesReadableWAV()
+        try await incrementalMatchesOfflineAcrossAwkwardBoundaries()
+        await incrementalSilenceIsRejected()
+        await cancellationReleasesIncrementalWorkerSafely()
+        rejectsShortTransient()
+        rejectsSilence()
+        rejectsNonfiniteSamples()
+        rejectsOverlongMetadataWithoutAllocatingFiveMinutes()
+        print("Dictate audio processor tests passed")
+    }
+
+    private static func accumulatorDownmixesAndCapsCapture() {
+        let sampleRate = 16_000.0
+        let maximumFrames = 80
+        let accumulator = DictateAudioAccumulator(
+            sampleRate: sampleRate,
+            maximumDuration: Double(maximumFrames) / sampleRate
+        )
+        guard let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: sampleRate,
+            channels: 2,
+            interleaved: false
+        ), let buffer = AVAudioPCMBuffer(
+            pcmFormat: format,
+            frameCapacity: 128
+        ), let channels = buffer.floatChannelData else {
+            preconditionFailure("Could not create a stereo test buffer")
+        }
+
+        buffer.frameLength = 128
+        for frame in 0..<128 {
+            channels[0][frame] = 0.75
+            channels[1][frame] = -0.25
+        }
+
+        precondition(!accumulator.limitReached)
+        buffer.frameLength = 40
+        precondition(!accumulator.append(from: buffer), "the cap is not full yet")
+        buffer.frameLength = 128
+        precondition(accumulator.append(from: buffer), "the cap should signal once")
+        precondition(
+            !accumulator.append(from: buffer),
+            "the duration-cap signal must not repeat"
+        )
+        precondition(accumulator.limitReached, "the cap should remain observable")
+
+        let sealedCapture = accumulator.seal()
+        precondition(sealedCapture.sampleCount == maximumFrames)
+        precondition(!sealedCapture.isEmpty)
+        precondition(sealedCapture.limitReached)
+        precondition(sealedCapture.captureIsComplete)
+        precondition(!sealedCapture.hasCaptureError)
+        let raw = finishOffMainThread(sealedCapture)
+        precondition(raw.samples.count == maximumFrames, "capture must be bounded")
+        precondition(
+            abs(raw.duration - Double(maximumFrames) / sampleRate) < 0.000_001,
+            "raw duration should describe retained samples"
+        )
+        precondition(
+            raw.samples.allSatisfy { abs($0 - 0.25) < 0.000_001 },
+            "stereo channels should be averaged to mono"
+        )
+        precondition(
+            accumulator.finish().samples == raw.samples,
+            "finish should be idempotent"
+        )
+        do {
+            _ = try sealedCapture.consume()
+            preconditionFailure("consume should not take finish's cached snapshot")
+        } catch DictateAudioAccumulator.SealedCapture.ConsumptionError.alreadyFinalized {
+            // Expected.
+        } catch {
+            preconditionFailure("Unexpected post-finish consume error: \(error)")
+        }
+
+        let clamped = DictateAudioAccumulator(
+            sampleRate: sampleRate,
+            maximumDuration: 30 * 60
+        )
+        precondition(
+            clamped.maximumDuration == 5 * 60,
+            "callers must not raise the five-minute capture cap"
+        )
+    }
+
+    private static func sealSnapshotsLimitReachedAfterWaitingForAppend() {
+        let sampleRate = 16_000.0
+        let frameCount = 64
+        let appendReserved = DispatchSemaphore(value: 0)
+        let allowAppendToFinish = DispatchSemaphore(value: 0)
+        let sealIsWaiting = DispatchSemaphore(value: 0)
+        let appendFinished = DispatchSemaphore(value: 0)
+        let sealFinished = DispatchSemaphore(value: 0)
+        let appendResult = LockedValue<Bool>()
+        let sealResult = LockedValue<DictateAudioAccumulator.SealedCapture>()
+        let accumulator = DictateAudioAccumulator(
+            sampleRate: sampleRate,
+            maximumDuration: Double(frameCount) / sampleRate,
+            testingHooks: .init(
+                appendDidReserve: {
+                    appendReserved.signal()
+                    precondition(
+                        allowAppendToFinish.wait(
+                            timeout: .now() + .seconds(5)
+                        ) == .success,
+                        "timed out releasing the blocked append"
+                    )
+                },
+                sealWillWaitForActiveAppends: {
+                    sealIsWaiting.signal()
+                }
+            )
+        )
+        let buffer = makeMonoBuffer(
+            frameCount: frameCount,
+            sampleRate: sampleRate,
+            value: 0.25
+        )
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            appendResult.store(accumulator.append(from: buffer))
+            appendFinished.signal()
+        }
+        wait(appendReserved, message: "append did not reach its barrier")
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            sealResult.store(accumulator.seal())
+            sealFinished.signal()
+        }
+        wait(sealIsWaiting, message: "seal did not wait for the active append")
+        allowAppendToFinish.signal()
+        wait(appendFinished, message: "append did not finish")
+        wait(sealFinished, message: "seal did not finish")
+
+        precondition(appendResult.load() == true, "the cap signal should fire once")
+        guard let capture = sealResult.load() else {
+            preconditionFailure("concurrent seal returned no capture")
+        }
+        precondition(capture.sampleCount == frameCount)
+        precondition(
+            capture.limitReached,
+            "seal must snapshot the cap after its active append completes"
+        )
+        precondition(capture.captureIsComplete)
+        precondition(!capture.hasCaptureError)
+        precondition(finishOffMainThread(capture).samples.count == frameCount)
+    }
+
+    private static func chunkRolloverUsesSpareAndRefillsOffCallback() {
+        let sampleRate = 16_000.0
+        let chunkFrameCount = Int(sampleRate * 0.75)
+        let refillFinished = DispatchSemaphore(value: 0)
+        let accumulator = DictateAudioAccumulator(
+            sampleRate: sampleRate,
+            maximumDuration: 10,
+            testingHooks: .init(
+                refillDidAllocate: {
+                    precondition(
+                        !Thread.isMainThread,
+                        "spare allocation must run on the utility queue"
+                    )
+                    refillFinished.signal()
+                }
+            )
+        )
+        let buffer = makeMonoBuffer(
+            frameCount: chunkFrameCount,
+            sampleRate: sampleRate,
+            value: 0.125
+        )
+
+        let initial = accumulator.storageStatistics
+        precondition(initial.preallocatedChunkCount == 4)
+        precondition(initial.spareChunkCapacity >= 3)
+        precondition(initial.spareChunkCount == initial.spareChunkCapacity)
+        precondition(initial.realtimeAllocationCount == 0)
+
+        precondition(!accumulator.append(from: buffer))
+        precondition(!accumulator.append(from: buffer))
+        wait(refillFinished, message: "asynchronous spare refill did not finish")
+
+        let refilled = accumulator.storageStatistics
+        precondition(refilled.realtimeAllocationCount == 0)
+        precondition(refilled.asynchronousRefillChunkCount == 1)
+        precondition(refilled.spareChunkCount == refilled.spareChunkCapacity)
+        precondition(
+            refilled.maximumObservedSpareChunkCount <= refilled.spareChunkCapacity,
+            "asynchronous refill must remain bounded"
+        )
+
+        let capture = accumulator.seal()
+        precondition(capture.captureIsComplete)
+        precondition(!capture.hasCaptureError)
+        precondition(!capture.limitReached)
+        precondition(
+            finishOffMainThread(capture).samples.count == chunkFrameCount * 2
+        )
+    }
+
+    private static func sparePoolExhaustionFailsClosed() throws {
+        let sampleRate = 16_000.0
+        let chunkFrameCount = Int(sampleRate * 0.75)
+        let refillBarrier = OneShotBlockingHook()
+        let accumulator = DictateAudioAccumulator(
+            sampleRate: sampleRate,
+            maximumDuration: 10,
+            testingHooks: .init(
+                refillWillAllocate: {
+                    refillBarrier.blockOnce()
+                }
+            )
+        )
+        let buffer = makeMonoBuffer(
+            frameCount: chunkFrameCount,
+            sampleRate: sampleRate,
+            value: 0.20
+        )
+
+        precondition(!accumulator.append(from: buffer))
+        precondition(!accumulator.append(from: buffer))
+        refillBarrier.waitUntilBlocked()
+        precondition(!accumulator.append(from: buffer))
+        precondition(!accumulator.append(from: buffer))
+        precondition(
+            accumulator.append(from: buffer),
+            "spare exhaustion should emit one terminal signal"
+        )
+        precondition(
+            !accumulator.append(from: buffer),
+            "the storage-failure signal must not repeat"
+        )
+        precondition(!accumulator.limitReached)
+        precondition(accumulator.hasCaptureError)
+
+        let exhausted = accumulator.storageStatistics
+        precondition(exhausted.realtimeAllocationCount == 0)
+        precondition(exhausted.asynchronousRefillChunkCount == 0)
+        precondition(exhausted.spareChunkCount == 0)
+
+        let capture = accumulator.seal()
+        refillBarrier.unblock()
+        precondition(!capture.limitReached)
+        precondition(capture.hasCaptureError)
+        precondition(
+            !capture.captureIsComplete,
+            "controller metadata must reject a capture with dropped input"
+        )
+        precondition(capture.sampleCount == chunkFrameCount * 4)
+        let raw = try capture.consume()
+        precondition(raw.samples.count == capture.sampleCount)
+        precondition(raw.samples.allSatisfy { abs($0 - 0.20) < 0.000_001 })
+    }
+
+    private static func sealedCaptureTransfersAudioOnlyOnce() throws {
+        let sampleRate = 16_000.0
+        let frameCount = 64
+        let accumulator = DictateAudioAccumulator(
+            sampleRate: sampleRate,
+            maximumDuration: Double(frameCount) / sampleRate
+        )
+        guard let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: sampleRate,
+            channels: 1,
+            interleaved: false
+        ), let buffer = AVAudioPCMBuffer(
+            pcmFormat: format,
+            frameCapacity: AVAudioFrameCount(frameCount)
+        ), let channel = buffer.floatChannelData?[0] else {
+            preconditionFailure("Could not create a mono consumption test buffer")
+        }
+
+        buffer.frameLength = AVAudioFrameCount(frameCount)
+        let expected = (0..<frameCount).map { Float($0) / Float(frameCount) }
+        for frame in 0..<frameCount {
+            channel[frame] = expected[frame]
+        }
+        precondition(accumulator.append(from: buffer))
+
+        let capture = accumulator.seal()
+        let consumed = try capture.consume()
+        precondition(consumed.samples == expected, "consume should transfer captured PCM")
+        precondition(consumed.sampleRate == sampleRate)
+        precondition(consumed.duration == Double(frameCount) / sampleRate)
+
+        do {
+            _ = try capture.consume()
+            preconditionFailure("consume must transfer ownership only once")
+        } catch DictateAudioAccumulator.SealedCapture.ConsumptionError.alreadyFinalized {
+            // Expected; no zero-filled replacement recording is produced.
+        }
+    }
+
+    private static func unsupportedCaptureSampleRatesFailClosedWithoutTrapping() {
+        precondition(
+            DictateAudioAccumulator.maximumSupportedCaptureSampleRate == 96_000,
+            "capture should expose a sane hardware sample-rate ceiling"
+        )
+        precondition(
+            DictateAudioProcessor.maximumSupportedCaptureSampleRate
+                == DictateAudioAccumulator.maximumSupportedCaptureSampleRate
+        )
+
+        for sampleRate in [96_001.0, Double.infinity, Double.nan] {
+            let accumulator = DictateAudioAccumulator(sampleRate: sampleRate)
+            precondition(
+                accumulator.finish().samples.isEmpty,
+                "unsupported runtime formats should fail closed, not trap"
+            )
+        }
+
+        let unsupportedRaw = DictateRawAudio(
+            samples: [Float](repeating: 0, count: 19_201),
+            sampleRate: 96_001
+        )
+        do {
+            _ = try DictateAudioProcessor.prepare(unsupportedRaw)
+            preconditionFailure("unsupported processing rates should be rejected")
+        } catch DictateAudioProcessorError.invalidAudio {
+            // Expected.
+        } catch {
+            preconditionFailure("Unexpected sample-rate error: \(error)")
+        }
+    }
+
+    private static func acceptsQuietContinuousSpeechWithoutEdgeSilence() throws {
+        let sampleRate = 16_000.0
+        var samples: [Float] = []
+        appendTone(
+            duration: 0.50,
+            frequency: 220,
+            amplitude: 0.014, // Sine RMS is approximately -40 dBFS.
+            sampleRate: sampleRate,
+            to: &samples
+        )
+
+        let prepared = try DictateAudioProcessor.prepare(
+            DictateRawAudio(samples: samples, sampleRate: sampleRate)
+        )
+        precondition(
+            prepared.processedDuration > 0.45,
+            "quiet speech occupying both edges should pass energy VAD"
+        )
+    }
+
+    private static func wavHeaderUsesPCM16AndClipsSamples() throws {
+        let sampleRate = 16_000.0
+        let sampleCount = Int(sampleRate * 0.20)
+        let samples = (0..<sampleCount).map { index in
+            index.isMultiple(of: 2) ? Float(2) : Float(-2)
+        }
+        let prepared = try DictateAudioProcessor.prepare(
+            DictateRawAudio(samples: samples, sampleRate: sampleRate)
+        )
+        let data = prepared.data
+
+        precondition(data.count == 44 + sampleCount * 2)
+        precondition(Array(data[0..<4]) == Array("RIFF".utf8))
+        precondition(Array(data[8..<12]) == Array("WAVE".utf8))
+        precondition(Array(data[12..<16]) == Array("fmt ".utf8))
+        precondition(Array(data[36..<40]) == Array("data".utf8))
+        precondition(littleEndianUInt32(data, at: 4) == UInt32(data.count - 8))
+        precondition(littleEndianUInt32(data, at: 16) == 16)
+        precondition(littleEndianUInt16(data, at: 20) == 1)
+        precondition(littleEndianUInt16(data, at: 22) == 1)
+        precondition(littleEndianUInt32(data, at: 24) == 16_000)
+        precondition(littleEndianUInt32(data, at: 28) == 32_000)
+        precondition(littleEndianUInt16(data, at: 32) == 2)
+        precondition(littleEndianUInt16(data, at: 34) == 16)
+        precondition(littleEndianUInt32(data, at: 40) == UInt32(sampleCount * 2))
+        precondition(littleEndianInt16(data, at: 44) == .max)
+        precondition(littleEndianInt16(data, at: 46) == .min)
+
+        let decoded = try decode(data)
+        precondition(decoded.sampleRate == sampleRate)
+        precondition(decoded.samples.count == sampleCount)
+    }
+
+    private static func trimsOnlyEdgeSilenceAndProducesReadableWAV() throws {
+        let sourceSampleRate = 48_000.0
+        var samples: [Float] = []
+        appendSilence(duration: 0.50, sampleRate: sourceSampleRate, to: &samples)
+        appendTone(
+            duration: 0.34,
+            frequency: 220,
+            amplitude: 0.16,
+            sampleRate: sourceSampleRate,
+            to: &samples
+        )
+        appendSilence(duration: 0.45, sampleRate: sourceSampleRate, to: &samples)
+        appendTone(
+            duration: 0.34,
+            frequency: 330,
+            amplitude: 0.14,
+            sampleRate: sourceSampleRate,
+            to: &samples
+        )
+        appendSilence(duration: 0.50, sampleRate: sourceSampleRate, to: &samples)
+
+        let raw = DictateRawAudio(samples: samples, sampleRate: sourceSampleRate)
+        let prepared = try DictateAudioProcessor.prepare(raw)
+
+        precondition(prepared.format == "wav")
+        precondition(prepared.mimeType == "audio/wav")
+        precondition(!prepared.data.isEmpty, "WAV data should not be empty")
+        precondition(prepared.bytes == prepared.data.count)
+        precondition(
+            abs(prepared.originalDuration - raw.duration) < 0.000_001,
+            "original duration should be retained"
+        )
+        precondition(
+            prepared.processedDuration < raw.duration - 0.45,
+            "leading and trailing silence should be trimmed"
+        )
+        precondition(
+            prepared.processedDuration > 1.20,
+            "the internal pause must remain in the prepared audio"
+        )
+
+        let decoded = try decode(prepared.data)
+        precondition(decoded.sampleRate == 16_000, "WAV must be 16 kHz")
+        precondition(decoded.channelCount == 1, "WAV must be mono")
+        precondition(
+            decoded.formatID == kAudioFormatLinearPCM,
+            "WAV data must contain linear PCM"
+        )
+        precondition(!decoded.samples.isEmpty, "WAV should decode to PCM")
+        precondition(
+            abs(Double(decoded.samples.count) / decoded.sampleRate
+                - prepared.processedDuration) < 0.025,
+            "encoded duration should match prepared duration"
+        )
+
+        precondition(
+            rms(decoded.samples, from: 0.20, to: 0.40, sampleRate: decoded.sampleRate) > 0.05,
+            "the first speech-like region should remain"
+        )
+        precondition(
+            rms(decoded.samples, from: 0.60, to: 0.80, sampleRate: decoded.sampleRate) < 0.005,
+            "silence between speech regions should not be removed"
+        )
+        precondition(
+            rms(decoded.samples, from: 1.00, to: 1.20, sampleRate: decoded.sampleRate) > 0.04,
+            "the second speech-like region should remain"
+        )
+    }
+
+    private static func incrementalMatchesOfflineAcrossAwkwardBoundaries() async throws {
+        for sourceSampleRate in [44_100.0, 48_000.0] {
+            let sampleCount = Int(sourceSampleRate * 2.137) + 13
+            var samples: [Float] = []
+            samples.reserveCapacity(sampleCount)
+            for frame in 0..<sampleCount {
+                let time = Double(frame) / sourceSampleRate
+                let fundamental = sin(2 * Double.pi * 197 * time)
+                let harmonic = sin(2 * Double.pi * 389 * time)
+                samples.append(Float(0.12 * fundamental + 0.035 * harmonic))
+            }
+            let expectedTargetCount = Int(
+                (Double(sampleCount) * 16_000 / sourceSampleRate).rounded()
+            )
+            precondition(
+                !expectedTargetCount.isMultiple(of: 320),
+                "the fixture must exercise a partial final 20 ms block"
+            )
+
+            let offline = try DictateAudioProcessor.prepare(
+                DictateRawAudio(samples: samples, sampleRate: sourceSampleRate)
+            )
+            let accumulator = DictateAudioAccumulator(
+                sampleRate: sourceSampleRate,
+                maximumDuration: 3,
+                preparesIncrementally: true
+            )
+            let appendSizes = [997, 4_093, 511, 8_192, 1_307, 2_003]
+            var offset = 0
+            var appendIndex = 0
+            while offset < samples.count {
+                let count = min(
+                    appendSizes[appendIndex % appendSizes.count],
+                    samples.count - offset
+                )
+                let buffer = makeMonoBuffer(
+                    samples: samples[offset..<(offset + count)],
+                    sampleRate: sourceSampleRate
+                )
+                precondition(!accumulator.append(from: buffer))
+                offset += count
+                appendIndex += 1
+            }
+
+            let capture = accumulator.seal()
+            precondition(capture.captureIsComplete)
+            precondition(capture.sampleCount == samples.count)
+            let incremental = try await capture.prepare()
+            precondition(
+                incremental.data == offline.data,
+                "incremental and offline WAV bytes must match at \(sourceSampleRate) Hz"
+            )
+            precondition(
+                incremental.processedDuration == offline.processedDuration
+            )
+            precondition(
+                incremental.originalDuration == offline.originalDuration
+            )
+        }
+    }
+
+    private static func incrementalSilenceIsRejected() async {
+        let sampleRate = 48_000.0
+        let accumulator = DictateAudioAccumulator(
+            sampleRate: sampleRate,
+            maximumDuration: 2,
+            preparesIncrementally: true
+        )
+        let silence = makeMonoBuffer(
+            frameCount: Int(sampleRate),
+            sampleRate: sampleRate,
+            value: 0
+        )
+        precondition(!accumulator.append(from: silence))
+        let capture = accumulator.seal()
+        do {
+            _ = try await capture.prepare()
+            preconditionFailure("incremental silence should not be encoded")
+        } catch DictateAudioProcessorError.noMeaningfulSpeech {
+            // Expected.
+        } catch {
+            preconditionFailure("Unexpected incremental silence error: \(error)")
+        }
+    }
+
+    private static func cancellationReleasesIncrementalWorkerSafely() async {
+        let sampleRate = 16_000.0
+        let chunkFrameCount = Int(sampleRate * 0.75)
+        let processingBarrier = OneShotBlockingHook()
+        let workerTerminated = DispatchSemaphore(value: 0)
+        let accumulator = DictateAudioAccumulator(
+            sampleRate: sampleRate,
+            maximumDuration: 2,
+            preparesIncrementally: true,
+            testingHooks: .init(
+                incrementalPreparationWillProcessChunk: {
+                    processingBarrier.blockOnce()
+                },
+                incrementalPreparationDidTerminate: {
+                    workerTerminated.signal()
+                }
+            )
+        )
+        let buffer = makeMonoBuffer(
+            frameCount: chunkFrameCount,
+            sampleRate: sampleRate,
+            value: 0.20
+        )
+
+        precondition(!accumulator.append(from: buffer))
+        processingBarrier.waitUntilBlocked()
+        let capture = accumulator.seal()
+        let task = Task {
+            try await capture.prepare()
+        }
+        await Task.yield()
+        task.cancel()
+        do {
+            _ = try await task.value
+            preconditionFailure("cancelled incremental preparation should throw")
+        } catch is CancellationError {
+            // The capture may release its raw references while the worker still
+            // owns the selected chunk; that ownership must remain safe.
+        } catch {
+            preconditionFailure("Unexpected cancellation error: \(error)")
+        }
+
+        processingBarrier.unblock()
+        wait(workerTerminated, message: "cancelled worker did not terminate")
+    }
+
+    private static func rejectsSilence() {
+        let sampleRate = 16_000.0
+        let raw = DictateRawAudio(
+            samples: [Float](repeating: 0, count: Int(sampleRate)),
+            sampleRate: sampleRate
+        )
+        do {
+            _ = try DictateAudioProcessor.prepare(raw)
+            preconditionFailure("silence should not be encoded")
+        } catch DictateAudioProcessorError.noMeaningfulSpeech {
+            // Expected.
+        } catch {
+            preconditionFailure("Unexpected silence error: \(error)")
+        }
+    }
+
+    private static func rejectsNonfiniteSamples() {
+        let sampleRate = 16_000.0
+        var samples = [Float](repeating: 0.2, count: Int(sampleRate * 0.20))
+        samples[samples.count / 2] = .nan
+        do {
+            _ = try DictateAudioProcessor.prepare(
+                DictateRawAudio(samples: samples, sampleRate: sampleRate)
+            )
+            preconditionFailure("nonfinite samples must not reach the WAV payload")
+        } catch DictateAudioProcessorError.invalidAudio {
+            // Expected.
+        } catch {
+            preconditionFailure("Unexpected nonfinite-audio error: \(error)")
+        }
+    }
+
+    private static func rejectsShortTransient() {
+        let sampleRate = 16_000.0
+        var samples: [Float] = []
+        appendSilence(duration: 0.47, sampleRate: sampleRate, to: &samples)
+        appendTone(
+            duration: 0.060,
+            frequency: 2_000,
+            amplitude: 0.9,
+            sampleRate: sampleRate,
+            to: &samples
+        )
+        appendSilence(duration: 0.47, sampleRate: sampleRate, to: &samples)
+
+        do {
+            _ = try DictateAudioProcessor.prepare(
+                DictateRawAudio(samples: samples, sampleRate: sampleRate)
+            )
+            preconditionFailure("a 60 ms click-like transient is not speech")
+        } catch DictateAudioProcessorError.noMeaningfulSpeech {
+            // Expected.
+        } catch {
+            preconditionFailure("Unexpected transient error: \(error)")
+        }
+    }
+
+    private static func rejectsOverlongMetadataWithoutAllocatingFiveMinutes() {
+        let raw = DictateRawAudio(
+            samples: [0],
+            sampleRate: 16_000,
+            duration: DictateAudioProcessor.maximumDuration + 1
+        )
+        do {
+            _ = try DictateAudioProcessor.prepare(raw)
+            preconditionFailure("overlong recordings should be rejected")
+        } catch DictateAudioProcessorError.recordingTooLong {
+            // Expected.
+        } catch {
+            preconditionFailure("Unexpected duration-cap error: \(error)")
+        }
+    }
+
+    private static func appendSilence(
+        duration: TimeInterval,
+        sampleRate: Double,
+        to samples: inout [Float]
+    ) {
+        samples.append(
+            contentsOf: repeatElement(0, count: Int(duration * sampleRate))
+        )
+    }
+
+    private static func appendTone(
+        duration: TimeInterval,
+        frequency: Double,
+        amplitude: Float,
+        sampleRate: Double,
+        to samples: inout [Float]
+    ) {
+        let count = Int(duration * sampleRate)
+        for frame in 0..<count {
+            let phase = 2 * Double.pi * frequency * Double(frame) / sampleRate
+            samples.append(amplitude * Float(sin(phase)))
+        }
+    }
+
+    private static func makeMonoBuffer(
+        frameCount: Int,
+        sampleRate: Double,
+        value: Float
+    ) -> AVAudioPCMBuffer {
+        guard let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: sampleRate,
+            channels: 1,
+            interleaved: false
+        ), let buffer = AVAudioPCMBuffer(
+            pcmFormat: format,
+            frameCapacity: AVAudioFrameCount(frameCount)
+        ), let channel = buffer.floatChannelData?[0] else {
+            preconditionFailure("Could not create a mono test buffer")
+        }
+        buffer.frameLength = AVAudioFrameCount(frameCount)
+        for frame in 0..<frameCount {
+            channel[frame] = value
+        }
+        return buffer
+    }
+
+    private static func makeMonoBuffer(
+        samples: ArraySlice<Float>,
+        sampleRate: Double
+    ) -> AVAudioPCMBuffer {
+        guard let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: sampleRate,
+            channels: 1,
+            interleaved: false
+        ), let buffer = AVAudioPCMBuffer(
+            pcmFormat: format,
+            frameCapacity: AVAudioFrameCount(samples.count)
+        ), let channel = buffer.floatChannelData?[0] else {
+            preconditionFailure("Could not create a sliced mono test buffer")
+        }
+        buffer.frameLength = AVAudioFrameCount(samples.count)
+        for (destination, sample) in samples.enumerated() {
+            channel[destination] = sample
+        }
+        return buffer
+    }
+
+    private static func wait(
+        _ semaphore: DispatchSemaphore,
+        message: String
+    ) {
+        precondition(
+            semaphore.wait(timeout: .now() + .seconds(5)) == .success,
+            message
+        )
+    }
+
+    private final class OneShotBlockingHook: @unchecked Sendable {
+        private let lock = NSLock()
+        private let entered = DispatchSemaphore(value: 0)
+        private let release = DispatchSemaphore(value: 0)
+        private var hasBlocked = false
+
+        func blockOnce() {
+            lock.lock()
+            let shouldBlock = !hasBlocked
+            hasBlocked = true
+            lock.unlock()
+            guard shouldBlock else { return }
+
+            entered.signal()
+            precondition(
+                release.wait(timeout: .now() + .seconds(5)) == .success,
+                "timed out releasing the refill barrier"
+            )
+        }
+
+        func waitUntilBlocked() {
+            wait(entered, message: "refill did not reach its allocation barrier")
+        }
+
+        func unblock() {
+            release.signal()
+        }
+    }
+
+    private final class LockedValue<Value>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage: Value?
+
+        func store(_ value: Value) {
+            lock.lock()
+            storage = value
+            lock.unlock()
+        }
+
+        func load() -> Value? {
+            lock.lock()
+            defer { lock.unlock() }
+            return storage
+        }
+    }
+
+    private static func finishOffMainThread(
+        _ capture: DictateAudioAccumulator.SealedCapture
+    ) -> DictateRawAudio {
+        let result = LockedValue<DictateRawAudio>()
+        let finished = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            precondition(!Thread.isMainThread, "flattening must stay off the main thread")
+            result.store(capture.finish())
+            finished.signal()
+        }
+        precondition(
+            finished.wait(timeout: .now() + .seconds(5)) == .success,
+            "background flattening timed out"
+        )
+        guard let audio = result.load() else {
+            preconditionFailure("background flattening returned no audio")
+        }
+        return audio
+    }
+
+    private struct DecodedAudio {
+        let samples: [Float]
+        let sampleRate: Double
+        let channelCount: AVAudioChannelCount
+        let formatID: AudioFormatID
+    }
+
+    private static func decode(_ data: Data) throws -> DecodedAudio {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "super-dictate-audio-test-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700]
+        )
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let url = directory.appendingPathComponent("prepared.wav")
+        try data.write(to: url, options: .atomic)
+        let file = try AVAudioFile(forReading: url)
+        let frameCapacity = AVAudioFrameCount(file.length)
+        guard frameCapacity > 0,
+              let buffer = AVAudioPCMBuffer(
+                  pcmFormat: file.processingFormat,
+                  frameCapacity: frameCapacity
+              ) else {
+            preconditionFailure("Could not create a WAV decode buffer")
+        }
+        try file.read(into: buffer)
+        guard let channel = buffer.floatChannelData?[0] else {
+            preconditionFailure("Decoded WAV is not Float32 PCM")
+        }
+
+        return DecodedAudio(
+            samples: Array(
+                UnsafeBufferPointer(
+                    start: channel,
+                    count: Int(buffer.frameLength)
+                )
+            ),
+            sampleRate: file.processingFormat.sampleRate,
+            channelCount: file.fileFormat.channelCount,
+            formatID: file.fileFormat.streamDescription.pointee.mFormatID
+        )
+    }
+
+    private static func littleEndianUInt16(_ data: Data, at offset: Int) -> UInt16 {
+        precondition(offset >= 0 && offset + 2 <= data.count)
+        return UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+    }
+
+    private static func littleEndianUInt32(_ data: Data, at offset: Int) -> UInt32 {
+        precondition(offset >= 0 && offset + 4 <= data.count)
+        return UInt32(data[offset])
+            | (UInt32(data[offset + 1]) << 8)
+            | (UInt32(data[offset + 2]) << 16)
+            | (UInt32(data[offset + 3]) << 24)
+    }
+
+    private static func littleEndianInt16(_ data: Data, at offset: Int) -> Int16 {
+        Int16(bitPattern: littleEndianUInt16(data, at: offset))
+    }
+
+    private static func rms(
+        _ samples: [Float],
+        from startTime: TimeInterval,
+        to endTime: TimeInterval,
+        sampleRate: Double
+    ) -> Double {
+        let start = min(samples.count, max(0, Int(startTime * sampleRate)))
+        let end = min(samples.count, max(start, Int(endTime * sampleRate)))
+        precondition(end > start, "RMS test window must contain audio")
+        var sum = 0.0
+        for sample in samples[start..<end] {
+            sum += Double(sample * sample)
+        }
+        return sqrt(sum / Double(end - start))
+    }
+}

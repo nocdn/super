@@ -60,18 +60,6 @@ nonisolated enum SnapPreferenceKey {
     static let pickColorShortcut = "snap.shortcuts.pick-color"
 }
 
-nonisolated enum RecordingFrameRate: Int, CaseIterable, Identifiable, Sendable {
-    case fps15 = 15
-    case fps24 = 24
-    case fps30 = 30
-    case fps60 = 60
-
-    static let defaultValue: Self = .fps60
-
-    var id: Int { rawValue }
-    var displayName: String { "\(rawValue) FPS" }
-}
-
 nonisolated enum RecordingFormat: String, CaseIterable, Identifiable, Sendable {
     case mp4
     case gif
@@ -628,6 +616,7 @@ final class AppSettings: ObservableObject {
     private init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         Self.preserveExistingOptionZAssignment(in: defaults)
+        Self.clearReservedMeasurementHistoryShortcuts(in: defaults)
         defaults.register(defaults: [
             SnapPreferenceKey.restorePreviewAfterDrop: false,
             SnapPreferenceKey.dismissPreviewAfterPaste: true,
@@ -981,6 +970,29 @@ final class AppSettings: ObservableObject {
                 encodedShortcut(nil),
                 forKey: SnapPreferenceKey.pickColorShortcut
             )
+        }
+    }
+
+    private static func clearReservedMeasurementHistoryShortcuts(in defaults: UserDefaults) {
+        let keys = [
+            SnapPreferenceKey.measureShortcut,
+            SnapPreferenceKey.restoreLastMeasurementShortcut,
+            SnapPreferenceKey.screenshotScreenShortcut,
+            SnapPreferenceKey.screenshotSelectionShortcut,
+            SnapPreferenceKey.screenshotWindowShortcut,
+            SnapPreferenceKey.screenshotPageShortcut,
+            SnapPreferenceKey.screenshotFullPageShortcut,
+            SnapPreferenceKey.selectionRecordingShortcut,
+            SnapPreferenceKey.fullScreenRecordingShortcut,
+            SnapPreferenceKey.alternateRecordingFormatShortcut,
+            SnapPreferenceKey.recognizeTextShortcut,
+            SnapPreferenceKey.pickColorShortcut,
+        ]
+        for key in keys {
+            guard let data = defaults.data(forKey: key),
+                  let stored = try? JSONDecoder().decode(StoredAppShortcut.self, from: data),
+                  stored.shortcut?.isMeasurementHistoryShortcut == true else { continue }
+            defaults.set(encodedShortcut(nil), forKey: key)
         }
     }
 

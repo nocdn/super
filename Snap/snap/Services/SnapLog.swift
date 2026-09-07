@@ -43,6 +43,10 @@ nonisolated enum SnapLog {
         category.logger.info("\(message, privacy: .public)")
     }
 
+    static func notice(_ category: Category, _ message: String) {
+        category.logger.notice("\(message, privacy: .public)")
+    }
+
     static func warning(_ category: Category, _ message: String) {
         category.logger.warning("\(message, privacy: .public)")
     }

@@ -6,6 +6,7 @@
 //
 
 import AppKit
+import SharedUI
 
 nonisolated enum PillChrome {
     static let previewOutline = NSColor(
@@ -14,43 +15,23 @@ nonisolated enum PillChrome {
         blue: 202 / 255,
         alpha: 1
     )
-    static let fill = NSColor(
-        srgbRed: 251 / 255,
-        green: 251 / 255,
-        blue: 251 / 255,
-        alpha: 1
-    )
-    static let outline = NSColor(
-        srgbRed: 229 / 255,
-        green: 229 / 255,
-        blue: 229 / 255,
-        alpha: 1
-    )
-    static let labelColor = NSColor(
-        srgbRed: 51 / 255,
-        green: 51 / 255,
-        blue: 51 / 255,
-        alpha: 1
-    )
-    static let outlineWidth: CGFloat = 1
-    static let horizontalPadding: CGFloat = 8
-    static let verticalPadding: CGFloat = 3
+    static var fill: NSColor { CursorPillChrome.fill }
+    static var outline: NSColor { CursorPillChrome.outline }
+    static var labelColor: NSColor { CursorPillChrome.labelColor }
+    static let outlineWidth = CursorPillChrome.outlineWidth
+    static let horizontalPadding = CursorPillChrome.horizontalPadding
+    static let verticalPadding = CursorPillChrome.verticalPadding
 
     static func drawCapsule(
         in bounds: CGRect,
         fillColor: NSColor = fill,
         outlineColor: NSColor = outline
     ) {
-        let path = NSBezierPath(
-            roundedRect: bounds,
-            xRadius: bounds.height / 2,
-            yRadius: bounds.height / 2
+        CursorPillChrome.drawCapsule(
+            in: bounds,
+            fillColor: fillColor,
+            outlineColor: outlineColor
         )
-        fillColor.setFill()
-        path.fill()
-        outlineColor.setStroke()
-        path.lineWidth = outlineWidth
-        path.stroke()
     }
 
     static func drawPreviewChrome(in bounds: CGRect) {
@@ -59,12 +40,12 @@ nonisolated enum PillChrome {
 
     @MainActor
     static func configureShadow(_ view: NSView, opacity: Float? = nil) {
-        view.wantsLayer = true
-        view.layer?.masksToBounds = false
-        view.layer?.shadowColor = NSColor.black.cgColor
-        view.layer?.shadowOpacity = opacity ?? ScreenshotFeedbackStyle.chromeShadowOpacity
-        view.layer?.shadowRadius = ScreenshotFeedbackStyle.chromeShadowRadius
-        view.layer?.shadowOffset = ScreenshotFeedbackStyle.chromeShadowOffset
+        CursorPillChrome.configureShadow(
+            view,
+            opacity: opacity ?? ScreenshotFeedbackStyle.chromeShadowOpacity,
+            radius: ScreenshotFeedbackStyle.chromeShadowRadius,
+            offset: ScreenshotFeedbackStyle.chromeShadowOffset
+        )
     }
 }
 

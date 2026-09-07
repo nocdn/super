@@ -293,7 +293,7 @@ private struct RecordingSettingsView: View {
 
             SettingsMenuRow(
                 title: "Frames per second",
-                subtitle: "Controls how smoothly screen recordings play.",
+                subtitle: "Sets the maximum recording frame rate. 120 FPS requires a 120 Hz display; GIF exports use up to 50 FPS.",
                 selection: $settings.recordingFrameRate
             ) {
                 ForEach(RecordingFrameRate.allCases) { frameRate in

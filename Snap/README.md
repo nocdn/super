@@ -79,7 +79,7 @@ Run the color-format regression test after changing color conversion code:
 1. Click the **ruler** icon in the menu bar → **Start Measuring**, or press **⌥M**.
 2. Move the cursor over any UI — the pink box snaps to nearest edges.
 3. **Drag** loosely around an element; the selection animates inward to its detected edges.
-4. A plain click does nothing.
+4. Click to hold the currently visible ray measurement.
 5. **Esc** or **⌥M** to exit.
 
 Open **Settings…** from the menu bar (or press `⌘,`) to customize the three
@@ -104,10 +104,12 @@ the total.
 | `Esc` | Exit |
 | `⌘⇧4` | Recognize text in an exact blue selection → clipboard |
 | `⌘⇧7` | Draw an exact purple selection → start recording |
-| Click | No action |
+| Click | Hold the visible ray measurement |
 | Drag | Smart selection that shrink-wraps to detected edges |
+| Hold `X` / `Y` | Show only the horizontal / vertical ray; click to hold it |
 | `H` / `V` | Add horizontal / vertical guide |
-| `X` | Remove nearest guide |
+| Click a held measurement pill | Remove that measurement |
+| `⌘Z` / `⌘Y` | Undo / redo measurement and guide changes |
 | `⇧H` / `⇧V` | Hold horizontal / vertical distance |
 | `B` | Hold current box |
 | `⌘S` | Capture clean asset → Desktop + clipboard; while recording, stop and save (plus auto-copy when enabled) |

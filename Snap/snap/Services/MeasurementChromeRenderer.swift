@@ -60,26 +60,36 @@ nonisolated enum MeasurementChromeRenderer {
         box: CGRect,
         color: NSColor,
         lineWidth: CGFloat = rayLineWidth,
-        drawCaps: Bool = true
+        drawCaps: Bool = true,
+        horizontalProgress: CGFloat = 1,
+        verticalProgress: CGFloat = 1
     ) {
-        strokeLine(
-            from: CGPoint(x: box.minX, y: cursor.y),
-            to: CGPoint(x: box.maxX, y: cursor.y),
-            color: color,
-            lineWidth: lineWidth
-        )
-        strokeLine(
-            from: CGPoint(x: cursor.x, y: box.minY),
-            to: CGPoint(x: cursor.x, y: box.maxY),
-            color: color,
-            lineWidth: lineWidth
-        )
+        let horizontalProgress = min(1, max(0, horizontalProgress))
+        let verticalProgress = min(1, max(0, verticalProgress))
+        if horizontalProgress > 0.001 {
+            strokeLine(
+                from: CGPoint(x: box.minX, y: cursor.y),
+                to: CGPoint(x: box.maxX, y: cursor.y),
+                color: color.withAlphaComponent(color.alphaComponent * horizontalProgress),
+                lineWidth: lineWidth
+            )
+        }
+        if verticalProgress > 0.001 {
+            strokeLine(
+                from: CGPoint(x: cursor.x, y: box.minY),
+                to: CGPoint(x: cursor.x, y: box.maxY),
+                color: color.withAlphaComponent(color.alphaComponent * verticalProgress),
+                lineWidth: lineWidth
+            )
+        }
         guard drawCaps else { return }
         drawSnapRayCaps(
             cursor: cursor,
             box: box,
             color: color,
-            lineWidth: lineWidth
+            lineWidth: lineWidth,
+            horizontalProgress: horizontalProgress,
+            verticalProgress: verticalProgress
         )
     }
 
@@ -88,15 +98,24 @@ nonisolated enum MeasurementChromeRenderer {
         box: CGRect,
         color: NSColor,
         lineWidth: CGFloat = rayLineWidth,
-        progress: CGFloat = 1
+        progress: CGFloat = 1,
+        horizontalProgress: CGFloat = 1,
+        verticalProgress: CGFloat = 1
     ) {
         let progress = min(1, max(0, progress))
         guard progress > 0.001 else { return }
-        let cap = MeasurementRayStyle.capHalfLength * progress
-        strokeHorizontalCap(at: CGPoint(x: cursor.x, y: box.maxY), half: cap, color: color, lineWidth: lineWidth)
-        strokeHorizontalCap(at: CGPoint(x: cursor.x, y: box.minY), half: cap, color: color, lineWidth: lineWidth)
-        strokeVerticalCap(at: CGPoint(x: box.minX, y: cursor.y), half: cap, color: color, lineWidth: lineWidth)
-        strokeVerticalCap(at: CGPoint(x: box.maxX, y: cursor.y), half: cap, color: color, lineWidth: lineWidth)
+        let horizontalProgress = min(1, max(0, horizontalProgress))
+        let verticalProgress = min(1, max(0, verticalProgress))
+        if verticalProgress > 0.001 {
+            let cap = MeasurementRayStyle.capHalfLength * progress * verticalProgress
+            strokeHorizontalCap(at: CGPoint(x: cursor.x, y: box.maxY), half: cap, color: color, lineWidth: lineWidth)
+            strokeHorizontalCap(at: CGPoint(x: cursor.x, y: box.minY), half: cap, color: color, lineWidth: lineWidth)
+        }
+        if horizontalProgress > 0.001 {
+            let cap = MeasurementRayStyle.capHalfLength * progress * horizontalProgress
+            strokeVerticalCap(at: CGPoint(x: box.minX, y: cursor.y), half: cap, color: color, lineWidth: lineWidth)
+            strokeVerticalCap(at: CGPoint(x: box.maxX, y: cursor.y), half: cap, color: color, lineWidth: lineWidth)
+        }
     }
 
     static func drawLabel(_ text: String, in box: CGRect, color: NSColor) {
@@ -118,5 +137,72 @@ nonisolated enum MeasurementChromeRenderer {
             CGRect(x: point.x, y: point.y, width: size.width + 10, height: size.height + 5),
             to: frame
         )
+    }
+
+    static func heldMeasurementPillFrame(
+        _ measurement: HeldMeasurement,
+        clampTo displayFrame: CGRect
+    ) -> CGRect {
+        switch measurement.kind {
+        case .horizontal(let y, let x1, let x2, _):
+            return labelFrame(
+                measurement.label,
+                near: CGPoint(x: (x1 + x2) / 2, y: y + 8),
+                clampTo: displayFrame
+            )
+        case .vertical(let x, let y1, let y2, _):
+            return labelFrame(
+                measurement.label,
+                near: CGPoint(x: x + 10, y: (y1 + y2) / 2),
+                clampTo: displayFrame
+            )
+        case .box(let bounds):
+            let cursor = CGPoint(x: bounds.rect.midX, y: bounds.rect.midY)
+            return MeasurementPillLayout.measurementPillFrame(
+                for: measurement.label,
+                near: CGPoint(x: cursor.x + 14, y: cursor.y + 14),
+                clampTo: displayFrame
+            )
+        case .pinnedSnap(let cursor, _, _):
+            return MeasurementPillLayout.measurementPillFrame(
+                for: measurement.label,
+                near: CGPoint(x: cursor.x + 14, y: cursor.y + 14),
+                clampTo: displayFrame
+            )
+        }
+    }
+
+    static func heldMeasurementIsVisible(
+        _ measurement: HeldMeasurement,
+        on displayFrame: CGRect,
+        allowAcrossDisplays: Bool
+    ) -> Bool {
+        if case .pinnedSnap(let cursor, _, _) = measurement.kind {
+            return displayFrame.contains(cursor)
+        }
+        let geometry: (anchor: CGPoint, footprint: CGRect)
+        switch measurement.kind {
+        case .horizontal(let y, let x1, let x2, _):
+            geometry = (
+                CGPoint(x: (x1 + x2) / 2, y: y),
+                CGRect(x: min(x1, x2), y: y - 1, width: abs(x2 - x1), height: 2)
+            )
+        case .vertical(let x, let y1, let y2, _):
+            geometry = (
+                CGPoint(x: x, y: (y1 + y2) / 2),
+                CGRect(x: x - 1, y: min(y1, y2), width: 2, height: abs(y2 - y1))
+            )
+        case .box(let bounds):
+            geometry = (
+                CGPoint(x: bounds.rect.midX, y: bounds.rect.midY),
+                bounds.rect
+            )
+        case .pinnedSnap(let cursor, let bounds, _):
+            geometry = (cursor, bounds.rect)
+        }
+        if allowAcrossDisplays {
+            return geometry.footprint.intersects(displayFrame)
+        }
+        return displayFrame.contains(geometry.anchor)
     }
 }

@@ -53,6 +53,10 @@ nonisolated enum HeldMeasurementScreenshotRenderer {
         let captureFrame = captureFrame.standardized
         let displayFrame = displayFrame.standardized
         let relevantMeasurements = measurements.filter {
+            if case .pinnedSnap(let cursor, _, _) = $0.kind,
+               !displayFrame.contains(cursor) {
+                return false
+            }
             if !allowAcrossDisplays,
                !displayFrame.contains(anchor(for: $0)) {
                 return false
@@ -138,7 +142,7 @@ nonisolated enum HeldMeasurementScreenshotRenderer {
         }
 
         switch measurement.kind {
-        case .horizontal(let y, let x1, let x2):
+        case .horizontal(let y, let x1, let x2, let drawsCaps):
             let globalLine = CGRect(
                 x: min(x1, x2),
                 y: y - 1.5,
@@ -152,8 +156,10 @@ nonisolated enum HeldMeasurementScreenshotRenderer {
             switch layer {
             case .linework:
                 MeasurementChromeRenderer.strokeLine(from: p1, to: p2, color: heldColor)
-                MeasurementChromeRenderer.strokeVerticalCap(at: p1, half: 6, color: heldColor)
-                MeasurementChromeRenderer.strokeVerticalCap(at: p2, half: 6, color: heldColor)
+                if drawsCaps {
+                    MeasurementChromeRenderer.strokeVerticalCap(at: p1, half: 6, color: heldColor)
+                    MeasurementChromeRenderer.strokeVerticalCap(at: p2, half: 6, color: heldColor)
+                }
             case .labels:
                 drawLabel(
                     measurement.label,
@@ -163,7 +169,7 @@ nonisolated enum HeldMeasurementScreenshotRenderer {
                 )
             }
 
-        case .vertical(let x, let y1, let y2):
+        case .vertical(let x, let y1, let y2, let drawsCaps):
             let globalLine = CGRect(
                 x: x - 1.5,
                 y: min(y1, y2),
@@ -177,8 +183,10 @@ nonisolated enum HeldMeasurementScreenshotRenderer {
             switch layer {
             case .linework:
                 MeasurementChromeRenderer.strokeLine(from: p1, to: p2, color: heldColor)
-                MeasurementChromeRenderer.strokeHorizontalCap(at: p1, half: 6, color: heldColor)
-                MeasurementChromeRenderer.strokeHorizontalCap(at: p2, half: 6, color: heldColor)
+                if drawsCaps {
+                    MeasurementChromeRenderer.strokeHorizontalCap(at: p1, half: 6, color: heldColor)
+                    MeasurementChromeRenderer.strokeHorizontalCap(at: p2, half: 6, color: heldColor)
+                }
             case .labels:
                 drawLabel(
                     measurement.label,
@@ -202,7 +210,9 @@ nonisolated enum HeldMeasurementScreenshotRenderer {
             )
 
         case .pinnedSnap(let cursor, let bounds, let drawsRayCaps):
-            guard bounds.rect.intersects(displayFrame) else { return }
+            guard displayFrame.contains(cursor), bounds.rect.intersects(displayFrame) else {
+                return
+            }
             drawSnapCross(
                 cursorGlobal: cursor,
                 measurementBounds: bounds,
@@ -301,7 +311,7 @@ nonisolated enum HeldMeasurementScreenshotRenderer {
         displayFrame: CGRect
     ) -> CGRect {
         switch measurement.kind {
-        case .horizontal(let y, let x1, let x2):
+        case .horizontal(let y, let x1, let x2, _):
             let line = CGRect(
                 x: min(x1, x2) - 6,
                 y: y - 6,
@@ -315,7 +325,7 @@ nonisolated enum HeldMeasurementScreenshotRenderer {
             )
             return line.union(label).intersection(displayFrame)
 
-        case .vertical(let x, let y1, let y2):
+        case .vertical(let x, let y1, let y2, _):
             let line = CGRect(
                 x: x - 6,
                 y: min(y1, y2) - 6,
@@ -347,9 +357,9 @@ nonisolated enum HeldMeasurementScreenshotRenderer {
 
     private static func anchor(for measurement: HeldMeasurement) -> CGPoint {
         switch measurement.kind {
-        case .horizontal(let y, let x1, let x2):
+        case .horizontal(let y, let x1, let x2, _):
             return CGPoint(x: (x1 + x2) / 2, y: y)
-        case .vertical(let x, let y1, let y2):
+        case .vertical(let x, let y1, let y2, _):
             return CGPoint(x: x, y: (y1 + y2) / 2)
         case .box(let bounds):
             return CGPoint(x: bounds.rect.midX, y: bounds.rect.midY)

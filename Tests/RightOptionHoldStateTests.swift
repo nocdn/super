@@ -1,0 +1,326 @@
+import Foundation
+
+@main
+private enum RightOptionHoldStateTests {
+    static func main() {
+        normalReleaseWaitsForToggleGrace()
+        secondPressLatchesUntilThirdPress()
+        nonExclusiveSecondPressCancels()
+        otherInputSuppressesUntilRelease()
+        otherInputEndsActiveHold()
+        disablingEndsEveryActivePhase()
+        explicitCancellationDoesNotCompleteHold()
+        physicalStateReconciliation()
+        holdAdmissionBlocksProcessing()
+        captureStartPolicy()
+        completionRequiresActiveCapture()
+        print("Right Option hold state tests passed")
+    }
+
+    private static func normalReleaseWaitsForToggleGrace() {
+        var state = RightOptionHoldState()
+        expect(state.setEnabled(true), equals: [])
+        expect(
+            state.rightOptionChanged(isDown: true, isExclusiveModifier: true),
+            equals: [.begin]
+        )
+        expect(state.isActive, equals: true)
+        expect(
+            state.rightOptionChanged(isDown: false, isExclusiveModifier: true),
+            equals: [.scheduleEnd]
+        )
+        expect(state.isActive, equals: true)
+        expect(state.completionDelayElapsed(), equals: [.end(.released)])
+        expect(state.isActive, equals: false)
+        expect(state.completionDelayElapsed(), equals: [])
+    }
+
+    private static func secondPressLatchesUntilThirdPress() {
+        var state = RightOptionHoldState()
+        _ = state.setEnabled(true)
+        expect(
+            state.rightOptionChanged(isDown: true, isExclusiveModifier: true),
+            equals: [.begin]
+        )
+        expect(
+            state.rightOptionChanged(isDown: false, isExclusiveModifier: false),
+            equals: [.scheduleEnd]
+        )
+        expect(
+            state.rightOptionChanged(isDown: true, isExclusiveModifier: true),
+            equals: [.cancelScheduledEnd, .latch]
+        )
+        expect(state.completionDelayElapsed(), equals: [])
+        expect(
+            state.rightOptionChanged(isDown: false, isExclusiveModifier: false),
+            equals: []
+        )
+        expect(state.isActive, equals: true)
+        expect(
+            state.rightOptionChanged(isDown: true, isExclusiveModifier: true),
+            equals: [.end(.released)]
+        )
+        expect(state.isActive, equals: false)
+        expect(
+            state.rightOptionChanged(isDown: false, isExclusiveModifier: false),
+            equals: []
+        )
+        expect(
+            state.rightOptionChanged(isDown: true, isExclusiveModifier: true),
+            equals: [.begin]
+        )
+    }
+
+    private static func nonExclusiveSecondPressCancels() {
+        var state = RightOptionHoldState()
+        _ = state.setEnabled(true)
+        _ = state.rightOptionChanged(isDown: true, isExclusiveModifier: true)
+        _ = state.rightOptionChanged(isDown: false, isExclusiveModifier: false)
+        expect(
+            state.rightOptionChanged(isDown: true, isExclusiveModifier: false),
+            equals: [.cancelScheduledEnd, .end(.cancelled)]
+        )
+        expect(state.completionDelayElapsed(), equals: [])
+        expect(
+            state.rightOptionChanged(isDown: false, isExclusiveModifier: false),
+            equals: []
+        )
+    }
+
+    private static func otherInputSuppressesUntilRelease() {
+        var state = RightOptionHoldState()
+        _ = state.setEnabled(true)
+        expect(
+            state.rightOptionChanged(isDown: true, isExclusiveModifier: false),
+            equals: []
+        )
+        expect(state.otherInputWhileHeld(), equals: [])
+        expect(
+            state.rightOptionChanged(isDown: false, isExclusiveModifier: false),
+            equals: []
+        )
+        expect(
+            state.rightOptionChanged(isDown: true, isExclusiveModifier: true),
+            equals: [.begin]
+        )
+    }
+
+    private static func disablingEndsEveryActivePhase() {
+        var state = RightOptionHoldState()
+        _ = state.setEnabled(true)
+        _ = state.rightOptionChanged(isDown: true, isExclusiveModifier: true)
+        expect(state.setEnabled(false), equals: [.end(.cancelled)])
+        expect(state.isActive, equals: false)
+
+        var pendingState = RightOptionHoldState()
+        _ = pendingState.setEnabled(true)
+        _ = pendingState.rightOptionChanged(isDown: true, isExclusiveModifier: true)
+        _ = pendingState.rightOptionChanged(isDown: false, isExclusiveModifier: false)
+        expect(
+            pendingState.setEnabled(false),
+            equals: [.cancelScheduledEnd, .end(.cancelled)]
+        )
+
+        var latchedState = RightOptionHoldState()
+        _ = latchedState.setEnabled(true)
+        _ = latchedState.rightOptionChanged(isDown: true, isExclusiveModifier: true)
+        _ = latchedState.rightOptionChanged(isDown: false, isExclusiveModifier: false)
+        _ = latchedState.rightOptionChanged(isDown: true, isExclusiveModifier: true)
+        _ = latchedState.rightOptionChanged(isDown: false, isExclusiveModifier: false)
+        expect(latchedState.setEnabled(false), equals: [.end(.cancelled)])
+    }
+
+    private static func otherInputEndsActiveHold() {
+        var state = RightOptionHoldState()
+        _ = state.setEnabled(true)
+        _ = state.rightOptionChanged(isDown: true, isExclusiveModifier: true)
+        expect(state.otherInputWhileHeld(), equals: [.end(.cancelled)])
+        expect(state.completionDelayElapsed(), equals: [])
+    }
+
+    private static func explicitCancellationDoesNotCompleteHold() {
+        var state = RightOptionHoldState()
+        _ = state.setEnabled(true)
+        _ = state.rightOptionChanged(isDown: true, isExclusiveModifier: true)
+        expect(
+            state.cancelUntilRelease(rightOptionIsDown: true),
+            equals: [.end(.cancelled)]
+        )
+        expect(
+            state.rightOptionChanged(isDown: false, isExclusiveModifier: false),
+            equals: []
+        )
+
+        var physicallyReleasedState = RightOptionHoldState()
+        _ = physicallyReleasedState.setEnabled(true)
+        _ = physicallyReleasedState.rightOptionChanged(
+            isDown: true,
+            isExclusiveModifier: true
+        )
+        _ = physicallyReleasedState.rightOptionChanged(
+            isDown: false,
+            isExclusiveModifier: false
+        )
+        expect(
+            physicallyReleasedState.cancelUntilRelease(rightOptionIsDown: false),
+            equals: [.cancelScheduledEnd, .end(.cancelled)]
+        )
+
+        var latchedState = RightOptionHoldState()
+        _ = latchedState.setEnabled(true)
+        _ = latchedState.rightOptionChanged(isDown: true, isExclusiveModifier: true)
+        _ = latchedState.rightOptionChanged(isDown: false, isExclusiveModifier: false)
+        _ = latchedState.rightOptionChanged(isDown: true, isExclusiveModifier: true)
+        _ = latchedState.rightOptionChanged(isDown: false, isExclusiveModifier: false)
+        expect(
+            latchedState.cancelUntilRelease(rightOptionIsDown: false),
+            equals: [.end(.cancelled)]
+        )
+    }
+
+    private static func physicalStateReconciliation() {
+        expect(
+            RightOptionHoldPhysicalStateResolution.resolve(
+                triggerIsPhysicallyDown: false,
+                physicalHoldIsValid: false
+            ),
+            equals: .released
+        )
+        expect(
+            RightOptionHoldPhysicalStateResolution.resolve(
+                triggerIsPhysicallyDown: true,
+                physicalHoldIsValid: false
+            ),
+            equals: .cancelled
+        )
+        expect(
+            RightOptionHoldPhysicalStateResolution.resolve(
+                triggerIsPhysicallyDown: true,
+                physicalHoldIsValid: true
+            ),
+            equals: .valid
+        )
+    }
+
+    private static func captureStartPolicy() {
+        expect(
+            DictateStartPolicy.shouldStartCapture(
+                microphoneAccessGranted: true,
+                permissionPromptWasRequired: false,
+                recordingSessionIsActive: true
+            ),
+            equals: true
+        )
+        expect(
+            DictateStartPolicy.shouldStartCapture(
+                microphoneAccessGranted: true,
+                permissionPromptWasRequired: true,
+                recordingSessionIsActive: true
+            ),
+            equals: false
+        )
+        expect(
+            DictateStartPolicy.shouldStartCapture(
+                microphoneAccessGranted: true,
+                permissionPromptWasRequired: false,
+                recordingSessionIsActive: false
+            ),
+            equals: false
+        )
+    }
+
+    private static func holdAdmissionBlocksProcessing() {
+        expect(
+            DictateHoldAdmissionPolicy.isAvailable(
+                isEnabled: true,
+                isShortcutRecording: false,
+                isProcessing: false
+            ),
+            equals: true
+        )
+        expect(
+            DictateHoldAdmissionPolicy.isAvailable(
+                isEnabled: true,
+                isShortcutRecording: false,
+                isProcessing: true
+            ),
+            equals: false
+        )
+        expect(
+            DictateHoldAdmissionPolicy.isAvailable(
+                isEnabled: true,
+                isShortcutRecording: true,
+                isProcessing: false
+            ),
+            equals: false
+        )
+        expect(
+            DictateHoldAdmissionPolicy.isAvailable(
+                isEnabled: false,
+                isShortcutRecording: false,
+                isProcessing: false
+            ),
+            equals: false
+        )
+    }
+
+    private static func completionRequiresActiveCapture() {
+        let activeHoldID = UUID()
+        expect(
+            DictateCompletionPolicy.shouldProcess(
+                activeHoldID: activeHoldID,
+                capturingHoldID: activeHoldID,
+                captureIsActive: true,
+                microphoneIsAuthorized: true
+            ),
+            equals: true
+        )
+        expect(
+            DictateCompletionPolicy.shouldProcess(
+                activeHoldID: activeHoldID,
+                capturingHoldID: nil,
+                captureIsActive: true,
+                microphoneIsAuthorized: true
+            ),
+            equals: false
+        )
+        expect(
+            DictateCompletionPolicy.shouldProcess(
+                activeHoldID: activeHoldID,
+                capturingHoldID: UUID(),
+                captureIsActive: true,
+                microphoneIsAuthorized: true
+            ),
+            equals: false
+        )
+        expect(
+            DictateCompletionPolicy.shouldProcess(
+                activeHoldID: activeHoldID,
+                capturingHoldID: activeHoldID,
+                captureIsActive: false,
+                microphoneIsAuthorized: true
+            ),
+            equals: false
+        )
+        expect(
+            DictateCompletionPolicy.shouldProcess(
+                activeHoldID: activeHoldID,
+                capturingHoldID: activeHoldID,
+                captureIsActive: true,
+                microphoneIsAuthorized: false
+            ),
+            equals: false
+        )
+    }
+
+    private static func expect<T: Equatable>(
+        _ actual: T,
+        equals expected: T,
+        file: StaticString = #file,
+        line: UInt = #line
+    ) {
+        guard actual == expected else {
+            fatalError("Expected \(expected), got \(actual)", file: file, line: line)
+        }
+    }
+}

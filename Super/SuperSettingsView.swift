@@ -16,6 +16,7 @@ private enum SettingsLayout {
 enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
     case miniBrowser
     case quickChat
+    case dictate
     case middleClick
     case stableMouse
     case windowManagement
@@ -36,6 +37,7 @@ enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .miniBrowser: return "Mini Browser"
         case .quickChat: return "Quick Chat"
+        case .dictate: return "Dictate"
         case .middleClick: return "Middle Click"
         case .stableMouse: return "Stable Mouse"
         case .windowManagement: return "Window Management"
@@ -139,6 +141,8 @@ struct SuperSettingsView: View {
             MiniBrowserSettingsView()
         case .quickChat:
             QuickChatSettingsView()
+        case .dictate:
+            DictateSettingsView()
         case .middleClick:
             MiddleClickSettingsView()
         case .stableMouse:
@@ -183,6 +187,76 @@ private struct SettingsPage<Content: View>: View {
             .padding(.bottom, SettingsLayout.detailBottomPadding)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+}
+
+private struct SettingsAPIKeyRow: View {
+    let title: String
+    let subtitle: String
+    @Binding var apiKey: String
+    let onSubmit: () -> Void
+
+    init(
+        title: String,
+        subtitle: String = "Saved automatically in Keychain.",
+        apiKey: Binding<String>,
+        onSubmit: @escaping () -> Void = {}
+    ) {
+        self.title = title
+        self.subtitle = subtitle
+        _apiKey = apiKey
+        self.onSubmit = onSubmit
+    }
+
+    var body: some View {
+        HStack {
+            SettingLabel(title: title, subtitle: subtitle)
+            Spacer()
+            SecureField("API key", text: $apiKey)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 220)
+                .onSubmit(onSubmit)
+                .settingsResignsFocusOnCommit()
+                .accessibilityLabel(title)
+        }
+    }
+}
+
+private struct SettingsModelAvailabilityRow: View {
+    let title: String
+    let subtitle: String
+    let isLoading: Bool
+    let isRefreshDisabled: Bool
+    let onRefresh: (() -> Void)?
+
+    init(
+        title: String,
+        subtitle: String,
+        isLoading: Bool,
+        isRefreshDisabled: Bool = false,
+        onRefresh: (() -> Void)? = nil
+    ) {
+        self.title = title
+        self.subtitle = subtitle
+        self.isLoading = isLoading
+        self.isRefreshDisabled = isRefreshDisabled
+        self.onRefresh = onRefresh
+    }
+
+    var body: some View {
+        HStack {
+            SettingLabel(title: title, subtitle: subtitle)
+            Spacer()
+            if isLoading {
+                ProgressView()
+                    .controlSize(.small)
+                    .accessibilityLabel("Loading available models")
+            }
+            if let onRefresh {
+                Button("Refresh", action: onRefresh)
+                    .disabled(isRefreshDisabled)
+            }
+        }
     }
 }
 
@@ -281,95 +355,71 @@ private struct QuickChatSettingsView: View {
             )
             .disabled(preferences.alwaysCollapsesAgentWork)
 
-            HStack {
-                SettingLabel(
-                    title: "Provider",
-                    subtitle: "The LLM provider used for new messages."
-                )
-                Spacer()
-                Picker("Provider", selection: $preferences.provider) {
-                    ForEach(QuickChatProvider.allCases) { provider in
-                        Text(provider.displayName).tag(provider)
-                    }
+            SettingsMenuRow(
+                title: "Provider",
+                subtitle: "The LLM provider used for new messages.",
+                selection: $preferences.provider,
+                menuWidth: 160
+            ) {
+                ForEach(QuickChatProvider.allCases) { provider in
+                    Text(provider.displayName).tag(provider)
                 }
-                .pickerStyle(.menu)
-                .labelsHidden()
-                .frame(width: 160, alignment: .trailing)
             }
 
             if preferences.provider == .openCode {
-                HStack {
-                    SettingLabel(
-                        title: "Authenticated OpenCode models",
-                        subtitle: preferences.openCodeStatusText
-                    )
-                    Spacer()
-                    if preferences.isLoadingOpenCodeModels {
-                        ProgressView()
-                            .controlSize(.small)
-                    }
-                    Button("Refresh") {
+                SettingsModelAvailabilityRow(
+                    title: "Authenticated OpenCode models",
+                    subtitle: preferences.openCodeStatusText,
+                    isLoading: preferences.isLoadingOpenCodeModels,
+                    isRefreshDisabled: preferences.isLoadingOpenCodeModels,
+                    onRefresh: {
                         preferences.refreshOpenCodeModels(restartServer: true)
                     }
-                    .disabled(preferences.isLoadingOpenCodeModels)
-                }
+                )
             } else {
-                HStack {
-                    SettingLabel(
-                        title: preferences.provider.apiKeyTitle,
-                        subtitle: "Saved automatically in Keychain."
-                    )
-                    Spacer()
-                    SecureField("API key", text: apiKeyBinding)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 220)
-                        .onSubmit {
-                            preferences.refreshModels(for: preferences.provider)
-                        }
-                        .settingsResignsFocusOnCommit()
-                        .accessibilityLabel(preferences.provider.apiKeyTitle)
-                }
-
-                HStack {
-                    SettingLabel(
-                        title: "Available \(preferences.provider.displayName) models",
-                        subtitle: preferences.modelStatusText(for: preferences.provider)
-                    )
-                    Spacer()
-                    if preferences.isLoadingModels(for: preferences.provider) {
-                        ProgressView()
-                            .controlSize(.small)
-                    }
-                    Button("Refresh") {
+                SettingsAPIKeyRow(
+                    title: preferences.provider.apiKeyTitle,
+                    apiKey: apiKeyBinding,
+                    onSubmit: {
                         preferences.refreshModels(for: preferences.provider)
                     }
-                    .disabled(!preferences.canRefreshModels(for: preferences.provider))
-                }
+                )
+
+                SettingsModelAvailabilityRow(
+                    title: "Available \(preferences.provider.displayName) models",
+                    subtitle: preferences.modelStatusText(for: preferences.provider),
+                    isLoading: preferences.isLoadingModels(for: preferences.provider),
+                    isRefreshDisabled: !preferences.canRefreshModels(
+                        for: preferences.provider
+                    ),
+                    onRefresh: {
+                        preferences.refreshModels(for: preferences.provider)
+                    }
+                )
             }
 
-            HStack {
-                SettingLabel(
-                    title: "Model",
-                    subtitle: "The model used by this provider."
-                )
-                Spacer()
-                if preferences.provider == .openCode,
-                   preferences.modelsForCurrentProvider.isEmpty {
+            if preferences.provider == .openCode,
+               preferences.modelsForCurrentProvider.isEmpty {
+                HStack {
+                    SettingLabel(
+                        title: "Model",
+                        subtitle: "The model used by this provider."
+                    )
+                    Spacer()
                     Text(preferences.isLoadingOpenCodeModels ? "Loading..." : "Unavailable")
                         .foregroundStyle(.secondary)
                         .frame(width: 220, alignment: .trailing)
-                } else {
-                    Picker("Model", selection: modelBinding) {
-                        ForEach(preferences.modelsForCurrentProvider) { model in
-                            Text(model.displayName).tag(model.id)
-                        }
+                }
+            } else {
+                SettingsMenuRow(
+                    title: "Model",
+                    subtitle: "The model used by this provider.",
+                    selection: modelBinding,
+                    menuWidth: 220
+                ) {
+                    ForEach(preferences.modelsForCurrentProvider) { model in
+                        Text(model.displayName).tag(model.id)
                     }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
-                    .frame(
-                        width: 220,
-                        alignment: .trailing
-                    )
                 }
             }
 
@@ -512,6 +562,177 @@ private struct PromptTemplateSetting: View {
         PlaceholderHelpItem(token: "{userName}", description: "The current macOS user's name"),
         PlaceholderHelpItem(token: "{computerName}", description: "This Mac's network name"),
     ]
+}
+
+private struct DictateSettingsView: View {
+    @ObservedObject private var appState = SuperAppState.shared
+    @ObservedObject private var preferences = DictatePreferences.shared
+    @ObservedObject private var shortcutPreferences = DictateShortcutPreferences.shared
+    @State private var handledInitialAppearance = false
+
+    private var modelBinding: Binding<String> {
+        Binding(
+            get: { preferences.currentModelID },
+            set: { preferences.setModelID($0, for: preferences.provider) }
+        )
+    }
+
+    private var apiKeyBinding: Binding<String> {
+        Binding(
+            get: { preferences.currentAPIKey },
+            set: { preferences.setAPIKey($0, for: preferences.provider) }
+        )
+    }
+
+    private var modelStatusText: String {
+        switch preferences.provider {
+        case .openRouter:
+            return preferences.openRouterModelsStatusText
+        case .smallestAI:
+            return "Pulse Pro is the only Smallest.ai transcription model. English only."
+        case .deepgram:
+            return "Nova-3 and Nova-2 batch models. Nova-3 is recommended."
+        }
+    }
+
+    var body: some View {
+        SettingsPage {
+            SwitchSettingRow(
+                isOn: Binding(
+                    get: { appState.dictateEnabled },
+                    set: { appState.setDictateEnabled($0) }
+                ),
+                title: "Enable Dictate",
+                subtitle: "Hold \(shortcutPreferences.shortcut.displayString) to record. Release and press it again immediately to keep recording, then press once more to transcribe and insert."
+            )
+            .disabled(!appState.featurePermissionsGranted && !appState.dictateEnabled)
+
+            SettingsMenuRow(
+                title: "Provider",
+                subtitle: "The transcription provider used by Dictate.",
+                selection: $preferences.provider,
+                menuWidth: 160
+            ) {
+                ForEach(DictateProvider.allCases) { provider in
+                    Text(provider.displayName).tag(provider)
+                }
+            }
+
+            SettingsAPIKeyRow(
+                title: preferences.provider.apiKeyTitle,
+                apiKey: apiKeyBinding,
+                onSubmit: {
+                    preferences.retryAPIKeyStorage(for: preferences.provider)
+                    if preferences.provider == .openRouter {
+                        preferences.refreshOpenRouterModels()
+                    }
+                }
+            )
+
+            if let error = preferences.apiKeyStorageError {
+                inlineError(error)
+            }
+
+            SettingsModelAvailabilityRow(
+                title: "Available \(preferences.provider.displayName) models",
+                subtitle: modelStatusText,
+                isLoading: preferences.isLoadingOpenRouterModels,
+                isRefreshDisabled: preferences.isLoadingOpenRouterModels,
+                onRefresh: preferences.provider == .openRouter
+                    ? { preferences.refreshOpenRouterModels() }
+                    : nil
+            )
+
+            SettingsMenuRow(
+                title: "Model",
+                subtitle: "The model used by this provider.",
+                selection: modelBinding,
+                menuWidth: 220
+            ) {
+                ForEach(preferences.modelsForCurrentProvider) { model in
+                    Text(model.displayName).tag(model.id)
+                }
+            }
+
+            if let error = preferences.runtimeError {
+                inlineError(error)
+            }
+
+            DictateShortcutRecorderRow(
+                subtitle: "Hold to record. Release and press again immediately to keep recording, then press once more to transcribe and insert.",
+                shortcut: shortcutPreferences.shortcut,
+                onRecord: saveShortcut,
+                onRecordingActiveChange: { isRecording in
+                    SuperGlobalHotKeyController.shared.setShortcutRecordingActive(isRecording)
+                }
+            )
+
+            SwitchSettingRow(
+                isOn: $preferences.copyTranscriptToClipboard,
+                title: "Copy transcript to clipboard",
+                subtitle: "Also keeps the inserted transcript on the clipboard instead of restoring its previous contents."
+            )
+
+            HStack {
+                SettingLabel(
+                    title: "Microphone access",
+                    subtitle: "Required for transcription."
+                )
+                Spacer()
+                Text(appState.dictateMicrophoneStatusText)
+                    .foregroundStyle(.secondary)
+                Button("Open Settings") {
+                    appState.openMicrophonePrivacySettings()
+                }
+            }
+        }
+        .onAppear(perform: refreshOpenRouterModelsIfNeeded)
+    }
+
+    @ViewBuilder
+    private func inlineError(_ message: String) -> some View {
+        Text(redactedErrorMessage(message))
+            .font(.caption)
+            .foregroundStyle(.red)
+    }
+
+    private func redactedErrorMessage(_ message: String) -> String {
+        DictateProvider.allCases.reduce(message) { result, provider in
+            let apiKey = preferences.apiKey(for: provider).trimmingCharacters(
+                in: .whitespacesAndNewlines
+            )
+            guard !apiKey.isEmpty else { return result }
+            return result.replacingOccurrences(of: apiKey, with: "[redacted]")
+        }
+    }
+
+    private func saveShortcut(_ candidate: DictateShortcut) -> String? {
+        if let sharedShortcut = candidate.sharedShortcut {
+            let settings = SuperSettings.shared
+            if let action = SuperShortcutAction.allCases.first(where: {
+                settings.isShortcutActive(for: $0)
+                    && ($0 != .pastePlainText || appState.purePasteEnabled)
+                    && settings.shortcut(for: $0) == sharedShortcut
+            }) {
+                return "Already used by \(action.title)."
+            }
+            if let reserved = WindowManagementController.reservedShortcutDescription(
+                for: sharedShortcut
+            ) {
+                return "\(reserved) is reserved for Window Management."
+            }
+        }
+
+        return shortcutPreferences.setShortcut(candidate)
+    }
+
+    private func refreshOpenRouterModelsIfNeeded() {
+        guard !handledInitialAppearance else { return }
+        handledInitialAppearance = true
+        guard preferences.provider == .openRouter,
+              !preferences.isLoadingOpenRouterModels else { return }
+        preferences.refreshOpenRouterModels()
+    }
 }
 
 private struct MiddleClickSettingsView: View {

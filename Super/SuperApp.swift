@@ -9,6 +9,9 @@ struct SuperApp: App {
     @StateObject private var appState: SuperAppState
 
     init() {
+        if DictateClipboardHelperRunner.shouldRun {
+            exit(Int32(DictateClipboardHelperRunner.runFromStandardInput()))
+        }
         if let exitCode = SuperPrivilegedHelperClient.runMaintenanceCommandIfRequested() {
             exit(exitCode)
         }
@@ -45,6 +48,7 @@ struct SuperApp: App {
 private struct SuperMenuBarContent: View {
     @ObservedObject private var appState = SuperAppState.shared
     @ObservedObject private var settings = SuperSettings.shared
+    @ObservedObject private var dictateShortcutPreferences = DictateShortcutPreferences.shared
 
     var body: some View {
         Button("Settings…") {
@@ -70,6 +74,16 @@ private struct SuperMenuBarContent: View {
         }
         .disabled(!appState.featurePermissionsGranted)
         .help("Shows the imported LLM chat when left Command and right Command are pressed together.")
+
+        Toggle(
+            "Dictate",
+            isOn: Binding(
+                get: { appState.dictateEnabled },
+                set: { appState.setDictateEnabled($0) }
+            )
+        )
+        .disabled(!appState.featurePermissionsGranted && !appState.dictateEnabled)
+        .help("Hold \(dictateShortcutPreferences.shortcut.displayString) to record. Release and press it again immediately to keep recording, then press once more to transcribe and insert.")
 
         Toggle(
             "Middle click",
@@ -250,12 +264,33 @@ private enum SettingsWindowPresenter {
 }
 
 /// Restores display color state when Super quits so the Extra brightness boost cannot stick.
+@MainActor
 final class SuperAppDelegate: NSObject, NSApplicationDelegate {
+    private var terminationTask: Task<Void, Never>?
+    private var terminationWasPrepared = false
+
     func applicationDidResignActive(_ notification: Notification) {
         SuperAppState.shared.applicationDidResignActive()
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
-        SuperAppState.shared.prepareForTermination()
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if terminationWasPrepared {
+            return .terminateNow
+        }
+        guard terminationTask == nil else {
+            return .terminateLater
+        }
+
+        terminationTask = Task { @MainActor [weak self] in
+            let shouldTerminate = await SuperAppState.shared.prepareForTermination()
+            guard let self else {
+                sender.reply(toApplicationShouldTerminate: shouldTerminate)
+                return
+            }
+            terminationWasPrepared = shouldTerminate
+            terminationTask = nil
+            sender.reply(toApplicationShouldTerminate: shouldTerminate)
+        }
+        return .terminateLater
     }
 }

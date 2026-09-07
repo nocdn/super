@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+OUTPUT="${TMPDIR:-/tmp}/snap-measure-interaction-tests"
+
+trap 'rm -f "${OUTPUT}"' EXIT
+
+xcrun swiftc \
+  "${ROOT}/snap/Models/Measurement.swift" \
+  "${ROOT}/snap/Models/MeasurementEditHistory.swift" \
+  "${ROOT}/snap/Models/EscapeHotKeyPolicy.swift" \
+  "${ROOT}/Tests/MeasureInteractionTests.swift" \
+  -o "${OUTPUT}"
+
+"${OUTPUT}"

@@ -12,6 +12,7 @@ import Combine
 import Foundation
 import QuartzCore
 import QuickLookUI
+import SharedUI
 import SwiftUI
 
 struct GIFConversionPreviewToken: Equatable, Sendable {

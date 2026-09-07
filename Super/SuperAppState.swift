@@ -10,6 +10,8 @@ final class SuperAppState: ObservableObject {
     @Published private var loginItemStatus: SMAppService.Status
     @Published private(set) var miniBrowserEnabled: Bool
     @Published private(set) var quickChatEnabled: Bool
+    @Published private(set) var dictateEnabled: Bool
+    @Published private(set) var dictateMicrophoneStatusText: String
     @Published private(set) var middleClickEnabled: Bool
     @Published private(set) var stableMouseEnabled: Bool
     @Published private(set) var windowManagementEnabled: Bool
@@ -30,6 +32,7 @@ final class SuperAppState: ObservableObject {
 
     private let miniBrowserController: MiniBrowserController
     private let quickChatController: QuickChatController
+    private let dictateController: DictateController
     private let globalHotKeyController: SuperGlobalHotKeyController
     private let middleClickController: MiddleClickController
     private let stableMouseController: StableMouseController
@@ -57,6 +60,7 @@ final class SuperAppState: ObservableObject {
     private var isRelaunchingForPermissionTransition = false
     private let miniBrowserDefaultsKey = "miniBrowserEnabled"
     private let quickChatDefaultsKey = "quickChatEnabled"
+    private let dictateDefaultsKey = "dictateEnabled"
     private let middleClickDefaultsKey = "middleClickEnabled"
     private let stableMouseDefaultsKey = "stableMouseEnabled"
     private let windowManagementDefaultsKey = "windowManagementEnabled"
@@ -77,6 +81,7 @@ final class SuperAppState: ObservableObject {
     init(
         miniBrowserController: MiniBrowserController = MiniBrowserController(),
         quickChatController: QuickChatController? = nil,
+        dictateController: DictateController? = nil,
         globalHotKeyController: SuperGlobalHotKeyController = .shared,
         middleClickController: MiddleClickController = MiddleClickController(),
         stableMouseController: StableMouseController = StableMouseController(),
@@ -95,6 +100,8 @@ final class SuperAppState: ObservableObject {
 
         self.miniBrowserController = miniBrowserController
         self.quickChatController = quickChatController ?? QuickChatController()
+        let dictateController = dictateController ?? DictateController()
+        self.dictateController = dictateController
         self.globalHotKeyController = globalHotKeyController
         self.middleClickController = middleClickController
         self.stableMouseController = stableMouseController
@@ -127,6 +134,8 @@ final class SuperAppState: ObservableObject {
         } else {
             self.quickChatEnabled = UserDefaults.standard.bool(forKey: quickChatDefaultsKey)
         }
+        self.dictateEnabled = UserDefaults.standard.bool(forKey: dictateDefaultsKey)
+        self.dictateMicrophoneStatusText = dictateController.microphoneAuthorizationStatusText
 
         self.middleClickEnabled = UserDefaults.standard.bool(forKey: middleClickDefaultsKey)
         self.stableMouseEnabled = UserDefaults.standard.bool(forKey: stableMouseDefaultsKey)
@@ -161,7 +170,19 @@ final class SuperAppState: ObservableObject {
         self.globalHotKeyController.delegate = self
         self.globalHotKeyController.onShortcutRecordingChanged = { [weak self] isRecording in
             self?.windowManagementController.setShortcutRecordingActive(isRecording)
+            self?.dictateController.setShortcutRecordingActive(isRecording)
         }
+        self.dictateController.onMicrophoneAuthorizationChanged = { [weak self] status in
+            self?.dictateMicrophoneStatusText = status
+        }
+        let dictateShortcutPreferences = DictateShortcutPreferences.shared
+        self.dictateController.setShortcut(dictateShortcutPreferences.shortcut)
+        dictateShortcutPreferences.$shortcut
+            .dropFirst()
+            .sink { [weak self] shortcut in
+                self?.dictateController.setShortcut(shortcut)
+            }
+            .store(in: &settingsCancellables)
         self.miniBrowserController.onCloseShortcut = { [weak self] in
             self?.disableMiniBrowserFromWindow()
         }
@@ -253,7 +274,7 @@ final class SuperAppState: ObservableObject {
 
         SuperLog.info(
             """
-            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); privilegedHelper=\(privilegedHelperStatusText); permissions=\(initialPermissionState.logDescription); miniBrowserEnabled=\(miniBrowserEnabled); quickChatEnabled=\(quickChatEnabled); middleClickEnabled=\(middleClickEnabled); stableMouseEnabled=\(stableMouseEnabled); windowManagementEnabled=\(windowManagementEnabled); brightScreenEnabled=\(brightScreenEnabled); noSleepLidCloseEnabled=\(noSleepLidCloseEnabled); maxFanSpeedEnabled=\(maxFanSpeedEnabled); clipboardJSEnabled=\(clipboardJSEnabled); purePasteEnabled=\(purePasteEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
+            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); privilegedHelper=\(privilegedHelperStatusText); permissions=\(initialPermissionState.logDescription); miniBrowserEnabled=\(miniBrowserEnabled); quickChatEnabled=\(quickChatEnabled); dictateEnabled=\(dictateEnabled); middleClickEnabled=\(middleClickEnabled); stableMouseEnabled=\(stableMouseEnabled); windowManagementEnabled=\(windowManagementEnabled); brightScreenEnabled=\(brightScreenEnabled); noSleepLidCloseEnabled=\(noSleepLidCloseEnabled); maxFanSpeedEnabled=\(maxFanSpeedEnabled); clipboardJSEnabled=\(clipboardJSEnabled); purePasteEnabled=\(purePasteEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
             """
         )
 
@@ -312,6 +333,17 @@ final class SuperAppState: ObservableObject {
         quickChatEnabled = isEnabled
         UserDefaults.standard.set(isEnabled, forKey: quickChatDefaultsKey)
         quickChatController.setEnabled(isEnabled)
+    }
+
+    func setDictateEnabled(_ isEnabled: Bool) {
+        guard canSetFeatureEnabled(isEnabled, featureName: "Dictate") else { return }
+        SuperLog.info("Dictate toggle requested; isEnabled=\(isEnabled)")
+        dictateEnabled = isEnabled
+        UserDefaults.standard.set(isEnabled, forKey: dictateDefaultsKey)
+        dictateController.setEnabled(isEnabled && featurePermissionsGranted)
+        if isEnabled {
+            dictateController.requestMicrophoneAccess()
+        }
     }
 
     func openQuickChat() {
@@ -695,11 +727,13 @@ final class SuperAppState: ObservableObject {
         installPrivilegedHelper(presentError: true)
     }
 
-    func prepareForTermination() {
+    func prepareForTermination() async -> Bool {
         SuperLog.info("app preparing for termination")
         FeatureStatusItems.shared.stop()
         quickChatController.prepareForTermination()
         clipboardJSController.setEnabled(false)
+        purePasteController.setEnabled(false)
+        dictateController.beginPreparingForTermination()
         stableMouseController.prepareForTermination()
         brightScreenController.prepareForTermination()
         // Restore via the already-installed helper. Do not register here — a
@@ -709,6 +743,7 @@ final class SuperAppState: ObservableObject {
             SuperLog.info("restoring automatic fan control on termination")
             let restored = maxFanSpeedController.tryRestoreWithoutPrompt()
             if restored {
+                maxFanSpeedEnabled = false
                 maxFanSpeedController.setEnabled(false)
                 maxFanSpeedReminderController.setMaxFanSpeedEnabled(false)
             } else {
@@ -720,12 +755,26 @@ final class SuperAppState: ObservableObject {
             SuperLog.info("restoring lid sleep on termination (non-interactive)")
             let restored = noSleepLidCloseController.tryRestoreSleepWithoutPrompt()
             if restored {
+                noSleepLidCloseEnabled = false
+                noSleepLidCloseEnabledBySuper = false
                 noSleepLidCloseReminderController.setNoSleepEnabled(false)
             }
             if !restored {
                 SuperLog.warning("SleepDisabled still on after Super quit; toggle No Sleep off from Super or reinstall the privileged helper")
             }
         }
+
+        let purePasteIsSafe = await purePasteController.prepareForTermination()
+        let dictateIsSafe = await dictateController.prepareForTermination()
+        guard purePasteIsSafe, dictateIsSafe else {
+            SuperLog.warning(
+                "app termination cancelled because a preserved clipboard could not yet be restored"
+            )
+            FeatureStatusItems.shared.start()
+            applyFeatureActivation(reason: "termination cancelled for clipboard recovery")
+            return false
+        }
+        return true
     }
 
     func openLogFile() {
@@ -736,6 +785,28 @@ final class SuperAppState: ObservableObject {
     func revealLogFile() {
         SuperLog.info("reveal log file requested; path=\(SuperLog.logFileURL.path)")
         NSWorkspace.shared.activateFileViewerSelecting([SuperLog.logFileURL])
+    }
+
+    func openMicrophonePrivacySettings() {
+        openPrivacySettings(anchor: "Privacy_Microphone")
+    }
+
+    private func openPrivacySettings(anchor: String) {
+        let candidates = [
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?\(anchor)",
+            "x-apple.systempreferences:com.apple.preference.security?\(anchor)",
+        ]
+        for candidate in candidates {
+            if let url = URL(string: candidate), NSWorkspace.shared.open(url) {
+                SuperLog.info("opened privacy settings; anchor=\(anchor); url=\(candidate)")
+                return
+            }
+        }
+
+        let settingsURL = URL(fileURLWithPath: "/System/Applications/System Settings.app")
+        if !NSWorkspace.shared.open(settingsURL) {
+            SuperLog.error("could not open System Settings")
+        }
     }
 
     func copyLatestLog() {
@@ -860,7 +931,7 @@ final class SuperAppState: ObservableObject {
     }
 
     private func applyFeatureActivation(reason: String) {
-        SuperLog.info("app state applying feature activation; reason=\(reason); permissionsGranted=\(featurePermissionsGranted); stableMouseEnabled=\(stableMouseEnabled); brightScreenEnabled=\(brightScreenEnabled); clipboardJSEnabled=\(clipboardJSEnabled)")
+        SuperLog.info("app state applying feature activation; reason=\(reason); permissionsGranted=\(featurePermissionsGranted); dictateEnabled=\(dictateEnabled); stableMouseEnabled=\(stableMouseEnabled); brightScreenEnabled=\(brightScreenEnabled); clipboardJSEnabled=\(clipboardJSEnabled)")
 
         // Extra brightness and Clipboard JS do not require Accessibility / Input Monitoring.
         brightScreenController.setEnabled(brightScreenEnabled)
@@ -872,6 +943,7 @@ final class SuperAppState: ObservableObject {
             stableMouseController.setEnabled(false)
             miniBrowserController.setVisible(false)
             quickChatController.setEnabled(false)
+            dictateController.setEnabled(false)
             middleClickController.setEnabled(false)
             windowManagementController.setEnabled(false)
             purePasteController.setEnabled(false)
@@ -883,6 +955,10 @@ final class SuperAppState: ObservableObject {
         stableMouseController.setEnabled(stableMouseEnabled)
         miniBrowserController.setVisible(miniBrowserEnabled)
         quickChatController.setEnabled(quickChatEnabled)
+        dictateController.setEnabled(dictateEnabled)
+        if dictateEnabled {
+            dictateController.requestMicrophoneAccess()
+        }
         middleClickController.setEnabled(middleClickEnabled)
         windowManagementController.setEnabled(windowManagementEnabled)
         purePasteController.setEnabled(purePasteEnabled)
@@ -1027,6 +1103,11 @@ final class SuperAppState: ObservableObject {
     }
 
     private func refreshRequiredPermissions() {
+        let microphoneStatus = dictateController.microphoneAuthorizationStatusText
+        if dictateMicrophoneStatusText != microphoneStatus {
+            dictateMicrophoneStatusText = microphoneStatus
+            dictateController.microphoneAuthorizationDidChange()
+        }
         let inputMonitoringTrusted = Self.isInputMonitoringTrusted()
         if inputMonitoringTrusted != permissionState.inputMonitoringTrusted {
             handleInputMonitoringStateChange(
@@ -1067,6 +1148,9 @@ final class SuperAppState: ObservableObject {
             SuperLog.info("requesting Input Monitoring permission before checking Accessibility")
             if IOHIDRequestAccess(kIOHIDRequestTypeListenEvent) {
                 handleInputMonitoringStateChange(true, reason: "request returned granted")
+            } else {
+                SuperLog.info("Input Monitoring request did not present a grant; opening settings")
+                openPrivacySettings(anchor: "Privacy_ListenEvent")
             }
             return
         }

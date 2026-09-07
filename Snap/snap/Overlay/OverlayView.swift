@@ -13,11 +13,16 @@ import AppKit
 struct OverlayRenderSnapshot: Equatable {
     var guides: [Guide]
     var heldMeasurements: [HeldMeasurement]
+    var retiringHeldMeasurements: [HeldMeasurement]
+    var retiringHeldMeasurementOpacities: [UUID: CGFloat]
     var overlayFrame: OverlayFrame?
     var measurementTolerance: MeasurementTolerance
     /// When set, live size pill shows continuous-scrub feedback instead of WxH.
     var toleranceScrubDisplayValue: Int?
     var showsRayCaps: Bool
+    var visibleRayAxes: MeasurementRayAxes
+    var horizontalRayVisibility: CGFloat
+    var verticalRayVisibility: CGFloat
     var rayCapVisibility: CGFloat
     var isDraggingSelection: Bool
     var dragStart: CGPoint?
@@ -39,10 +44,15 @@ struct OverlayRenderSnapshot: Equatable {
     init(state: AppState) {
         guides = state.guides
         heldMeasurements = state.heldMeasurements
+        retiringHeldMeasurements = state.retiringHeldMeasurements
+        retiringHeldMeasurementOpacities = state.retiringHeldMeasurementOpacities
         overlayFrame = state.overlayFrame
         measurementTolerance = state.measurementTolerance
         toleranceScrubDisplayValue = state.toleranceScrubDisplayValue
         showsRayCaps = state.showsRayCaps
+        visibleRayAxes = state.visibleRayAxes
+        horizontalRayVisibility = state.horizontalRayVisibility
+        verticalRayVisibility = state.verticalRayVisibility
         rayCapVisibility = state.rayCapVisibility
         isDraggingSelection = state.isDraggingSelection
         dragStart = state.dragStart
@@ -127,9 +137,13 @@ final class OverlayView: NSView {
         }
         if oldSnapshot.guides != newSnapshot.guides
             || oldSnapshot.heldMeasurements != newSnapshot.heldMeasurements
+            || oldSnapshot.retiringHeldMeasurements != newSnapshot.retiringHeldMeasurements
+            || oldSnapshot.retiringHeldMeasurementOpacities
+                != newSnapshot.retiringHeldMeasurementOpacities
             || oldSnapshot.measurementTolerance != newSnapshot.measurementTolerance
             || oldSnapshot.toleranceScrubDisplayValue != newSnapshot.toleranceScrubDisplayValue
             || oldSnapshot.showsRayCaps != newSnapshot.showsRayCaps
+            || oldSnapshot.visibleRayAxes != newSnapshot.visibleRayAxes
             || oldSnapshot.selectionVisualStyle != newSnapshot.selectionVisualStyle
             || oldSnapshot.persistentChromeOpacity != newSnapshot.persistentChromeOpacity
             || oldSnapshot.toastMessage != newSnapshot.toastMessage {
@@ -137,8 +151,8 @@ final class OverlayView: NSView {
             return
         }
 
-        var dirty = dynamicBounds(for: oldSnapshot, on: screen.frame)
-        if let newBounds = dynamicBounds(for: newSnapshot, on: screen.frame) {
+        var dirty = dynamicBounds(for: oldSnapshot, on: screen)
+        if let newBounds = dynamicBounds(for: newSnapshot, on: screen) {
             dirty = dirty.map { $0.union(newBounds) } ?? newBounds
         }
         guard var dirty else { return }
@@ -151,14 +165,20 @@ final class OverlayView: NSView {
 
     private func dynamicBounds(
         for snapshot: OverlayRenderSnapshot,
-        on screenFrame: CGRect
+        on screen: NSScreen
     ) -> CGRect? {
+        let screenFrame = screen.frame
+        let localBounds = CGRect(origin: .zero, size: screenFrame.size)
         var result: CGRect?
         func include(_ rect: CGRect) {
             guard rect.intersects(screenFrame) else { return }
             result = result.map { $0.union(rect) } ?? rect
         }
-        func includeSelection(start: CGPoint?, current: CGPoint?) {
+        func includeSelection(
+            start: CGPoint?,
+            current: CGPoint?,
+            committed: Bool
+        ) {
             guard let start, let current else { return }
             let rect = CGRect(
                 x: min(start.x, current.x),
@@ -166,12 +186,38 @@ final class OverlayView: NSView {
                 width: abs(current.x - start.x),
                 height: abs(current.y - start.y)
             )
+            guard rect.intersects(screenFrame) else { return }
             include(rect.insetBy(dx: -4, dy: -4))
-            include(CGRect(x: rect.midX - 220, y: rect.maxY, width: 440, height: 90))
+
+            let localRect = rect.offsetBy(dx: -screenFrame.minX, dy: -screenFrame.minY)
+            let label = MeasurementPillLayout.dimensionLabel(
+                for: rect,
+                scale: screen.backingScaleFactor
+            )
+            let gap = committed
+                ? MeasurementPillLayout.gapAboveCommittedSelection
+                : MeasurementPillLayout.gapAboveSelection
+            let localPill = MeasurementPillLayout.measurementPillFrame(
+                for: label,
+                near: CGPoint(x: localRect.midX, y: localRect.maxY + gap),
+                centeredOnX: localRect.midX,
+                clampTo: localBounds
+            )
+            let pill = localPill.offsetBy(dx: screenFrame.minX, dy: screenFrame.minY)
+            include(pill.insetBy(dx: -4, dy: -4))
+            include(CGRect(x: pill.midX - 220, y: pill.minY, width: 440, height: 90))
         }
 
-        includeSelection(start: snapshot.retiringSelectionStart, current: snapshot.retiringSelectionCurrent)
-        includeSelection(start: snapshot.dragStart, current: snapshot.dragCurrent)
+        includeSelection(
+            start: snapshot.retiringSelectionStart,
+            current: snapshot.retiringSelectionCurrent,
+            committed: false
+        )
+        includeSelection(
+            start: snapshot.dragStart,
+            current: snapshot.dragCurrent,
+            committed: !snapshot.isDraggingSelection
+        )
 
         if let frame = snapshot.overlayFrame, screenFrame.insetBy(dx: -2, dy: -2).contains(frame.cursorGlobal) {
             if let bounds = frame.bounds?.rect { include(bounds.insetBy(dx: -12, dy: -12)) }
@@ -227,6 +273,22 @@ final class OverlayView: NSView {
                     screenFrame: screenFrame
                 )
             }
+            for held in state.retiringHeldMeasurements {
+                context?.saveGState()
+                context?.setAlpha(
+                    state.persistentChromeOpacity
+                        * (state.retiringHeldMeasurementOpacities[held.id] ?? 0)
+                )
+                drawHeld(
+                    held,
+                    layer: .linework,
+                    local: local,
+                    localRect: localRect,
+                    drawRayCaps: state.showsRayCaps,
+                    screenFrame: screenFrame
+                )
+                context?.restoreGState()
+            }
             for held in state.heldMeasurements {
                 drawHeld(
                     held,
@@ -236,6 +298,22 @@ final class OverlayView: NSView {
                     drawRayCaps: state.showsRayCaps,
                     screenFrame: screenFrame
                 )
+            }
+            for held in state.retiringHeldMeasurements {
+                context?.saveGState()
+                context?.setAlpha(
+                    state.persistentChromeOpacity
+                        * (state.retiringHeldMeasurementOpacities[held.id] ?? 0)
+                )
+                drawHeld(
+                    held,
+                    layer: .labels,
+                    local: local,
+                    localRect: localRect,
+                    drawRayCaps: state.showsRayCaps,
+                    screenFrame: screenFrame
+                )
+                context?.restoreGState()
             }
             context?.restoreGState()
         }
@@ -308,7 +386,10 @@ final class OverlayView: NSView {
                     showingScrubFeedback: scrubValue != nil
                 ),
                 toleranceScrubDisplayValue: scrubValue,
-                drawCaps: false
+                drawCaps: false,
+                axes: state.visibleRayAxes,
+                horizontalProgress: state.horizontalRayVisibility,
+                verticalProgress: state.verticalRayVisibility
             )
 
             context?.restoreGState()
@@ -332,7 +413,9 @@ final class OverlayView: NSView {
                 box: localRect(capBounds.rect),
                 color: accent,
                 lineWidth: rayLineWidth,
-                progress: state.rayCapVisibility
+                progress: state.rayCapVisibility,
+                horizontalProgress: state.horizontalRayVisibility,
+                verticalProgress: state.verticalRayVisibility
             )
             context?.restoreGState()
         }
@@ -427,17 +510,22 @@ final class OverlayView: NSView {
         pillOutlineColor: NSColor = MeasurementPillLayout.outlineStroke,
         pillFillColor: NSColor = MeasurementPillLayout.baseFill,
         toleranceScrubDisplayValue: Int? = nil,
-        drawCaps: Bool = true
+        drawCaps: Bool = true,
+        axes: MeasurementRayAxes = .both,
+        horizontalProgress: CGFloat = 1,
+        verticalProgress: CGFloat = 1
     ) -> CGRect {
         MeasurementChromeRenderer.drawSnapCross(
             cursor: cursor,
             box: box,
             color: color,
             lineWidth: rayLineWidth,
-            drawCaps: drawCaps
+            drawCaps: drawCaps,
+            horizontalProgress: horizontalProgress,
+            verticalProgress: verticalProgress
         )
 
-        let dimensionText = "\(widthPx) × \(heightPx)"
+        let dimensionText = axes.dimensionLabel(width: widthPx, height: heightPx)
         let near = CGPoint(x: cursor.x + 14, y: cursor.y + 14)
         if let scrubValue = toleranceScrubDisplayValue {
             return drawToleranceScrubPill(
@@ -548,7 +636,7 @@ final class OverlayView: NSView {
         path.lineWidth = 1
 
         switch held.kind {
-        case .horizontal(let y, let x1, let x2):
+        case .horizontal(let y, let x1, let x2, let drawsCaps):
             let globalLine = CGRect(
                 x: min(x1, x2),
                 y: y - 1,
@@ -567,12 +655,14 @@ final class OverlayView: NSView {
                 path.move(to: p1)
                 path.line(to: p2)
                 path.stroke()
-                strokeVCap(at: p1, half: 6, color: heldColor)
-                strokeVCap(at: p2, half: 6, color: heldColor)
+                if drawsCaps {
+                    strokeVCap(at: p1, half: 6, color: heldColor)
+                    strokeVCap(at: p2, half: 6, color: heldColor)
+                }
             case .labels:
                 drawLabel(held.label, near: CGPoint(x: (p1.x + p2.x) / 2, y: p1.y + 8), color: heldColor)
             }
-        case .vertical(let x, let y1, let y2):
+        case .vertical(let x, let y1, let y2, let drawsCaps):
             let globalLine = CGRect(
                 x: x - 1,
                 y: min(y1, y2),
@@ -591,8 +681,10 @@ final class OverlayView: NSView {
                 path.move(to: p1)
                 path.line(to: p2)
                 path.stroke()
-                strokeHCap(at: p1, half: 6, color: heldColor)
-                strokeHCap(at: p2, half: 6, color: heldColor)
+                if drawsCaps {
+                    strokeHCap(at: p1, half: 6, color: heldColor)
+                    strokeHCap(at: p2, half: 6, color: heldColor)
+                }
             case .labels:
                 drawLabel(held.label, near: CGPoint(x: p1.x + 10, y: (p1.y + p2.y) / 2), color: heldColor)
             }
@@ -613,13 +705,13 @@ final class OverlayView: NSView {
                 layer: layer
             )
         case .pinnedSnap(let cursor, let measurementBounds, let drawsRayCaps):
+            guard screenFrame.contains(cursor) else { return }
             guard heldMeasurementCanDraw(
                 anchor: cursor,
                 footprint: measurementBounds.rect,
                 on: screenFrame
             ) else { return }
             let pinnedCursor = local(cursor)
-            guard self.bounds.insetBy(dx: -2, dy: -2).contains(pinnedCursor) else { return }
             drawHeldSnapCross(
                 cursor: pinnedCursor,
                 box: localRect(measurementBounds.rect),

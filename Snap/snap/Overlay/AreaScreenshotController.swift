@@ -10,6 +10,7 @@ import Carbon.HIToolbox
 import CoreImage
 import CoreGraphics
 import QuartzCore
+import SharedUI
 
 @MainActor
 final class AreaScreenshotController: NSObject {
@@ -870,15 +871,8 @@ enum CursorStatusPillDecoration {
     case summedNumbers
 }
 
-final class CursorStatusWindow: NSPanel {
-    private static let margin: CGFloat = 8
-    private static let blurRadius: CGFloat = 0.15
-
-    private let initialCursor: CGPoint
-    private var currentScreenFrame: CGRect
-    private var lastCursor: CGPoint
+final class CursorStatusWindow: CursorFollowingPanel {
     private let pillView: CursorStatusPillView
-    private var cursorFollower: CursorFollower?
 
     init(
         text: String,
@@ -886,70 +880,40 @@ final class CursorStatusWindow: NSPanel {
         screenFrame: CGRect,
         decoration: CursorStatusPillDecoration
     ) {
-        initialCursor = cursor
-        lastCursor = cursor
-        currentScreenFrame = screenFrame
-        pillView = CursorStatusPillView(
+        let pillView = CursorStatusPillView(
             text: text,
             decoration: decoration
         )
-
-        let pillFrame = Self.pillFrame(
-            size: pillView.intrinsicContentSize,
-            cursor: cursor,
-            screenFrame: screenFrame
-        )
-        let windowFrame = pillFrame.insetBy(dx: -Self.margin, dy: -Self.margin)
+        self.pillView = pillView
         super.init(
-            contentRect: windowFrame,
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
+            hostedView: pillView,
+            contentSize: pillView.intrinsicContentSize,
+            cursor: cursor,
+            screenFrame: screenFrame,
+            configuration: CursorFollowingPanelConfiguration(
+                followResponse: MotionSpec.cursorAttachmentFollowResponse,
+                fadeInDuration: MotionSpec.ocrFadeIn,
+                fadeOutDuration: MotionSpec.ocrFadeOut
+            )
         )
-
-        let container = NSView(frame: CGRect(origin: .zero, size: windowFrame.size))
-        container.wantsLayer = true
-        container.layer?.backgroundColor = NSColor.clear.cgColor
-        pillView.frame = CGRect(origin: CGPoint(x: Self.margin, y: Self.margin), size: pillFrame.size)
-        container.addSubview(pillView)
-        contentView = container
-
         WindowConfiguration.apply(.passive, to: self)
     }
 
-    override var canBecomeKey: Bool { false }
-    override var canBecomeMain: Bool { false }
-
-    func fadeIn(completion: @escaping () -> Void) {
-        pillView.alphaValue = 0
-        pillView.setBlurRadius(Self.blurRadius)
-        orderFrontRegardless()
-        startTracking()
-        pillView.animateBlur(from: Self.blurRadius, to: 0, duration: MotionSpec.ocrFadeIn)
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = MotionSpec.ocrFadeIn
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            pillView.animator().alphaValue = 1
-        } completionHandler: {
-            completion()
-        }
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
     }
 
-    func fadeOut(completion: @escaping () -> Void) {
-        pillView.animateBlur(from: 0, to: Self.blurRadius, duration: MotionSpec.ocrFadeOut)
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = MotionSpec.ocrFadeOut
-            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            pillView.animator().alphaValue = 0
-        } completionHandler: {
-            self.stopTracking()
-            completion()
-        }
+    func fadeIn(completion: @escaping @MainActor @Sendable () -> Void) {
+        present(completion: completion)
+    }
+
+    func fadeOut(completion: @escaping @MainActor @Sendable () -> Void) {
+        dismiss(completion: completion)
     }
 
     func stopTracking() {
-        cursorFollower?.stop()
-        cursorFollower = nil
+        stopFollowing()
     }
 
     func setSumFoundNumbers(_ foundNumbers: Bool) {
@@ -960,67 +924,13 @@ final class CursorStatusWindow: NSPanel {
     /// re-lays out so the longer title still tracks the pointer.
     func showRecognitionFailed() {
         pillView.showRecognitionFailed()
-        relayoutToCurrentCursor()
+        relayout(contentSize: pillView.intrinsicContentSize)
         // If a fade-out already started, snap back to full opacity for the error.
-        pillView.layer?.removeAllAnimations()
-        pillView.alphaValue = 1
-        pillView.setBlurRadius(0)
-        orderFrontRegardless()
-    }
-
-    private func startTracking() {
-        stopTracking()
-        let follower = CursorFollower(
-            displayView: pillView,
-            cursor: initialCursor,
-            screenFrame: currentScreenFrame,
-            response: MotionSpec.cursorAttachmentFollowResponse
-        ) { [weak self] sample in
-            self?.trackCursor(sample)
-        }
-        cursorFollower = follower
-        follower.start()
-    }
-
-    private func trackCursor(_ sample: CursorFollower.Sample) {
-        lastCursor = sample.cursor
-        currentScreenFrame = sample.screenFrame
-        relayoutToCurrentCursor()
-    }
-
-    private func relayoutToCurrentCursor() {
-        let size = pillView.intrinsicContentSize
-        let pillFrame = Self.pillFrame(
-            size: size,
-            cursor: lastCursor,
-            screenFrame: currentScreenFrame
-        )
-        let windowFrame = pillFrame.insetBy(dx: -Self.margin, dy: -Self.margin)
-        setFrame(windowFrame, display: true)
-        pillView.frame = CGRect(
-            origin: CGPoint(x: Self.margin, y: Self.margin),
-            size: size
-        )
-        contentView?.frame = CGRect(origin: .zero, size: windowFrame.size)
-        pillView.needsDisplay = true
-        pillView.needsLayout = true
-    }
-
-    private static func pillFrame(
-        size: CGSize,
-        cursor: CGPoint,
-        screenFrame: CGRect
-    ) -> CGRect {
-        CursorAttachmentLayout.frame(
-            size: size,
-            cursor: cursor,
-            screenFrame: screenFrame
-        )
+        restorePresentedAppearance()
     }
 }
 
 private final class CursorStatusPillView: NSView {
-    private static let blurFilterName = "cursorStatusBlur"
     private static let symbolSize: CGFloat = 12
     /// Optical nudge so the heavier sum symbol sits with the "Copied" label.
     private static let sumSymbolYOffset: CGFloat = 1
@@ -1110,11 +1020,6 @@ private final class CursorStatusPillView: NSView {
         }
         addSubview(symbolView)
 
-        let blur = CIFilter(name: "CIGaussianBlur")
-        blur?.name = Self.blurFilterName
-        blur?.setValue(0, forKey: kCIInputRadiusKey)
-        layer?.filters = blur.map { [$0] } ?? []
-
         setAccessibilityElement(true)
         setAccessibilityRole(.staticText)
         setAccessibilityLabel(
@@ -1186,25 +1091,6 @@ private final class CursorStatusPillView: NSView {
             width: Self.symbolSize,
             height: Self.symbolSize
         )
-    }
-
-    func setBlurRadius(_ radius: CGFloat) {
-        layer?.setValue(
-            radius,
-            forKeyPath: "filters.\(Self.blurFilterName).inputRadius"
-        )
-    }
-
-    func animateBlur(from: CGFloat, to: CGFloat, duration: CFTimeInterval) {
-        guard let layer else { return }
-        let keyPath = "filters.\(Self.blurFilterName).inputRadius"
-        let animation = CABasicAnimation(keyPath: keyPath)
-        animation.fromValue = from
-        animation.toValue = to
-        animation.duration = duration
-        animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        layer.setValue(to, forKeyPath: keyPath)
-        layer.add(animation, forKey: "cursor-status-blur")
     }
 
     override func draw(_ dirtyRect: NSRect) {

@@ -6,6 +6,7 @@
 import AppKit
 import Observation
 import QuartzCore
+import SharedUI
 import SwiftUI
 
 @MainActor
@@ -86,50 +87,26 @@ private final class FinderConversionProgressModel {
 }
 
 @MainActor
-private final class FinderConversionProgressWindow: NSPanel {
-    private static let margin: CGFloat = 8
-
-    private let pillView: FinderConversionProgressPillHostView
-    private let pillSize: CGSize
-    private var currentScreenFrame: CGRect
-    private var lastCursor: CGPoint
-    private var cursorFollower: CursorFollower?
-
+private final class FinderConversionProgressWindow: CursorFollowingPanel {
     init(
         model: FinderConversionProgressModel,
         cursor: CGPoint,
         screenFrame: CGRect
     ) {
         let pillView = FinderConversionProgressPillHostView(model: model)
-        let pillSize = pillView.intrinsicContentSize
-        self.pillView = pillView
-        self.pillSize = pillSize
-        currentScreenFrame = screenFrame
-        lastCursor = cursor
-
-        let pillFrame = CursorAttachmentLayout.frame(
-            size: pillSize,
-            cursor: cursor,
-            screenFrame: screenFrame
-        )
-        let windowFrame = pillFrame.insetBy(dx: -Self.margin, dy: -Self.margin)
         super.init(
-            contentRect: windowFrame,
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
+            hostedView: pillView,
+            contentSize: pillView.intrinsicContentSize,
+            cursor: cursor,
+            screenFrame: screenFrame,
+            configuration: CursorFollowingPanelConfiguration(
+                followResponse: MotionSpec.cursorAttachmentFollowResponse,
+                fadeInDuration: MotionSpec.ocrFadeIn,
+                fadeOutDuration: MotionSpec.ocrFadeOut,
+                blurRadius: 0,
+                followsDuringFadeOut: false
+            )
         )
-
-        let container = NSView(frame: CGRect(origin: .zero, size: windowFrame.size))
-        container.wantsLayer = true
-        container.layer?.backgroundColor = NSColor.clear.cgColor
-        pillView.frame = CGRect(
-            origin: CGPoint(x: Self.margin, y: Self.margin),
-            size: pillSize
-        )
-        container.addSubview(pillView)
-        contentView = container
-
         WindowConfiguration.apply(.passive, to: self)
     }
 
@@ -138,60 +115,16 @@ private final class FinderConversionProgressWindow: NSPanel {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override var canBecomeKey: Bool { false }
-    override var canBecomeMain: Bool { false }
-
     func fadeIn() {
-        pillView.alphaValue = 0
-        orderFrontRegardless()
-        startTracking()
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = MotionSpec.ocrFadeIn
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            pillView.animator().alphaValue = 1
-        }
+        present()
     }
 
     func fadeOut() {
-        stopTracking()
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = MotionSpec.ocrFadeOut
-            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            pillView.animator().alphaValue = 0
-        }
+        dismiss()
     }
 
     func stopTracking() {
-        cursorFollower?.stop()
-        cursorFollower = nil
-    }
-
-    private func startTracking() {
-        stopTracking()
-        let follower = CursorFollower(
-            displayView: pillView,
-            cursor: lastCursor,
-            screenFrame: currentScreenFrame,
-            response: MotionSpec.cursorAttachmentFollowResponse
-        ) { [weak self] sample in
-            self?.trackCursor(sample)
-        }
-        cursorFollower = follower
-        follower.start()
-    }
-
-    private func trackCursor(_ sample: CursorFollower.Sample) {
-        lastCursor = sample.cursor
-        currentScreenFrame = sample.screenFrame
-        let pillFrame = CursorAttachmentLayout.frame(
-            size: pillSize,
-            cursor: lastCursor,
-            screenFrame: currentScreenFrame
-        )
-        setFrame(
-            pillFrame.insetBy(dx: -Self.margin, dy: -Self.margin),
-            display: true
-        )
+        stopFollowing()
     }
 }
 

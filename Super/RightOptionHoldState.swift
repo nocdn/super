@@ -1,0 +1,164 @@
+import Foundation
+
+nonisolated struct RightOptionHoldState {
+    enum EndReason: Equatable {
+        case released
+        case cancelled
+    }
+
+    enum Action: Equatable {
+        case begin
+        case scheduleEnd
+        case cancelScheduledEnd
+        case latch
+        case end(EndReason)
+    }
+
+    private enum Phase {
+        case idle
+        case active
+        case pendingEnd
+        case latched
+        case suppressedUntilRelease
+    }
+
+    private(set) var isEnabled = false
+    private(set) var isRightOptionDown = false
+    private(set) var isActive = false
+    private var phase = Phase.idle
+
+    mutating func setEnabled(_ enabled: Bool) -> [Action] {
+        guard isEnabled != enabled else { return [] }
+        isEnabled = enabled
+        guard !enabled else { return [] }
+
+        let actions = cancellationActions(reason: .cancelled)
+        phase = .idle
+        isRightOptionDown = false
+        isActive = false
+        return actions
+    }
+
+    mutating func rightOptionChanged(
+        isDown: Bool,
+        isExclusiveModifier: Bool
+    ) -> [Action] {
+        guard isEnabled, isRightOptionDown != isDown else { return [] }
+        isRightOptionDown = isDown
+
+        if !isDown {
+            switch phase {
+            case .active:
+                phase = .pendingEnd
+                return [.scheduleEnd]
+            case .latched:
+                return []
+            case .idle, .pendingEnd:
+                isActive = false
+                return []
+            case .suppressedUntilRelease:
+                phase = .idle
+                isActive = false
+                return []
+            }
+        }
+
+        switch phase {
+        case .idle:
+            guard isExclusiveModifier else {
+                phase = .suppressedUntilRelease
+                return []
+            }
+            phase = .active
+            isActive = true
+            return [.begin]
+        case .pendingEnd:
+            guard isExclusiveModifier else {
+                phase = .suppressedUntilRelease
+                isActive = false
+                return [.cancelScheduledEnd, .end(.cancelled)]
+            }
+            phase = .latched
+            return [.cancelScheduledEnd, .latch]
+        case .latched:
+            phase = .suppressedUntilRelease
+            isActive = false
+            return [.end(isExclusiveModifier ? .released : .cancelled)]
+        case .active:
+            return []
+        case .suppressedUntilRelease:
+            return []
+        }
+    }
+
+    mutating func otherInputWhileHeld() -> [Action] {
+        guard isEnabled, isRightOptionDown else { return [] }
+        let actions = cancellationActions(reason: .cancelled)
+        phase = .suppressedUntilRelease
+        isActive = false
+        return actions
+    }
+
+    mutating func cancelUntilRelease(rightOptionIsDown: Bool) -> [Action] {
+        guard isEnabled else { return [] }
+        let actions = cancellationActions(reason: .cancelled)
+        isRightOptionDown = rightOptionIsDown
+        phase = rightOptionIsDown ? .suppressedUntilRelease : .idle
+        isActive = false
+        return actions
+    }
+
+    mutating func completionDelayElapsed() -> [Action] {
+        guard isEnabled, !isRightOptionDown, phase == .pendingEnd else { return [] }
+        phase = .idle
+        isActive = false
+        return [.end(.released)]
+    }
+
+    private func cancellationActions(reason: EndReason) -> [Action] {
+        switch phase {
+        case .active, .latched:
+            return [.end(reason)]
+        case .pendingEnd:
+            return [.cancelScheduledEnd, .end(reason)]
+        case .idle, .suppressedUntilRelease:
+            return []
+        }
+    }
+}
+
+nonisolated enum DictateStartPolicy {
+    static func shouldStartCapture(
+        microphoneAccessGranted: Bool,
+        permissionPromptWasRequired: Bool,
+        recordingSessionIsActive: Bool
+    ) -> Bool {
+        microphoneAccessGranted
+            && !permissionPromptWasRequired
+            && recordingSessionIsActive
+    }
+}
+
+nonisolated enum DictateHoldAdmissionPolicy {
+    static func isAvailable(
+        isEnabled: Bool,
+        isShortcutRecording: Bool,
+        isProcessing: Bool
+    ) -> Bool {
+        isEnabled && !isShortcutRecording && !isProcessing
+    }
+}
+
+nonisolated enum DictateCompletionPolicy {
+    static func shouldProcess(
+        activeHoldID: UUID?,
+        capturingHoldID: UUID?,
+        captureIsActive: Bool,
+        microphoneIsAuthorized: Bool
+    ) -> Bool {
+        activeHoldID != nil
+            && activeHoldID == capturingHoldID
+            && captureIsActive
+            && microphoneIsAuthorized
+    }
+}

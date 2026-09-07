@@ -16,6 +16,7 @@ final class HotkeyManager {
 
     private var globalMonitor: Any?
     private var localMonitor: Any?
+    private var appResignObserver: NSObjectProtocol?
     private var carbonEventHandler: EventHandlerRef?
     private var configuredHotKeys: [AppShortcutAction: EventHotKeyRef] = [:]
     private var alternateRecordingFormatHotKey: EventHotKeyRef?
@@ -29,6 +30,7 @@ final class HotkeyManager {
     private var previewNeedsEscape = false
     private var previewQuickLookEnabled = false
     private var nativeFileDragActive = false
+    private var nativeMenuActive = false
     private var toleranceAdjustmentEnabled = false
     private var postSelectionShortcutsEnabled = false
     private var nativeSystemSelectorDepth = 0
@@ -36,6 +38,8 @@ final class HotkeyManager {
     private var lastHandledEscapeTime: TimeInterval = -1
     private var isStarted = false
     private var isRecordingShortcut = false
+    private var xRayKeyHeld = false
+    private var yRayKeyHeld = false
 
     private static let carbonSignature: OSType = 0x534E4150 // "SNAP"
     private static let escapeHotKeyID: UInt32 = 2
@@ -55,7 +59,10 @@ final class HotkeyManager {
         installCarbonEventHandler()
         registerConfiguredHotKeys()
         // Global monitor does not receive events when this app is active; local covers that.
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.keyDown, .keyUp, .flagsChanged]
+        ) { [weak self] event in
+            let eventType = event.type
             let keyCode = event.keyCode
             let modifierFlags = event.modifierFlags
             let characters = event.charactersIgnoringModifiers
@@ -63,7 +70,7 @@ final class HotkeyManager {
             let eventCopy = event.copy() as? NSEvent
             Task { @MainActor in
                 guard let self else { return }
-                if Self.isPasteKey(
+                if eventType == .keyDown, Self.isPasteKey(
                     keyCode: keyCode,
                     modifierFlags: modifierFlags,
                     charactersIgnoringModifiers: characters
@@ -72,15 +79,26 @@ final class HotkeyManager {
                     return
                 }
                 if let eventCopy {
-                    _ = self.handle(eventCopy)
+                    _ = self.handle(eventCopy, isGlobal: true)
                 }
             }
         }
-        localMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if self?.handle(event) == true {
+        localMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.keyDown, .keyUp, .flagsChanged]
+        ) { [weak self] event in
+            if self?.handle(event, isGlobal: false) == true {
                 return nil
             }
             return event
+        }
+        appResignObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.resetMeasurementRayKeys()
+            }
         }
     }
 
@@ -91,6 +109,8 @@ final class HotkeyManager {
         previewNeedsEscape = false
         previewQuickLookEnabled = false
         nativeFileDragActive = false
+        nativeMenuActive = false
+        resetMeasurementRayKeys()
         toleranceAdjustmentEnabled = false
         postSelectionShortcutsEnabled = false
         updateEscapeRegistration()
@@ -107,6 +127,10 @@ final class HotkeyManager {
         if let localMonitor {
             NSEvent.removeMonitor(localMonitor)
             self.localMonitor = nil
+        }
+        if let appResignObserver {
+            NotificationCenter.default.removeObserver(appResignObserver)
+            self.appResignObserver = nil
         }
         if let carbonEventHandler {
             RemoveEventHandler(carbonEventHandler)
@@ -152,6 +176,28 @@ final class HotkeyManager {
         guard nativeFileDragActive != active else { return }
         nativeFileDragActive = active
         updateEscapeRegistration()
+    }
+
+    @discardableResult
+    func setNativeMenuActive(_ active: Bool) -> Bool {
+        nativeMenuActive = active
+        updateEscapeRegistration()
+        if active {
+            return escapeHotKey == nil
+        }
+        return !EscapeHotKeyPolicy.shouldRegister(
+            nativeSystemSelectorDepth: nativeSystemSelectorDepth,
+            nativeFileDragActive: nativeFileDragActive,
+            nativeMenuActive: nativeMenuActive,
+            measurementNeedsEscape: measurementNeedsEscape,
+            previewNeedsEscape: previewNeedsEscape
+        ) || escapeHotKey != nil
+    }
+
+    func resetMeasurementRayKeys() {
+        xRayKeyHeld = false
+        yRayKeyHeld = false
+        MeasurementSession.shared.setVisibleRayAxes(.both, animated: false)
     }
 
     func setToleranceAdjustmentEnabled(_ enabled: Bool) {
@@ -239,9 +285,13 @@ final class HotkeyManager {
     }
 
     private func updateEscapeRegistration() {
-        if nativeSystemSelectorDepth == 0,
-           !nativeFileDragActive,
-           measurementNeedsEscape || previewNeedsEscape {
+        if EscapeHotKeyPolicy.shouldRegister(
+            nativeSystemSelectorDepth: nativeSystemSelectorDepth,
+            nativeFileDragActive: nativeFileDragActive,
+            nativeMenuActive: nativeMenuActive,
+            measurementNeedsEscape: measurementNeedsEscape,
+            previewNeedsEscape: previewNeedsEscape
+        ) {
             guard escapeHotKey == nil else { return }
             installCarbonEventHandler()
 
@@ -266,7 +316,11 @@ final class HotkeyManager {
             escapeHotKey = registeredHotKey
             SnapLog.info(.hotkey, "Escape registered for active Snap UI")
         } else if let escapeHotKey {
-            UnregisterEventHotKey(escapeHotKey)
+            let status = UnregisterEventHotKey(escapeHotKey)
+            guard status == noErr else {
+                SnapLog.error(.hotkey, "could not unregister Escape; status=\(status)")
+                return
+            }
             self.escapeHotKey = nil
             SnapLog.info(.hotkey, "Escape unregistered")
         }
@@ -436,13 +490,17 @@ final class HotkeyManager {
     private func registerConfiguredHotKey(_ action: AppShortcutAction) {
         guard action != .alternateRecordingFormat,
               configuredHotKeys[action] == nil,
-              let shortcut = AppSettings.shared.shortcut(for: action),
-              let hotKey = registerCarbonHotKey(
-                keyCode: shortcut.keyCode,
-                modifiers: shortcut.carbonModifiers,
-                id: action.hotKeyID,
-                label: "\(shortcut.displayString) \(action.title)"
-              ) else { return }
+              let shortcut = AppSettings.shared.shortcut(for: action) else { return }
+        guard !Self.isReservedMeasurementHistoryShortcut(shortcut) else {
+            SnapLog.warning(.hotkey, "\(shortcut.displayString) is reserved for measurement history")
+            return
+        }
+        guard let hotKey = registerCarbonHotKey(
+            keyCode: shortcut.keyCode,
+            modifiers: shortcut.carbonModifiers,
+            id: action.hotKeyID,
+            label: "\(shortcut.displayString) \(action.title)"
+        ) else { return }
         configuredHotKeys[action] = hotKey
     }
 
@@ -452,6 +510,13 @@ final class HotkeyManager {
         if isStarted, isRecording, !isRecordingShortcut {
             guard alternateRecordingFormatHotKey == nil,
                   let shortcut = AppSettings.shared.alternateRecordingFormatShortcut else { return }
+            guard !Self.isReservedMeasurementHistoryShortcut(shortcut) else {
+                SnapLog.warning(
+                    .hotkey,
+                    "\(shortcut.displayString) is reserved for measurement history"
+                )
+                return
+            }
             if let conflictingAction = configuredHotKeys.keys.first(where: {
                 AppSettings.shared.shortcut(for: $0) == shortcut
             }), let hotKey = configuredHotKeys.removeValue(forKey: conflictingAction) {
@@ -591,10 +656,18 @@ final class HotkeyManager {
     }
 
     @discardableResult
-    private func handle(_ event: NSEvent) -> Bool {
+    private func handle(_ event: NSEvent, isGlobal: Bool) -> Bool {
+        if event.type == .flagsChanged {
+            updateVisibleRayAxes(modifierFlags: event.modifierFlags)
+            return false
+        }
+        if event.type == .keyUp {
+            return updateMeasurementRayKey(event, isHeld: false)
+        }
+        guard event.type == .keyDown else { return false }
         guard !isRecordingShortcut, nativeSystemSelectorDepth == 0 else { return false }
         let state = AppState.shared
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
         let key = event.keyCode
         let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
@@ -631,6 +704,24 @@ final class HotkeyManager {
         // it works without Input Monitoring.
         guard state.hasActiveMeasurementUI else { return false }
 
+        if key == UInt16(kVK_ANSI_Z), flags == .command {
+            guard !isGlobal else { return false }
+            guard !event.isARepeat else { return true }
+            _ = state.undoMeasurementEdit()
+            return true
+        }
+
+        if key == UInt16(kVK_ANSI_Y), flags == .command {
+            guard !isGlobal else { return false }
+            guard !event.isARepeat else { return true }
+            _ = state.redoMeasurementEdit()
+            return true
+        }
+
+        if updateMeasurementRayKey(event, isHeld: true) {
+            return true
+        }
+
         let isSelectionCaptureShortcut = flags.contains(.command)
             && [UInt16(kVK_ANSI_C), UInt16(kVK_ANSI_R), UInt16(kVK_ANSI_S)].contains(key)
         if MeasurementSession.shared.isFinalizingSelectionRecording,
@@ -656,11 +747,7 @@ final class HotkeyManager {
             return true
         }
 
-        // X — remove nearest guide
-        if chars == "x" && flags.isEmpty {
-            if let p = state.overlayFrame?.cursorGlobal {
-                state.removeNearestGuide(to: p)
-            }
+        if (chars == "x" || chars == "y") && flags == .shift {
             return true
         }
 
@@ -728,6 +815,9 @@ final class HotkeyManager {
 
         // R — force refresh screen buffer
         if chars == "r" && flags.isEmpty {
+            guard MeasurementSessionPolicy.shouldHandleManualRefresh(
+                isLiveMeasurementActive: MeasurementSession.shared.isLiveMeasurementActive
+            ) else { return false }
             MeasurementSession.shared.forceRefreshScreenBuffer()
             state.showToast("Screen refreshed")
             return true
@@ -748,6 +838,34 @@ final class HotkeyManager {
         return false
     }
 
+    private func updateMeasurementRayKey(_ event: NSEvent, isHeld: Bool) -> Bool {
+        guard AppState.shared.hasActiveMeasurementUI,
+              MeasurementSession.shared.isLiveMeasurementActive else { return false }
+        let key = event.charactersIgnoringModifiers?.lowercased()
+        guard key == "x" || key == "y" else { return false }
+
+        if key == "x" {
+            xRayKeyHeld = isHeld
+        } else {
+            yRayKeyHeld = isHeld
+        }
+        updateVisibleRayAxes(modifierFlags: event.modifierFlags)
+        let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        return flags.subtracting(.option).isEmpty
+    }
+
+    private func updateVisibleRayAxes(modifierFlags: NSEvent.ModifierFlags) {
+        guard AppState.shared.hasActiveMeasurementUI,
+              MeasurementSession.shared.isLiveMeasurementActive else { return }
+        let flags = modifierFlags.intersection([.command, .option, .control, .shift])
+        let allowsAxisHold = flags.subtracting(.option).isEmpty
+        let axes = MeasurementRayAxes(
+            xKeyHeld: allowsAxisHold && xRayKeyHeld,
+            yKeyHeld: allowsAxisHold && yRayKeyHeld
+        )
+        MeasurementSession.shared.setVisibleRayAxes(axes, animated: true)
+    }
+
     private func handlePasteKey(isARepeat: Bool) {
         guard !isARepeat, AppSettings.shared.dismissPreviewAfterPaste else { return }
         if ScreenshotPreviewController.shared.dismissPreviewAfterPaste() {
@@ -761,6 +879,10 @@ final class HotkeyManager {
             modifierFlags: shortcut.modifiers,
             charactersIgnoringModifiers: shortcut.keyLabel
         )
+    }
+
+    static func isReservedMeasurementHistoryShortcut(_ shortcut: AppShortcut) -> Bool {
+        shortcut.isMeasurementHistoryShortcut
     }
 
     /// Standard paste (⌘V) and Paste and Match Style (⌘⇧V / ⌘⌥⇧V).

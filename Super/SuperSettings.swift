@@ -287,6 +287,9 @@ final class SuperSettings: ObservableObject {
         for shortcut: SuperShortcut,
         excluding excludedAction: SuperShortcutAction
     ) -> String? {
+        if DictateShortcutPreferences.shared.shortcut.sharedShortcut == shortcut {
+            return "Dictate"
+        }
         if let action = SuperShortcutAction.allCases.first(where: {
             $0 != excludedAction
                 && self.shortcut(for: $0) == shortcut

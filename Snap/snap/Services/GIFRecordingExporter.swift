@@ -23,7 +23,7 @@ nonisolated enum GIFRecordingExporter {
             throw ExportError.invalidDuration
         }
 
-        let fps = max(1, framesPerSecond)
+        let fps = GIFFrameRatePolicy.framesPerSecond(for: framesPerSecond)
         let frameCount = max(1, Int(ceil(duration * Double(fps))))
         let gifURL = destinationURL
             ?? mp4URL.deletingPathExtension().appendingPathExtension("gif")

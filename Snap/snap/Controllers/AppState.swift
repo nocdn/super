@@ -42,6 +42,8 @@ final class AppState: ObservableObject {
             HeldMeasurementSnapshot.shared.updateFromCurrentState()
         }
     }
+    private(set) var retiringHeldMeasurements: [HeldMeasurement] = []
+    private(set) var retiringHeldMeasurementOpacities: [UUID: CGFloat] = [:]
     @Published private(set) var lastMeasurementSelection: CGRect?
 
     // MARK: - Live overlay data
@@ -54,6 +56,9 @@ final class AppState: ObservableObject {
     /// Option temporarily restores the original thin-ray detection and hides
     /// the perpendicular endpoint caps.
     var showsRayCaps = true
+    var visibleRayAxes: MeasurementRayAxes = .both
+    var horizontalRayVisibility: CGFloat = 1
+    var verticalRayVisibility: CGFloat = 1
     /// Display-linked visual progress for the live endpoint caps. Detector mode
     /// still follows `showsRayCaps` immediately.
     var rayCapVisibility: CGFloat = 1
@@ -90,6 +95,11 @@ final class AppState: ObservableObject {
 
     private var toastGeneration = 0
     private var selectionPillLabelTask: Task<Void, Never>?
+    private struct MeasurementEditSnapshot: Equatable {
+        let guides: [Guide]
+        let heldMeasurements: [HeldMeasurement]
+    }
+    private var measurementEditHistory = MeasurementEditHistory<MeasurementEditSnapshot>()
 
     private init() {
         // Remove guide data written by older builds. Measurement state is now
@@ -178,6 +188,9 @@ final class AppState: ObservableObject {
         measurementTolerance = AppSettings.shared.initialMeasurementTolerance
         toleranceScrubDisplayValue = nil
         showsRayCaps = true
+        visibleRayAxes = .both
+        horizontalRayVisibility = 1
+        verticalRayVisibility = 1
         rayCapVisibility = 1
         isDraggingSelection = false
         dragStart = nil
@@ -197,6 +210,9 @@ final class AppState: ObservableObject {
         contextMenuLocation = .zero
         guides.removeAll()
         heldMeasurements.removeAll()
+        retiringHeldMeasurements.removeAll()
+        retiringHeldMeasurementOpacities.removeAll()
+        measurementEditHistory.reset()
         toastGeneration += 1
         toastMessage = nil
     }
@@ -217,26 +233,15 @@ final class AppState: ObservableObject {
 
     func addGuide(orientation: GuideOrientation, at point: CGPoint, displayID: CGDirectDisplayID) {
         let position = orientation == .horizontal ? point.y : point.x
-        guides.append(Guide(orientation: orientation, position: position, displayID: displayID))
-        MeasurementSession.shared.requestOverlayRender()
+        applyMeasurementEdit {
+            guides.append(Guide(orientation: orientation, position: position, displayID: displayID))
+        }
         showToast(orientation == .horizontal ? "Horizontal guide added" : "Vertical guide added")
     }
 
     func clearGuides() {
-        guides.removeAll()
-        MeasurementSession.shared.requestOverlayRender()
-        showToast("Guides cleared")
-    }
-
-    func removeNearestGuide(to point: CGPoint, maxDistance: CGFloat = 12) {
-        guard let index = guides.enumerated().min(by: { a, b in
-            distance(from: point, to: a.element) < distance(from: point, to: b.element)
-        })?.offset else { return }
-        let g = guides[index]
-        if distance(from: point, to: g) <= maxDistance {
-            guides.remove(at: index)
-            MeasurementSession.shared.requestOverlayRender()
-            showToast("Guide removed")
+        if applyMeasurementEdit({ guides.removeAll() }) {
+            showToast("Guides cleared")
         }
     }
 
@@ -247,11 +252,10 @@ final class AppState: ObservableObject {
         let x2 = bounds.rect.maxX
         let px = bounds.pixelWidth
         let held = HeldMeasurement(
-            kind: .horizontal(y: y, x1: x1, x2: x2),
+            kind: .horizontal(y: y, x1: x1, x2: x2, drawsCaps: true),
             label: "\(px) px"
         )
-        heldMeasurements.append(held)
-        MeasurementSession.shared.requestOverlayRender()
+        applyMeasurementEdit { heldMeasurements.append(held) }
         showToast("Horizontal distance held")
     }
 
@@ -262,40 +266,91 @@ final class AppState: ObservableObject {
         let y2 = bounds.rect.maxY
         let px = bounds.pixelHeight
         let held = HeldMeasurement(
-            kind: .vertical(x: x, y1: y1, y2: y2),
+            kind: .vertical(x: x, y1: y1, y2: y2, drawsCaps: true),
             label: "\(px) px"
         )
-        heldMeasurements.append(held)
-        MeasurementSession.shared.requestOverlayRender()
+        applyMeasurementEdit { heldMeasurements.append(held) }
         showToast("Vertical distance held")
     }
 
     func holdCurrentBox() {
         guard let bounds = overlayFrame?.bounds ?? overlayFrame?.objectBox else { return }
-        heldMeasurements.append(HeldMeasurement(kind: .box(bounds), label: bounds.dimensionString))
-        MeasurementSession.shared.requestOverlayRender()
+        applyMeasurementEdit {
+            heldMeasurements.append(
+                HeldMeasurement(kind: .box(bounds), label: bounds.dimensionString)
+            )
+        }
         showToast("Measurement held")
     }
 
-    func pinSnapMeasurement(_ frame: OverlayFrame) {
-        guard let bounds = frame.bounds else { return }
-        heldMeasurements.append(
-            HeldMeasurement(
-                kind: .pinnedSnap(
-                    cursor: frame.cursorGlobal,
-                    bounds: bounds,
-                    drawsRayCaps: frame.includesRayCaps
-                ),
-                label: bounds.dimensionString
-            )
-        )
-        MeasurementSession.shared.requestOverlayRender()
+    func pinSnapMeasurement(
+        _ frame: OverlayFrame,
+        visibleAxes: MeasurementRayAxes
+    ) {
+        guard let held = HeldMeasurement.pinned(
+            from: frame,
+            visibleAxes: visibleAxes
+        ) else { return }
+        applyMeasurementEdit { heldMeasurements.append(held) }
     }
 
     func clearHeldMeasurements() {
-        heldMeasurements.removeAll()
+        if applyMeasurementEdit({ heldMeasurements.removeAll() }) {
+            showToast("Held measurements cleared")
+        }
+    }
+
+    func removeHeldMeasurement(id: UUID) {
+        guard heldMeasurements.contains(where: { $0.id == id }) else {
+            SnapLog.warning(.measure, "held pill remove missed id=\(id)")
+            return
+        }
+        guard applyMeasurementEdit({
+            heldMeasurements.removeAll(where: { $0.id == id })
+        }) else { return }
+        SnapLog.notice(.measure, "held measurement removed id=\(id)")
+    }
+
+    func beginRetiringHeldMeasurement(_ measurement: HeldMeasurement) -> Bool {
+        guard !retiringHeldMeasurements.contains(where: { $0.id == measurement.id }) else {
+            return false
+        }
+        retiringHeldMeasurements.append(measurement)
+        retiringHeldMeasurementOpacities[measurement.id] = 1
+        return true
+    }
+
+    func setRetiringHeldMeasurementOpacity(_ opacity: CGFloat, for id: UUID) {
+        guard retiringHeldMeasurementOpacities[id] != nil else { return }
+        retiringHeldMeasurementOpacities[id] = min(1, max(0, opacity))
+    }
+
+    func finishRetiringHeldMeasurement(id: UUID) {
+        retiringHeldMeasurements.removeAll(where: { $0.id == id })
+        retiringHeldMeasurementOpacities[id] = nil
         MeasurementSession.shared.requestOverlayRender()
-        showToast("Held measurements cleared")
+    }
+
+    @discardableResult
+    func undoMeasurementEdit() -> Bool {
+        guard let previous = measurementEditHistory.undo(
+            current: measurementEditSnapshot
+        ) else { return false }
+        restoreMeasurementEditSnapshot(previous)
+        SnapLog.notice(.measure, "measurement edit undo")
+        showToast("Undid measurement change")
+        return true
+    }
+
+    @discardableResult
+    func redoMeasurementEdit() -> Bool {
+        guard let next = measurementEditHistory.redo(
+            current: measurementEditSnapshot
+        ) else { return false }
+        restoreMeasurementEditSnapshot(next)
+        SnapLog.notice(.measure, "measurement edit redo")
+        showToast("Redid measurement change")
+        return true
     }
 
     func showToast(_ message: String) {
@@ -314,11 +369,31 @@ final class AppState: ObservableObject {
 
     // MARK: - Helpers
 
-    private func distance(from point: CGPoint, to guide: Guide) -> CGFloat {
-        switch guide.orientation {
-        case .horizontal: return abs(point.y - guide.position)
-        case .vertical: return abs(point.x - guide.position)
-        }
+    private var measurementEditSnapshot: MeasurementEditSnapshot {
+        MeasurementEditSnapshot(
+            guides: guides,
+            heldMeasurements: heldMeasurements
+        )
+    }
+
+    @discardableResult
+    private func applyMeasurementEdit(_ edit: () -> Void) -> Bool {
+        let previous = measurementEditSnapshot
+        edit()
+        guard measurementEditHistory.recordChange(
+            from: previous,
+            to: measurementEditSnapshot
+        ) else { return false }
+        MeasurementSession.shared.requestOverlayRender()
+        MeasurementSession.shared.measurementEditStateDidChange()
+        return true
+    }
+
+    private func restoreMeasurementEditSnapshot(_ snapshot: MeasurementEditSnapshot) {
+        guides = snapshot.guides
+        heldMeasurements = snapshot.heldMeasurements
+        MeasurementSession.shared.requestOverlayRender()
+        MeasurementSession.shared.measurementEditStateDidChange()
     }
 
 }

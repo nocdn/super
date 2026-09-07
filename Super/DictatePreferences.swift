@@ -1,0 +1,766 @@
+import Combine
+import Foundation
+import Security
+import SwiftUI
+
+nonisolated enum DictateProvider: String, CaseIterable, Identifiable, Sendable {
+    case openRouter = "openrouter"
+    case smallestAI = "smallest-ai"
+    case deepgram
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .openRouter: return "OpenRouter"
+        case .smallestAI: return "Smallest.ai"
+        case .deepgram: return "Deepgram"
+        }
+    }
+
+    var apiKeyLabel: String {
+        "\(displayName) API Key"
+    }
+
+    var apiKeyTitle: String {
+        apiKeyLabel
+    }
+}
+
+nonisolated struct DictateModel: Identifiable, Equatable, Sendable {
+    let id: String
+    let displayName: String
+
+    init(id: String, displayName: String) {
+        self.id = id
+        self.displayName = displayName
+    }
+}
+
+nonisolated enum DictateProviderCatalog {
+    static let maiTranscribe = DictateModel(
+        id: "microsoft/mai-transcribe-2",
+        displayName: "MAI Transcribe 2"
+    )
+    static let pulsePro = DictateModel(
+        id: "pulse-pro",
+        displayName: "Pulse Pro"
+    )
+    static let nova3 = DictateModel(
+        id: "nova-3",
+        displayName: "Nova-3"
+    )
+    static let nova2 = DictateModel(
+        id: "nova-2",
+        displayName: "Nova-2"
+    )
+
+    static func models(for provider: DictateProvider) -> [DictateModel] {
+        switch provider {
+        case .openRouter: return [maiTranscribe]
+        case .smallestAI: return [pulsePro]
+        case .deepgram: return [nova3, nova2]
+        }
+    }
+
+    static func defaultModelID(for provider: DictateProvider) -> String {
+        models(for: provider)[0].id
+    }
+}
+
+nonisolated enum DictateOpenRouterModelMigration {
+    private static let previousDefaultModelID = "microsoft/mai-transcribe-1.5"
+
+    static func storedModelID(_ value: String?) -> String {
+        let modelID = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if modelID.isEmpty || modelID == previousDefaultModelID {
+            return DictateProviderCatalog.maiTranscribe.id
+        }
+        return modelID
+    }
+
+    static func shouldPersistMigration(_ value: String?) -> Bool {
+        value?.trimmingCharacters(in: .whitespacesAndNewlines)
+            == previousDefaultModelID
+    }
+}
+
+nonisolated struct DictateOpenRouterModelReconciliation: Equatable, Sendable {
+    let models: [DictateModel]
+    let selectedModelID: String
+}
+
+nonisolated enum DictateOpenRouterModelReconciler {
+    static func fallbackModels(preserving selectedModelID: String) -> [DictateModel] {
+        let selectedModelID = normalizedModelID(selectedModelID)
+        var fallback: [DictateModel] = []
+        if !selectedModelID.isEmpty,
+           selectedModelID != DictateProviderCatalog.maiTranscribe.id {
+            fallback.append(
+                DictateModel(
+                    id: selectedModelID,
+                    displayName: selectedModelID
+                )
+            )
+        }
+        return mergedWithOfficialDefault(fallback)
+    }
+
+    static func reconcileSuccessfulDiscovery(
+        _ discovered: [DictateModel],
+        selectedModelID: String
+    ) -> DictateOpenRouterModelReconciliation {
+        let selectedModelID = normalizedModelID(selectedModelID)
+        var candidates = discovered
+        if !selectedModelID.isEmpty,
+           !candidates.contains(where: { $0.id == selectedModelID }) {
+            candidates.append(
+                DictateModel(id: selectedModelID, displayName: selectedModelID)
+            )
+        }
+        let models = mergedWithOfficialDefault(candidates)
+        let reconciledModelID = selectedModelID.isEmpty
+            ? DictateProviderCatalog.maiTranscribe.id
+            : selectedModelID
+        return DictateOpenRouterModelReconciliation(
+            models: models,
+            selectedModelID: reconciledModelID
+        )
+    }
+
+    private static func mergedWithOfficialDefault(
+        _ discovered: [DictateModel]
+    ) -> [DictateModel] {
+        var modelsByID: [String: DictateModel] = [:]
+        for model in discovered where !model.id.isEmpty {
+            modelsByID[model.id] = model
+        }
+        modelsByID[DictateProviderCatalog.maiTranscribe.id] =
+            DictateProviderCatalog.maiTranscribe
+
+        return modelsByID.values.sorted { lhs, rhs in
+            let lhsIsDefault = lhs.id == DictateProviderCatalog.maiTranscribe.id
+            let rhsIsDefault = rhs.id == DictateProviderCatalog.maiTranscribe.id
+            if lhsIsDefault != rhsIsDefault { return lhsIsDefault }
+            let comparison = lhs.displayName.localizedCaseInsensitiveCompare(
+                rhs.displayName
+            )
+            return comparison == .orderedSame
+                ? lhs.id < rhs.id
+                : comparison == .orderedAscending
+        }
+    }
+
+    private static func normalizedModelID(_ modelID: String) -> String {
+        modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+nonisolated struct DictateProviderConfiguration: Sendable {
+    let provider: DictateProvider
+    let modelID: String
+    let apiKey: String
+
+    init(provider: DictateProvider, modelID: String, apiKey: String) {
+        self.provider = provider
+        self.modelID = modelID
+        self.apiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+@MainActor
+final class DictatePreferences: ObservableObject {
+    static let shared = DictatePreferences()
+
+    @Published var provider: DictateProvider {
+        didSet {
+            guard provider != oldValue else { return }
+            defaults.set(provider.rawValue, forKey: PreferenceKey.provider)
+            if provider == .openRouter {
+                refreshOpenRouterModels()
+            } else {
+                cancelOpenRouterModelDiscovery()
+            }
+        }
+    }
+    @Published var copyTranscriptToClipboard: Bool {
+        didSet {
+            defaults.set(
+                copyTranscriptToClipboard,
+                forKey: PreferenceKey.copyTranscriptToClipboard
+            )
+        }
+    }
+
+    @Published private(set) var openRouterModels: [DictateModel]
+    @Published private(set) var openRouterModelID: String
+    @Published private(set) var smallestAIModelID: String
+    @Published private(set) var deepgramModelID: String
+    @Published private(set) var openRouterAPIKey: String
+    @Published private(set) var smallestAIAPIKey: String
+    @Published private(set) var deepgramAPIKey: String
+
+    @Published private(set) var isLoadingOpenRouterModels = false
+    @Published private(set) var openRouterModelsError: String?
+    @Published private var apiKeyStorageErrors: [DictateProvider: String]
+    @Published private(set) var runtimeError: String?
+
+    private let defaults: UserDefaults
+    private let keyStore: DictateAPIKeyStore
+    private var openRouterModelsTask: Task<Void, Never>?
+    private var openRouterModelsGeneration = 0
+
+    private init() {
+        let defaults = UserDefaults.standard
+        let keyStore = DictateAPIKeyStore()
+        let rawOpenRouterModelID = defaults.string(
+            forKey: PreferenceKey.openRouterModel
+        )
+        let storedOpenRouterModelID = DictateOpenRouterModelMigration.storedModelID(
+            rawOpenRouterModelID
+        )
+        let storedDeepgramModelID = Self.storedDeepgramModelID(
+            defaults.string(forKey: PreferenceKey.deepgramModel)
+        )
+
+        var loadedOpenRouterAPIKey = ""
+        var loadedSmallestAIAPIKey = ""
+        var loadedDeepgramAPIKey = ""
+        var keyStoreErrors: [DictateProvider: String] = [:]
+        do {
+            loadedOpenRouterAPIKey = try keyStore.apiKey(for: .openRouter)
+        } catch {
+            keyStoreErrors[.openRouter] = error.localizedDescription
+        }
+        do {
+            loadedSmallestAIAPIKey = try keyStore.apiKey(for: .smallestAI)
+        } catch {
+            keyStoreErrors[.smallestAI] = error.localizedDescription
+        }
+        do {
+            loadedDeepgramAPIKey = try keyStore.apiKey(for: .deepgram)
+        } catch {
+            keyStoreErrors[.deepgram] = error.localizedDescription
+        }
+
+        self.defaults = defaults
+        self.keyStore = keyStore
+        provider = DictateProvider(
+            rawValue: defaults.string(forKey: PreferenceKey.provider) ?? ""
+        ) ?? .openRouter
+        copyTranscriptToClipboard = defaults.bool(
+            forKey: PreferenceKey.copyTranscriptToClipboard
+        )
+        openRouterModelID = storedOpenRouterModelID
+        smallestAIModelID = DictateProviderCatalog.pulsePro.id
+        deepgramModelID = storedDeepgramModelID
+        openRouterModels = DictateOpenRouterModelReconciler.fallbackModels(
+            preserving: storedOpenRouterModelID
+        )
+        openRouterAPIKey = loadedOpenRouterAPIKey
+        smallestAIAPIKey = loadedSmallestAIAPIKey
+        deepgramAPIKey = loadedDeepgramAPIKey
+        apiKeyStorageErrors = keyStoreErrors
+
+        if defaults.string(forKey: PreferenceKey.smallestAIModel)
+            != DictateProviderCatalog.pulsePro.id {
+            defaults.set(
+                DictateProviderCatalog.pulsePro.id,
+                forKey: PreferenceKey.smallestAIModel
+            )
+        }
+        if DictateOpenRouterModelMigration.shouldPersistMigration(
+            rawOpenRouterModelID
+        ) {
+            defaults.set(
+                DictateProviderCatalog.maiTranscribe.id,
+                forKey: PreferenceKey.openRouterModel
+            )
+        }
+        if defaults.string(forKey: PreferenceKey.deepgramModel)
+            != storedDeepgramModelID {
+            defaults.set(
+                storedDeepgramModelID,
+                forKey: PreferenceKey.deepgramModel
+            )
+        }
+        if provider == .openRouter {
+            refreshOpenRouterModels()
+        }
+    }
+
+    var modelsForCurrentProvider: [DictateModel] {
+        models(for: provider)
+    }
+
+    var currentModels: [DictateModel] {
+        modelsForCurrentProvider
+    }
+
+    var currentModelID: String {
+        modelID(for: provider)
+    }
+
+    var currentModel: DictateModel {
+        modelsForCurrentProvider.first(where: { $0.id == currentModelID })
+            ?? modelsForCurrentProvider[0]
+    }
+
+    var currentAPIKey: String {
+        apiKey(for: provider)
+    }
+
+    var apiKeyStorageError: String? {
+        apiKeyStorageErrors[provider]
+    }
+
+    var isLoadingModels: Bool {
+        provider == .openRouter && isLoadingOpenRouterModels
+    }
+
+    var modelsError: String? {
+        provider == .openRouter ? openRouterModelsError : nil
+    }
+
+    var modelStatusText: String {
+        modelStatusText(for: provider)
+    }
+
+    var openRouterModelsStatusText: String {
+        modelStatusText(for: .openRouter)
+    }
+
+    func models(for provider: DictateProvider) -> [DictateModel] {
+        switch provider {
+        case .openRouter: return openRouterModels
+        case .smallestAI: return [DictateProviderCatalog.pulsePro]
+        case .deepgram: return DictateProviderCatalog.models(for: .deepgram)
+        }
+    }
+
+    func modelID(for provider: DictateProvider) -> String {
+        switch provider {
+        case .openRouter: return openRouterModelID
+        case .smallestAI: return smallestAIModelID
+        case .deepgram: return deepgramModelID
+        }
+    }
+
+    func setModelID(_ modelID: String, for provider: DictateProvider) {
+        let modelID = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard models(for: provider).contains(where: { $0.id == modelID }) else {
+            return
+        }
+
+        switch provider {
+        case .openRouter:
+            guard openRouterModelID != modelID else { return }
+            openRouterModelID = modelID
+            defaults.set(modelID, forKey: PreferenceKey.openRouterModel)
+        case .smallestAI:
+            guard smallestAIModelID != modelID else { return }
+            smallestAIModelID = modelID
+            defaults.set(modelID, forKey: PreferenceKey.smallestAIModel)
+        case .deepgram:
+            guard deepgramModelID != modelID else { return }
+            deepgramModelID = modelID
+            defaults.set(modelID, forKey: PreferenceKey.deepgramModel)
+        }
+    }
+
+    func apiKey(for provider: DictateProvider) -> String {
+        switch provider {
+        case .openRouter: return openRouterAPIKey
+        case .smallestAI: return smallestAIAPIKey
+        case .deepgram: return deepgramAPIKey
+        }
+    }
+
+    func setAPIKey(_ apiKey: String, for provider: DictateProvider) {
+        let valueChanged = self.apiKey(for: provider) != apiKey
+        guard valueChanged || apiKeyStorageErrors[provider] != nil else { return }
+
+        if valueChanged {
+            switch provider {
+            case .openRouter:
+                openRouterAPIKey = apiKey
+                cancelOpenRouterModelDiscovery()
+            case .smallestAI:
+                smallestAIAPIKey = apiKey
+            case .deepgram:
+                deepgramAPIKey = apiKey
+            }
+        }
+
+        persistAPIKey(apiKey, for: provider)
+    }
+
+    func retryAPIKeyStorage(for provider: DictateProvider) {
+        persistAPIKey(apiKey(for: provider), for: provider)
+    }
+
+    private func persistAPIKey(_ apiKey: String, for provider: DictateProvider) {
+        do {
+            try keyStore.setAPIKey(apiKey, for: provider)
+            apiKeyStorageErrors.removeValue(forKey: provider)
+        } catch {
+            apiKeyStorageErrors[provider] = error.localizedDescription
+        }
+    }
+
+    func currentModelBinding() -> Binding<String> {
+        Binding(
+            get: { self.currentModelID },
+            set: { self.setModelID($0, for: self.provider) }
+        )
+    }
+
+    func modelBinding(for provider: DictateProvider) -> Binding<String> {
+        Binding(
+            get: { self.modelID(for: provider) },
+            set: { self.setModelID($0, for: provider) }
+        )
+    }
+
+    func currentAPIKeyBinding() -> Binding<String> {
+        Binding(
+            get: { self.currentAPIKey },
+            set: { self.setAPIKey($0, for: self.provider) }
+        )
+    }
+
+    func apiKeyBinding(for provider: DictateProvider) -> Binding<String> {
+        Binding(
+            get: { self.apiKey(for: provider) },
+            set: { self.setAPIKey($0, for: provider) }
+        )
+    }
+
+    func configuration() -> DictateProviderConfiguration {
+        configuration(for: provider)
+    }
+
+    func configuration(for provider: DictateProvider) -> DictateProviderConfiguration {
+        DictateProviderConfiguration(
+            provider: provider,
+            modelID: modelID(for: provider),
+            apiKey: apiKey(for: provider)
+        )
+    }
+
+    func modelStatusText(for provider: DictateProvider) -> String {
+        switch provider {
+        case .smallestAI:
+            return "Pulse Pro is the only Smallest.ai transcription model."
+        case .deepgram:
+            return "Nova-3 and Nova-2 batch transcription models are available."
+        case .openRouter:
+            let count = openRouterModels.count
+            let noun = count == 1 ? "model" : "models"
+            if isLoadingOpenRouterModels {
+                return "Loading OpenRouter transcription models… \(count) \(noun) available."
+            }
+            if let openRouterModelsError {
+                return "\(openRouterModelsError) \(count) fallback \(noun) available."
+            }
+            return "\(count) transcription \(noun) available."
+        }
+    }
+
+    func setRuntimeError(_ error: Error) {
+        setRuntimeErrorMessage(error.localizedDescription)
+    }
+
+    func setRuntimeErrorMessage(_ message: String?) {
+        runtimeError = message.flatMap(Self.boundedMessage)
+    }
+
+    func clearRuntimeError() {
+        runtimeError = nil
+    }
+
+    func refreshOpenRouterModels() {
+        openRouterModelsGeneration &+= 1
+        let generation = openRouterModelsGeneration
+        let apiKey = openRouterAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        openRouterModelsTask?.cancel()
+        isLoadingOpenRouterModels = true
+        openRouterModelsError = nil
+
+        openRouterModelsTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let discovered = try await DictateOpenRouterModelDiscoveryClient.models(
+                    apiKey: apiKey
+                )
+                try Task.checkCancellation()
+                guard generation == openRouterModelsGeneration,
+                      provider == .openRouter,
+                      self.openRouterAPIKey.trimmingCharacters(
+                          in: .whitespacesAndNewlines
+                      ) == apiKey else {
+                    throw CancellationError()
+                }
+                let reconciliation = DictateOpenRouterModelReconciler
+                    .reconcileSuccessfulDiscovery(
+                        discovered,
+                        selectedModelID: openRouterModelID
+                    )
+                openRouterModels = reconciliation.models
+                openRouterModelID = reconciliation.selectedModelID
+                defaults.set(
+                    reconciliation.selectedModelID,
+                    forKey: PreferenceKey.openRouterModel
+                )
+            } catch is CancellationError {
+                return
+            } catch {
+                guard generation == openRouterModelsGeneration,
+                      !Task.isCancelled,
+                      provider == .openRouter else {
+                    return
+                }
+                openRouterModels = DictateOpenRouterModelReconciler.fallbackModels(
+                    preserving: openRouterModelID
+                )
+                openRouterModelsError = Self.boundedMessage(error.localizedDescription)
+            }
+
+            guard generation == openRouterModelsGeneration else { return }
+            isLoadingOpenRouterModels = false
+            openRouterModelsTask = nil
+        }
+    }
+
+    private func cancelOpenRouterModelDiscovery() {
+        openRouterModelsGeneration &+= 1
+        openRouterModelsTask?.cancel()
+        openRouterModelsTask = nil
+        isLoadingOpenRouterModels = false
+        openRouterModelsError = nil
+    }
+
+    private static func storedDeepgramModelID(_ value: String?) -> String {
+        let modelID = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return DictateProviderCatalog.models(for: .deepgram).contains(where: {
+            $0.id == modelID
+        }) ? modelID : DictateProviderCatalog.nova3.id
+    }
+
+    private static func boundedMessage(_ message: String) -> String? {
+        let collapsed = message
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !collapsed.isEmpty else { return nil }
+        return String(collapsed.prefix(500))
+    }
+
+    private enum PreferenceKey {
+        static let provider = "super.dictate.provider"
+        static let openRouterModel = "super.dictate.openrouter.model"
+        static let smallestAIModel = "super.dictate.smallest-ai.model"
+        static let deepgramModel = "super.dictate.deepgram.model"
+        static let copyTranscriptToClipboard = "super.dictate.copy-to-clipboard"
+    }
+}
+
+private final class DictateAPIKeyStore {
+    private let service = "bartoszbak.org.Super.dictate"
+
+    func apiKey(for provider: DictateProvider) throws -> String {
+        var query = baseQuery(for: provider)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound {
+            return ""
+        }
+        guard status == errSecSuccess else {
+            throw StoreError(operation: "read", status: status)
+        }
+        guard let data = result as? Data,
+              let apiKey = String(data: data, encoding: .utf8) else {
+            throw StoreError(operation: "decode", status: errSecDecode)
+        }
+        return apiKey
+    }
+
+    func setAPIKey(_ apiKey: String, for provider: DictateProvider) throws {
+        let query = baseQuery(for: provider)
+        guard !apiKey.isEmpty else {
+            let status = SecItemDelete(query as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else {
+                throw StoreError(operation: "delete", status: status)
+            }
+            return
+        }
+
+        let data = Data(apiKey.utf8)
+        let values: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+        ]
+        let updateStatus = SecItemUpdate(
+            query as CFDictionary,
+            values as CFDictionary
+        )
+        if updateStatus == errSecSuccess {
+            return
+        }
+        guard updateStatus == errSecItemNotFound else {
+            throw StoreError(operation: "update", status: updateStatus)
+        }
+
+        var addQuery = query
+        for (key, value) in values {
+            addQuery[key] = value
+        }
+        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        guard addStatus == errSecSuccess else {
+            throw StoreError(operation: "save", status: addStatus)
+        }
+    }
+
+    private func baseQuery(for provider: DictateProvider) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: provider.rawValue,
+        ]
+    }
+
+    private struct StoreError: LocalizedError {
+        let operation: String
+        let status: OSStatus
+
+        var errorDescription: String? {
+            "Could not \(operation) the Dictate API key in Keychain (\(status))."
+        }
+    }
+}
+
+private nonisolated enum DictateOpenRouterModelDiscoveryClient {
+    private static let endpoint = URL(
+        string: "https://openrouter.ai/api/v1/models?output_modalities=transcription"
+    )!
+    private static let maximumResponseBytes = 2_000_000
+    private static let maximumModels = 2_000
+    private static let session = DictateURLSessionFactory.makeSession()
+
+    struct DiscoveryError: LocalizedError, Sendable {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    static func models(apiKey: String) async throws -> [DictateModel] {
+        try Task.checkCancellation()
+        var request = URLRequest(
+            url: endpoint,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: 45
+        )
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if !apiKey.isEmpty {
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
+
+        let (bytes, response): (URLSession.AsyncBytes, URLResponse)
+        do {
+            (bytes, response) = try await session.bytes(for: request)
+        } catch let error as URLError
+            where error.code == .cancelled || Task.isCancelled {
+            throw CancellationError()
+        } catch {
+            throw DiscoveryError(message: "Could not load OpenRouter models.")
+        }
+        try Task.checkCancellation()
+        guard let http = response as? HTTPURLResponse else {
+            throw DiscoveryError(message: "OpenRouter returned an invalid model response.")
+        }
+
+        if let contentLength = http.value(forHTTPHeaderField: "Content-Length")
+            .flatMap(Int.init),
+           contentLength > maximumResponseBytes {
+            throw DiscoveryError(message: "OpenRouter returned too much model data.")
+        }
+
+        var data = Data()
+        let expectedLength = response.expectedContentLength
+        if expectedLength > 0, expectedLength <= Int64(maximumResponseBytes) {
+            data.reserveCapacity(Int(expectedLength))
+        }
+        for try await byte in bytes {
+            try Task.checkCancellation()
+            guard data.count < maximumResponseBytes else {
+                throw DiscoveryError(message: "OpenRouter returned too much model data.")
+            }
+            data.append(byte)
+        }
+
+        guard (200...299).contains(http.statusCode) else {
+            switch http.statusCode {
+            case 401, 403:
+                throw DiscoveryError(message: "OpenRouter rejected model discovery credentials.")
+            case 429:
+                throw DiscoveryError(message: "OpenRouter's model discovery rate limit was reached.")
+            case 500...599:
+                throw DiscoveryError(
+                    message: "OpenRouter model discovery is temporarily unavailable."
+                )
+            default:
+                throw DiscoveryError(
+                    message: "OpenRouter could not load models (HTTP \(http.statusCode))."
+                )
+            }
+        }
+
+        let modelList: ModelList
+        do {
+            modelList = try JSONDecoder().decode(ModelList.self, from: data)
+        } catch {
+            throw DiscoveryError(message: "OpenRouter returned malformed model data.")
+        }
+        guard modelList.data.count <= maximumModels else {
+            throw DiscoveryError(message: "OpenRouter returned too many models.")
+        }
+
+        var seen = Set<String>()
+        return modelList.data.compactMap { remoteModel in
+            let id = boundedField(remoteModel.id, maximumCharacters: 512)
+            guard let id, seen.insert(id).inserted else { return nil }
+            let name = remoteModel.name.flatMap {
+                boundedField($0, maximumCharacters: 300)
+            }
+            return DictateModel(
+                id: id,
+                displayName: name ?? id
+            )
+        }
+    }
+
+    private static func boundedField(
+        _ value: String,
+        maximumCharacters: Int
+    ) -> String? {
+        let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, value.count <= maximumCharacters else { return nil }
+        guard !value.unicodeScalars.contains(where: {
+            CharacterSet.controlCharacters.contains($0)
+        }) else {
+            return nil
+        }
+        return value
+    }
+
+    private struct ModelList: Decodable {
+        let data: [RemoteModel]
+    }
+
+    private struct RemoteModel: Decodable {
+        let id: String
+        let name: String?
+    }
+}

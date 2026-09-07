@@ -56,6 +56,18 @@ private actor EdgeDetectionService {
     }
 }
 
+private struct MeasurementClickCandidate {
+    let frame: OverlayFrame
+    let visibleAxes: MeasurementRayAxes
+}
+
+private struct HeldPillFallbackClickCandidate {
+    let measurementID: UUID
+    let mouseDownLocation: CGPoint
+    let sourceWindowNumber: Int
+    let sessionRevision: Int
+}
+
 @MainActor
 final class MeasurementSession: NSObject, ObservableObject {
     static let shared = MeasurementSession()
@@ -78,7 +90,8 @@ final class MeasurementSession: NSObject, ObservableObject {
     @Published private var selectionRecordingPhase = SelectionRecordingPhase.idle {
         didSet { HotkeyManager.shared.recordingStateDidChange() }
     }
-    private var clickCandidateFrame: OverlayFrame?
+    private var clickCandidate: MeasurementClickCandidate?
+    private var heldPillFallbackClickCandidate: HeldPillFallbackClickCandidate?
     private var isRunning = false
     private(set) var isLiveMeasurementActive = false
     private var isRestoredSelectionMode = false
@@ -119,9 +132,12 @@ final class MeasurementSession: NSObject, ObservableObject {
     private var selectionFadeAnimation: ScalarDisplayAnimation?
     private var snapChromeAnimation: ScalarDisplayAnimation?
     private var rayCapAnimation: ScalarDisplayAnimation?
+    private var horizontalRayAnimation: ScalarDisplayAnimation?
+    private var verticalRayAnimation: ScalarDisplayAnimation?
     private var transientChromeAnimation: ScalarDisplayAnimation?
     private var persistentChromeAnimation: ScalarDisplayAnimation?
     private var retiringSelectionAnimation: ScalarDisplayAnimation?
+    private var heldMeasurementRemovalAnimations: [UUID: ScalarDisplayAnimation] = [:]
     private var transientChromeAnimationCompletion: (() -> Void)?
     private var persistentChromeAnimationCompletion: (() -> Void)?
     /// Keeps detection active while measure mode waits for drawable ray geometry.
@@ -177,6 +193,7 @@ final class MeasurementSession: NSObject, ObservableObject {
         isSnapChromeRevealPending = !isRestoredSelectionMode
         isRayCapRevealPending = false
         resetStability()
+        HotkeyManager.shared.resetMeasurementRayKeys()
         HotkeyManager.shared.setEscapeEnabled(true)
         HotkeyManager.shared.setToleranceAdjustmentEnabled(!isRestoredSelectionMode)
         SnapLog.info(.session, isRestoredSelectionMode ? "restored selection START" : "measure mode START")
@@ -235,19 +252,24 @@ final class MeasurementSession: NSObject, ObservableObject {
         detectionTask?.cancel()
         detectionTask = nil
         pendingDetection = nil
-        clickCandidateFrame = nil
+        clickCandidate = nil
+        heldPillFallbackClickCandidate = nil
         selectionRectAnimation = nil
         selectionFadeAnimation = nil
         snapChromeAnimation = nil
         rayCapAnimation = nil
+        horizontalRayAnimation = nil
+        verticalRayAnimation = nil
         transientChromeAnimation = nil
         persistentChromeAnimation = nil
         retiringSelectionAnimation = nil
+        heldMeasurementRemovalAnimations.removeAll()
         transientChromeAnimationCompletion = nil
         persistentChromeAnimationCompletion = nil
         isSnapChromeRevealPending = false
         isRayCapRevealPending = false
         isEscapeTransitioning = false
+        HotkeyManager.shared.resetMeasurementRayKeys()
         clearExpandableSelection()
         removeMouseMonitors()
         overlayController.hide()
@@ -259,7 +281,6 @@ final class MeasurementSession: NSObject, ObservableObject {
             await ScreenCaptureService.shared.reset()
         }
         resetStability()
-        overlayController.setClickThrough(false)
         if hadSelectionRecording {
             RecordingStopStatusItem.shared.hide()
         }
@@ -285,7 +306,19 @@ final class MeasurementSession: NSObject, ObservableObject {
 
         if isRestoredSelectionMode {
             SnapLog.info(.session, "post-selection Escape")
-            state.stopMeasuring()
+            isEscapeTransitioning = true
+            cancelSelectionRecordingStart(restoreLiveMeasurement: false)
+            prepareForEscapeFade()
+            HotkeyManager.shared.setPostSelectionShortcutsEnabled(false)
+            overlayController.hideSelectionInteraction()
+            if !state.guides.isEmpty || !state.heldMeasurements.isEmpty {
+                animatePersistentChrome(to: 0)
+            }
+            animateTransientChrome(to: 0) { [weak self] in
+                guard let self, self.isRunning else { return }
+                self.isEscapeTransitioning = false
+                state.stopMeasuring()
+            }
             return
         }
 
@@ -293,13 +326,11 @@ final class MeasurementSession: NSObject, ObservableObject {
         cancelSelectionRecordingStart(restoreLiveMeasurement: false)
         HotkeyManager.shared.setToleranceAdjustmentEnabled(false)
         if isLiveMeasurementActive {
-            let preservePersistentChrome = !state.heldMeasurements.isEmpty
-                || !state.guides.isEmpty
             prepareForEscapeFade()
             animateTransientChrome(to: 0) { [weak self] in
                 guard let self, self.isRunning else { return }
                 self.isEscapeTransitioning = false
-                if preservePersistentChrome {
+                if !state.heldMeasurements.isEmpty || !state.guides.isEmpty {
                     self.suspendLiveMeasurement()
                 } else {
                     state.stopMeasuring()
@@ -356,17 +387,19 @@ final class MeasurementSession: NSObject, ObservableObject {
         isEscapeTransitioning = false
         HotkeyManager.shared.setToleranceAdjustmentEnabled(false)
 
-        overlayController.stopDisplayLink()
         selectionWorkTask?.cancel()
         selectionWorkTask = nil
         detectionTask?.cancel()
         detectionTask = nil
         pendingDetection = nil
-        clickCandidateFrame = nil
+        clickCandidate = nil
+        heldPillFallbackClickCandidate = nil
         selectionRectAnimation = nil
         selectionFadeAnimation = nil
         snapChromeAnimation = nil
         rayCapAnimation = nil
+        horizontalRayAnimation = nil
+        verticalRayAnimation = nil
         transientChromeAnimation = nil
         retiringSelectionAnimation = nil
         transientChromeAnimationCompletion = nil
@@ -374,6 +407,9 @@ final class MeasurementSession: NSObject, ObservableObject {
         isRayCapRevealPending = false
         clearExpandableSelection()
         removeMouseMonitors()
+        if heldMeasurementRemovalAnimations.isEmpty {
+            overlayController.stopDisplayLink()
+        }
 
         let state = AppState.shared
         state.overlayFrame = nil
@@ -388,6 +424,7 @@ final class MeasurementSession: NSObject, ObservableObject {
         state.retiringSelectionCurrent = nil
         state.retiringSelectionOpacity = 0
         state.showContextMenu = false
+        HotkeyManager.shared.resetMeasurementRayKeys()
 
         // Static measurements remain visible, but the transparent full-screen
         // overlay must no longer intercept mouse input.
@@ -697,7 +734,7 @@ final class MeasurementSession: NSObject, ObservableObject {
                     state.showSelectionPillMessage(outcome.fallbackMessage)
                 }
             }
-            SnapLog.info(
+            SnapLog.notice(
                 .session,
                 "selection recording \(outcome.logAction) \(outcome.url.lastPathComponent)"
             )
@@ -911,6 +948,7 @@ final class MeasurementSession: NSObject, ObservableObject {
         pendingDetection = nil
         detectionTask?.cancel()
         detectionTask = nil
+        HotkeyManager.shared.resetMeasurementRayKeys()
         HotkeyManager.shared.setToleranceAdjustmentEnabled(false)
         HotkeyManager.shared.setPostSelectionShortcutsEnabled(true)
         removeMouseMonitors()
@@ -932,12 +970,13 @@ final class MeasurementSession: NSObject, ObservableObject {
 
     private func installMouseMonitors() {
         clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .rightMouseDown]) { [weak self] event in
+            let location = event.locationInWindow
             Task { @MainActor in
-                self?.handleClick(event)
+                self?.handleClick(event, at: location)
             }
         }
         localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .rightMouseDown]) { [weak self] event in
-            self?.handleClick(event)
+            self?.handleClick(event, at: NSEvent.mouseLocation)
             return event
         }
         scrollMonitor = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
@@ -961,6 +1000,7 @@ final class MeasurementSession: NSObject, ObservableObject {
         localClickMonitor = nil
         scrollMonitor = nil
         localScrollMonitor = nil
+        heldPillFallbackClickCandidate = nil
         toleranceScrollResetTask?.cancel()
         toleranceScrollResetTask = nil
         toleranceScrollAccumulator = 0
@@ -1060,18 +1100,38 @@ final class MeasurementSession: NSObject, ObservableObject {
         }
     }
 
-    private func handleClick(_ event: NSEvent) {
+    private func handleClick(_ event: NSEvent, at loc: CGPoint) {
         guard !isEscapeTransitioning,
               !isStartingSelectionRecording,
               !isFinalizingSelectionRecording else { return }
         let state = AppState.shared
-        let loc = NSEvent.mouseLocation
+        if let measurementID = overlayController.heldMeasurementInteractionID(
+            for: event.window
+        ) {
+            SnapLog.notice(
+                .overlay,
+                "held pill monitor event=\(event.type.rawValue) id=\(measurementID)"
+            )
+            return
+        }
+        if event.window == nil,
+           (event.type == .leftMouseDown || event.type == .leftMouseUp),
+           let measurementID = heldMeasurementID(at: loc) {
+            if event.type == .leftMouseDown {
+                SnapLog.notice(
+                    .overlay,
+                    "held pill global event delegated id=\(measurementID) point=\(SnapLog.p(loc))"
+                )
+            }
+            return
+        }
 
         if event.type == .rightMouseDown {
             // The menu-bar Stop item is the sole in-app stop control while the
             // desktop and the fixed selection remain usable during recording.
             guard !state.isRecordingSelection else { return }
-            clickCandidateFrame = nil
+            clickCandidate = nil
+            heldPillFallbackClickCandidate = nil
             state.contextMenuLocation = loc
             state.showContextMenu = true
             if selectionOverlayContains(loc) || selectionPillContains(loc) {
@@ -1088,7 +1148,8 @@ final class MeasurementSession: NSObject, ObservableObject {
 
         if event.type == .leftMouseDown {
             guard !isRestoredSelectionMode else { return }
-            clickCandidateFrame = nil
+            clickCandidate = nil
+            heldPillFallbackClickCandidate = nil
             state.showContextMenu = false
 
             // Don't intercept desktop interaction while a recording is active.
@@ -1097,18 +1158,42 @@ final class MeasurementSession: NSObject, ObservableObject {
                 return
             }
 
-            // Size pill is passive (actions via right-click); don't start a drag through it.
+            if overlayController.isFullOverlayWindow(event.window),
+               let sourceWindowNumber = event.window?.windowNumber,
+               let measurementID = heldMeasurementID(at: loc) {
+                heldPillFallbackClickCandidate = HeldPillFallbackClickCandidate(
+                    measurementID: measurementID,
+                    mouseDownLocation: loc,
+                    sourceWindowNumber: sourceWindowNumber,
+                    sessionRevision: sessionRevision
+                )
+                SnapLog.notice(
+                    .overlay,
+                    "held pill fallback mouseDown id=\(measurementID) point=\(SnapLog.p(loc))"
+                )
+                return
+            }
+
+            // Non-held pills remain passive and must not begin a selection drag.
             if selectionPillContains(loc) {
+                SnapLog.notice(.overlay, "selection pill click point=\(SnapLog.p(loc))")
+                return
+            }
+            if liveMeasurementPillContains(loc) {
+                SnapLog.notice(.overlay, "live pill click point=\(SnapLog.p(loc))")
                 return
             }
 
             // Preserve the coherent live measurement shown at mouse-down. If
             // mouse-up remains within the click threshold, this exact ray,
             // cursor intersection, and dimension pill become a held snapshot.
-            clickCandidateFrame = state.overlayFrame.map { frame in
+            clickCandidate = state.overlayFrame.map { frame in
                 var frame = frame
                 frame.includesRayCaps = state.showsRayCaps && frame.includesRayCaps
-                return frame
+                return MeasurementClickCandidate(
+                    frame: frame,
+                    visibleAxes: state.visibleRayAxes
+                )
             }
 
             selectionWorkTask?.cancel()
@@ -1142,9 +1227,29 @@ final class MeasurementSession: NSObject, ObservableObject {
         }
 
         if event.type == .leftMouseUp {
+            if let fallback = heldPillFallbackClickCandidate,
+               event.window?.windowNumber == fallback.sourceWindowNumber {
+                heldPillFallbackClickCandidate = nil
+                let accepted = fallback.sessionRevision == sessionRevision
+                    && isRunning
+                    && isLiveMeasurementActive
+                    && !isRestoredSelectionMode
+                    && hypot(
+                        loc.x - fallback.mouseDownLocation.x,
+                        loc.y - fallback.mouseDownLocation.y
+                    ) < 3
+                SnapLog.notice(
+                    .overlay,
+                    "held pill fallback mouseUp id=\(fallback.measurementID) accepted=\(accepted)"
+                )
+                if accepted {
+                    fadeOutHeldMeasurement(id: fallback.measurementID)
+                }
+                return
+            }
             if state.isDraggingSelection {
-                let candidateFrame = clickCandidateFrame
-                self.clickCandidateFrame = nil
+                let candidate = clickCandidate
+                self.clickCandidate = nil
                 guard let start = state.dragStart else { return }
                 let dragLocation = constrainedSelectionPoint(loc, start: start)
                 state.dragCurrent = dragLocation
@@ -1163,11 +1268,14 @@ final class MeasurementSession: NSObject, ObservableObject {
                     clearExpandableSelection()
                     // Plain click — bring the rays back.
                     revealSnapChrome()
-                    if let candidateFrame, candidateFrame.bounds != nil {
-                        state.pinSnapMeasurement(candidateFrame)
+                    if let candidate, candidate.frame.bounds != nil {
+                        state.pinSnapMeasurement(
+                            candidate.frame,
+                            visibleAxes: candidate.visibleAxes
+                        )
                         SnapLog.info(
                             .session,
-                            "pinned snap measurement @ \(SnapLog.p(candidateFrame.cursorGlobal))"
+                            "pinned snap measurement @ \(SnapLog.p(candidate.frame.cursorGlobal))"
                         )
                     } else {
                         SnapLog.debug(.session, "plain click — no measurement to pin")
@@ -1193,6 +1301,62 @@ final class MeasurementSession: NSObject, ObservableObject {
         overlayRenderRequested = true
     }
 
+    func setVisibleRayAxes(
+        _ axes: MeasurementRayAxes,
+        animated: Bool
+    ) {
+        let state = AppState.shared
+        state.visibleRayAxes = axes
+        let horizontalTarget: CGFloat = axes.contains(.horizontal) ? 1 : 0
+        let verticalTarget: CGFloat = axes.contains(.vertical) ? 1 : 0
+        let shouldAnimate = animated
+            && isRunning
+            && isLiveMeasurementActive
+            && !isRestoredSelectionMode
+            && !isEscapeTransitioning
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+
+        updateHorizontalRayVisibility(to: horizontalTarget, animated: shouldAnimate)
+        updateVerticalRayVisibility(to: verticalTarget, animated: shouldAnimate)
+        overlayRenderRequested = true
+    }
+
+    private func updateHorizontalRayVisibility(to target: CGFloat, animated: Bool) {
+        let state = AppState.shared
+        let initial = state.horizontalRayVisibility
+        guard animated, abs(initial - target) > 0.001 else {
+            state.horizontalRayVisibility = target
+            horizontalRayAnimation = nil
+            return
+        }
+        guard horizontalRayAnimation?.destination != target else { return }
+        horizontalRayAnimation = ScalarDisplayAnimation(
+            source: initial,
+            destination: target,
+            startedAt: CACurrentMediaTime(),
+            duration: MotionSpec.rayCapToggle,
+            curve: target > initial ? .easeOut : .easeIn
+        )
+    }
+
+    private func updateVerticalRayVisibility(to target: CGFloat, animated: Bool) {
+        let state = AppState.shared
+        let initial = state.verticalRayVisibility
+        guard animated, abs(initial - target) > 0.001 else {
+            state.verticalRayVisibility = target
+            verticalRayAnimation = nil
+            return
+        }
+        guard verticalRayAnimation?.destination != target else { return }
+        verticalRayAnimation = ScalarDisplayAnimation(
+            source: initial,
+            destination: target,
+            startedAt: CACurrentMediaTime(),
+            duration: MotionSpec.rayCapToggle,
+            curve: target > initial ? .easeOut : .easeIn
+        )
+    }
+
     /// Publish the current state synchronously when two excluded overlay
     /// windows need to exchange visual ownership without a blank or doubled
     /// compositor frame.
@@ -1205,6 +1369,78 @@ final class MeasurementSession: NSObject, ObservableObject {
     func forceRefreshScreenBuffer() {
         forceRefreshRequested = true
         overlayRenderRequested = true
+    }
+
+    func fadeOutHeldMeasurement(id: UUID) {
+        let state = AppState.shared
+        guard isRunning,
+              !isEscapeTransitioning,
+              !isStartingSelectionRecording,
+              !isFinalizingSelectionRecording,
+              let measurement = state.heldMeasurements.first(where: { $0.id == id }),
+              state.beginRetiringHeldMeasurement(measurement) else { return }
+        activateForHeldMeasurementInteraction()
+        heldMeasurementRemovalAnimations[id] = ScalarDisplayAnimation(
+            source: 1,
+            destination: 0,
+            startedAt: CACurrentMediaTime(),
+            duration: MotionSpec.chromeFade,
+            curve: .easeOut
+        )
+        state.removeHeldMeasurement(id: id)
+        if !isLiveMeasurementActive {
+            overlayController.startDisplayLink { [weak self] timestamp in
+                self?.displayTick(timestamp: timestamp)
+            }
+        }
+        overlayRenderRequested = true
+        overlayController.render(state: state)
+    }
+
+    func measurementEditStateDidChange() {
+        guard isRunning else { return }
+        let state = AppState.shared
+        let restoredIDs = state.retiringHeldMeasurements.compactMap { measurement in
+            state.heldMeasurements.contains(where: { $0.id == measurement.id })
+                ? measurement.id
+                : nil
+        }
+        for id in restoredIDs {
+            heldMeasurementRemovalAnimations[id] = nil
+            state.finishRetiringHeldMeasurement(id: id)
+        }
+        stopDisplayLinkIfSuspendedAndIdle()
+
+        guard MeasurementSessionPolicy.shouldStopAfterEdit(
+            isLiveMeasurementActive: isLiveMeasurementActive,
+            isRestoredSelectionMode: isRestoredSelectionMode,
+            isEscapeTransitioning: isEscapeTransitioning,
+            hasHeldMeasurements: !state.heldMeasurements.isEmpty,
+            hasGuides: !state.guides.isEmpty,
+            hasRetiringHeldMeasurements: !state.retiringHeldMeasurements.isEmpty
+        ) else { return }
+        state.stopMeasuring()
+    }
+
+    private func stopDisplayLinkIfSuspendedAndIdle() {
+        guard isRunning,
+              !isLiveMeasurementActive,
+              !isEscapeTransitioning,
+              !hasActiveDisplayAnimation else { return }
+        overlayController.stopDisplayLink()
+    }
+
+    private var hasActiveDisplayAnimation: Bool {
+        selectionRectAnimation != nil
+            || selectionFadeAnimation != nil
+            || snapChromeAnimation != nil
+            || rayCapAnimation != nil
+            || horizontalRayAnimation != nil
+            || verticalRayAnimation != nil
+            || transientChromeAnimation != nil
+            || persistentChromeAnimation != nil
+            || retiringSelectionAnimation != nil
+            || !heldMeasurementRemovalAnimations.isEmpty
     }
 
     func makeToleranceStricter() {
@@ -1807,11 +2043,52 @@ final class MeasurementSession: NSObject, ObservableObject {
         selectionPillGlobalFrame()?.contains(point) == true
     }
 
+    private func liveMeasurementPillContains(_ point: CGPoint) -> Bool {
+        let state = AppState.shared
+        guard state.snapChromeOpacity * state.transientChromeOpacity > 0.001,
+              let frame = state.overlayFrame,
+              let bounds = frame.bounds,
+              let screen = ScreenGeometry.screenExactly(containing: frame.cursorGlobal) else {
+            return false
+        }
+        let text = state.visibleRayAxes.dimensionLabel(
+            width: bounds.pixelWidth,
+            height: bounds.pixelHeight
+        )
+        return MeasurementPillLayout.measurementPillFrame(
+            for: text,
+            near: CGPoint(x: frame.cursorGlobal.x + 14, y: frame.cursorGlobal.y + 14),
+            clampTo: screen.frame
+        ).contains(point)
+    }
+
+    private func heldMeasurementID(at point: CGPoint) -> UUID? {
+        let state = AppState.shared
+        guard state.persistentChromeOpacity > 0.001,
+              let screen = ScreenGeometry.screenExactly(containing: point) else { return nil }
+        return state.heldMeasurements.reversed().first(where: { measurement in
+            MeasurementChromeRenderer.heldMeasurementIsVisible(
+                measurement,
+                on: screen.frame,
+                allowAcrossDisplays: AppSettings.shared.allowMeasurementsAcrossDisplays
+            ) && MeasurementChromeRenderer.heldMeasurementPillFrame(
+                measurement,
+                clampTo: screen.frame
+            ).insetBy(dx: -3, dy: -3).contains(point)
+        })?.id
+    }
+
     private func selectionOverlayContains(_ point: CGPoint) -> Bool {
         currentSelectionRect()?.insetBy(dx: -1, dy: -1).contains(point) == true
     }
 
     private func activateApplicationForMeasurement() {
+        focusRestoration = ApplicationFocusRestoration.capture()
+        SnapApplicationActivation.activateForTransientUI()
+    }
+
+    func activateForHeldMeasurementInteraction() {
+        guard !NSApp.isActive else { return }
         focusRestoration = ApplicationFocusRestoration.capture()
         SnapApplicationActivation.activateForTransientUI()
     }
@@ -1993,6 +2270,26 @@ final class MeasurementSession: NSObject, ObservableObject {
             }
         }
 
+        if let animation = horizontalRayAnimation {
+            let sample = animation.sample(at: timestamp)
+            state.horizontalRayVisibility = sample.value
+            changed = true
+            if sample.finished {
+                horizontalRayAnimation = nil
+                state.horizontalRayVisibility = animation.destination
+            }
+        }
+
+        if let animation = verticalRayAnimation {
+            let sample = animation.sample(at: timestamp)
+            state.verticalRayVisibility = sample.value
+            changed = true
+            if sample.finished {
+                verticalRayAnimation = nil
+                state.verticalRayVisibility = animation.destination
+            }
+        }
+
         if let animation = transientChromeAnimation {
             let sample = animation.sample(at: timestamp)
             state.transientChromeOpacity = sample.value
@@ -2017,6 +2314,28 @@ final class MeasurementSession: NSObject, ObservableObject {
                 persistentChromeAnimationCompletion = nil
                 completion?()
             }
+        }
+
+        var completedHeldMeasurementIDs: [UUID] = []
+        for (id, animation) in heldMeasurementRemovalAnimations {
+            guard state.retiringHeldMeasurements.contains(where: { $0.id == id }) else {
+                completedHeldMeasurementIDs.append(id)
+                continue
+            }
+            let sample = animation.sample(at: timestamp)
+            state.setRetiringHeldMeasurementOpacity(sample.value, for: id)
+            changed = true
+            if sample.finished {
+                completedHeldMeasurementIDs.append(id)
+            }
+        }
+        for id in completedHeldMeasurementIDs {
+            heldMeasurementRemovalAnimations[id] = nil
+            state.finishRetiringHeldMeasurement(id: id)
+        }
+        if !completedHeldMeasurementIDs.isEmpty {
+            measurementEditStateDidChange()
+            stopDisplayLinkIfSuspendedAndIdle()
         }
 
         return changed

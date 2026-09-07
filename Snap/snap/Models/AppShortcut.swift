@@ -107,6 +107,11 @@ nonisolated enum AppShortcutAction: String, CaseIterable, Identifiable, Sendable
 }
 
 extension AppShortcut {
+    var isMeasurementHistoryShortcut: Bool {
+        modifiers == .command
+            && (keyCode == UInt32(kVK_ANSI_Z) || keyCode == UInt32(kVK_ANSI_Y))
+    }
+
     static let defaultMeasure = AppShortcut(
         keyCode: UInt32(kVK_ANSI_M),
         modifiers: .option,

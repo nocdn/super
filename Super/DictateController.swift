@@ -1,0 +1,1553 @@
+import Accelerate
+import AppKit
+@preconcurrency import AVFoundation
+import QuartzCore
+import SharedUI
+
+@MainActor
+final class DictateController {
+    var onMicrophoneAuthorizationChanged: ((String) -> Void)?
+
+    private let holdMonitor = RightOptionHoldMonitor()
+    private let audioCapture = TemporaryMicrophoneCaptureController()
+    private let pillPresenter = DictatePillPresenter()
+    private let textInserter: DictateTextInserter
+    private var isEnabled = false
+    private var isShortcutRecording = false
+    private var activeHoldID: UUID?
+    private var capturingHoldID: UUID?
+    private var startTask: Task<Void, Never>?
+    private var transcriptionTask: Task<Void, Never>?
+    private var transcriptionID: UUID?
+    private var connectionWarmupTask: Task<Void, Never>?
+    private var lastConnectionWarmup: (provider: DictateProvider, startedAt: CFTimeInterval)?
+    private var clipboardPreparationTask: Task<Void, Never>?
+
+    init() {
+        textInserter = DictateTextInserter(pasteTargetChecker: DictateAccessibilityPasteTargetChecker(
+            log: { SuperLog.info($0) }
+        ), restorationFailureHandler: { error in
+            let failure = DictateOperationFailure(error)
+            DictatePreferences.shared.setRuntimeError(failure)
+            SuperLog.error(
+                "Dictate clipboard restoration failed; error=\(failure.message)"
+            )
+            NSSound.beep()
+        })
+        holdMonitor.onHoldBegan = { [weak self] triggerTimestamp in
+            self?.beginHold(triggerTimestamp: triggerTimestamp)
+        }
+        holdMonitor.onHoldLatched = { [weak self] in
+            self?.pillPresenter.latchRecording()
+        }
+        holdMonitor.onHoldEnded = { [weak self] reason in
+            self?.endHold(reason: reason)
+        }
+        holdMonitor.onCancellationRequested = { [weak self] in
+            self?.cancelCurrentHold(immediate: true)
+        }
+        audioCapture.onCaptureInvalidated = { [weak self] in
+            SuperLog.warning("Dictate microphone capture was invalidated")
+            self?.holdMonitor.cancelUntilRelease()
+        }
+        audioCapture.onCaptureTerminated = { [weak self] error in
+            guard let self else { return }
+            reportCaptureFailure(error)
+            holdMonitor.cancelUntilRelease()
+        }
+    }
+
+    var microphoneAuthorizationStatusText: String {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            return "Allowed"
+        case .notDetermined:
+            return "Not requested"
+        case .denied:
+            return "Denied"
+        case .restricted:
+            return "Restricted"
+        @unknown default:
+            return "Unknown"
+        }
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        guard isEnabled != enabled else {
+            refreshMonitor()
+            return
+        }
+        isEnabled = enabled
+        if !enabled {
+            connectionWarmupTask?.cancel()
+            connectionWarmupTask = nil
+            lastConnectionWarmup = nil
+            cancelCurrentHold(immediate: true)
+        }
+        refreshMonitor()
+    }
+
+    func setShortcut(_ shortcut: DictateShortcut) {
+        holdMonitor.setShortcut(shortcut)
+    }
+
+    func setShortcutRecordingActive(_ active: Bool) {
+        guard isShortcutRecording != active else { return }
+        isShortcutRecording = active
+        if active {
+            cancelCurrentHold(immediate: true)
+        }
+        refreshMonitor()
+    }
+
+    func requestMicrophoneAccess() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await ensureMicrophoneAccess()
+        }
+    }
+
+    func microphoneAuthorizationDidChange() {
+        onMicrophoneAuthorizationChanged?(microphoneAuthorizationStatusText)
+        if AVCaptureDevice.authorizationStatus(for: .audio) != .authorized {
+            holdMonitor.cancelUntilRelease()
+        }
+    }
+
+    func beginPreparingForTermination() {
+        isEnabled = false
+        connectionWarmupTask?.cancel()
+        connectionWarmupTask = nil
+        holdMonitor.stop()
+        cancelCurrentHold(immediate: true)
+    }
+
+    func prepareForTermination() async -> Bool {
+        beginPreparingForTermination()
+        return await textInserter.prepareForTermination()
+    }
+
+    private func refreshMonitor() {
+        holdMonitor.setEnabled(
+            DictateHoldAdmissionPolicy.isAvailable(
+                isEnabled: isEnabled,
+                isShortcutRecording: isShortcutRecording,
+                isProcessing: isProcessingTranscription
+            )
+        )
+    }
+
+    private func beginHold(triggerTimestamp: CFTimeInterval) {
+        guard DictateHoldAdmissionPolicy.isAvailable(
+            isEnabled: isEnabled,
+            isShortcutRecording: isShortcutRecording,
+            isProcessing: isProcessingTranscription
+        ) else {
+            if isProcessingTranscription {
+                SuperLog.info(
+                    "Dictate shortcut ignored while transcription is processing"
+                )
+            }
+            return
+        }
+        let holdID = UUID()
+        activeHoldID = holdID
+        capturingHoldID = nil
+        guard pillPresenter.showWaiting(triggerTimestamp: triggerTimestamp) else {
+            activeHoldID = nil
+            holdMonitor.cancelUntilRelease()
+            return
+        }
+        warmTranscriptionConnection()
+        startTask?.cancel()
+        startTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await Task.sleep(for: .milliseconds(16))
+            } catch {
+                return
+            }
+            guard activeHoldID == holdID,
+                  holdMonitor.isRecordingSessionActive else { return }
+            let permissionPromptWasRequired = AVCaptureDevice.authorizationStatus(for: .audio)
+                == .notDetermined
+            let granted = await ensureMicrophoneAccess()
+            let mayStartCapture = DictateStartPolicy.shouldStartCapture(
+                microphoneAccessGranted: granted,
+                permissionPromptWasRequired: permissionPromptWasRequired,
+                recordingSessionIsActive: holdMonitor.isRecordingSessionActive
+            )
+            guard activeHoldID == holdID else { return }
+            if permissionPromptWasRequired {
+                holdMonitor.cancelUntilRelease()
+                if activeHoldID == holdID {
+                    cancelCurrentHold()
+                }
+                return
+            }
+            guard !Task.isCancelled,
+                  activeHoldID == holdID,
+                  isEnabled,
+                  !isShortcutRecording,
+                  mayStartCapture else {
+                if activeHoldID == holdID {
+                    holdMonitor.cancelUntilRelease()
+                    cancelCurrentHold()
+                }
+                return
+            }
+            do {
+                let levelSource = try audioCapture.start()
+                guard activeHoldID == holdID else {
+                    audioCapture.stopAndDiscard()
+                    return
+                }
+                capturingHoldID = holdID
+                pillPresenter.connect(levelSource: levelSource)
+                SuperLog.info("Dictate microphone capture started")
+                guard holdMonitor.reconcilePhysicalState() else { return }
+            } catch {
+                let failure = DictateOperationFailure(error)
+                SuperLog.error(
+                    "Dictate microphone capture could not start; error=\(failure.message)"
+                )
+                DictatePreferences.shared.setRuntimeError(failure)
+                NSSound.beep()
+                holdMonitor.cancelUntilRelease()
+                if activeHoldID == holdID {
+                    cancelCurrentHold()
+                }
+            }
+            startTask = nil
+        }
+    }
+
+    private func endHold(reason: RightOptionHoldState.EndReason) {
+        switch reason {
+        case .released:
+            finishCurrentHold()
+        case .cancelled:
+            cancelCurrentHold()
+        }
+    }
+
+    private func warmTranscriptionConnection() {
+        let provider = DictatePreferences.shared.provider
+        let startedAt = CACurrentMediaTime()
+        if let lastConnectionWarmup,
+           lastConnectionWarmup.provider == provider,
+           startedAt - lastConnectionWarmup.startedAt < 15 { return }
+        connectionWarmupTask?.cancel()
+        lastConnectionWarmup = (provider, startedAt)
+        connectionWarmupTask = Task {
+            let succeeded = await DictateTranscriptionClient.warmConnection(provider: provider)
+            guard !Task.isCancelled else { return }
+            SuperLog.info("Dictate connection warmup; provider=\(provider.rawValue); succeeded=\(succeeded); milliseconds=\(Self.millisecondsDescription(CACurrentMediaTime() - startedAt))")
+        }
+    }
+
+    private func finishCurrentHold() {
+        guard activeHoldID != nil
+                || capturingHoldID != nil
+                || startTask != nil
+                || audioCapture.isCapturing
+                || pillPresenter.isPresented else { return }
+        let shouldProcess = DictateCompletionPolicy.shouldProcess(
+            activeHoldID: activeHoldID,
+            capturingHoldID: capturingHoldID,
+            captureIsActive: audioCapture.isCapturing,
+            microphoneIsAuthorized: AVCaptureDevice.authorizationStatus(for: .audio)
+                == .authorized
+        )
+        let configuration = shouldProcess
+            ? DictatePreferences.shared.configuration()
+            : nil
+        activeHoldID = nil
+        capturingHoldID = nil
+        startTask?.cancel()
+        startTask = nil
+        guard shouldProcess, let configuration else {
+            audioCapture.stopAndDiscard()
+            pillPresenter.dismiss()
+            SuperLog.info("Dictate ended without a valid recording")
+            return
+        }
+        guard let recording = audioCapture.stopAndTakeRecording(),
+              !recording.isEmpty else {
+            pillPresenter.dismiss()
+            SuperLog.info("Dictate ended without recorded samples")
+            return
+        }
+        guard recording.captureIsComplete, !recording.hasCaptureError else {
+            Self.discard(recording)
+            reportCaptureFailure(DictateAudioCaptureError.captureStorageFailed)
+            pillPresenter.dismiss()
+            return
+        }
+        guard !recording.limitReached else {
+            Self.discard(recording)
+            reportCaptureFailure(DictateAudioCaptureError.durationLimitReached)
+            pillPresenter.dismiss()
+            return
+        }
+
+        let keepInClipboard = DictatePreferences.shared.copyTranscriptToClipboard
+        pillPresenter.beginProcessing()
+        startTranscription(
+            recording: recording,
+            configuration: configuration,
+            keepInClipboard: keepInClipboard
+        )
+    }
+
+    private func reportCaptureFailure(_ error: DictateAudioCaptureError) {
+        let failure = DictateOperationFailure(error)
+        DictatePreferences.shared.setRuntimeError(failure)
+        SuperLog.error("Dictate capture failed; error=\(failure.message)")
+        NSSound.beep()
+    }
+
+    private func cancelCurrentHold(immediate: Bool = false) {
+        guard activeHoldID != nil
+                || capturingHoldID != nil
+                || startTask != nil
+                || transcriptionTask != nil
+                || transcriptionID != nil
+                || audioCapture.isCapturing
+                || pillPresenter.isPresented else { return }
+        activeHoldID = nil
+        capturingHoldID = nil
+        startTask?.cancel()
+        startTask = nil
+        cancelTranscription()
+        audioCapture.stopAndDiscard()
+        if immediate {
+            pillPresenter.dismissImmediately()
+        } else {
+            pillPresenter.dismiss()
+        }
+        SuperLog.info("Dictate microphone capture discarded")
+    }
+
+    private func startTranscription(
+        recording: DictateAudioAccumulator.SealedCapture,
+        configuration: DictateProviderConfiguration,
+        keepInClipboard: Bool
+    ) {
+        let processingStartedAt = CACurrentMediaTime()
+        let operationID = UUID()
+        transcriptionID = operationID
+        refreshMonitor()
+        SuperLog.info(
+            "Dictate transcription processing began; provider=\(configuration.provider.rawValue); model=\(Self.logValue(configuration.modelID)); format=wav; preparation=incremental; originalDurationSeconds=\(Self.durationDescription(recording.duration))"
+        )
+
+        let task = Task.detached(priority: .userInitiated) { [weak self] in
+            var preparedAudio: DictatePreparedAudio?
+            var prepareDuration: TimeInterval = 0
+            var networkDuration: TimeInterval = 0
+
+            do {
+                try Task.checkCancellation()
+                guard !configuration.apiKey.isEmpty else {
+                    throw DictateTranscriptionError.missingAPIKey(configuration.provider)
+                }
+                guard !configuration.modelID.isEmpty else {
+                    throw DictateTranscriptionError.missingModel(configuration.provider)
+                }
+                let prepareStartedAt = CACurrentMediaTime()
+                do {
+                    preparedAudio = try await recording.prepare()
+                } catch {
+                    prepareDuration = max(0, CACurrentMediaTime() - prepareStartedAt)
+                    throw error
+                }
+                prepareDuration = max(0, CACurrentMediaTime() - prepareStartedAt)
+
+                guard let preparedAudio else {
+                    throw DictateAudioProcessorError.invalidAudio
+                }
+                try Task.checkCancellation()
+                await self?.prepareClipboardForTranscription(operationID: operationID)
+                let networkStartedAt = CACurrentMediaTime()
+                let transcript: String
+                do {
+                    transcript = try await DictateTranscriptionClient.transcribe(
+                        audioData: preparedAudio.data,
+                        format: preparedAudio.format,
+                        mimeType: preparedAudio.mimeType,
+                        configuration: configuration
+                    )
+                } catch {
+                    networkDuration = max(0, CACurrentMediaTime() - networkStartedAt)
+                    throw error
+                }
+                networkDuration = max(0, CACurrentMediaTime() - networkStartedAt)
+                try Task.checkCancellation()
+
+                let trimmedTranscript = transcript.trimmingCharacters(
+                    in: .whitespacesAndNewlines
+                )
+                guard !trimmedTranscript.isEmpty else {
+                    throw DictateTranscriptionError.emptyTranscript(
+                        configuration.provider
+                    )
+                }
+                let metrics = DictateTranscriptionMetrics(
+                    originalDuration: recording.duration,
+                    trimmedDuration: preparedAudio.processedDuration,
+                    encodedByteCount: preparedAudio.bytes,
+                    transcriptCharacterCount: trimmedTranscript.count,
+                    prepareDuration: prepareDuration,
+                    networkDuration: networkDuration,
+                    processingStartedAt: processingStartedAt
+                )
+                try Task.checkCancellation()
+                await self?.transcriptionSucceeded(
+                    operationID: operationID,
+                    transcript: trimmedTranscript,
+                    configuration: configuration,
+                    keepInClipboard: keepInClipboard,
+                    metrics: metrics
+                )
+            } catch is CancellationError {
+                let metrics = DictateTranscriptionMetrics(
+                    originalDuration: recording.duration,
+                    trimmedDuration: preparedAudio?.processedDuration,
+                    encodedByteCount: preparedAudio?.bytes,
+                    transcriptCharacterCount: nil,
+                    prepareDuration: prepareDuration,
+                    networkDuration: networkDuration,
+                    processingStartedAt: processingStartedAt
+                )
+                await self?.transcriptionCancelled(
+                    operationID: operationID,
+                    configuration: configuration,
+                    metrics: metrics
+                )
+            } catch {
+                let failure = DictateOperationFailure(
+                    error,
+                    redacting: configuration.apiKey
+                )
+                let metrics = DictateTranscriptionMetrics(
+                    originalDuration: recording.duration,
+                    trimmedDuration: preparedAudio?.processedDuration,
+                    encodedByteCount: preparedAudio?.bytes,
+                    transcriptCharacterCount: nil,
+                    prepareDuration: prepareDuration,
+                    networkDuration: networkDuration,
+                    processingStartedAt: processingStartedAt
+                )
+                await self?.transcriptionFailed(
+                    operationID: operationID,
+                    failure: failure,
+                    configuration: configuration,
+                    metrics: metrics
+                )
+            }
+        }
+        transcriptionTask = task
+    }
+
+    private func prepareClipboardForTranscription(operationID: UUID) {
+        guard transcriptionID == operationID else { return }
+        clipboardPreparationTask?.cancel()
+        clipboardPreparationTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled,
+                  transcriptionID == operationID else { return }
+            await textInserter.prepare()
+        }
+    }
+
+    private func transcriptionSucceeded(
+        operationID: UUID,
+        transcript: String,
+        configuration: DictateProviderConfiguration,
+        keepInClipboard: Bool,
+        metrics: DictateTranscriptionMetrics
+    ) async {
+        guard transcriptionID == operationID else { return }
+        var metrics = metrics
+        let insertionStartedAt = CACurrentMediaTime()
+        let insertionOutcome: DictateTextInsertionOutcome
+
+        do {
+            insertionOutcome = try await textInserter.insert(
+                transcript,
+                keepInClipboard: keepInClipboard,
+                commit: { [weak self] in
+                    self?.transcriptionID == operationID
+                },
+                onPasteDispatched: { [weak self] in
+                    guard let self,
+                          transcriptionID == operationID else { return }
+                    pillPresenter.dismiss()
+                }
+            )
+        } catch is CancellationError {
+            metrics.complete(
+                at: CACurrentMediaTime(),
+                insertionStartedAt: insertionStartedAt
+            )
+            let wasCurrent = transcriptionID == operationID
+            if wasCurrent {
+                finishTranscription(operationID: operationID)
+            }
+            SuperLog.info(
+                "Dictate transcription cancelled during insertion; \(Self.logDescription(configuration: configuration, metrics: metrics))"
+            )
+            if wasCurrent {
+                pillPresenter.dismiss()
+            }
+            return
+        } catch {
+            guard transcriptionID == operationID else { return }
+            metrics.complete(
+                at: CACurrentMediaTime(),
+                insertionStartedAt: insertionStartedAt
+            )
+            let failure = DictateOperationFailure(error)
+            finishTranscription(operationID: operationID)
+            reportTranscriptionFailure(
+                failure,
+                configuration: configuration,
+                metrics: metrics
+            )
+            return
+        }
+        guard transcriptionID == operationID else { return }
+        metrics.complete(
+            at: CACurrentMediaTime(),
+            insertionStartedAt: insertionStartedAt
+        )
+
+        finishTranscription(operationID: operationID)
+        switch insertionOutcome {
+        case .inserted:
+            DictatePreferences.shared.clearRuntimeError()
+            SuperLog.info(
+                "Dictate transcription succeeded; insertionOutcome=inserted; \(Self.logDescription(configuration: configuration, metrics: metrics))"
+            )
+        case let .copiedToClipboard(reason):
+            DictatePreferences.shared.setRuntimeErrorMessage(reason.message)
+            SuperLog.warning(
+                "Dictate transcription succeeded with clipboard fallback; insertionOutcome=clipboard-fallback; reason=\(reason.rawValue); \(Self.logDescription(configuration: configuration, metrics: metrics))"
+            )
+            NSSound.beep()
+        }
+        pillPresenter.dismiss()
+    }
+
+    private func transcriptionFailed(
+        operationID: UUID,
+        failure: DictateOperationFailure,
+        configuration: DictateProviderConfiguration,
+        metrics: DictateTranscriptionMetrics
+    ) {
+        guard transcriptionID == operationID else { return }
+        var metrics = metrics
+        metrics.complete(at: CACurrentMediaTime())
+        finishTranscription(operationID: operationID)
+        reportTranscriptionFailure(
+            failure,
+            configuration: configuration,
+            metrics: metrics
+        )
+    }
+
+    private func transcriptionCancelled(
+        operationID: UUID,
+        configuration: DictateProviderConfiguration,
+        metrics: DictateTranscriptionMetrics
+    ) {
+        var metrics = metrics
+        metrics.complete(at: CACurrentMediaTime())
+        let wasCurrent = transcriptionID == operationID
+        if wasCurrent {
+            finishTranscription(operationID: operationID)
+        }
+        SuperLog.info(
+            "Dictate transcription cancelled; \(Self.logDescription(configuration: configuration, metrics: metrics))"
+        )
+        if wasCurrent {
+            pillPresenter.dismiss()
+        }
+    }
+
+    private func reportTranscriptionFailure(
+        _ failure: DictateOperationFailure,
+        configuration: DictateProviderConfiguration,
+        metrics: DictateTranscriptionMetrics
+    ) {
+        DictatePreferences.shared.setRuntimeError(failure)
+        SuperLog.error(
+            "Dictate transcription failed; \(Self.logDescription(configuration: configuration, metrics: metrics)); error=\(failure.message)"
+        )
+        NSSound.beep()
+        pillPresenter.dismiss()
+    }
+
+    private func finishTranscription(operationID: UUID) {
+        guard transcriptionID == operationID else { return }
+        transcriptionID = nil
+        transcriptionTask = nil
+        clipboardPreparationTask?.cancel()
+        clipboardPreparationTask = nil
+        textInserter.discardPreparedSnapshot()
+        refreshMonitor()
+    }
+
+    private func cancelTranscription() {
+        transcriptionID = nil
+        let task = transcriptionTask
+        transcriptionTask = nil
+        task?.cancel()
+        connectionWarmupTask?.cancel()
+        connectionWarmupTask = nil
+        lastConnectionWarmup = nil
+        clipboardPreparationTask?.cancel()
+        clipboardPreparationTask = nil
+        textInserter.discardPreparedSnapshot()
+        refreshMonitor()
+    }
+
+    private var isProcessingTranscription: Bool {
+        transcriptionID != nil || transcriptionTask != nil
+    }
+
+    private static func discard(_ recording: DictateAudioAccumulator.SealedCapture) {
+        Task.detached(priority: .utility) {
+            _ = recording
+        }
+    }
+
+    private static func logDescription(
+        configuration: DictateProviderConfiguration,
+        metrics: DictateTranscriptionMetrics
+    ) -> String {
+        let trimmedDuration = metrics.trimmedDuration.map(durationDescription)
+            ?? "unavailable"
+        let encodedByteCount = metrics.encodedByteCount.map(String.init)
+            ?? "unavailable"
+        let transcriptCharacterCount = metrics.transcriptCharacterCount.map(String.init)
+            ?? "unavailable"
+        let insertionMilliseconds = metrics.insertionDuration.map(millisecondsDescription)
+            ?? "unavailable"
+        let endToEndMilliseconds = metrics.endToEndDuration.map(millisecondsDescription)
+            ?? "unavailable"
+        let providerRequestRTF = realTimeFactorDescription(
+            elapsedDuration: metrics.networkDuration,
+            audioDuration: metrics.trimmedDuration
+        )
+        let preparationRTF = realTimeFactorDescription(
+            elapsedDuration: metrics.prepareDuration,
+            audioDuration: metrics.originalDuration
+        )
+        let endToEndRTF = realTimeFactorDescription(
+            elapsedDuration: metrics.endToEndDuration,
+            audioDuration: metrics.originalDuration
+        )
+        return "provider=\(configuration.provider.rawValue); model=\(logValue(configuration.modelID)); originalDurationSeconds=\(durationDescription(metrics.originalDuration)); trimmedDurationSeconds=\(trimmedDuration); encodedByteCount=\(encodedByteCount); transcriptCharacterCount=\(transcriptCharacterCount); prepareMilliseconds=\(millisecondsDescription(metrics.prepareDuration)); preparationRTF=\(preparationRTF); networkMilliseconds=\(millisecondsDescription(metrics.networkDuration)); providerRequestRTF=\(providerRequestRTF); processingMilliseconds=\(millisecondsDescription(metrics.processingDuration)); insertionMilliseconds=\(insertionMilliseconds); endToEndMilliseconds=\(endToEndMilliseconds); endToEndRTF=\(endToEndRTF)"
+    }
+
+    private static func durationDescription(_ duration: TimeInterval) -> String {
+        String(format: "%.3f", duration)
+    }
+
+    private static func millisecondsDescription(_ duration: TimeInterval) -> String {
+        String(Int((max(0, duration) * 1_000).rounded()))
+    }
+
+    private static func realTimeFactorDescription(
+        elapsedDuration: TimeInterval?,
+        audioDuration: TimeInterval?
+    ) -> String {
+        guard let elapsedDuration,
+              let factor = DictateTranscriptionTiming.realTimeFactor(
+                elapsedDuration: elapsedDuration,
+                audioDuration: audioDuration
+              ) else {
+            return "unavailable"
+        }
+        return String(format: "%.3f", factor)
+    }
+
+    private static func logValue(_ value: String) -> String {
+        let collapsed = value
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        return collapsed.isEmpty ? "none" : String(collapsed.prefix(512))
+    }
+
+    private func ensureMicrophoneAccess() async -> Bool {
+        let granted: Bool
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            granted = true
+        case .notDetermined:
+            granted = await AVCaptureDevice.requestAccess(for: .audio)
+        case .denied, .restricted:
+            granted = false
+        @unknown default:
+            granted = false
+        }
+        onMicrophoneAuthorizationChanged?(microphoneAuthorizationStatusText)
+        if !granted {
+            SuperLog.warning("Dictate microphone access is not allowed")
+        }
+        return granted
+    }
+}
+
+private nonisolated struct DictateTranscriptionMetrics: Sendable {
+    let originalDuration: TimeInterval
+    let trimmedDuration: TimeInterval?
+    let encodedByteCount: Int?
+    let transcriptCharacterCount: Int?
+    let prepareDuration: TimeInterval
+    let networkDuration: TimeInterval
+    let processingStartedAt: TimeInterval
+    private(set) var insertionDuration: TimeInterval? = nil
+    private(set) var endToEndDuration: TimeInterval? = nil
+
+    var processingDuration: TimeInterval {
+        prepareDuration + networkDuration
+    }
+
+    mutating func complete(
+        at completedAt: TimeInterval,
+        insertionStartedAt: TimeInterval? = nil
+    ) {
+        if let insertionStartedAt {
+            insertionDuration = max(0, completedAt - insertionStartedAt)
+        }
+        endToEndDuration = max(0, completedAt - processingStartedAt)
+    }
+}
+
+private nonisolated struct DictateOperationFailure: LocalizedError, Sendable {
+    let message: String
+
+    init(_ error: Error, redacting secret: String? = nil) {
+        var description = error.localizedDescription
+        if let secret, !secret.isEmpty {
+            description = description.replacingOccurrences(
+                of: secret,
+                with: "[redacted]"
+            )
+        }
+        let sanitized = description.unicodeScalars.map { scalar in
+            CharacterSet.controlCharacters.contains(scalar) ? " " : String(scalar)
+        }.joined()
+        let collapsed = sanitized
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        message = collapsed.isEmpty
+            ? "Dictation failed."
+            : String(collapsed.prefix(500))
+    }
+
+    var errorDescription: String? { message }
+}
+
+private final class DictateAudioLevelSource: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedLevel: Float = 0
+    private var hasReceivedAudio = false
+    private var isCaptureActive = true
+
+    var sample: (level: Float, hasAudio: Bool, isActive: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (storedLevel, hasReceivedAudio, isCaptureActive)
+    }
+
+    func update(from buffer: AVAudioPCMBuffer) {
+        guard let channels = buffer.floatChannelData,
+              buffer.frameLength > 0 else { return }
+        let channelCount = max(1, Int(buffer.format.channelCount))
+        let stride = vDSP_Stride(buffer.stride)
+        var summedSquares: Float = 0
+        for channelIndex in 0..<channelCount {
+            var channelRMS: Float = 0
+            vDSP_rmsqv(
+                channels[channelIndex],
+                stride,
+                &channelRMS,
+                vDSP_Length(buffer.frameLength)
+            )
+            summedSquares += channelRMS * channelRMS
+        }
+        let rms = sqrt(summedSquares / Float(channelCount))
+        let decibels = 20 * log10(max(rms, 0.000_001))
+        let normalized = min(1, max(0, (decibels + 60) / 40))
+        lock.lock()
+        storedLevel = normalized
+        hasReceivedAudio = true
+        lock.unlock()
+    }
+
+    func markCaptureStopped() {
+        lock.lock()
+        storedLevel = 0
+        isCaptureActive = false
+        lock.unlock()
+    }
+}
+
+@MainActor
+private final class TemporaryMicrophoneCaptureController {
+    var onCaptureInvalidated: (() -> Void)?
+    var onCaptureTerminated: ((DictateAudioCaptureError) -> Void)?
+
+    private var engine: AVAudioEngine?
+    private var inputNode: AVAudioInputNode?
+    private var levelSource: DictateAudioLevelSource?
+    private var accumulator: DictateAudioAccumulator?
+    private var configurationObserver: NSObjectProtocol?
+
+    var isCapturing: Bool { engine?.isRunning == true }
+
+    func start() throws -> DictateAudioLevelSource {
+        stopAndDiscard()
+
+        let engine = AVAudioEngine()
+        let inputNode = engine.inputNode
+        let format = inputNode.outputFormat(forBus: 0)
+        guard format.channelCount > 0, format.sampleRate > 0 else {
+            throw DictateAudioCaptureError.noInputDevice
+        }
+        guard format.commonFormat == .pcmFormatFloat32,
+              DictateAudioAccumulator.supportsCaptureSampleRate(format.sampleRate) else {
+            throw DictateAudioCaptureError.unsupportedInputFormat
+        }
+
+        let levelSource = DictateAudioLevelSource()
+        let accumulator = DictateAudioAccumulator(
+            sampleRate: format.sampleRate,
+            preparesIncrementally: true
+        )
+        self.engine = engine
+        self.inputNode = inputNode
+        self.levelSource = levelSource
+        self.accumulator = accumulator
+        let engineID = ObjectIdentifier(engine)
+        configurationObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self,
+                      self.engine.map(ObjectIdentifier.init) == engineID else { return }
+                self.onCaptureInvalidated?()
+            }
+        }
+        inputNode.installTap(
+            onBus: 0,
+            bufferSize: 1_024,
+            format: format
+        ) { buffer, _ in
+            levelSource.update(from: buffer)
+            if accumulator.append(from: buffer) {
+                let terminalError: DictateAudioCaptureError = accumulator.hasCaptureError
+                    ? .captureStorageFailed
+                    : .durationLimitReached
+                DispatchQueue.main.async { [weak self, weak accumulator] in
+                    MainActor.assumeIsolated {
+                        guard let self,
+                              let accumulator,
+                              self.accumulator === accumulator else { return }
+                        self.onCaptureTerminated?(terminalError)
+                    }
+                }
+            }
+        }
+
+        do {
+            engine.prepare()
+            try engine.start()
+            guard engine.isRunning else {
+                throw DictateAudioCaptureError.engineDidNotStart
+            }
+        } catch {
+            stopAndDiscard()
+            throw error
+        }
+
+        return levelSource
+    }
+
+    func stopAndTakeRecording() -> DictateAudioAccumulator.SealedCapture? {
+        stopHardwareCapture()
+        let recording = accumulator?.seal()
+        clearCaptureReferences()
+        return recording
+    }
+
+    func stopAndDiscard() {
+        stopHardwareCapture()
+        let discardedRecording = accumulator?.seal()
+        clearCaptureReferences()
+        if let discardedRecording {
+            Task.detached(priority: .utility) {
+                _ = discardedRecording
+            }
+        }
+    }
+
+    private func stopHardwareCapture() {
+        if let configurationObserver {
+            NotificationCenter.default.removeObserver(configurationObserver)
+        }
+        if let inputNode {
+            inputNode.removeTap(onBus: 0)
+        }
+        engine?.stop()
+        engine?.reset()
+        levelSource?.markCaptureStopped()
+    }
+
+    private func clearCaptureReferences() {
+        configurationObserver = nil
+        inputNode = nil
+        engine = nil
+        levelSource = nil
+        accumulator = nil
+    }
+}
+
+private enum DictateAudioCaptureError: LocalizedError {
+    case noInputDevice
+    case engineDidNotStart
+    case unsupportedInputFormat
+    case durationLimitReached
+    case captureStorageFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .noInputDevice:
+            return "No microphone input is available."
+        case .engineDidNotStart:
+            return "The microphone engine did not start."
+        case .unsupportedInputFormat:
+            return "The selected microphone format is not supported by Dictate."
+        case .durationLimitReached:
+            return "Dictate recordings are limited to five minutes."
+        case .captureStorageFailed:
+            return "The microphone recording could not be buffered safely."
+        }
+    }
+}
+
+@MainActor
+private final class DictatePillPresenter {
+    private var panel: CursorFollowingPanel?
+    private var waveformView: DictateWaveformView?
+    private var isProcessing = false
+    private var isDismissing = false
+    private var generation = 0
+
+    var isPresented: Bool { panel != nil }
+
+    @discardableResult
+    func showWaiting(triggerTimestamp: CFTimeInterval) -> Bool {
+        let holdCallbackTimestamp = CACurrentMediaTime()
+        dismissImmediately()
+        let cursor = NSEvent.mouseLocation
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(cursor) })
+                ?? NSScreen.main else { return false }
+
+        generation &+= 1
+        let waveformView = DictateWaveformView()
+        let panel = CursorFollowingPanel(
+            hostedView: waveformView,
+            contentSize: DictateWaveformView.preferredSize,
+            cursor: cursor,
+            screenFrame: screen.frame,
+            configuration: CursorFollowingPanelConfiguration(
+                cursorOffset: CGVector(dx: 15, dy: -15),
+                fadeInDuration: 0.10,
+                fadeOutDuration: 0.13,
+                fadeInCurve: .easeInOut,
+                fadeOutCurve: .easeInOut
+            )
+        )
+        let presentationStartTimestamp = CACurrentMediaTime()
+        waveformView.measureFirstVisibleFrame { frameTimestamp in
+            SuperLog.info(
+                "Dictate pill appearance measured; "
+                    + "eventToHoldCallbackMilliseconds=\(Self.milliseconds(from: triggerTimestamp, to: holdCallbackTimestamp)); "
+                    + "pillPreparationMilliseconds=\(Self.milliseconds(from: holdCallbackTimestamp, to: presentationStartTimestamp)); "
+                    + "presentationToFirstVisibleFrameMilliseconds=\(Self.milliseconds(from: presentationStartTimestamp, to: frameTimestamp)); "
+                    + "eventToFirstVisibleFrameMilliseconds=\(Self.milliseconds(from: triggerTimestamp, to: frameTimestamp))"
+            )
+        }
+        self.panel = panel
+        self.waveformView = waveformView
+        panel.present { [weak self, weak panel] in
+            guard let self, let panel, self.panel === panel else { return }
+            let fullyVisibleTimestamp = CACurrentMediaTime()
+            SuperLog.info(
+                "Dictate pill fade-in measured; "
+                    + "presentationToFullyVisibleMilliseconds=\(Self.milliseconds(from: presentationStartTimestamp, to: fullyVisibleTimestamp)); "
+                    + "eventToFullyVisibleMilliseconds=\(Self.milliseconds(from: triggerTimestamp, to: fullyVisibleTimestamp))"
+            )
+        }
+        return true
+    }
+
+    private static func milliseconds(
+        from start: CFTimeInterval,
+        to end: CFTimeInterval
+    ) -> String {
+        String(format: "%.1f", (end - start) * 1_000)
+    }
+
+    func connect(levelSource: DictateAudioLevelSource) {
+        waveformView?.start(levelSource: levelSource)
+    }
+
+    func latchRecording() {
+        guard !isProcessing,
+              !isDismissing,
+              let panel,
+              let waveformView else { return }
+        waveformView.latchRecording { [weak panel] contentSize in
+            panel?.relayout(
+                contentSize: contentSize,
+                preservingLeadingEdge: true
+            )
+        }
+    }
+
+    func beginProcessing() {
+        guard !isProcessing,
+              let panel,
+              let waveformView else { return }
+        isProcessing = true
+        generation &+= 1
+        waveformView.beginProcessing { [weak panel] contentSize in
+            panel?.relayout(
+                contentSize: contentSize,
+                preservingLeadingEdge: true
+            )
+        }
+    }
+
+    func dismiss() {
+        isProcessing = false
+        guard !isDismissing else { return }
+        guard let panel, let waveformView else { return }
+        isDismissing = true
+        generation &+= 1
+        let currentGeneration = generation
+        panel.dismiss { [weak self, weak panel, weak waveformView] in
+            guard let self,
+                  let panel,
+                  let waveformView,
+                  generation == currentGeneration,
+                  self.panel === panel else { return }
+            waveformView.stop()
+            panel.orderOut(nil)
+            self.isDismissing = false
+            self.panel = nil
+            self.waveformView = nil
+        }
+    }
+
+    func dismissImmediately() {
+        isProcessing = false
+        isDismissing = false
+        generation &+= 1
+        waveformView?.stop()
+        panel?.dismissImmediately()
+        panel = nil
+        waveformView = nil
+    }
+}
+
+@MainActor
+private final class DictateWaveformView: NSView {
+    static let preferredSize = CGSize(width: 66, height: 29)
+
+    private static let processingSize = CGSize(
+        width: preferredSize.height,
+        height: preferredSize.height
+    )
+    private static let latchIndicatorInset: CGFloat = 5
+    private static let latchIndicatorDiameter = preferredSize.height
+        - latchIndicatorInset * 2
+    private static let latchIndicatorPullIn: CGFloat = 6
+    private static let latchedSize = CGSize(
+        width: preferredSize.width
+            + latchIndicatorDiameter
+            + latchIndicatorInset
+            - latchIndicatorPullIn,
+        height: preferredSize.height
+    )
+    private static let latchTransitionDuration: CFTimeInterval = 0.18
+    private static let processingTransitionDuration: CFTimeInterval = 0.18
+    private static let waveformFadeDuration: CFTimeInterval = 0.03
+    private static let progressIndicatorSize = CGSize(width: 14.5, height: 14.5)
+    private static let barCount = 9
+    private static let barWidth: CGFloat = 2.25
+    private static let barSpacing: CGFloat = 2.5
+    private static let waitingDotHeight: CGFloat = 2.8
+    private static let minimumBarHeight: CGFloat = 2.8
+    private static let maximumBarHeight: CGFloat = 17.25
+    private static let darkModeFill = NSColor(
+        srgbRed: 16 / 255,
+        green: 16 / 255,
+        blue: 16 / 255,
+        alpha: 1
+    )
+    private static let lightModeBorderOverlay = NSColor(
+        white: 0,
+        alpha: 0.10
+    )
+    private static let darkModeBorderOverlay = NSColor(
+        white: 1,
+        alpha: 0.10
+    )
+
+    private let progressIndicator = NSProgressIndicator(frame: .zero)
+    private var displayLink: CADisplayLink?
+    private var levelSource: DictateAudioLevelSource?
+    private var smoothedLevel: CGFloat = 0
+    private var phase: CGFloat = 0
+    private var lastTimestamp: CFTimeInterval?
+    private var latchTransitionStart: CFTimeInterval?
+    private var latchStartSize: CGSize?
+    private var latchResizeHandler: ((CGSize) -> Void)?
+    private var processingTransitionStart: CFTimeInterval?
+    private var processingStartSize: CGSize?
+    private var processingStartLatchIndicatorProgress: CGFloat = 0
+    private var processingResizeHandler: ((CGSize) -> Void)?
+    private var firstVisibleFrameHandler: ((CFTimeInterval) -> Void)?
+    private var isLatchTransition = false
+    private var isProcessingTransition = false
+    private var latchIndicatorProgress: CGFloat = 0
+    private var waveformOpacity: CGFloat = 1
+    private var barHeights = Array(
+        repeating: DictateWaveformView.waitingDotHeight,
+        count: DictateWaveformView.barCount
+    )
+
+    init() {
+        super.init(frame: CGRect(origin: .zero, size: Self.preferredSize))
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
+        updateChromeForCurrentAppearance()
+        progressIndicator.style = .spinning
+        progressIndicator.controlSize = .small
+        progressIndicator.isIndeterminate = true
+        progressIndicator.isDisplayedWhenStopped = false
+        progressIndicator.usesThreadedAnimation = true
+        progressIndicator.alphaValue = 0
+        progressIndicator.frame = Self.progressIndicatorFrame(in: Self.preferredSize)
+        addSubview(progressIndicator)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.progressIndicator)
+        setAccessibilityLabel("Dictating")
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateChromeForCurrentAppearance()
+    }
+
+    func start(levelSource: DictateAudioLevelSource) {
+        self.levelSource = levelSource
+        ensureDisplayLink()
+    }
+
+    func measureFirstVisibleFrame(
+        _ handler: @escaping (CFTimeInterval) -> Void
+    ) {
+        firstVisibleFrameHandler = handler
+        ensureDisplayLink()
+    }
+
+    func latchRecording(onResize: @escaping (CGSize) -> Void) {
+        guard !isLatchTransition,
+              !isProcessingTransition,
+              bounds.width < Self.latchedSize.width else { return }
+        latchTransitionStart = CACurrentMediaTime()
+        latchStartSize = bounds.size
+        latchResizeHandler = onResize
+        isLatchTransition = true
+        ensureDisplayLink()
+        setAccessibilityLabel("Dictating, recording locked")
+    }
+
+    func beginProcessing(onResize: @escaping (CGSize) -> Void) {
+        guard !isProcessingTransition else { return }
+        levelSource = nil
+        isLatchTransition = false
+        latchTransitionStart = nil
+        latchStartSize = nil
+        latchResizeHandler = nil
+        processingTransitionStart = CACurrentMediaTime()
+        processingStartSize = bounds.size
+        processingStartLatchIndicatorProgress = latchIndicatorProgress
+        processingResizeHandler = onResize
+        isProcessingTransition = true
+        waveformOpacity = 1
+        ensureDisplayLink()
+
+        progressIndicator.frame = Self.progressIndicatorFrame(in: bounds.size)
+        progressIndicator.alphaValue = 0
+        progressIndicator.startAnimation(nil)
+        setAccessibilityLabel("Processing dictation")
+    }
+
+    private func ensureDisplayLink() {
+        guard displayLink == nil else { return }
+        let link = displayLink(target: self, selector: #selector(displayLinkDidFire(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(
+            minimum: 60,
+            maximum: 120,
+            preferred: 120
+        )
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+    }
+
+    func stop() {
+        displayLink?.invalidate()
+        displayLink = nil
+        levelSource = nil
+        lastTimestamp = nil
+        latchTransitionStart = nil
+        latchStartSize = nil
+        latchResizeHandler = nil
+        processingTransitionStart = nil
+        processingStartSize = nil
+        processingStartLatchIndicatorProgress = 0
+        processingResizeHandler = nil
+        firstVisibleFrameHandler = nil
+        isLatchTransition = false
+        isProcessingTransition = false
+        latchIndicatorProgress = 0
+        waveformOpacity = 1
+        smoothedLevel = 0
+        progressIndicator.layer?.removeAllAnimations()
+        progressIndicator.stopAnimation(nil)
+        progressIndicator.alphaValue = 0
+    }
+
+    @objc private func displayLinkDidFire(_ link: CADisplayLink) {
+        if let firstVisibleFrameHandler,
+           let opacity = layer?.presentation()?.opacity,
+           opacity > 0.001 {
+            self.firstVisibleFrameHandler = nil
+            firstVisibleFrameHandler(link.targetTimestamp)
+            if levelSource == nil,
+               !isLatchTransition,
+               !isProcessingTransition {
+                link.invalidate()
+                displayLink = nil
+                lastTimestamp = nil
+                return
+            }
+        }
+
+        let elapsed = lastTimestamp.map {
+            min(1.0 / 30.0, max(1.0 / 240.0, link.timestamp - $0))
+        } ?? (1.0 / 120.0)
+        lastTimestamp = link.timestamp
+        if isLatchTransition {
+            updateLatchTransition(at: link.timestamp)
+        }
+        if isProcessingTransition {
+            updateProcessingTransition(at: link.timestamp)
+            return
+        }
+        let sample: (level: Float, hasAudio: Bool, isActive: Bool) = levelSource?.sample
+            ?? (level: 0, hasAudio: false, isActive: false)
+        guard sample.hasAudio else {
+            if barHeights.contains(where: { $0 != Self.waitingDotHeight }) {
+                barHeights = Array(
+                    repeating: Self.waitingDotHeight,
+                    count: Self.barCount
+                )
+                needsDisplay = true
+            }
+            return
+        }
+
+        let barResponse = CGFloat(1 - exp(-elapsed / 0.10))
+        guard sample.isActive else {
+            for index in barHeights.indices {
+                barHeights[index] += (
+                    Self.waitingDotHeight - barHeights[index]
+                ) * barResponse
+            }
+            needsDisplay = true
+            return
+        }
+
+        phase += CGFloat(elapsed) * 5
+        let targetLevel = CGFloat(sample.level)
+        let levelTimeConstant = targetLevel > smoothedLevel ? 0.075 : 0.16
+        let levelResponse = CGFloat(1 - exp(-elapsed / levelTimeConstant))
+        smoothedLevel += (targetLevel - smoothedLevel) * levelResponse
+
+        for index in barHeights.indices {
+            let position = CGFloat(index) / CGFloat(Self.barCount - 1)
+            let centerEnvelope = 0.45 + sin(position * .pi) * 0.55
+            let motion = 0.55 + abs(sin(phase + CGFloat(index) * 0.72)) * 0.45
+            let energy = 0.08 + smoothedLevel * 0.92
+            let targetHeight = Self.minimumBarHeight
+                + (Self.maximumBarHeight - Self.minimumBarHeight)
+                    * energy
+                    * centerEnvelope
+                    * motion
+            barHeights[index] += (targetHeight - barHeights[index]) * barResponse
+        }
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        currentFillColor.setFill()
+        Self.capsulePath(in: bounds).fill()
+
+        NSGraphicsContext.saveGraphicsState()
+        let clipBounds = bounds.insetBy(
+            dx: CursorPillChrome.outlineWidth,
+            dy: CursorPillChrome.outlineWidth
+        )
+        NSBezierPath(
+            roundedRect: clipBounds,
+            xRadius: clipBounds.height / 2,
+            yRadius: clipBounds.height / 2
+        ).addClip()
+
+        let waveformWidth = CGFloat(Self.barCount) * Self.barWidth
+            + CGFloat(Self.barCount - 1) * Self.barSpacing
+        let waveformContainerWidth = min(bounds.width, Self.preferredSize.width)
+        var x = (waveformContainerWidth - waveformWidth) / 2
+        currentWaveformColor.withAlphaComponent(waveformOpacity).setFill()
+        for height in barHeights {
+            let rect = CGRect(
+                x: x,
+                y: (bounds.height - height) / 2,
+                width: Self.barWidth,
+                height: height
+            )
+            NSBezierPath(
+                roundedRect: rect,
+                xRadius: Self.barWidth / 2,
+                yRadius: Self.barWidth / 2
+            ).fill()
+            x += Self.barWidth + Self.barSpacing
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        drawLatchIndicator()
+        drawBorderOverlay()
+    }
+
+    private func drawLatchIndicator() {
+        guard latchIndicatorProgress > 0 else { return }
+        let diameter = Self.latchIndicatorDiameter
+        let center = CGPoint(
+            x: bounds.maxX - Self.latchIndicatorInset - diameter / 2,
+            y: bounds.midY
+        )
+        let scale = 0.72 + latchIndicatorProgress * 0.28
+        let renderedDiameter = diameter * scale
+        let circleRect = CGRect(
+            x: center.x - renderedDiameter / 2,
+            y: center.y - renderedDiameter / 2,
+            width: renderedDiameter,
+            height: renderedDiameter
+        )
+        currentWaveformColor
+            .withAlphaComponent(latchIndicatorProgress)
+            .setFill()
+        NSBezierPath(ovalIn: circleRect).fill()
+
+        let check = NSBezierPath()
+        check.move(to: CGPoint(
+            x: circleRect.minX + circleRect.width * 0.29,
+            y: circleRect.minY + circleRect.height * 0.50
+        ))
+        check.line(to: CGPoint(
+            x: circleRect.minX + circleRect.width * 0.44,
+            y: circleRect.minY + circleRect.height * 0.36
+        ))
+        check.line(to: CGPoint(
+            x: circleRect.minX + circleRect.width * 0.71,
+            y: circleRect.minY + circleRect.height * 0.65
+        ))
+        check.lineWidth = 1.75
+        check.lineCapStyle = .round
+        check.lineJoinStyle = .round
+        currentFillColor
+            .withAlphaComponent(latchIndicatorProgress)
+            .setStroke()
+        check.stroke()
+    }
+
+    private func drawBorderOverlay() {
+        let lineWidth = CursorPillChrome.outlineWidth
+        let innerBounds = bounds.insetBy(dx: lineWidth, dy: lineWidth)
+        let overlay = Self.capsulePath(in: bounds)
+        overlay.append(Self.capsulePath(in: innerBounds))
+        overlay.windingRule = .evenOdd
+        currentBorderOverlayColor.setFill()
+        overlay.fill()
+    }
+
+    private static func capsulePath(in bounds: CGRect) -> NSBezierPath {
+        NSBezierPath(
+            roundedRect: bounds,
+            xRadius: bounds.height / 2,
+            yRadius: bounds.height / 2
+        )
+    }
+
+    private func updateLatchTransition(at timestamp: CFTimeInterval) {
+        guard let latchTransitionStart,
+              let latchStartSize else { return }
+        let linearProgress = CGFloat(
+            min(
+                1,
+                max(
+                    0,
+                    (timestamp - latchTransitionStart)
+                        / Self.latchTransitionDuration
+                )
+            )
+        )
+        let easedProgress = Self.processingEasedProgress(linearProgress)
+        var transitionSize = latchStartSize
+        transitionSize.width += (
+            Self.latchedSize.width - latchStartSize.width
+        ) * easedProgress
+        latchResizeHandler?(transitionSize)
+        let indicatorLinearProgress = min(
+            1,
+            max(0, (linearProgress - 0.35) / 0.65)
+        )
+        latchIndicatorProgress = Self.processingEasedProgress(
+            indicatorLinearProgress
+        )
+        needsDisplay = true
+        guard linearProgress >= 1 else { return }
+        isLatchTransition = false
+        self.latchTransitionStart = nil
+        self.latchStartSize = nil
+        latchResizeHandler = nil
+        latchIndicatorProgress = 1
+    }
+
+    private func updateProcessingTransition(at timestamp: CFTimeInterval) {
+        guard let processingTransitionStart,
+              let processingStartSize else { return }
+        let linearProgress = CGFloat(
+            min(
+                1,
+                max(
+                    0,
+                    (timestamp - processingTransitionStart)
+                        / Self.processingTransitionDuration
+                )
+            )
+        )
+        let easedProgress = Self.processingEasedProgress(linearProgress)
+        let waveformLinearProgress = CGFloat(
+            min(
+                1,
+                max(
+                    0,
+                    (timestamp - processingTransitionStart) / Self.waveformFadeDuration
+                )
+            )
+        )
+        waveformOpacity = 1 - Self.processingEasedProgress(waveformLinearProgress)
+        latchIndicatorProgress = processingStartLatchIndicatorProgress
+            * waveformOpacity
+        var transitionSize = processingStartSize
+        transitionSize.width += (
+            Self.processingSize.width - processingStartSize.width
+        ) * easedProgress
+        processingResizeHandler?(transitionSize)
+        progressIndicator.frame = Self.progressIndicatorFrame(in: transitionSize)
+        progressIndicator.alphaValue = easedProgress
+        needsDisplay = true
+        guard linearProgress >= 1 else { return }
+        isProcessingTransition = false
+        self.processingTransitionStart = nil
+        self.processingStartSize = nil
+        processingStartLatchIndicatorProgress = 0
+        processingResizeHandler = nil
+        latchIndicatorProgress = 0
+        displayLink?.invalidate()
+        displayLink = nil
+        lastTimestamp = nil
+    }
+
+    private static func processingEasedProgress(_ linearProgress: CGFloat) -> CGFloat {
+        guard linearProgress > 0 else { return 0 }
+        guard linearProgress < 1 else { return 1 }
+
+        // Invert x(t), then evaluate y(t), for cubic-bezier(0, 0, 0.2, 1).
+        var lower: CGFloat = 0
+        var upper: CGFloat = 1
+        for _ in 0..<10 {
+            let parameter = (lower + upper) / 2
+            let x = 0.6 * parameter * parameter
+                + 0.4 * parameter * parameter * parameter
+            if x < linearProgress {
+                lower = parameter
+            } else {
+                upper = parameter
+            }
+        }
+        let parameter = (lower + upper) / 2
+        return parameter * parameter * (3 - 2 * parameter)
+    }
+
+    private static func progressIndicatorFrame(in size: CGSize) -> CGRect {
+        CGRect(
+            x: (size.width - progressIndicatorSize.width) / 2,
+            y: (size.height - progressIndicatorSize.height) / 2,
+            width: progressIndicatorSize.width,
+            height: progressIndicatorSize.height
+        )
+    }
+
+    private var usesDarkAppearance: Bool {
+        effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    }
+
+    private var currentFillColor: NSColor {
+        usesDarkAppearance ? Self.darkModeFill : CursorPillChrome.fill
+    }
+
+    private var currentWaveformColor: NSColor {
+        usesDarkAppearance ? NSColor.labelColor : CursorPillChrome.labelColor
+    }
+
+    private var currentBorderOverlayColor: NSColor {
+        usesDarkAppearance
+            ? Self.darkModeBorderOverlay
+            : Self.lightModeBorderOverlay
+    }
+
+    private func updateChromeForCurrentAppearance() {
+        needsDisplay = true
+    }
+}

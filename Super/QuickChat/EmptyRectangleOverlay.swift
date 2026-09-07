@@ -1788,6 +1788,28 @@ struct EmptyRectangleOverlay: View {
         @ObservedObject var preferences: QuickChatPreferences
         @Binding var reasoningEffort: QuickChatReasoningEffort
 
+        private var providerBinding: Binding<String> {
+            Binding(
+                get: { preferences.provider.rawValue },
+                set: {
+                    if let provider = QuickChatProvider(rawValue: $0) {
+                        preferences.provider = provider
+                    }
+                }
+            )
+        }
+
+        private var effortBinding: Binding<String> {
+            Binding(
+                get: { reasoningEffort.rawValue },
+                set: {
+                    if let effort = QuickChatReasoningEffort(rawValue: $0) {
+                        reasoningEffort = effort
+                    }
+                }
+            )
+        }
+
         private var modelBinding: Binding<String> {
             Binding(
                 get: { preferences.currentModelID },
@@ -1798,13 +1820,13 @@ struct EmptyRectangleOverlay: View {
         var body: some View {
             VStack(spacing: 8) {
                 settingRow("Provider") {
-                    Picker("Provider", selection: $preferences.provider) {
-                        ForEach(QuickChatProvider.allCases) { provider in
-                            Text(provider.displayName).tag(provider)
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
+                    QuickChatPicker(
+                        label: "Provider",
+                        items: QuickChatProvider.allCases.map {
+                            (id: $0.rawValue, title: $0.displayName)
+                        },
+                        selection: providerBinding
+                    )
                     .frame(width: 180, alignment: .trailing)
                 }
 
@@ -1814,25 +1836,25 @@ struct EmptyRectangleOverlay: View {
                             .foregroundStyle(.secondary)
                             .frame(width: 180, alignment: .trailing)
                     } else {
-                        Picker("Model", selection: modelBinding) {
-                            ForEach(preferences.modelsForCurrentProvider) { model in
-                                Text(model.pickerDisplayName).tag(model.id)
-                            }
-                        }
-                        .pickerStyle(.menu)
-                        .labelsHidden()
+                        QuickChatPicker(
+                            label: "Model",
+                            items: preferences.modelsForCurrentProvider.map {
+                                (id: $0.id, title: $0.pickerDisplayName)
+                            },
+                            selection: modelBinding
+                        )
                         .frame(width: 180, alignment: .trailing)
                     }
                 }
 
                 settingRow("Effort") {
-                    Picker("Effort", selection: $reasoningEffort) {
-                        ForEach(preferences.currentSupportedReasoningEfforts) { effort in
-                            Text(effort.title).tag(effort)
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
+                    QuickChatPicker(
+                        label: "Effort",
+                        items: preferences.currentSupportedReasoningEfforts.map {
+                            (id: $0.rawValue, title: $0.title)
+                        },
+                        selection: effortBinding
+                    )
                     .frame(width: 180, alignment: .trailing)
                 }
             }
@@ -3055,7 +3077,7 @@ private final class ComposerTextScrollView: NSScrollView {
             height: CGFloat.greatestFiniteMagnitude
         )
         textView.textContainerInset = NSSize(
-            width: 0,
+            width: 2,
             height: max(0, (Self.minimumHeight - lineHeight) / 2)
         )
         textView.textContainer?.lineFragmentPadding = 0
@@ -3097,7 +3119,7 @@ private final class ComposerTextScrollView: NSScrollView {
             )
         }
         textContainer.containerSize = NSSize(
-            width: width,
+            width: max(1, width - textView.textContainerInset.width * 2),
             height: CGFloat.greatestFiniteMagnitude
         )
         layoutManager.ensureLayout(for: textContainer)
@@ -3286,7 +3308,7 @@ private final class ComposerNSTextView: NSTextView {
         super.draw(dirtyRect)
         guard string.isEmpty, !hasMarkedText(), let font else { return }
         ("Message" as NSString).draw(
-            at: NSPoint(x: 0, y: textContainerInset.height),
+            at: textContainerOrigin,
             withAttributes: [
                 .font: font,
                 .foregroundColor: NSColor.placeholderTextColor,

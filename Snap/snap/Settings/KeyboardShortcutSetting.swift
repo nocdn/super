@@ -30,6 +30,10 @@ struct SnapKeyboardShortcutSettingRow: View {
                     return "Reserved for paste."
                 }
                 if let shortcut,
+                   HotkeyManager.isReservedMeasurementHistoryShortcut(shortcut) {
+                    return "Reserved for measurement undo and redo."
+                }
+                if let shortcut,
                    let conflict = settings.actionUsingShortcut(shortcut, excluding: action) {
                     return "Already used by \(conflict.title)."
                 }

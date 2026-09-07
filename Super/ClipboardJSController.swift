@@ -100,7 +100,18 @@ final class ClipboardJSController {
             return
         }
 
+        let dictateMutations = DictateClipboardMutationCoordinator.shared
+        if dictateMutations.isActive(for: pasteboard.name)
+            || dictateMutations.hasPendingRestoration(for: pasteboard.name) {
+            return
+        }
         lastObservedChangeCount = changeCount
+        if dictateMutations.contains(changeCount, for: pasteboard.name) {
+            SuperLog.info(
+                "Clipboard JS ignored a Dictate-owned clipboard mutation; changeCount=\(changeCount)"
+            )
+            return
+        }
 
         let originalTypes = pasteboard.types ?? []
         let types = Set(originalTypes)
@@ -159,6 +170,23 @@ final class ClipboardJSController {
             guard pasteboard.changeCount == changeCount else {
                 SuperLog.info(
                     "Clipboard JS skipped write because the pasteboard changed; expectedChangeCount=\(changeCount); actual=\(pasteboard.changeCount)"
+                )
+                return
+            }
+            let dictateMutations = DictateClipboardMutationCoordinator.shared
+            guard !dictateMutations.contains(changeCount, for: pasteboard.name),
+                  let transaction = dictateMutations.beginIfAvailable(
+                    for: pasteboard.name
+                  ) else {
+                SuperLog.info(
+                    "Clipboard JS skipped write for a Dictate-owned clipboard mutation; changeCount=\(changeCount)"
+                )
+                return
+            }
+            defer { dictateMutations.end(transaction) }
+            guard pasteboard.changeCount == changeCount else {
+                SuperLog.info(
+                    "Clipboard JS skipped write because the pasteboard changed while acquiring mutation ownership; expectedChangeCount=\(changeCount); actual=\(pasteboard.changeCount)"
                 )
                 return
             }
