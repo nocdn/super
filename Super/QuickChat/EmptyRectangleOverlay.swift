@@ -3757,10 +3757,15 @@ private struct AttachmentTile: View {
     private static let removeButtonSize: CGFloat = 18
     private static let removeButtonOutset: CGFloat = 10
     private static let tileCornerRadius: CGFloat = 12
-    private static let borderColor = Color(
+    private static let darkBorderColor = Color(
         red: 76.0 / 255.0,
         green: 76.0 / 255.0,
         blue: 76.0 / 255.0
+    )
+    private static let lightBorderColor = Color(
+        red: 229.0 / 255.0,
+        green: 229.0 / 255.0,
+        blue: 230.0 / 255.0
     )
     private static let borderWidth: CGFloat = 1
 
@@ -3795,7 +3800,9 @@ private struct AttachmentTile: View {
                 .overlay {
                     tileShape
                         .strokeBorder(
-                            Self.borderColor,
+                            colorScheme == .dark
+                                ? Self.darkBorderColor
+                                : Self.lightBorderColor,
                             lineWidth: Self.borderWidth
                         )
                         .allowsHitTesting(false)
