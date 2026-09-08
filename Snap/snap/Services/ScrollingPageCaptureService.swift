@@ -168,16 +168,18 @@ enum ScrollingPageCaptureService {
                 }
             } else {
                 unchangedStreak = 0
-                // The page sits at scroll-top for the first frame, so held
-                // measurements burn into it at their on-screen positions.
+                // The page sits at scroll-top for the first frame, so persistent
+                // guides and measurements burn into it at their on-screen positions.
                 // Later strips are scrolled views where screen-space
                 // annotations no longer map to page content.
                 if frames.isEmpty {
+                    let screen = ScreenGeometry.screen(for: bounds)
                     frames.append(
-                        HeldMeasurementScreenshotRenderer.compositingHeldMeasurements(
+                        HeldMeasurementScreenshotRenderer.compositingPersistentChrome(
                             strip,
                             captureFrame: bounds,
-                            displayFrame: ScreenGeometry.screen(for: bounds)?.frame ?? bounds
+                            displayFrame: screen?.frame ?? bounds,
+                            displayID: screen?.displayID ?? CGMainDisplayID()
                         )
                     )
                 } else {

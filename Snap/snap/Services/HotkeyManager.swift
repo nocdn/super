@@ -235,6 +235,7 @@ final class HotkeyManager {
 
     func recordingStateDidChange() {
         guard isStarted else { return }
+        updatePostSelectionShortcutRegistration()
         updateAlternateRecordingFormatRegistration()
     }
 
@@ -339,11 +340,10 @@ final class HotkeyManager {
     }
 
     private func updatePostSelectionShortcutRegistration() {
+        var shortcuts: [(UInt32, UInt32, UInt32, String)] = []
         if postSelectionShortcutsEnabled {
-            guard postSelectionHotKeys.isEmpty else { return }
-            let shortcuts: [(UInt32, UInt32, UInt32, String)] = [
+            shortcuts = [
                 (Self.postSelectionCopyHotKeyID, UInt32(kVK_ANSI_C), UInt32(cmdKey), "⌘C selection capture"),
-                (Self.postSelectionRecordHotKeyID, UInt32(kVK_ANSI_R), UInt32(cmdKey), "⌘R selection recording"),
                 (Self.postSelectionSaveHotKeyID, UInt32(kVK_ANSI_S), UInt32(cmdKey), "⌘S selection capture"),
                 (
                     Self.postSelectionAnnotatedHotKeyID,
@@ -352,22 +352,40 @@ final class HotkeyManager {
                     "⌘⇧S annotated selection capture"
                 ),
             ]
-            for (id, keyCode, modifiers, label) in shortcuts {
-                if let hotKey = registerCarbonHotKey(
-                    keyCode: keyCode,
-                    modifiers: modifiers,
-                    id: id,
-                    label: label
-                ) {
-                    postSelectionHotKeys[id] = hotKey
-                }
+            if PostSelectionShortcutPolicy.enablesRecordShortcut(
+                postSelectionShortcutsEnabled: postSelectionShortcutsEnabled,
+                isSelectionRecordingActive: MeasurementSession.shared.isSelectionRecordingActive
+            ) {
+                shortcuts.insert(
+                    (
+                        Self.postSelectionRecordHotKeyID,
+                        UInt32(kVK_ANSI_R),
+                        UInt32(cmdKey),
+                        "⌘R selection recording"
+                    ),
+                    at: 1
+                )
             }
-        } else {
-            for hotKey in postSelectionHotKeys.values {
+        }
+
+        let desiredIDs = Set(shortcuts.map(\.0))
+        let staleIDs = postSelectionHotKeys.keys.filter { !desiredIDs.contains($0) }
+        for id in staleIDs {
+            if let hotKey = postSelectionHotKeys.removeValue(forKey: id) {
                 UnregisterEventHotKey(hotKey)
             }
-            postSelectionHotKeys.removeAll()
-            lastPostSelectionHotKeyTime.removeAll()
+            lastPostSelectionHotKeyTime[id] = nil
+        }
+
+        for (id, keyCode, modifiers, label) in shortcuts where postSelectionHotKeys[id] == nil {
+            if let hotKey = registerCarbonHotKey(
+                keyCode: keyCode,
+                modifiers: modifiers,
+                id: id,
+                label: label
+            ) {
+                postSelectionHotKeys[id] = hotKey
+            }
         }
     }
 
@@ -444,11 +462,8 @@ final class HotkeyManager {
                 Task { await MeasurementSession.shared.captureSelectionToClipboard() }
             }
         case Self.postSelectionRecordHotKeyID:
-            if state.isRecordingSelection || MeasurementSession.shared.isStartingSelectionRecording {
-                Task { await MeasurementSession.shared.stopSelectionRecording() }
-            } else {
-                Task { await MeasurementSession.shared.startSelectionRecording() }
-            }
+            guard !MeasurementSession.shared.isSelectionRecordingActive else { return }
+            Task { await MeasurementSession.shared.startSelectionRecording() }
         case Self.postSelectionSaveHotKeyID:
             if state.isRecordingSelection || MeasurementSession.shared.isStartingSelectionRecording {
                 Task {
@@ -810,7 +825,7 @@ final class HotkeyManager {
         }
 
         let isSelectionCaptureShortcut = flags.contains(.command)
-            && [UInt16(kVK_ANSI_C), UInt16(kVK_ANSI_R), UInt16(kVK_ANSI_S)].contains(key)
+            && [UInt16(kVK_ANSI_C), UInt16(kVK_ANSI_S)].contains(key)
         if MeasurementSession.shared.isFinalizingSelectionRecording,
            isSelectionCaptureShortcut {
             return true
@@ -866,14 +881,11 @@ final class HotkeyManager {
             return true
         }
 
-        // ⌘R — start recording the committed selection; press again to save it.
+        // ⌘R starts a committed selection recording. Once recording begins,
+        // the shortcut is unregistered and passes through to the active app.
         if key == UInt16(kVK_ANSI_R), flags == .command {
-            // One physical press is one toggle, even if the key is held down.
+            guard !MeasurementSession.shared.isSelectionRecordingActive else { return false }
             guard !event.isARepeat else { return true }
-            if state.isRecordingSelection || MeasurementSession.shared.isStartingSelectionRecording {
-                Task { await MeasurementSession.shared.stopSelectionRecording() }
-                return true
-            }
             guard MeasurementSession.shared.hasCommittedSelection else { return false }
             Task { await MeasurementSession.shared.startSelectionRecording() }
             return true

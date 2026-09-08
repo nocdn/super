@@ -3757,6 +3757,12 @@ private struct AttachmentTile: View {
     private static let removeButtonSize: CGFloat = 18
     private static let removeButtonOutset: CGFloat = 10
     private static let tileCornerRadius: CGFloat = 12
+    private static let borderColor = Color(
+        red: 76.0 / 255.0,
+        green: 76.0 / 255.0,
+        blue: 76.0 / 255.0
+    )
+    private static let borderWidth: CGFloat = 1
 
     let attachment: ChatAttachment
     let size: CGFloat
@@ -3788,7 +3794,10 @@ private struct AttachmentTile: View {
                 }
                 .overlay {
                     tileShape
-                        .strokeBorder(Color.black.opacity(0.10), lineWidth: 1)
+                        .strokeBorder(
+                            Self.borderColor,
+                            lineWidth: Self.borderWidth
+                        )
                         .allowsHitTesting(false)
                 }
                 .offset(y: removeButtonOutset)

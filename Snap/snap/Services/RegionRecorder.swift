@@ -258,11 +258,12 @@ final class RegionRecorder: NSObject, ObservableObject {
                 queue: writerQueue
             )
             sampleHandler.setPointerTransitioning(pointerTransitionInProgress)
-            // Persistent measurements are excluded from the raw stream via the
-            // content filter; the sample handler draws them back per frame.
+            // Persistent guides and measurements are excluded from the raw
+            // stream via the content filter; the sample handler draws them back per frame.
             sampleHandler.setMeasurementCompositing(
                 captureFrame: appKitCaptureFrame,
-                displayFrame: screen.frame
+                displayFrame: screen.frame,
+                displayID: screen.displayID
             )
 
             let stream = SCStream(filter: filter, configuration: config, delegate: sampleHandler)
@@ -1082,14 +1083,22 @@ private final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate, @
     private var lastVideoSourceTime: CMTime?
     /// Recorded region in AppKit-global points and its display, for drawing
     /// held measurements into outgoing frames. Set once per recording.
-    private var measurementCompositing: (captureFrame: CGRect, displayFrame: CGRect)?
+    private var measurementCompositing: (
+        captureFrame: CGRect,
+        displayFrame: CGRect,
+        displayID: CGDirectDisplayID
+    )?
 
     var hasActiveWriter: Bool {
         writer != nil
     }
 
-    func setMeasurementCompositing(captureFrame: CGRect, displayFrame: CGRect) {
-        measurementCompositing = (captureFrame, displayFrame)
+    func setMeasurementCompositing(
+        captureFrame: CGRect,
+        displayFrame: CGRect,
+        displayID: CGDirectDisplayID
+    ) {
+        measurementCompositing = (captureFrame, displayFrame, displayID)
     }
 
     func prepareWriter(
@@ -1357,7 +1366,8 @@ private final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate, @
                pixelBuffer: pixelBuffer,
                pixelBufferPool: adaptor.pixelBufferPool,
                captureFrame: measurementCompositing.captureFrame,
-               displayFrame: measurementCompositing.displayFrame
+               displayFrame: measurementCompositing.displayFrame,
+               displayID: measurementCompositing.displayID
            ) {
             outputBuffer = composited
         } else {

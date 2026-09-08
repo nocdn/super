@@ -21,14 +21,6 @@ struct EcosystemMCPApp: App {
             }
         }
         .menuBarExtraStyle(.menu)
-
-        Window("Ecosystem MCP Settings", id: "settings") {
-            SettingsView()
-        }
-        .defaultLaunchBehavior(.suppressed)
-        .defaultSize(width: 520, height: 540)
-        .windowToolbarStyle(.unified(showsTitle: false))
-        .windowResizability(.contentSize)
     }
 }
 

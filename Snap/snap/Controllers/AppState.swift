@@ -34,7 +34,13 @@ final class AppState: ObservableObject {
 
     // MARK: - Guides & held measurements
 
-    @Published var guides: [Guide] = []
+    @Published var guides: [Guide] = [] {
+        didSet {
+            // Keep capture-time video compositing in lockstep with the guides
+            // visible in the measurement overlay.
+            HeldMeasurementSnapshot.shared.updateFromCurrentState()
+        }
+    }
     @Published var heldMeasurements: [HeldMeasurement] = [] {
         didSet {
             // Keep the recorder-visible snapshot in sync so video frames
@@ -236,7 +242,6 @@ final class AppState: ObservableObject {
         applyMeasurementEdit {
             guides.append(Guide(orientation: orientation, position: position, displayID: displayID))
         }
-        showToast(orientation == .horizontal ? "Horizontal guide added" : "Vertical guide added")
     }
 
     func clearGuides() {

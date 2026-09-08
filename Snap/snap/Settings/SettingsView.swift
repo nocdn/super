@@ -9,16 +9,19 @@ import FinderSync
 import SwiftUI
 
 private enum SettingsLayout {
-    static let windowWidth: CGFloat = 540
+    static let windowWidth: CGFloat = 570
     static let horizontalPadding: CGFloat = 24
     static let contentWidth = windowWidth - (horizontalPadding * 2)
 }
 
 struct SettingsView: View {
-    @State private var selectedTab = 0
+    let selectedTab: Int
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 20) {
+            Color.clear
+                .frame(height: 14)
+
             switch selectedTab {
             case 0:
                 MeasuringSettingsView()
@@ -36,19 +39,6 @@ struct SettingsView: View {
         }
         .frame(width: SettingsLayout.contentWidth, alignment: .topLeading)
         .padding(SettingsLayout.horizontalPadding)
-        .toolbar {
-            ToolbarItem(placement: .principal) {
-                Picker("Tab", selection: $selectedTab) {
-                    Text("Measure").tag(0)
-                    Text("Pictures").tag(1)
-                    Text("Record").tag(2)
-                    Text("Extract").tag(3)
-                    Text("General").tag(4)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-            }
-        }
         .settingsAvoidsInitialTextFieldFocus()
     }
 }

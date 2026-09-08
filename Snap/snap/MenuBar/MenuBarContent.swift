@@ -11,7 +11,6 @@ import Carbon.HIToolbox
 import SwiftUI
 
 struct MenuBarContent: View {
-    @Environment(\.openWindow) private var openWindow
     @ObservedObject private var state = AppState.shared
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var measurementSession = MeasurementSession.shared
@@ -135,8 +134,7 @@ struct MenuBarContent: View {
             }
 
             Button("Settings…") {
-                openWindow(id: "settings")
-                SettingsWindowPresenter.bringToFront()
+                SettingsWindowController.shared.present()
             }
             .keyboardShortcut(",", modifiers: .command)
 
@@ -187,30 +185,6 @@ private extension AppShortcut {
                 return nil
             }
             return KeyEquivalent(character)
-        }
-    }
-}
-
-@MainActor
-private enum SettingsWindowPresenter {
-    private static let windowTitle = "Snap Snap Settings"
-    private static let maximumAttempts = 10
-
-    static func bringToFront(attempt: Int = 0) {
-        if let window = NSApp.windows.first(where: { $0.title == windowTitle }) {
-            SnapApplicationActivation.restoreBackgroundSettingsWindow()
-            NSApp.activate(ignoringOtherApps: true)
-            SettingsFocus.presentWindow(window)
-            return
-        }
-
-        guard attempt < maximumAttempts else {
-            SnapLog.warning(.session, "settings window was not created in time")
-            return
-        }
-
-        DispatchQueue.main.async {
-            bringToFront(attempt: attempt + 1)
         }
     }
 }

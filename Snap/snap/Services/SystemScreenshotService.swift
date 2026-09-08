@@ -29,10 +29,11 @@ enum SystemScreenshotService {
         }
         do {
             let captured = try await captureDisplay(screen, pickerLease: pickerLease)
-            let image = HeldMeasurementScreenshotRenderer.compositingHeldMeasurements(
+            let image = HeldMeasurementScreenshotRenderer.compositingPersistentChrome(
                 captured,
                 captureFrame: screen.frame,
-                displayFrame: screen.frame
+                displayFrame: screen.frame,
+                displayID: screen.displayID
             )
             try await ScreenshotDeliveryService.deliver(
                 image,
@@ -84,10 +85,11 @@ enum SystemScreenshotService {
                     displayID: selection.displayID,
                     intersecting: selection.rect
                 )?.frame ?? selection.rect
-                image = HeldMeasurementScreenshotRenderer.compositingHeldMeasurements(
+                image = HeldMeasurementScreenshotRenderer.compositingPersistentChrome(
                     captured,
                     captureFrame: selection.rect,
-                    displayFrame: displayFrame
+                    displayFrame: displayFrame,
+                    displayID: selection.displayID
                 )
             }
             try await ScreenshotDeliveryService.deliver(
@@ -375,12 +377,13 @@ enum SystemScreenshotService {
                 showsCursor: showsSystemCursor,
                 pickerLease: pickerLease
             )
-            let displayFrame = ScreenGeometry.screen(for: target.appKitFrame)?.frame
-                ?? target.appKitFrame
-            let image = HeldMeasurementScreenshotRenderer.compositingHeldMeasurements(
+            let screen = ScreenGeometry.screen(for: target.appKitFrame)
+            let displayFrame = screen?.frame ?? target.appKitFrame
+            let image = HeldMeasurementScreenshotRenderer.compositingPersistentChrome(
                 captured,
                 captureFrame: target.appKitFrame,
-                displayFrame: displayFrame
+                displayFrame: displayFrame,
+                displayID: screen?.displayID ?? CGMainDisplayID()
             )
             try await ScreenshotDeliveryService.deliver(
                 image,
@@ -474,10 +477,12 @@ enum SystemScreenshotService {
                 pageImage = windowImage
             }
 
-            let image = HeldMeasurementScreenshotRenderer.compositingHeldMeasurements(
+            let screen = ScreenGeometry.screen(for: deliveryFrame)
+            let image = HeldMeasurementScreenshotRenderer.compositingPersistentChrome(
                 pageImage,
                 captureFrame: deliveryFrame,
-                displayFrame: ScreenGeometry.screen(for: deliveryFrame)?.frame ?? deliveryFrame
+                displayFrame: screen?.frame ?? deliveryFrame,
+                displayID: screen?.displayID ?? CGMainDisplayID()
             )
 
             try await ScreenshotDeliveryService.deliver(
@@ -669,10 +674,11 @@ enum SystemScreenshotService {
                         contentFilter: filter,
                         configuration: config
                     )
-                    let image = HeldMeasurementScreenshotRenderer.compositingHeldMeasurements(
+                    let image = HeldMeasurementScreenshotRenderer.compositingPersistentChrome(
                         captured,
                         captureFrame: screen.frame,
-                        displayFrame: screen.frame
+                        displayFrame: screen.frame,
+                        displayID: screen.displayID
                     )
                     frozenDisplays.append(
                         AreaScreenshotController.FrozenDisplay(

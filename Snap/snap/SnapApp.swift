@@ -25,14 +25,6 @@ struct SnapApp: App {
             }
         }
         .menuBarExtraStyle(.menu)
-
-        Window("Snap Snap Settings", id: "settings") {
-            SettingsView()
-        }
-        .handlesExternalEvents(matching: [])
-        .defaultLaunchBehavior(.suppressed)
-        .windowToolbarStyle(.unified(showsTitle: false))
-        .windowResizability(.contentSize)
     }
 }
 

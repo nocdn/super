@@ -46,13 +46,14 @@ enum ScreenshotService {
         guard cropRect.width > 0, cropRect.height > 0,
               let cropped = full.cropping(to: cropRect) else { return nil }
 
-        // Held measurements are drawn back into the crop like every other
-        // capture path; the clamped crop is the frame actually captured.
+        // Persistent guides and held measurements are drawn back into the crop
+        // like every other capture path; the clamped crop is the frame actually captured.
         let capturedFrame = rect.standardized.intersection(buffer.displayBounds)
-        let composited = HeldMeasurementScreenshotRenderer.compositingHeldMeasurements(
+        let composited = HeldMeasurementScreenshotRenderer.compositingPersistentChrome(
             cropped,
             captureFrame: capturedFrame.isNull ? rect : capturedFrame,
-            displayFrame: buffer.displayBounds
+            displayFrame: buffer.displayBounds,
+            displayID: buffer.displayID
         )
         let base = NSImage(
             cgImage: composited,

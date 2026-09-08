@@ -8,55 +8,34 @@ import SharedUI
 import SwiftUI
 
 private enum SettingsLayout {
-    static let windowWidth: CGFloat = 520
-    static let windowHeight: CGFloat = 540
+    static let windowWidth: CGFloat = 570
     static let horizontalPadding: CGFloat = 24
     static let contentWidth = windowWidth - (horizontalPadding * 2)
 }
 
 struct SettingsView: View {
-    @State private var selectedTab = 0
+    let selectedTab: Int
 
     var body: some View {
-        ScrollView {
-            Group {
-                switch selectedTab {
-                case 0:
-                    CalendarSettingsView()
-                case 1:
-                    RemindersSettingsView()
-                case 2:
-                    NotesSettingsView()
-                case 3:
-                    GeneralSettingsView()
-                default:
-                    EmptyView()
-                }
-            }
-            .frame(
-                minWidth: SettingsLayout.contentWidth,
-                maxWidth: .infinity,
-                alignment: .topLeading
-            )
-            .padding(SettingsLayout.horizontalPadding)
-        }
-        .frame(
-            width: SettingsLayout.windowWidth,
-            height: SettingsLayout.windowHeight,
-            alignment: .top
-        )
-        .toolbar {
-            ToolbarItem(placement: .principal) {
-                Picker("Tab", selection: $selectedTab) {
-                    Text("Calendar").tag(0)
-                    Text("Reminders").tag(1)
-                    Text("Notes").tag(2)
-                    Text("General").tag(3)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
+        VStack(alignment: .leading, spacing: 20) {
+            Color.clear
+                .frame(height: 14)
+
+            switch selectedTab {
+            case 0:
+                CalendarSettingsView()
+            case 1:
+                RemindersSettingsView()
+            case 2:
+                NotesSettingsView()
+            case 3:
+                GeneralSettingsView()
+            default:
+                EmptyView()
             }
         }
+        .frame(width: SettingsLayout.contentWidth, alignment: .topLeading)
+        .padding(SettingsLayout.horizontalPadding)
         .settingsAvoidsInitialTextFieldFocus()
     }
 }

@@ -57,8 +57,22 @@ enum ScreenshotFeedbackStyle {
     )
 
     // Selection and flash
-    static let selectionDragOpacity: CGFloat = 0.52
-    static let selectionBorderOpacity: CGFloat = 0.88
+    // These drag colors reproduce the native macOS area selector samples:
+    // approximately #E2E3E2 over white and #2A2A2A over black.
+    static let selectionDragFillColor = NSColor(
+        srgbRed: 151 / 255,
+        green: 153 / 255,
+        blue: 151 / 255,
+        alpha: 1
+    )
+    static let selectionDragOpacity: CGFloat = 70.5 / 255
+    static let selectionBorderColor = NSColor(
+        srgbRed: 253 / 255,
+        green: 254 / 255,
+        blue: 254 / 255,
+        alpha: 1
+    )
+    static let selectionBorderOpacity: CGFloat = 1
     static let selectionFlashBorderOpacity: CGFloat = 1
     static let flashOpacity: Float = 0.64
     @MainActor

@@ -6,10 +6,95 @@ private enum MeasureInteractionTests {
     static func main() {
         axisHoldMapping()
         axisSpecificPinning()
+        guideCaptureGeometry()
         measurementEditHistory()
         measurementSessionPolicy()
+        postSelectionShortcutPolicy()
         menuSuspendsEscapeHotKey()
         print("Measure interaction tests passed")
+    }
+
+    private static func postSelectionShortcutPolicy() {
+        expect(
+            PostSelectionShortcutPolicy.enablesRecordShortcut(
+                postSelectionShortcutsEnabled: true,
+                isSelectionRecordingActive: false
+            ),
+            equals: true
+        )
+        expect(
+            PostSelectionShortcutPolicy.enablesRecordShortcut(
+                postSelectionShortcutsEnabled: true,
+                isSelectionRecordingActive: true
+            ),
+            equals: false
+        )
+        expect(
+            PostSelectionShortcutPolicy.enablesRecordShortcut(
+                postSelectionShortcutsEnabled: false,
+                isSelectionRecordingActive: false
+            ),
+            equals: false
+        )
+    }
+
+    private static func guideCaptureGeometry() {
+        let displayID: CGDirectDisplayID = 42
+        let displayFrame = CGRect(x: -100, y: 50, width: 800, height: 600)
+        let captureFrame = CGRect(x: 20, y: 100, width: 200, height: 150)
+
+        let horizontal = Guide(
+            orientation: .horizontal,
+            position: 175,
+            displayID: displayID
+        )
+        let horizontalSegment = GuideCaptureGeometry.segment(
+            for: horizontal,
+            captureFrame: captureFrame,
+            displayFrame: displayFrame,
+            displayID: displayID
+        )
+        expect(horizontalSegment?.start, equals: CGPoint(x: -100, y: 175))
+        expect(horizontalSegment?.end, equals: CGPoint(x: 700, y: 175))
+
+        let vertical = Guide(
+            orientation: .vertical,
+            position: 120,
+            displayID: displayID
+        )
+        let verticalSegment = GuideCaptureGeometry.segment(
+            for: vertical,
+            captureFrame: captureFrame,
+            displayFrame: displayFrame,
+            displayID: displayID
+        )
+        expect(verticalSegment?.start, equals: CGPoint(x: 120, y: 50))
+        expect(verticalSegment?.end, equals: CGPoint(x: 120, y: 650))
+
+        expect(
+            GuideCaptureGeometry.segment(
+                for: horizontal,
+                captureFrame: captureFrame,
+                displayFrame: displayFrame,
+                displayID: 99
+            ),
+            equals: nil
+        )
+
+        let outside = Guide(
+            orientation: .vertical,
+            position: 500,
+            displayID: displayID
+        )
+        expect(
+            GuideCaptureGeometry.segment(
+                for: outside,
+                captureFrame: captureFrame,
+                displayFrame: displayFrame,
+                displayID: displayID
+            ),
+            equals: nil
+        )
     }
 
     private static func axisHoldMapping() {

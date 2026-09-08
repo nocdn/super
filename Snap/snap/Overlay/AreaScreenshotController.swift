@@ -21,10 +21,10 @@ final class AreaScreenshotController: NSObject {
         case textRecognition
         case recording
 
-        var color: NSColor {
+        var fillColor: NSColor {
             switch self {
             case .screenshot:
-                return .white
+                return ScreenshotFeedbackStyle.selectionDragFillColor
             case .textRecognition:
                 // Apple blue (#0A84FF), distinct from white screenshots and
                 // Snap's pink/red measurement selection.
@@ -36,6 +36,15 @@ final class AreaScreenshotController: NSObject {
                 )
             case .recording:
                 return SelectionVisualStyle.recording.outlineColor
+            }
+        }
+
+        var borderColor: NSColor {
+            switch self {
+            case .screenshot:
+                return ScreenshotFeedbackStyle.selectionBorderColor
+            case .textRecognition, .recording:
+                return fillColor
             }
         }
 
@@ -207,7 +216,8 @@ final class AreaScreenshotController: NSObject {
                 screen: screen,
                 owner: self,
                 frozenImage: frozenDisplays[screen.displayID]?.image,
-                selectionColor: activePurpose.color,
+                selectionFillColor: activePurpose.fillColor,
+                selectionBorderColor: activePurpose.borderColor,
                 selectionFillOpacity: activePurpose.fillOpacity,
                 selectionBorderOpacity: activePurpose.borderOpacity,
                 showsDimensions: activePurpose.showsDimensions
@@ -656,7 +666,8 @@ private final class AreaSelectWindow: NSWindow {
         screen: NSScreen,
         owner: AreaScreenshotController,
         frozenImage: CGImage?,
-        selectionColor: NSColor,
+        selectionFillColor: NSColor,
+        selectionBorderColor: NSColor,
         selectionFillOpacity: CGFloat,
         selectionBorderOpacity: CGFloat,
         showsDimensions: Bool
@@ -665,7 +676,8 @@ private final class AreaSelectWindow: NSWindow {
         selectView = AreaSelectView(
             frame: CGRect(origin: .zero, size: screen.frame.size),
             owner: owner,
-            selectionColor: selectionColor,
+            selectionFillColor: selectionFillColor,
+            selectionBorderColor: selectionBorderColor,
             selectionFillOpacity: selectionFillOpacity,
             selectionBorderOpacity: selectionBorderOpacity,
             showsDimensions: showsDimensions
@@ -734,7 +746,8 @@ private final class FrozenFrameView: NSView {
 
 private final class AreaSelectView: NSView {
     private weak var owner: AreaScreenshotController?
-    private let selectionColor: NSColor
+    private let selectionFillColor: NSColor
+    private let selectionBorderColor: NSColor
     private let selectionFillOpacity: CGFloat
     private let selectionBorderOpacity: CGFloat
     private let showsDimensions: Bool
@@ -745,13 +758,15 @@ private final class AreaSelectView: NSView {
     init(
         frame frameRect: NSRect,
         owner: AreaScreenshotController,
-        selectionColor: NSColor,
+        selectionFillColor: NSColor,
+        selectionBorderColor: NSColor,
         selectionFillOpacity: CGFloat,
         selectionBorderOpacity: CGFloat,
         showsDimensions: Bool
     ) {
         self.owner = owner
-        self.selectionColor = selectionColor
+        self.selectionFillColor = selectionFillColor
+        self.selectionBorderColor = selectionBorderColor
         self.selectionFillOpacity = selectionFillOpacity
         self.selectionBorderOpacity = selectionBorderOpacity
         self.showsDimensions = showsDimensions
@@ -811,13 +826,15 @@ private final class AreaSelectView: NSView {
         let fillOpacity: CGFloat = isFlashing
             ? CGFloat(ScreenshotFeedbackStyle.flashOpacity)
             : selectionFillOpacity
-        selectionColor.withAlphaComponent(fillOpacity).setFill()
+        let fillColor = isFlashing ? NSColor.white : selectionFillColor
+        fillColor.withAlphaComponent(fillOpacity).setFill()
         localSelection.fill()
 
         let borderOpacity = isFlashing
             ? ScreenshotFeedbackStyle.selectionFlashBorderOpacity
             : selectionBorderOpacity
-        selectionColor.withAlphaComponent(borderOpacity).setStroke()
+        let borderColor = isFlashing ? NSColor.white : selectionBorderColor
+        borderColor.withAlphaComponent(borderOpacity).setStroke()
         let border = NSBezierPath(rect: localSelection.insetBy(dx: 0.5, dy: 0.5))
         border.lineWidth = 1
         border.stroke()

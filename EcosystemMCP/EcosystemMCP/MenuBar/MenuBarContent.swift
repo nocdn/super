@@ -7,7 +7,6 @@ import AppKit
 import SwiftUI
 
 struct MenuBarContent: View {
-    @Environment(\.openWindow) private var openWindow
     @ObservedObject private var permissions = PermissionService.shared
     @ObservedObject private var tunnelService = CloudflareTunnelService.shared
     @ObservedObject private var settings = AppSettings.shared
@@ -60,8 +59,7 @@ struct MenuBarContent: View {
             }
 
             Button("Settings…") {
-                openWindow(id: "settings")
-                SettingsWindowPresenter.bringToFront()
+                SettingsWindowController.shared.present()
             }
             .keyboardShortcut(",", modifiers: .command)
 
@@ -80,29 +78,6 @@ struct MenuBarContent: View {
             return true
         default:
             return false
-        }
-    }
-}
-
-@MainActor
-private enum SettingsWindowPresenter {
-    private static let windowTitle = "Ecosystem MCP Settings"
-    private static let maximumAttempts = 10
-
-    static func bringToFront(attempt: Int = 0) {
-        if let window = NSApp.windows.first(where: { $0.title == windowTitle }) {
-            NSApp.activate(ignoringOtherApps: true)
-            window.makeKeyAndOrderFront(nil)
-            return
-        }
-
-        guard attempt < maximumAttempts else {
-            NSLog("Ecosystem MCP: settings window was not created in time")
-            return
-        }
-
-        DispatchQueue.main.async {
-            bringToFront(attempt: attempt + 1)
         }
     }
 }

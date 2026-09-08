@@ -2,9 +2,9 @@
 //  HeldMeasurementScreenshotRenderer.swift
 //  snap
 //
-//  Burns only static orange measurements into clean ScreenCaptureKit output.
-//  Every capture path (screens, selections, windows, pages, and video frames)
-//  funnels through here so persistent measurements look identical everywhere.
+//  Burns persistent guides and orange measurements into clean ScreenCaptureKit
+//  output. Every capture path (screens, selections, windows, pages, and video
+//  frames) funnels through here so persistent chrome looks identical everywhere.
 //
 
 import AppKit
@@ -18,23 +18,27 @@ nonisolated enum HeldMeasurementScreenshotRenderer {
         case labels
     }
 
+    private static let guideColor = NSColor.systemTeal
     private static let heldColor = MeasurementChromeRenderer.heldColor
     private static let rayLineWidth = MeasurementChromeRenderer.rayLineWidth
 
     /// Main-actor entry point used by every still capture path: draws the
-    /// current persistent measurements back into a capture that excluded
-    /// Snap's overlay windows. Returns the input unchanged when nothing
-    /// intersects `captureFrame`.
+    /// current persistent guides and measurements back into a capture that
+    /// excluded Snap's overlay windows. Returns the input unchanged when
+    /// nothing intersects `captureFrame`.
     @MainActor
-    static func compositingHeldMeasurements(
+    static func compositingPersistentChrome(
         _ image: CGImage,
         captureFrame: CGRect,
-        displayFrame: CGRect
+        displayFrame: CGRect,
+        displayID: CGDirectDisplayID
     ) -> CGImage {
         composite(
             image,
             captureFrame: captureFrame,
             displayFrame: displayFrame,
+            displayID: displayID,
+            guides: AppState.shared.guides,
             measurements: AppState.shared.heldMeasurements,
             allowAcrossDisplays: AppSettings.shared.allowMeasurementsAcrossDisplays
         )
@@ -47,11 +51,21 @@ nonisolated enum HeldMeasurementScreenshotRenderer {
         _ image: CGImage,
         captureFrame: CGRect,
         displayFrame: CGRect,
+        displayID: CGDirectDisplayID,
+        guides: [Guide],
         measurements: [HeldMeasurement],
         allowAcrossDisplays: Bool
     ) -> CGImage {
         let captureFrame = captureFrame.standardized
         let displayFrame = displayFrame.standardized
+        let relevantGuides = guides.compactMap {
+            GuideCaptureGeometry.segment(
+                for: $0,
+                captureFrame: captureFrame,
+                displayFrame: displayFrame,
+                displayID: displayID
+            )
+        }
         let relevantMeasurements = measurements.filter {
             if case .pinnedSnap(let cursor, _, _) = $0.kind,
                !displayFrame.contains(cursor) {
@@ -63,7 +77,7 @@ nonisolated enum HeldMeasurementScreenshotRenderer {
             }
             return footprint(for: $0, displayFrame: displayFrame).intersects(captureFrame)
         }
-        guard !relevantMeasurements.isEmpty,
+        guard !relevantGuides.isEmpty || !relevantMeasurements.isEmpty,
               captureFrame.width > 0,
               captureFrame.height > 0,
               let bitmap = NSBitmapImageRep(
@@ -104,6 +118,9 @@ nonisolated enum HeldMeasurementScreenshotRenderer {
         )
         NSBezierPath(rect: canvas).addClip()
 
+        for guide in relevantGuides {
+            drawGuide(guide, captureFrame: captureFrame)
+        }
         for measurement in relevantMeasurements {
             draw(
                 measurement,
@@ -123,6 +140,26 @@ nonisolated enum HeldMeasurementScreenshotRenderer {
 
         NSGraphicsContext.restoreGraphicsState()
         return bitmap.cgImage ?? image
+    }
+
+    private static func drawGuide(
+        _ guide: GuideCaptureSegment,
+        captureFrame: CGRect
+    ) {
+        func local(_ point: CGPoint) -> CGPoint {
+            CGPoint(
+                x: point.x - captureFrame.minX,
+                y: point.y - captureFrame.minY
+            )
+        }
+
+        guideColor.withAlphaComponent(0.85).setStroke()
+        let path = NSBezierPath()
+        path.lineWidth = 1
+        path.setLineDash([6, 4], count: 2, phase: 0)
+        path.move(to: local(guide.start))
+        path.line(to: local(guide.end))
+        path.stroke()
     }
 
     private static func draw(
@@ -406,21 +443,22 @@ nonisolated enum HeldMeasurementScreenshotRenderer {
 
 // MARK: - Recorded video frames
 
-/// Burns persistent measurements into one recorded video frame. Runs on the
-/// recorder's writer queue, reading the lock-protected snapshot; shares the
-/// exact rendering used for still captures so videos match screenshots.
+/// Burns persistent guides and measurements into one recorded video frame.
+/// Runs on the recorder's writer queue, reading the lock-protected snapshot;
+/// shares the exact rendering used for still captures so videos match screenshots.
 nonisolated enum HeldMeasurementFrameCompositor {
     /// Returns a new pixel buffer with the current held measurements drawn in,
-    /// or nil when the frame can be appended as-is (no measurements, none
+    /// or nil when the frame can be appended as-is (no persistent chrome, none
     /// intersecting the recorded region, or no usable pool).
     static func composite(
         pixelBuffer: CVPixelBuffer,
         pixelBufferPool: CVPixelBufferPool?,
         captureFrame: CGRect,
-        displayFrame: CGRect
+        displayFrame: CGRect,
+        displayID: CGDirectDisplayID
     ) -> CVPixelBuffer? {
         let snapshot = HeldMeasurementSnapshot.shared.current
-        guard !snapshot.measurements.isEmpty,
+        guard !snapshot.guides.isEmpty || !snapshot.measurements.isEmpty,
               let pixelBufferPool else { return nil }
 
         var sourceImage: CGImage?
@@ -431,6 +469,8 @@ nonisolated enum HeldMeasurementFrameCompositor {
             sourceImage,
             captureFrame: captureFrame,
             displayFrame: displayFrame,
+            displayID: displayID,
+            guides: snapshot.guides,
             measurements: snapshot.measurements,
             allowAcrossDisplays: snapshot.allowAcrossDisplays
         )
