@@ -18,7 +18,7 @@ A native macOS menu-bar design utility (PixelSnap-style) for measuring pixels, d
 
 ## Requirements
 
-- macOS 14+ (project targets the current Xcode SDK)
+- macOS 26+ and Xcode 26+
 - **Screen Recording** permission (System Settings → Privacy & Security → Screen Recording)
 
 ## Build & run

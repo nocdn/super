@@ -114,9 +114,8 @@ enum SystemScreenshotService {
     /// The saved line-break behavior is inverted while Option is held at mouse-up.
     /// Holding Control (when enabled in Settings) sums real numbers in OCR text.
     ///
-    /// The UI shows an optimistic "Copied" pill on mouse-up for both text and QR.
-    /// Success leaves that pill unchanged until dismiss; failures swap to red
-    /// "Recognition failed".
+    /// Local OCR shows optimistic feedback; LLM OCR waits for the network result
+    /// before expanding the loading spinner into "Copied".
     static func recognizeSelectionToClipboard() async {
         textRecognitionTask?.cancel()
         let task = Task { @MainActor in
@@ -169,15 +168,30 @@ enum SystemScreenshotService {
             // Skip QR when Control-sum is held so the user’s sum intent wins.
             let recognizeQRCodes = AppSettings.shared.ocrRecognizeQRCodes
                 && !selection.sumsRecognizedNumbers
+            let recognitionMode = AppSettings.shared.ocrRecognitionMode
             var qrResult: QRCodeRecognitionService.DecodeResult?
             let text: String
 
             if recognizeQRCodes {
                 async let qrTask = QRCodeRecognitionService.recognize(in: image)
+                // A locally decoded QR can avoid both an upload and an LLM wait.
+                if recognitionMode == .llm {
+                    qrResult = try? await qrTask
+                    if let qrResult, qrResult.prefersOverOCR {
+                        deliverQR(
+                            qrResult,
+                            selectionID: selectionID,
+                            rect: selection.rect,
+                            note: "Decoded locally without LLM OCR"
+                        )
+                        return
+                    }
+                    try Task.checkCancellation()
+                }
                 async let ocrTask = TextRecognitionService.recognizeText(
                     in: image,
                     preservesLineBreaks: selection.preservesLineBreaks,
-                    recognitionMode: AppSettings.shared.ocrRecognitionMode
+                    recognitionMode: recognitionMode
                 )
                 do {
                     qrResult = try await qrTask
@@ -208,7 +222,7 @@ enum SystemScreenshotService {
                 text = try await TextRecognitionService.recognizeText(
                     in: image,
                     preservesLineBreaks: selection.preservesLineBreaks,
-                    recognitionMode: AppSettings.shared.ocrRecognitionMode
+                    recognitionMode: recognitionMode
                 )
             }
 

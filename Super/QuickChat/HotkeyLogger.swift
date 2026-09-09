@@ -21,7 +21,13 @@ enum HotkeyLogger {
         category: "runtime"
     )
     private static let logURL: URL = {
-        let url = URL(fileURLWithPath: "/tmp/super-quick-chat.log")
+        #if DEBUG
+        let path = ProcessInfo.processInfo.environment["SUPER_QUICK_CHAT_TEST_LOG"]
+            ?? "/tmp/super-quick-chat.log"
+        #else
+        let path = "/tmp/super-quick-chat.log"
+        #endif
+        let url = URL(fileURLWithPath: path)
         if !FileManager.default.fileExists(atPath: url.path) {
             FileManager.default.createFile(atPath: url.path, contents: nil)
         }

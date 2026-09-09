@@ -360,8 +360,10 @@ final class AreaScreenshotController: NSObject {
         let flags = modifierFlags.intersection(.deviceIndependentFlagsMask)
         let optionHeld = flags.contains(.option)
         let controlHeld = flags.contains(.control)
+        let stripsLineBreaks = AppSettings.shared.ocrRecognitionMode == .llm
+            ? false : AppSettings.shared.automaticallyStripOCRLineBreaks
         let preservesLineBreaks = activePurpose == .textRecognition
-            && (AppSettings.shared.automaticallyStripOCRLineBreaks == optionHeld)
+            && (stripsLineBreaks == optionHeld)
         let sumsRecognizedNumbers = activePurpose == .textRecognition
             && AppSettings.shared.ocrSumNumbersWithControl
             && controlHeld
@@ -381,9 +383,8 @@ final class AreaScreenshotController: NSObject {
         if activePurpose == .screenshot {
             redraw(flashing: true)
         } else if activePurpose == .textRecognition {
-            // Optimistic "Copied" pill immediately; marquee is ordered out so the
-            // subsequent ScreenCaptureKit sample never includes Snap chrome.
-            // Failures replace the same pill with red "Recognition failed".
+            // Hide the marquee before capture. Network OCR shows pending status
+            // rather than claiming the clipboard is ready while OpenAI runs.
             hideSelectionChromeForOCRCapture()
             beginOptimisticOCRFeedback(
                 for: selectionID,
@@ -459,8 +460,7 @@ final class AreaScreenshotController: NSObject {
         }
     }
 
-    /// Optimistic success pill at mouse-up. Held until OCR finishes so a
-    /// failure can morph the same pill to red "Recognition failed".
+    /// Status at mouse-up, held until recognition finishes.
     private func beginOptimisticOCRFeedback(
         for selectionID: Int,
         at cursor: CGPoint,
@@ -480,7 +480,8 @@ final class AreaScreenshotController: NSObject {
             text: "Copied",
             cursor: cursor,
             screenFrame: screen.frame,
-            decoration: decoration
+            decoration: decoration,
+            isRecognizing: AppSettings.shared.ocrRecognitionMode == .llm
         )
         self.statusWindow = statusWindow
         statusWindow.fadeIn { }
@@ -497,8 +498,7 @@ final class AreaScreenshotController: NSObject {
         activeOCRSelectionID == selectionID && phase.id == selectionID
     }
 
-    /// OCR or QR clipboard succeeded — leave the optimistic "Copied" pill as-is
-    /// and start the normal hold / fade-out cycle.
+    /// OCR or QR clipboard succeeded; start the normal hold / fade-out cycle.
     func confirmOCRSuccess() {
         guard let selectionID = activeOCRSelectionID,
               isActiveOCRSelection(selectionID) else { return }
@@ -507,7 +507,10 @@ final class AreaScreenshotController: NSObject {
             tearDown(resumingWith: nil)
             return
         }
-        scheduleOCRStatusDismiss(selectionID: selectionID)
+        statusWindow?.showCopied { [weak self] in
+            guard let self, self.isActiveOCRSelection(selectionID) else { return }
+            self.scheduleOCRStatusDismiss(selectionID: selectionID)
+        }
     }
 
     /// Replaces the optimistic "Copied" pill with red "Recognition failed",
@@ -523,8 +526,10 @@ final class AreaScreenshotController: NSObject {
             tearDown(resumingWith: nil)
             return
         }
-        statusWindow.showRecognitionFailed()
-        scheduleOCRStatusDismiss(selectionID: selectionID)
+        statusWindow.showRecognitionFailed { [weak self] in
+            guard let self, self.isActiveOCRSelection(selectionID) else { return }
+            self.scheduleOCRStatusDismiss(selectionID: selectionID)
+        }
         SnapLog.error(.capture, "OCR recognition failed — status pill updated to Recognition failed")
     }
 
@@ -874,256 +879,5 @@ private final class AreaSelectView: NSView {
             ),
             withAttributes: MeasurementPillLayout.textAttributes
         )
-    }
-}
-
-// MARK: - Cursor status tag
-
-/// A transient, click-through tag anchored just below-right of the mouse-up
-/// point. Its pill view deliberately uses the exact drawing tokens of the
-/// recording duration pill in ScreenshotPreviewController.
-enum CursorStatusPillDecoration {
-    case plain
-    case lineBreaks(preserves: Bool)
-    case summedNumbers
-}
-
-final class CursorStatusWindow: CursorFollowingPanel {
-    private let pillView: CursorStatusPillView
-
-    init(
-        text: String,
-        cursor: CGPoint,
-        screenFrame: CGRect,
-        decoration: CursorStatusPillDecoration
-    ) {
-        let pillView = CursorStatusPillView(
-            text: text,
-            decoration: decoration
-        )
-        self.pillView = pillView
-        super.init(
-            hostedView: pillView,
-            contentSize: pillView.intrinsicContentSize,
-            cursor: cursor,
-            screenFrame: screenFrame,
-            configuration: CursorFollowingPanelConfiguration(
-                followResponse: MotionSpec.cursorAttachmentFollowResponse,
-                fadeInDuration: MotionSpec.ocrFadeIn,
-                fadeOutDuration: MotionSpec.ocrFadeOut
-            )
-        )
-        WindowConfiguration.apply(.passive, to: self)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    func fadeIn(completion: @escaping @MainActor @Sendable () -> Void) {
-        present(completion: completion)
-    }
-
-    func fadeOut(completion: @escaping @MainActor @Sendable () -> Void) {
-        dismiss(completion: completion)
-    }
-
-    func stopTracking() {
-        stopFollowing()
-    }
-
-    func setSumFoundNumbers(_ foundNumbers: Bool) {
-        pillView.setSumFoundNumbers(foundNumbers)
-    }
-
-    /// Same pill chrome / cursor attach — swaps label to red failure copy and
-    /// re-lays out so the longer title still tracks the pointer.
-    func showRecognitionFailed() {
-        pillView.showRecognitionFailed()
-        relayout(contentSize: pillView.intrinsicContentSize)
-        // If a fade-out already started, snap back to full opacity for the error.
-        restorePresentedAppearance()
-    }
-}
-
-private final class CursorStatusPillView: NSView {
-    private static let symbolSize: CGFloat = 12
-    /// Optical nudge so the heavier sum symbol sits with the "Copied" label.
-    private static let sumSymbolYOffset: CGFloat = 1
-    private static let contentSpacing: CGFloat = 4
-    private static let recognitionFailedText = "Recognition failed"
-
-    private static let defaultTextAttributes: [NSAttributedString.Key: Any] = [
-        .font: MeasurementPillLayout.durationFont,
-        .foregroundColor: MeasurementPillLayout.labelColor,
-    ]
-
-    private static let plainTextAttributes: [NSAttributedString.Key: Any] = [
-        .font: MeasurementPillLayout.roundedFont,
-        .foregroundColor: MeasurementPillLayout.labelColor,
-    ]
-
-    private static let failedTextAttributes: [NSAttributedString.Key: Any] = [
-        .font: MeasurementPillLayout.durationFont,
-        .foregroundColor: NSColor.systemRed,
-    ]
-
-    private var text: String
-    private var textSize: CGSize
-    private var textAttributes: [NSAttributedString.Key: Any]
-    private let symbolView: NSImageView
-    private let sumsRecognizedNumbers: Bool
-    private var symbolDescription: String
-    private var showsSymbol: Bool
-    private var isTerminalStatus = false
-
-    init(text: String, decoration: CursorStatusPillDecoration) {
-        self.text = text
-        if case .plain = decoration {
-            textAttributes = Self.plainTextAttributes
-        } else {
-            textAttributes = Self.defaultTextAttributes
-        }
-        textSize = (text as NSString).size(withAttributes: textAttributes)
-        let symbolConfiguration: (
-            name: String,
-            description: String,
-            color: NSColor,
-            weight: NSFont.Weight
-        )?
-        switch decoration {
-        case .plain:
-            sumsRecognizedNumbers = false
-            symbolConfiguration = nil
-        case let .lineBreaks(preserves):
-            sumsRecognizedNumbers = false
-            symbolConfiguration = (
-                "return",
-                preserves ? "Line breaks included" : "Line breaks removed",
-                preserves ? .systemGreen : .systemRed,
-                SnapFonts.symbolWeight
-            )
-        case .summedNumbers:
-            sumsRecognizedNumbers = true
-            symbolConfiguration = (
-                "plus.forwardslash.minus",
-                "Numbers summed",
-                .systemBlue,
-                .bold
-            )
-        }
-        symbolDescription = symbolConfiguration?.description ?? ""
-        showsSymbol = symbolConfiguration != nil
-        let symbol = symbolConfiguration.flatMap {
-            NSImage(
-                systemSymbolName: $0.name,
-                accessibilityDescription: $0.description
-            )
-        } ?? NSImage(size: .zero)
-        symbolView = NSImageView(image: symbol)
-        super.init(frame: .zero)
-        PillChrome.configureShadow(self)
-
-        symbolView.imageAlignment = .alignCenter
-        symbolView.imageScaling = .scaleProportionallyDown
-        symbolView.isHidden = !showsSymbol
-        if let symbolConfiguration {
-            symbolView.contentTintColor = symbolConfiguration.color
-            symbolView.symbolConfiguration = NSImage.SymbolConfiguration(
-                pointSize: Self.symbolSize,
-                weight: symbolConfiguration.weight
-            )
-        }
-        addSubview(symbolView)
-
-        setAccessibilityElement(true)
-        setAccessibilityRole(.staticText)
-        setAccessibilityLabel(
-            symbolDescription.isEmpty
-                ? text
-                : "\(text), \(symbolDescription.lowercased())"
-        )
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    func setSumFoundNumbers(_ foundNumbers: Bool) {
-        guard sumsRecognizedNumbers, !isTerminalStatus else { return }
-        symbolDescription = foundNumbers ? "Numbers summed" : "No numbers found"
-        symbolView.contentTintColor = foundNumbers ? .systemBlue : .systemRed
-        setAccessibilityLabel("\(text), \(symbolDescription.lowercased())")
-    }
-
-    func showRecognitionFailed() {
-        isTerminalStatus = true
-        text = Self.recognitionFailedText
-        textAttributes = Self.failedTextAttributes
-        textSize = (text as NSString).size(withAttributes: textAttributes)
-        symbolDescription = "Recognition failed"
-        showsSymbol = true
-        symbolView.isHidden = false
-        symbolView.contentTintColor = .systemRed
-        let symbol = NSImage(
-            systemSymbolName: "xmark",
-            accessibilityDescription: symbolDescription
-        ) ?? NSImage(size: .zero)
-        symbolView.image = symbol
-        symbolView.symbolConfiguration = NSImage.SymbolConfiguration(
-            pointSize: Self.symbolSize,
-            weight: .semibold
-        )
-        setAccessibilityLabel(text)
-        invalidateIntrinsicContentSize()
-        needsLayout = true
-        needsDisplay = true
-    }
-
-    override var intrinsicContentSize: NSSize {
-        return CGSize(
-            width: ceil(contentWidth + MeasurementPillLayout.padX * 2),
-            height: ceil(
-                max(textSize.height, showsSymbol ? Self.symbolSize : 0)
-                    + MeasurementPillLayout.padY * 2
-            )
-        )
-    }
-
-    override func layout() {
-        super.layout()
-        guard showsSymbol else {
-            symbolView.frame = .zero
-            return
-        }
-        let contentX = floor((bounds.width - contentWidth) / 2)
-        let yOffset: CGFloat = (!isTerminalStatus && sumsRecognizedNumbers)
-            ? Self.sumSymbolYOffset
-            : 0
-        symbolView.frame = CGRect(
-            x: contentX + textSize.width + Self.contentSpacing,
-            y: floor((bounds.height - Self.symbolSize) / 2) + yOffset,
-            width: Self.symbolSize,
-            height: Self.symbolSize
-        )
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        PillChrome.drawCapsule(in: bounds)
-
-        (text as NSString).draw(
-            at: CGPoint(
-                x: floor((bounds.width - contentWidth) / 2),
-                y: MeasurementPillLayout.padY
-            ),
-            withAttributes: textAttributes
-        )
-    }
-
-    private var contentWidth: CGFloat {
-        textSize.width + (showsSymbol ? Self.contentSpacing + Self.symbolSize : 0)
     }
 }

@@ -2,7 +2,7 @@
 //  TextRecognitionService.swift
 //  snap
 //
-//  On-device OCR using Apple Vision revision 3's accurate recognition path.
+//  OCR using Apple Vision revision 3 or OpenAI screenshot transcription.
 //
 
 import CoreGraphics
@@ -18,7 +18,20 @@ enum TextRecognitionService {
         preservesLineBreaks: Bool = false,
         recognitionMode: OCRRecognitionMode = .defaultValue
     ) async throws -> String {
-        try await Task.detached(priority: .userInitiated) {
+        if recognitionMode == .llm {
+            let text = try await OpenAITextRecognitionService.recognizeText(
+                in: image,
+                configuration: LLMOCRPreferences.shared.configuration()
+            )
+            // Keep the model's paragraphs, tables and code indentation intact
+            // unless the user explicitly requests flattened text with Option.
+            return preservesLineBreaks ? text : normalizedClipboardText(
+                [text],
+                preservesLineBreaks: false
+            )
+        }
+
+        return try await Task.detached(priority: .userInitiated) {
             let width = image.width
             let height = image.height
             // Prefer auto language detection; if Vision returns nothing (common
@@ -80,6 +93,8 @@ enum TextRecognitionService {
             request.recognitionLevel = .accurate
         case .fast:
             request.recognitionLevel = .fast
+        case .llm:
+            preconditionFailure("LLM recognition must use the OpenAI service")
         }
         request.usesLanguageCorrection = true
         request.automaticallyDetectsLanguage = automaticallyDetectsLanguage

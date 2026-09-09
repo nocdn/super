@@ -7,11 +7,13 @@ trap 'rm -rf "${TEMP_DIRECTORY}"' EXIT
 
 xcrun swiftc \
   -parse-as-library \
-  -swift-version 5 \
-  -default-isolation MainActor \
+  -swift-version 6 \
+  -strict-concurrency=complete -warnings-as-errors \
   -framework AppKit \
   -framework SwiftUI \
-  "${ROOT}/Super/QuickChat/QuickChatPicker.swift" \
+  "${ROOT}/Shared/SharedUI/Sources/SharedUI/StableMenuPicker.swift" \
+  "${ROOT}/Shared/SharedUI/Sources/SharedUI/SettingLabel.swift" \
+  "${ROOT}/Shared/SharedUI/Sources/SharedUI/SettingsMenuRow.swift" \
   "${ROOT}/Tests/QuickChatPickerTests.swift" \
   -o "${TEMP_DIRECTORY}/picker-tests"
 

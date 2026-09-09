@@ -30,7 +30,11 @@ struct SettingsView: View {
             case 2:
                 RecordingSettingsView()
             case 3:
-                ExtractSettingsView()
+                ScrollView {
+                    ExtractSettingsView()
+                        .padding(.bottom, 8)
+                }
+                .frame(height: min(680, (NSScreen.main?.visibleFrame.height ?? 900) - 140))
             case 4:
                 GeneralSettingsView()
             default:
@@ -281,22 +285,16 @@ private struct RecordingSettingsView: View {
             SettingsMenuRow(
                 title: "Frames per second",
                 subtitle: "Sets the maximum recording frame rate. 120 FPS requires a 120 Hz display; GIF exports use up to 50 FPS.",
-                selection: $settings.recordingFrameRate
-            ) {
-                ForEach(RecordingFrameRate.allCases) { frameRate in
-                    Text(frameRate.displayName).tag(frameRate)
-                }
-            }
+                selection: $settings.recordingFrameRate,
+                items: RecordingFrameRate.allCases.map { (id: $0, title: $0.displayName) }
+            )
 
             SettingsMenuRow(
                 title: "Recording format",
                 subtitle: "Chooses the file type used for saved recordings.",
-                selection: $settings.recordingFormat
-            ) {
-                ForEach(RecordingFormat.allCases) { format in
-                    Text(format.displayName).tag(format)
-                }
-            }
+                selection: $settings.recordingFormat,
+                items: RecordingFormat.allCases.map { (id: $0, title: $0.displayName) }
+            )
 
             PreviewPlacementSettingRow(
                 selection: $settings.recordingPreviewPlacement,
@@ -314,12 +312,9 @@ private struct RecordingSettingsView: View {
                 title: "Recording scale",
                 subtitle: "Sets output resolution as a multiple of screen points. On most Macs, 2× is full native resolution.",
                 selection: $settings.recordingScale,
-                menuWidth: 168
-            ) {
-                ForEach(RecordingScale.allCases) { scale in
-                    Text(recordingScaleMenuLabel(scale)).tag(scale)
-                }
-            }
+                menuWidth: 168,
+                items: RecordingScale.allCases.map { (id: $0, title: recordingScaleMenuLabel($0)) }
+            )
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -347,12 +342,9 @@ private struct PreviewPlacementSettingRow: View {
             title: "Preview location",
             subtitle: subtitle,
             selection: $selection,
-            menuWidth: 190
-        ) {
-            ForEach(PreviewPlacement.allCases) { placement in
-                Text(placement.displayName).tag(placement)
-            }
-        }
+            menuWidth: 190,
+            items: PreviewPlacement.allCases.map { (id: $0, title: $0.displayName) }
+        )
     }
 }
 
@@ -367,19 +359,25 @@ private struct ExtractSettingsView: View {
 
             SettingsMenuRow(
                 title: "Recognition mode",
-                subtitle: "Accurate favors quality; Fast favors speed.",
-                selection: $settings.ocrRecognitionMode
-            ) {
-                ForEach(OCRRecognitionMode.allCases) { mode in
-                    Text(mode.displayName).tag(mode)
-                }
-            }
-
-            SwitchSettingRow(
-                isOn: $settings.automaticallyStripOCRLineBreaks,
-                title: "Automatically strip line breaks",
-                subtitle: "Joins recognized lines into continuous text. Hold Option at mouse-up to invert."
+                subtitle: "Accurate and Fast run on-device. LLM uses OpenAI.",
+                selection: $settings.ocrRecognitionMode,
+                items: OCRRecognitionMode.allCases.map { (id: $0, title: $0.displayName) }
             )
+
+            if settings.ocrRecognitionMode == .llm {
+                LLMOCRSettingsView()
+
+                SettingLabel(
+                    title: "Text structure",
+                    subtitle: "Keeps paragraphs and code indentation. Hold Option at mouse-up to strip line breaks."
+                )
+            } else {
+                SwitchSettingRow(
+                    isOn: $settings.automaticallyStripOCRLineBreaks,
+                    title: "Automatically strip line breaks",
+                    subtitle: "Joins recognized lines into continuous text. Hold Option at mouse-up to invert."
+                )
+            }
 
             SwitchSettingRow(
                 isOn: $settings.ocrRecognizeQRCodes,
@@ -413,32 +411,23 @@ private struct ExtractSettingsView: View {
             SettingsMenuRow(
                 title: "Default zoom",
                 subtitle: "Sets the starting magnification. Scroll while picking to adjust it.",
-                selection: $settings.defaultColorPickerZoom
-            ) {
-                ForEach(ColorPickerZoom.allCases) { zoom in
-                    Text(zoom.displayName).tag(zoom)
-                }
-            }
+                selection: $settings.defaultColorPickerZoom,
+                items: ColorPickerZoom.allCases.map { (id: $0, title: $0.displayName) }
+            )
 
             SettingsMenuRow(
                 title: "Copy color as",
                 subtitle: "Chooses the text format copied after selecting a color.",
-                selection: $settings.colorCopyFormat
-            ) {
-                ForEach(ColorCopyFormat.allCases) { format in
-                    Text(format.displayName).tag(format)
-                }
-            }
+                selection: $settings.colorCopyFormat,
+                items: ColorCopyFormat.allCases.map { (id: $0, title: $0.displayName) }
+            )
 
             SettingsMenuRow(
                 title: "Pill duration",
                 subtitle: "Chooses how long the copied color remains visible.",
-                selection: $settings.colorPillDuration
-            ) {
-                ForEach(ColorPillDisplayDuration.allCases) { duration in
-                    Text(duration.displayName).tag(duration)
-                }
-            }
+                selection: $settings.colorPillDuration,
+                items: ColorPillDisplayDuration.allCases.map { (id: $0, title: $0.displayName) }
+            )
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }

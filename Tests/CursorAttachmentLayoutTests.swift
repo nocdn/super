@@ -53,8 +53,8 @@ private enum CursorAttachmentLayoutTests {
 
     private static func defaultConfigurationIsStable() {
         let configuration = CursorFollowingPanelConfiguration.standard
-        expect(configuration.cursorOffset.dx, equals: 10)
-        expect(configuration.cursorOffset.dy, equals: -10)
+        expect(configuration.cursorOffset.dx, equals: 14)
+        expect(configuration.cursorOffset.dy, equals: -12)
         expect(configuration.screenInset, equals: 12)
         expect(configuration.contentMargin, equals: 8)
         expect(configuration.followResponse, equals: 0.075)
@@ -82,6 +82,8 @@ private enum CursorAttachmentLayoutTests {
         precondition(panel.level == .screenSaver)
         precondition(!panel.canBecomeKey && !panel.canBecomeMain)
         precondition(panel.ignoresMouseEvents && !panel.hidesOnDeactivate)
+        expect(panel.frame.minX + panel.hostedView.frame.minX, equals: 114)
+        expect(panel.frame.minY + panel.hostedView.frame.maxY, equals: 88)
     }
 
     private static func expect(

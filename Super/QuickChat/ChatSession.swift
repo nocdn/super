@@ -126,6 +126,7 @@ final class ChatSession {
     private nonisolated static let maximumImagePayloadCharacters = 9_000_000
 
     private(set) var messages: [ChatMessage] = []
+    private(set) var restoredMessageIDs: Set<UUID> = []
     private(set) var isGenerating = false
     private(set) var conversationID = UUID()
     /// Per-chat override initialized from the selected provider's saved default.
@@ -158,7 +159,8 @@ final class ChatSession {
     @ObservationIgnored private var streamMutationShortestGapNanoseconds: UInt64?
     @ObservationIgnored private var previousStreamMutationStartedAt: UInt64?
 
-    private static let streamPublicationInterval = Duration.milliseconds(16)
+    // Coalesce live Markdown parsing/layout; completion and stop still flush immediately.
+    private static let streamPublicationInterval = Duration.milliseconds(50)
 
     init() {
         reasoningEffort = QuickChatPreferences.shared.currentDefaultReasoningEffort
@@ -207,6 +209,7 @@ final class ChatSession {
         activeAssistantID = nil
         conversationID = UUID()
         messages.removeAll()
+        restoredMessageIDs.removeAll()
         isGenerating = false
         hasReasoningEffortOverride = false
         reasoningEffort = QuickChatPreferences.shared.currentDefaultReasoningEffort
@@ -229,6 +232,7 @@ final class ChatSession {
             isEnabled: isSearchEnabled
         )
         chatStartedAt = messages.first?.timestamp
+        restoredMessageIDs = Set(messages.map(\.id))
         self.messages = messages.map { message in
             var restored = message
             restored.tokens = []
@@ -731,6 +735,13 @@ final class ChatSession {
                     finishActiveReasoningActivities(in: assistantID)
                     finishAgentWorkIfNeeded(in: assistantID)
                     appendToken(piece, to: assistantID)
+                case .textReplaced(let text):
+                    textChars = text.count
+                    guard let assistant = activeStreamingAssistant(for: assistantID) else { continue }
+                    assistant.update { message in
+                        message.content = text
+                    }
+                    scheduleStreamPublication(for: assistantID)
                 case .responseMetrics(let metrics):
                     setResponseMetrics(metrics, in: assistantID)
                 }

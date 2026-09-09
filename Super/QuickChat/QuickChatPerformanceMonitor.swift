@@ -2,6 +2,7 @@ import Foundation
 
 @MainActor
 final class QuickChatPerformanceMonitor {
+    var visibleRowIDs: Set<UUID> = []
     private struct TranscriptSummary {
         let messages: Int
         let assistantMessages: Int
@@ -44,6 +45,7 @@ final class QuickChatPerformanceMonitor {
         var appearedRowIDs: Set<UUID> = []
         var contentHeight = 0
         var viewportHeight = 0
+        var reportedFirstLayout = false
     }
 
     private static let heartbeatIntervalNanoseconds: UInt64 = 50_000_000
@@ -93,6 +95,12 @@ final class QuickChatPerformanceMonitor {
         guard var session = loadSession else { return }
         session.contentHeight = contentHeight
         session.viewportHeight = viewportHeight
+        if !session.reportedFirstLayout, contentHeight > 0, viewportHeight > 0 {
+            session.reportedFirstLayout = true
+            HotkeyLogger.log(
+                "perf.ui.transcript.load.first_layout \(session.summary.logFields) ms=\(Self.milliseconds(since: session.startedAtNanoseconds))"
+            )
+        }
         loadSession = session
 
         loadSettleTask?.cancel()

@@ -359,12 +359,9 @@ private struct QuickChatSettingsView: View {
                 title: "Provider",
                 subtitle: "The LLM provider used for new messages.",
                 selection: $preferences.provider,
-                menuWidth: 160
-            ) {
-                ForEach(QuickChatProvider.allCases) { provider in
-                    Text(provider.displayName).tag(provider)
-                }
-            }
+                menuWidth: 160,
+                items: QuickChatProvider.allCases.map { (id: $0, title: $0.displayName) }
+            )
 
             if preferences.provider == .openCode {
                 SettingsModelAvailabilityRow(
@@ -415,32 +412,21 @@ private struct QuickChatSettingsView: View {
                     title: "Model",
                     subtitle: "The model used by this provider.",
                     selection: modelBinding,
-                    menuWidth: 220
-                ) {
-                    ForEach(preferences.modelsForCurrentProvider) { model in
-                        Text(model.displayName).tag(model.id)
-                    }
-                }
+                    menuWidth: 220,
+                    items: preferences.modelsForCurrentProvider.map { (id: $0.id, title: $0.displayName) }
+                )
             }
 
             if preferences.modelsForCurrentProvider.contains(where: {
                 $0.id == preferences.currentModelID
             }) {
-                HStack {
-                    SettingLabel(
-                        title: "Default reasoning effort",
-                        subtitle: "Initial effort for new chats with this model."
-                    )
-                    Spacer()
-                    Picker("Default reasoning effort", selection: reasoningEffortBinding) {
-                        ForEach(preferences.currentSupportedReasoningEfforts) { effort in
-                            Text(effort.title).tag(effort)
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
-                    .frame(width: 160, alignment: .trailing)
-                }
+                SettingsMenuRow(
+                    title: "Default reasoning effort",
+                    subtitle: "Initial effort for new chats with this model.",
+                    selection: reasoningEffortBinding,
+                    menuWidth: 160,
+                    items: preferences.currentSupportedReasoningEfforts.map { (id: $0, title: $0.title) }
+                )
             }
 
             PromptTemplateSetting(
@@ -456,21 +442,13 @@ private struct QuickChatSettingsView: View {
             )
 
             if preferences.isSearchToolEnabled {
-                HStack {
-                    SettingLabel(
-                        title: "Search provider",
-                        subtitle: "The service used for web searches and page reading."
-                    )
-                    Spacer()
-                    Picker("Search provider", selection: $preferences.searchProvider) {
-                        ForEach(QuickChatSearchProvider.allCases) { provider in
-                            Text(provider.displayName).tag(provider)
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
-                    .frame(width: 160, alignment: .trailing)
-                }
+                SettingsMenuRow(
+                    title: "Search provider",
+                    subtitle: "The service used for web searches and page reading.",
+                    selection: $preferences.searchProvider,
+                    menuWidth: 160,
+                    items: QuickChatSearchProvider.allCases.map { (id: $0, title: $0.displayName) }
+                )
 
                 HStack {
                     SettingLabel(
@@ -486,21 +464,13 @@ private struct QuickChatSettingsView: View {
                 }
 
                 if preferences.searchProvider == .parallel {
-                    HStack {
-                        SettingLabel(
-                            title: "Parallel mode",
-                            subtitle: preferences.parallelSearchMode.description
-                        )
-                        Spacer()
-                        Picker("Parallel mode", selection: $preferences.parallelSearchMode) {
-                            ForEach(QuickChatParallelSearchMode.allCases) { mode in
-                                Text(mode.displayName).tag(mode)
-                            }
-                        }
-                        .pickerStyle(.menu)
-                        .labelsHidden()
-                        .frame(width: 160, alignment: .trailing)
-                    }
+                    SettingsMenuRow(
+                        title: "Parallel mode",
+                        subtitle: preferences.parallelSearchMode.description,
+                        selection: $preferences.parallelSearchMode,
+                        menuWidth: 160,
+                        items: QuickChatParallelSearchMode.allCases.map { (id: $0, title: $0.displayName) }
+                    )
                 }
 
                 PromptTemplateSetting(

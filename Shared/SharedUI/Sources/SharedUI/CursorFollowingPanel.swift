@@ -33,7 +33,7 @@ public struct CursorFollowingPanelConfiguration: Sendable {
     public var followsDuringFadeOut: Bool
 
     public init(
-        cursorOffset: CGVector = CGVector(dx: 10, dy: -10),
+        cursorOffset: CGVector = CGVector(dx: 14, dy: -12),
         screenInset: CGFloat = 12,
         contentMargin: CGFloat = 8,
         followResponse: CFTimeInterval = 0.075,

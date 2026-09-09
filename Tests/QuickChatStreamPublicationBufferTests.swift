@@ -28,6 +28,13 @@ private enum QuickChatStreamPublicationBufferTests {
         )
         precondition(!buffer.hasPendingPublication, "flush should clear pending state")
 
+        buffer.update { $0 += " provisional tail" }
+        buffer.update { $0 = "authoritative answer" }
+        precondition(
+            buffer.flush() == "authoritative answer",
+            "final reconciliation must replace both published text and pending deltas"
+        )
+
         var schedule = QuickChatStreamPublicationSchedule()
         let staleGeneration = schedule.schedule()
         precondition(staleGeneration != nil, "the first update should schedule a publication")

@@ -7,6 +7,7 @@
 
 import AppKit
 import Observation
+import SharedUI
 import SwiftUI
 import Textual
 import UniformTypeIdentifiers
@@ -48,6 +49,17 @@ final class OverlayComposerFocus {
 private struct PendingHistoryDeletion {
     let token: UUID
     let deletion: ChatHistoryStore.DeletedConversation
+}
+
+@MainActor
+private final class UserBubbleMeasurements {
+    var sizes: [UUID: CGSize] = [:]
+}
+
+@MainActor
+private final class InlineMessageFocusRequest {
+    var isConsumed = false
+    var isActive = true
 }
 
 /// Floating chat surface with a bottom-anchored Liquid Glass message field.
@@ -116,6 +128,7 @@ struct EmptyRectangleOverlay: View {
     @State private var lastTranscriptPointerLocation: NSPoint?
     @State private var performanceMonitor = QuickChatPerformanceMonitor()
     @State private var editingUserMessageID: UUID?
+    @State private var editFocusRequest = InlineMessageFocusRequest()
     @State private var originalUserMessage = ""
     @State private var originalUserAttachments: [ChatAttachment] = []
     @State private var editedUserMessage = ""
@@ -124,7 +137,7 @@ struct EmptyRectangleOverlay: View {
     @State private var convertingEditedAttachmentIDs: Set<UUID> = []
     @State private var editedAttachmentTasks: [UUID: Task<Void, Never>] = [:]
     @State private var editingUserBubbleMinimumSize = CGSize.zero
-    @State private var userBubbleSizes: [UUID: CGSize] = [:]
+    @State private var userBubbleMeasurements = UserBubbleMeasurements()
     @State private var presentedSourcesMessageID: UUID?
     @State private var isShowingHistory = false
     @State private var historySearch = ""
@@ -213,24 +226,31 @@ struct EmptyRectangleOverlay: View {
                 .fill(Color(nsColor: .windowBackgroundColor))
 
             ZStack {
+                // Retain Textual's parsed content, highlighting, and layout when
+                // history covers the current conversation.
+                VStack(spacing: 0) {
+                    chatTranscript
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    chatComposer
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 12)
+                        .padding(.top, 8)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .animation(nil, value: chat.conversationID)
+                .animation(nil, value: isShowingHistory)
+                .disabled(isShowingHistory)
+                .allowsHitTesting(!isShowingHistory)
+                .accessibilityHidden(isShowingHistory)
+                .opacity(isShowingHistory ? 0 : 1)
+                .animation(QuickChatContentTransitionStyle.opacityAnimation, value: isShowingHistory)
+
                 if isShowingHistory {
                     historyScreen
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .id(ContentIdentity.history)
                         .transition(.quickChatContent)
-                } else {
-                    VStack(spacing: 0) {
-                        chatTranscript
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                        chatComposer
-                            .padding(.horizontal, 12)
-                            .padding(.bottom, 12)
-                            .padding(.top, 8)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .id(ContentIdentity.chat)
-                    .transition(.quickChatContent)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -259,7 +279,9 @@ struct EmptyRectangleOverlay: View {
             CommandModifierCapture(
                 presentationGeneration: composerFocus.generation,
                 onChange: { isHeld in
-                    isCommandHeld = isHeld
+                    if isCommandHeld != isHeld {
+                        isCommandHeld = isHeld
+                    }
                 }
             )
         }
@@ -296,6 +318,17 @@ struct EmptyRectangleOverlay: View {
             cancelNewChatNotice()
             performanceMonitor.cancel()
             cancelStreamingBottomFollow()
+        }
+        .onChange(of: isShowingHistory) { _, showing in
+            if showing {
+                resetTranscriptInteraction()
+            }
+        }
+        .onChange(of: chat.conversationID) { _, _ in
+            let messageIDs = Set(chat.messages.map(\.id))
+            userBubbleMeasurements.sizes = userBubbleMeasurements.sizes.filter {
+                messageIDs.contains($0.key)
+            }
         }
         .onChange(of: draftMessage) { _, _ in
             // Any edit while queued cancels the pending send.
@@ -366,11 +399,14 @@ struct EmptyRectangleOverlay: View {
     // MARK: - History
 
     private var filteredHistory: [ChatHistoryStore.Conversation] {
-        historyStore.conversations.filter { $0.matches(historySearch) }
+        let query = historySearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return historyStore.conversations }
+        return historyStore.conversations.filter { $0.matches(query) }
     }
 
     private var historyScreen: some View {
-        VStack(spacing: 0) {
+        let conversations = filteredHistory
+        return VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 15, weight: .medium))
@@ -407,7 +443,7 @@ struct EmptyRectangleOverlay: View {
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity)
                             .padding(.top, 48)
-                    } else if filteredHistory.isEmpty {
+                    } else if conversations.isEmpty {
                         Text(
                             historySearch.isEmpty
                                 ? "No chat history yet"
@@ -419,7 +455,7 @@ struct EmptyRectangleOverlay: View {
                         .padding(.top, 48)
                     } else {
                         LazyVStack(spacing: 3) {
-                            ForEach(filteredHistory) { conversation in
+                            ForEach(conversations) { conversation in
                                 historyRow(conversation)
                                     .id(conversation.id)
                             }
@@ -452,14 +488,16 @@ struct EmptyRectangleOverlay: View {
         _ conversation: ChatHistoryStore.Conversation
     ) -> some View {
         let isSelected = selectedHistoryID == conversation.id
+        let title = conversation.title
+        let subtitle = historySubtitle(for: conversation)
 
         return VStack(alignment: .leading, spacing: 5) {
-            Text(conversation.title)
+            Text(title)
                 .font(.system(size: 15.5, weight: .regular))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
 
-            Text(historySubtitle(for: conversation))
+            Text(subtitle)
                 .font(.system(size: 13.5))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -485,16 +523,17 @@ struct EmptyRectangleOverlay: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(
-            "\(conversation.title), \(historySubtitle(for: conversation))"
+            "\(title), \(subtitle)"
         )
     }
 
     private func historySubtitle(
         for conversation: ChatHistoryStore.Conversation
     ) -> String {
-        let turnLabel = conversation.turnCount == 1
+        let turns = conversation.turnCount
+        let turnLabel = turns == 1
             ? "1 turn"
-            : "\(conversation.turnCount) turns"
+            : "\(turns) turns"
         return "\(startedDescription(conversation.startedAt)) · \(turnLabel)"
     }
 
@@ -514,10 +553,14 @@ struct EmptyRectangleOverlay: View {
             return "Started \(days) days ago"
         }
 
+        return "Started \(Self.historyDateFormatter.localizedString(for: date, relativeTo: Date()))"
+    }
+
+    private static let historyDateFormatter: RelativeDateTimeFormatter = {
         let formatter = RelativeDateTimeFormatter()
         formatter.unitsStyle = .full
-        return "Started \(formatter.localizedString(for: date, relativeTo: Date()))"
-    }
+        return formatter
+    }()
 
     private func toggleHistory() {
         if isShowingHistory {
@@ -631,13 +674,17 @@ struct EmptyRectangleOverlay: View {
     }
 
     private func loadHistoryConversation(
-        _ conversation: ChatHistoryStore.Conversation
+        _ selectedConversation: ChatHistoryStore.Conversation
     ) {
         cancelNewChatNotice()
         if editingUserMessageID != nil {
             discardUserMessageEdit()
         }
+        // A response can finish before SwiftUI delivers its persistence callback.
         persistCurrentConversation()
+        let conversation = selectedConversation.id == chat.conversationID
+            ? historyStore.conversation(id: selectedConversation.id) ?? selectedConversation
+            : selectedConversation
         clearQueuedSend()
         pendingHistoryDeletion = nil
         presentedSourcesMessageID = nil
@@ -646,18 +693,21 @@ struct EmptyRectangleOverlay: View {
         draftAttachments = []
         revealedDraftAttachmentIDs = []
         cancelAllAttachmentConversions()
-        agentActivityExpansionOverrides.removeAll()
-        performanceMonitor.beginTranscriptLoad(messages: conversation.messages)
-        chat.loadConversation(
-            id: conversation.id,
-            messages: conversation.messages,
-            isSearchEnabled: conversation.isSearchEnabled
-        )
+        if conversation.id != chat.conversationID || chat.isGenerating {
+            agentActivityExpansionOverrides.removeAll()
+            performanceMonitor.beginTranscriptLoad(messages: conversation.messages)
+            chat.loadConversation(
+                id: conversation.id,
+                messages: conversation.messages,
+                isSearchEnabled: conversation.isSearchEnabled
+            )
+        } else {
+            HotkeyLogger.log("perf.ui.transcript.reuse messages=\(chat.messages.count)")
+        }
         isShowingHistory = false
         pinTranscriptToBottom()
         HotkeyLogger.log("history selected id=\(conversation.id)")
         DispatchQueue.main.async {
-            chat.requestScrollToBottom()
             focusComposer()
         }
     }
@@ -731,8 +781,8 @@ struct EmptyRectangleOverlay: View {
 
     private func focusHistorySearch() {
         isInputFocused = false
-        isHistorySearchFocused = false
         DispatchQueue.main.async {
+            guard isShowingHistory else { return }
             isHistorySearchFocused = true
         }
     }
@@ -795,19 +845,31 @@ struct EmptyRectangleOverlay: View {
     private var chatTranscript: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
+                LazyVStack(alignment: .leading, spacing: 22) {
                     if chat.messages.isEmpty || newChatNoticePhase != .hidden {
                         transcriptStatus
                     }
 
                     ForEach(chat.messages) { message in
-                        messageRow(
-                            message,
-                            streamingAssistant: chat.streamingAssistant
-                        )
+                        VStack(alignment: .leading, spacing: 0) {
+                            messageRow(
+                                message,
+                                streamingAssistant: chat.streamingAssistant
+                            )
+                        }
                             .id(message.id)
                             .onAppear {
                                 performanceMonitor.noteTranscriptRowAppeared(message.id)
+                            }
+                            .onScrollVisibilityChange(threshold: 0.01) { visible in
+                                if visible {
+                                    performanceMonitor.visibleRowIDs.insert(message.id)
+                                } else {
+                                    performanceMonitor.visibleRowIDs.remove(message.id)
+                                }
+                            }
+                            .onDisappear {
+                                performanceMonitor.visibleRowIDs.remove(message.id)
                             }
                     }
 
@@ -818,6 +880,7 @@ struct EmptyRectangleOverlay: View {
                         .frame(height: 1)
                         .id(Self.transcriptBottomID)
                 }
+                .scrollTargetLayout()
                 .padding(.horizontal, 22)
                 .padding(.top, 22)
                 .padding(.bottom, 16)
@@ -839,10 +902,12 @@ struct EmptyRectangleOverlay: View {
             .verticalScrollFade()
             .onScrollGeometryChange(for: TranscriptLayoutGeometry.self) { geometry in
                 TranscriptLayoutGeometry(
+                    conversationID: chat.conversationID,
                     contentHeight: Int(geometry.contentSize.height.rounded()),
                     viewportHeight: Int(geometry.containerSize.height.rounded())
                 )
             } action: { _, geometry in
+                guard !isShowingHistory else { return }
                 performanceMonitor.noteTranscriptLayout(
                     contentHeight: geometry.contentHeight,
                     viewportHeight: geometry.viewportHeight
@@ -873,13 +938,17 @@ struct EmptyRectangleOverlay: View {
                 scheduleForceStickToBottom(proxy: proxy)
             }
             .onDisappear {
-                cancelStreamingBottomFollow()
-                isTranscriptScrolling = false
-                lastTranscriptPointerLocation = nil
-                hoveredUserMessageID = nil
-                performanceMonitor.cancelScroll()
+                resetTranscriptInteraction()
             }
         }
+    }
+
+    private func resetTranscriptInteraction() {
+        cancelStreamingBottomFollow()
+        isTranscriptScrolling = false
+        lastTranscriptPointerLocation = nil
+        hoveredUserMessageID = nil
+        performanceMonitor.cancelScroll()
     }
 
     /// Coarse pin regions so geometry callbacks stay rare during free scroll.
@@ -891,6 +960,7 @@ struct EmptyRectangleOverlay: View {
     }
 
     private struct TranscriptLayoutGeometry: Equatable {
+        let conversationID: UUID
         let contentHeight: Int
         let viewportHeight: Int
     }
@@ -900,6 +970,7 @@ struct EmptyRectangleOverlay: View {
         newPhase: ScrollPhase,
         geometry: ScrollGeometry
     ) {
+        guard !isShowingHistory else { return }
         if newPhase == .tracking || newPhase == .interacting {
             transcriptScrollPosition.isPositionedByUser = true
             cancelStreamingBottomFollow()
@@ -1025,7 +1096,7 @@ struct EmptyRectangleOverlay: View {
     }
 
     private func scheduleStreamingBottomFollow() {
-        guard isPinnedToBottom, chat.isGenerating, !isTranscriptScrolling else {
+        guard !isShowingHistory, isPinnedToBottom, chat.isGenerating, !isTranscriptScrolling else {
             return
         }
         guard streamFollowTask == nil else { return }
@@ -1042,7 +1113,7 @@ struct EmptyRectangleOverlay: View {
                 return
             }
             streamFollowTask = nil
-            guard isPinnedToBottom, chat.isGenerating, !isTranscriptScrolling else {
+            guard !isShowingHistory, isPinnedToBottom, chat.isGenerating, !isTranscriptScrolling else {
                 return
             }
             positionTranscriptAtBottom()
@@ -1108,7 +1179,8 @@ struct EmptyRectangleOverlay: View {
                                     .automaticallyCollapsesAgentWork,
                                 alwaysCollapsesAgentWork: quickChatPreferences
                                     .alwaysCollapsesAgentWork,
-                                onOpenLink: openSourceLink
+                                onOpenLink: openSourceLink,
+                                markdownResponse: { markdownResponse($0, isStreaming: true) }
                             )
                         } else {
                             assistantBody(message)
@@ -1127,6 +1199,7 @@ struct EmptyRectangleOverlay: View {
                         showsSearch: message.agentActivities.contains {
                             $0.kind == .search || $0.kind == .readPages
                         },
+                        animatesEntrance: !chat.restoredMessageIDs.contains(message.id),
                         onCopy: { chat.copyMessage(message.id) },
                         onBranch: {
                             HotkeyLogger.log("branch action tapped id=\(message.id) (not wired)")
@@ -1298,6 +1371,7 @@ struct EmptyRectangleOverlay: View {
         if editingUserMessageID == message.id {
             InlineMessageEditor(
                 text: $editedUserMessage,
+                focusRequest: editFocusRequest,
                 onPasteAttachments: pasteEditedMessageAttachments,
                 onSubmit: { submitUserMessageEdit(message.id) },
                 onCancel: discardUserMessageEdit
@@ -1331,16 +1405,8 @@ struct EmptyRectangleOverlay: View {
                     )
                     .fill(Self.userBubbleBackground)
                 }
-                .background {
-                    GeometryReader { geometry in
-                        Color.clear
-                            .onAppear {
-                                userBubbleSizes[message.id] = geometry.size
-                            }
-                            .onChange(of: geometry.size) { _, size in
-                                userBubbleSizes[message.id] = size
-                            }
-                    }
+                .onGeometryChange(for: CGSize.self, of: \.size) { size in
+                    userBubbleMeasurements.sizes[message.id] = size
                 }
         }
     }
@@ -1348,6 +1414,8 @@ struct EmptyRectangleOverlay: View {
     private func beginEditingUserMessage(_ message: ChatMessage) {
         finalizeComposerMarkedText()
         cancelEditedAttachmentTasks()
+        editFocusRequest.isActive = false
+        editFocusRequest = InlineMessageFocusRequest()
         withAnimation(Self.editedAttachmentLayoutAnimation) {
             editingUserMessageID = message.id
             originalUserMessage = message.content
@@ -1355,7 +1423,7 @@ struct EmptyRectangleOverlay: View {
             editedUserMessage = message.content
             editedUserAttachments = message.attachments
             revealedEditedAttachmentIDs = Set(message.attachments.map(\.id))
-            editingUserBubbleMinimumSize = userBubbleSizes[message.id] ?? .zero
+            editingUserBubbleMinimumSize = userBubbleMeasurements.sizes[message.id] ?? .zero
         }
     }
 
@@ -1455,6 +1523,7 @@ struct EmptyRectangleOverlay: View {
     }
 
     private func resetUserMessageEditState() {
+        editFocusRequest.isActive = false
         editingUserMessageID = nil
         originalUserMessage = ""
         originalUserAttachments = []
@@ -1490,12 +1559,13 @@ struct EmptyRectangleOverlay: View {
         }
     }
 
-    private struct StreamingAssistantBody: View {
+    private struct StreamingAssistantBody<MarkdownContent: View>: View {
         let assistant: QuickChatStreamingAssistant
         @Binding var expansionOverrides: [UUID: Bool]
         let automaticallyCollapsesAgentWork: Bool
         let alwaysCollapsesAgentWork: Bool
         let onOpenLink: (URL) -> Void
+        let markdownResponse: (String) -> MarkdownContent
 
         var body: some View {
             let message = assistant.displayedMessage
@@ -1518,13 +1588,7 @@ struct EmptyRectangleOverlay: View {
                         .foregroundStyle(.red.opacity(0.9))
                         .textSelection(.enabled)
                 } else if !message.content.isEmpty {
-                    // Rich Markdown is parsed once after completion. Keeping the
-                    // live row plain makes each frame-coalesced append inexpensive.
-                    Text(verbatim: message.content)
-                        .font(EmptyRectangleOverlay.chatBodyFont)
-                        .foregroundStyle(.primary)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                    markdownResponse(message.content)
                 }
             }
         }
@@ -1574,8 +1638,18 @@ struct EmptyRectangleOverlay: View {
         )
     }
 
-    private func markdownResponse(_ markdown: String) -> some View {
-        StructuredText(markdown: markdown)
+    private func markdownResponse(_ markdown: String, isStreaming: Bool = false) -> some View {
+        Self.markdownContent(markdown, isStreaming: isStreaming) { url in
+            openExternalLink(url, source: "markdown")
+        }
+    }
+
+    private static func markdownContent(
+        _ markdown: String,
+        isStreaming: Bool,
+        onOpenLink: @escaping (URL) -> Void
+    ) -> some View {
+        StructuredText(markdown, parser: QuickChatMarkdownParser(isStreaming: isStreaming))
             .font(Self.chatBodyFont)
             .foregroundStyle(.primary)
             .textual.structuredTextStyle(.gitHub)
@@ -1584,10 +1658,25 @@ struct EmptyRectangleOverlay: View {
             .textual.overflowMode(.scroll)
             .textual.textSelection(.enabled)
             .environment(\.openURL, OpenURLAction { url in
-                openExternalLink(url, source: "markdown")
+                onOpenLink(url)
                 return .handled
             })
             .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    static func prewarmMarkdownRendering() {
+        let host = NSHostingView(rootView: markdownContent(
+            "# Heading\n\n**Text** and `code`.\n\n- Item\n\n```swift\nlet value = 1\n```",
+            isStreaming: false,
+            onOpenLink: { _ in }
+        ))
+        host.sizingOptions = []
+        host.frame = NSRect(x: 0, y: 0, width: 520, height: 422)
+        host.layoutSubtreeIfNeeded()
+        // Let Textual's asynchronous highlighting finish before releasing the host.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+            host.layoutSubtreeIfNeeded()
+        }
     }
 
     // MARK: - Composer
@@ -1701,6 +1790,7 @@ struct EmptyRectangleOverlay: View {
 
     private struct SearchToolIndicator: View {
         let isVisible: Bool
+        @Environment(\.isEnabled) private var isEnabled
 
         @State private var isPopoverPresented = false
 
@@ -1735,10 +1825,14 @@ struct EmptyRectangleOverlay: View {
                         isPopoverPresented = false
                     }
                 }
+                .onChange(of: isEnabled) { _, enabled in
+                    if !enabled { isPopoverPresented = false }
+                }
         }
     }
 
     private struct ComposerModelButton: View {
+        @Environment(\.isEnabled) private var isEnabled
         @ObservedObject var preferences: QuickChatPreferences
         @Binding var reasoningEffort: QuickChatReasoningEffort
         let dismissalGeneration: Int
@@ -1781,6 +1875,12 @@ struct EmptyRectangleOverlay: View {
             .onChange(of: dismissalGeneration) { _, _ in
                 isPresented = false
             }
+            .onChange(of: isEnabled) { _, enabled in
+                if !enabled {
+                    isPresented = false
+                    isHovering = false
+                }
+            }
         }
     }
 
@@ -1820,7 +1920,7 @@ struct EmptyRectangleOverlay: View {
         var body: some View {
             VStack(spacing: 8) {
                 settingRow("Provider") {
-                    QuickChatPicker(
+                    StableMenuPicker(
                         label: "Provider",
                         items: QuickChatProvider.allCases.map {
                             (id: $0.rawValue, title: $0.displayName)
@@ -1836,7 +1936,7 @@ struct EmptyRectangleOverlay: View {
                             .foregroundStyle(.secondary)
                             .frame(width: 180, alignment: .trailing)
                     } else {
-                        QuickChatPicker(
+                        StableMenuPicker(
                             label: "Model",
                             items: preferences.modelsForCurrentProvider.map {
                                 (id: $0.id, title: $0.pickerDisplayName)
@@ -1848,7 +1948,7 @@ struct EmptyRectangleOverlay: View {
                 }
 
                 settingRow("Effort") {
-                    QuickChatPicker(
+                    StableMenuPicker(
                         label: "Effort",
                         items: preferences.currentSupportedReasoningEfforts.map {
                             (id: $0.rawValue, title: $0.title)
@@ -1978,13 +2078,16 @@ struct EmptyRectangleOverlay: View {
     }
 
     private func focusComposer() {
+        guard !isShowingHistory else { return }
         isHistorySearchFocused = false
-        isInputFocused = false
+        isInputFocused = true
         DispatchQueue.main.async {
-            isInputFocused = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                isInputFocused = true
-            }
+            guard !isShowingHistory,
+                  let textView = composerTextEditorController.textView,
+                  textView.isEditable,
+                  let window = textView.window,
+                  window.firstResponder !== textView else { return }
+            window.makeFirstResponder(textView)
         }
     }
 
@@ -2604,7 +2707,7 @@ struct EmptyRectangleOverlay: View {
     private func handlePrimarySendAction(
         intent requestedIntent: QuickChatSubmitIntent
     ) {
-        guard !isProviderInitializing else { return }
+        guard !isShowingHistory, !isProviderInitializing else { return }
         let canEnableSearch = quickChatPreferences.isSearchToolEnabled
             && (chat.isSearchEnabled || isCommandHeld)
         let intent = requestedIntent != .enableSearch || canEnableSearch
@@ -2919,6 +3022,8 @@ private struct ComposerTextEditor: NSViewRepresentable {
         _ scrollView: ComposerTextScrollView,
         context: Context
     ) {
+        scrollView.textView.isEditable = context.environment.isEnabled
+        scrollView.textView.isSelectable = context.environment.isEnabled
         let modelTextChanged = context.coordinator.modelText != text
         let resetRequested = context.coordinator.resetGeneration
             != resetGeneration
@@ -2951,7 +3056,7 @@ private struct ComposerTextEditor: NSViewRepresentable {
         }
         context.coordinator.modelText = text
         context.coordinator.resetGeneration = resetGeneration
-        scrollView.synchronizeFocus(isFocused)
+        scrollView.synchronizeFocus(isFocused && context.environment.isEnabled)
     }
 
     static func dismantleNSView(
@@ -3046,6 +3151,7 @@ private final class ComposerTextScrollView: NSScrollView {
     private var lastMeasuredWidth: CGFloat?
     private var pendingHeight: CGFloat?
     private var lastReportedHeight: CGFloat?
+    private var isFocusSynchronizationScheduled = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -3178,10 +3284,17 @@ private final class ComposerTextScrollView: NSScrollView {
     }
 
     func synchronizeFocus(_ focused: Bool) {
-        textView.shouldBeFocused = focused
-        DispatchQueue.main.async { [weak textView] in
-            guard let textView, let window = textView.window else { return }
-            if textView.shouldBeFocused {
+        textView.shouldBeFocused = focused && textView.isEditable
+        guard let window = textView.window,
+              (window.firstResponder === textView) != textView.shouldBeFocused,
+              !isFocusSynchronizationScheduled else { return }
+        isFocusSynchronizationScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            isFocusSynchronizationScheduled = false
+            let textView = self.textView
+            guard let window = textView.window else { return }
+            if textView.shouldBeFocused && textView.isEditable {
                 if window.firstResponder !== textView {
                     window.makeFirstResponder(textView)
                 }
@@ -3234,16 +3347,19 @@ private final class ComposerNSTextView: NSTextView {
     var onEscape: (() -> Void)?
     var onMarkedTextChange: ((ComposerNSTextView, Bool) -> Void)?
 
+    override var acceptsFirstResponder: Bool { isEditable && super.acceptsFirstResponder }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        guard shouldBeFocused else { return }
+        guard isEditable, shouldBeFocused else { return }
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.shouldBeFocused else { return }
+            guard let self, self.isEditable, self.shouldBeFocused else { return }
             self.window?.makeFirstResponder(self)
         }
     }
 
     override func becomeFirstResponder() -> Bool {
+        guard isEditable else { return false }
         let becameFirstResponder = super.becomeFirstResponder()
         if becameFirstResponder {
             onFocusChange?(true)
@@ -4006,6 +4122,7 @@ private struct AttachmentMiddleClickCapture: NSViewRepresentable {
     func makeNSView(context: Context) -> AttachmentMiddleClickView {
         let view = AttachmentMiddleClickView()
         view.action = action
+        view.isInteractionEnabled = context.environment.isEnabled
         return view
     }
 
@@ -4014,6 +4131,7 @@ private struct AttachmentMiddleClickCapture: NSViewRepresentable {
         context: Context
     ) {
         nsView.action = action
+        nsView.isInteractionEnabled = context.environment.isEnabled
     }
 
     static func dismantleNSView(
@@ -4026,6 +4144,7 @@ private struct AttachmentMiddleClickCapture: NSViewRepresentable {
 
 private final class AttachmentMiddleClickView: NSView {
     var action: () -> Void = {}
+    var isInteractionEnabled = true
     private var eventMonitor: Any?
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
@@ -4055,6 +4174,7 @@ private final class AttachmentMiddleClickView: NSView {
         ) { [weak self] event in
             guard
                 let self,
+                self.isInteractionEnabled,
                 event.buttonNumber == 2,
                 event.window === self.window,
                 self.window?.isVisible == true,
@@ -4784,6 +4904,7 @@ private final class KeyablePanel: NSPanel {
 @MainActor
 final class OverlayPanelController {
     private var panel: NSPanel?
+    private var didPrewarmMarkdown = false
     private var panelDidBecomeKeyObserver: NSObjectProtocol?
     private var panelDidResignKeyObserver: NSObjectProtocol?
     private var externalLinkFocusPolicy = ExternalLinkFocusPolicy.none
@@ -4814,12 +4935,17 @@ final class OverlayPanelController {
     func prewarm() {
         let startedAt = Date()
         _ = makePanelIfNeeded()
+        if !didPrewarmMarkdown {
+            didPrewarmMarkdown = true
+            EmptyRectangleOverlay.prewarmMarkdownRendering()
+        }
         HotkeyLogger.log(
             "perf.ui.panel.prewarm ms=\(HotkeyLogger.ms(since: startedAt))"
         )
     }
 
     func show() {
+        let showStartedAt = Date()
         HotkeyLogger.log("OverlayPanelController.show()")
         if let capturedContext = QuickChatPromptContextCapture.capture() {
             lastForeignPromptContext = capturedContext
@@ -4828,13 +4954,11 @@ final class OverlayPanelController {
         positionCentered(panel)
         // This is a nonactivating panel, so the user's current app and any
         // background Super Settings window keep their existing ordering.
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-        panel.level = .floating
         panel.orderFrontRegardless()
         panel.makeKeyAndOrderFront(nil)
         composerFocus.requestFocus(promptContext: lastForeignPromptContext)
         HotkeyLogger.log(
-            "Panel ordered front. isVisible=\(panel.isVisible) frame=\(NSStringFromRect(panel.frame)) level=\(panel.level.rawValue) focusGen=\(composerFocus.generation)"
+            "Panel ordered front. isVisible=\(panel.isVisible) frame=\(NSStringFromRect(panel.frame)) level=\(panel.level.rawValue) focusGen=\(composerFocus.generation) ms=\(HotkeyLogger.ms(since: showStartedAt))"
         )
     }
 
@@ -4873,6 +4997,7 @@ final class OverlayPanelController {
                 }
             )
         )
+        hosting.sizingOptions = []
         hosting.view.frame = NSRect(origin: .zero, size: EmptyRectangleOverlay.size)
         hosting.view.wantsLayer = true
         hosting.view.layer?.backgroundColor = NSColor.clear.cgColor
@@ -5001,7 +5126,13 @@ final class OverlayPanelController {
             x: visible.midX - size.width / 2,
             y: visible.midY - size.height / 2
         )
-        panel.setFrame(NSRect(origin: origin, size: size), display: true)
+        let frame = NSRect(origin: origin, size: size)
+        guard panel.frame != frame else { return }
+        if panel.frame.size == size {
+            panel.setFrameOrigin(origin)
+        } else {
+            panel.setFrame(frame, display: false)
+        }
         HotkeyLogger.log("Centered on \(screen.localizedName) visible=\(NSStringFromRect(visible))")
     }
 }
@@ -5098,9 +5229,11 @@ private enum AssistantActionStyle {
 /// Actions under a finished assistant reply.
 /// Uses the supplied SVG geometry, hand-tuned spacing, and staggered entrance.
 private struct AssistantActionBar: View {
+    @Environment(\.isEnabled) private var isEnabled
     var timestamp: Date
     var responseMetrics: QuickChatResponseMetrics?
     var showsSearch: Bool
+    var animatesEntrance: Bool
     var onCopy: () -> Void
     var onBranch: () -> Void
     var onSearch: () -> Void
@@ -5109,25 +5242,21 @@ private struct AssistantActionBar: View {
     var onOpenSource: (URL) -> Void
     var onRedo: () -> Void
 
-    @State private var copyVisible = false
-    @State private var branchVisible = false
-    @State private var searchVisible = false
-    @State private var redoVisible = false
-    @State private var infoVisible = false
+    @State private var hasAppeared = false
     @State private var infoPresented = false
+
+    private var actionsVisible: Bool { !animatesEntrance || hasAppeared }
 
     var body: some View {
         HStack(spacing: 0) {
             actionButton(
                 icon: .copy,
-                visible: copyVisible,
                 action: onCopy
             )
             Spacer()
                 .frame(width: 12 * AssistantActionStyle.spacingScale)
             actionButton(
                 icon: .branch,
-                visible: branchVisible,
                 action: onBranch
             )
             Spacer()
@@ -5139,7 +5268,6 @@ private struct AssistantActionBar: View {
             }
             actionButton(
                 icon: .regenerate,
-                visible: redoVisible,
                 action: onRedo
             )
             Spacer()
@@ -5149,22 +5277,10 @@ private struct AssistantActionBar: View {
         }
         .padding(.top, 2)
         .onAppear {
-            // Preserve the existing quick fade/blur, staggered left to right.
-            withAnimation(StaggeredEntranceStyle.animation(index: 0)) {
-                copyVisible = true
-            }
-            withAnimation(StaggeredEntranceStyle.animation(index: 1)) {
-                branchVisible = true
-            }
-            withAnimation(StaggeredEntranceStyle.animation(index: 2)) {
-                searchVisible = true
-            }
-            withAnimation(StaggeredEntranceStyle.animation(index: 3)) {
-                redoVisible = true
-            }
-            withAnimation(StaggeredEntranceStyle.animation(index: 4)) {
-                infoVisible = true
-            }
+            if animatesEntrance { hasAppeared = true }
+        }
+        .onChange(of: isEnabled) { _, enabled in
+            if !enabled { infoPresented = false }
         }
     }
 
@@ -5180,7 +5296,6 @@ private struct AssistantActionBar: View {
     private var sourceButton: some View {
         actionButton(
             icon: .search,
-            visible: searchVisible,
             action: {
                 onSearch()
                 sourcesPresented.toggle()
@@ -5201,7 +5316,6 @@ private struct AssistantActionBar: View {
     private var infoButton: some View {
         actionButton(
             icon: .info,
-            visible: infoVisible,
             action: { infoPresented.toggle() }
         )
         .popover(
@@ -5218,7 +5332,6 @@ private struct AssistantActionBar: View {
 
     private func actionButton(
         icon: AssistantActionIcon,
-        visible: Bool,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
@@ -5227,11 +5340,14 @@ private struct AssistantActionBar: View {
         .buttonStyle(.plain)
         .help(icon.help)
         .accessibilityLabel(icon.help)
-        // Subtle entrance: quick fade + very light blur that clears as it settles.
-        .opacity(visible ? 1 : 0)
-        .blur(radius: visible ? 0 : StaggeredEntranceStyle.hiddenBlur)
-        .scaleEffect(visible ? 1 : StaggeredEntranceStyle.hiddenScale)
-        .allowsHitTesting(visible)
+        .opacity(actionsVisible ? 1 : 0)
+        .blur(radius: actionsVisible ? 0 : StaggeredEntranceStyle.hiddenBlur)
+        .scaleEffect(actionsVisible ? 1 : StaggeredEntranceStyle.hiddenScale)
+        .animation(
+            animatesEntrance ? StaggeredEntranceStyle.animation(index: icon.entranceIndex) : nil,
+            value: hasAppeared
+        )
+        .allowsHitTesting(actionsVisible)
     }
 }
 
@@ -5323,6 +5439,16 @@ private enum AssistantActionIcon {
     case regenerate
     case info
 
+    var entranceIndex: Int {
+        switch self {
+        case .copy: 0
+        case .branch: 1
+        case .search: 2
+        case .regenerate: 3
+        case .info: 4
+        }
+    }
+
     var assetName: String {
         switch self {
         case .copy: "AssistantCopy"
@@ -5407,6 +5533,7 @@ private struct UserMessageSystemActionIcon: View {
 
 private struct InlineMessageEditor: NSViewRepresentable {
     @Binding var text: String
+    let focusRequest: InlineMessageFocusRequest
     var onPasteAttachments: () -> Bool
     var onSubmit: () -> Void
     var onCancel: () -> Void
@@ -5417,6 +5544,7 @@ private struct InlineMessageEditor: NSViewRepresentable {
 
     func makeNSView(context: Context) -> InlineMessageTextView {
         let textView = InlineMessageTextView()
+        textView.focusRequest = focusRequest
         textView.delegate = context.coordinator
         textView.string = text
         textView.font = .systemFont(ofSize: 14)
@@ -5437,6 +5565,9 @@ private struct InlineMessageEditor: NSViewRepresentable {
     }
 
     func updateNSView(_ textView: InlineMessageTextView, context: Context) {
+        textView.focusRequest = focusRequest
+        textView.isEditable = context.environment.isEnabled
+        textView.isSelectable = context.environment.isEnabled
         if textView.string != text {
             textView.string = text
         }
@@ -5465,7 +5596,7 @@ private final class InlineMessageTextView: NSTextView {
     var onPasteAttachments: (() -> Bool)?
     var onSubmit: (() -> Void)?
     var onCancel: (() -> Void)?
-    private var didRequestInitialFocus = false
+    var focusRequest: InlineMessageFocusRequest?
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -5473,10 +5604,13 @@ private final class InlineMessageTextView: NSTextView {
     }
 
     func requestInitialFocus() {
-        guard !didRequestInitialFocus, window != nil else { return }
-        didRequestInitialFocus = true
+        guard isEditable, window != nil, let focusRequest,
+              focusRequest.isActive, !focusRequest.isConsumed else { return }
+        focusRequest.isConsumed = true
         DispatchQueue.main.async { [weak self] in
-            guard let self, let window = self.window else { return }
+            guard let self, self.isEditable, focusRequest.isActive,
+                  self.focusRequest === focusRequest,
+                  let window = self.window else { return }
             window.makeFirstResponder(self)
             let end = (self.string as NSString).length
             let endRange = NSRange(location: end, length: 0)

@@ -178,6 +178,7 @@ nonisolated enum PreviewPlacement: String, CaseIterable, Identifiable, Sendable 
 nonisolated enum OCRRecognitionMode: String, CaseIterable, Identifiable, Sendable {
     case accurate
     case fast
+    case llm
 
     static let defaultValue: Self = .accurate
 
@@ -187,6 +188,7 @@ nonisolated enum OCRRecognitionMode: String, CaseIterable, Identifiable, Sendabl
         switch self {
         case .accurate: return "Accurate"
         case .fast: return "Fast"
+        case .llm: return "LLM"
         }
     }
 }

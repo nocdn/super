@@ -153,6 +153,8 @@ enum QuickChatClient {
         /// Streamed reasoning/thinking delta (may fire many times per turn).
         case reasoningDelta(String)
         case text(String)
+        /// Reconciles already-streamed text with the authoritative final answer.
+        case textReplaced(String)
         case responseMetrics(QuickChatResponseMetrics)
     }
 
@@ -229,7 +231,7 @@ enum QuickChatClient {
         let state: ToolState
     }
 
-    /// Runs the bounded agent and yields the final answer in small display chunks.
+    /// Streams tool-free OpenAI answers live; tool-capable rounds stay provisional.
     static func streamChat(
         messages: [Message],
         configuration: QuickChatConfiguration
@@ -265,7 +267,11 @@ enum QuickChatClient {
                         )
                     }
                     let agentStart = Date()
+                    var publishedOpenAIText = ""
                     let emit: (StreamEvent) -> Void = { event in
+                        if configuration.provider == .openAI, case .text(let delta) = event {
+                            publishedOpenAIText += delta
+                        }
                         continuation.yield(event)
                     }
                     let answer: String
@@ -294,8 +300,17 @@ enum QuickChatClient {
                         "perf.agent.run.done ms=\(agentMs) answerChars=\(answer.count)"
                     )
 
-                    if configuration.provider != .openCode {
-                        // These providers assemble the final answer before display.
+                    try Task.checkCancellation()
+                    if configuration.provider == .openAI {
+                        if answer != publishedOpenAIText {
+                            if answer.hasPrefix(publishedOpenAIText) {
+                                continuation.yield(.text(String(answer.dropFirst(publishedOpenAIText.count))))
+                            } else {
+                                continuation.yield(.textReplaced(answer))
+                            }
+                        }
+                    } else if configuration.provider == .fireworks {
+                        // Fireworks still assembles the final answer before display.
                         let displayStart = Date()
                         var chunkCount = 0
                         var index = answer.startIndex
@@ -672,6 +687,9 @@ enum QuickChatClient {
         guard let http = response as? HTTPURLResponse else {
             throw StreamError(message: "OpenAI returned an invalid response.")
         }
+        HotkeyLogger.log(
+            "perf.openai.request.headers round=\(round) status=\(http.statusCode) ms=\(HotkeyLogger.ms(since: networkStart))"
+        )
         guard (200...299).contains(http.statusCode) else {
             var errorBody = Data()
             for try await byte in bytes {
@@ -710,11 +728,18 @@ enum QuickChatClient {
                     emit(.reasoningDelta(delta))
                 }
             case "response.output_text.delta":
-                if let delta = event["delta"] as? String {
-                    if !delta.isEmpty, firstOutputAt == nil {
+                if let delta = event["delta"] as? String, !delta.isEmpty {
+                    if firstOutputAt == nil {
                         firstOutputAt = DispatchTime.now().uptimeNanoseconds
+                        HotkeyLogger.log(
+                            "perf.openai.first_text_delta round=\(round) live=\(!allowsTools) ms=\(HotkeyLogger.ms(since: networkStart))"
+                        )
                     }
                     content += delta
+                    // A tool-capable round can still request tools after emitting text.
+                    if !allowsTools {
+                        emit(.text(delta))
+                    }
                 }
             case "response.completed":
                 guard let completedResponse = event["response"] as? [String: Any] else {
