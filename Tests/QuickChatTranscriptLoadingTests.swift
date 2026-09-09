@@ -20,8 +20,6 @@ private enum QuickChatTranscriptLoadingTests {
         setbuf(stdout, nil)
         NSApplication.shared.setActivationPolicy(.prohibited)
         NSApplication.shared.finishLaunching()
-        EmptyRectangleOverlay.prewarmMarkdownRendering()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
         let options = parseOptions()
         let bundleID = Bundle.main.bundleIdentifier ?? ""
         precondition(bundleID.hasPrefix("org.super.transcript-tests."))
@@ -31,6 +29,28 @@ private enum QuickChatTranscriptLoadingTests {
             ChatHistoryStore.flushPendingWrites()
             try? FileManager.default.removeItem(at: support)
         }
+        if CommandLine.arguments.contains("--debug-settings") {
+            QuickChatWebViewTests.debugWindowPolicy()
+            return
+        }
+        if CommandLine.arguments.contains("--rendering") {
+            QuickChatWebViewTests.renderingAssetsAndCode()
+            return
+        }
+        if CommandLine.arguments.contains("--web") {
+            var record: ChatHistoryStore.Conversation?
+            if let file = options.historyFile, let id = options.conversationID {
+                do {
+                    var selected = try decodeSelectedConversation(historyFile: file, id: id)
+                    selected.messages = adaptAttachmentsInMemory(selected.messages)
+                    record = selected
+                } catch { blocker("could not decode selected conversation: \(error.localizedDescription)") }
+            }
+            QuickChatWebViewTests.run(messages: corpus(turns: 15), record: record)
+            return
+        }
+        EmptyRectangleOverlay.prewarmMarkdownRendering()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
         if let historyFile = options.historyFile, let conversationID = options.conversationID {
             benchmarkRealRecord(historyFile: historyFile, conversationID: conversationID)
         }
@@ -453,6 +473,9 @@ private enum QuickChatTranscriptLoadingTests {
         while let argument = arguments.first {
             arguments.removeFirst()
             switch (argument, arguments.first) {
+            case ("--web", _): break
+            case ("--debug-settings", _): break
+            case ("--rendering", _): break
             case ("--history-file", let value?):
                 arguments.removeFirst(); historyFile = URL(fileURLWithPath: value)
             case ("--conversation-id", let value?) where UUID(uuidString: value) != nil:
@@ -537,7 +560,7 @@ private final class HostWindow: NSWindow {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 }
-private final class BlockNetwork: URLProtocol, @unchecked Sendable {
+final class BlockNetwork: URLProtocol, @unchecked Sendable {
     private static let state = OSAllocatedUnfairLock<(@Sendable (BlockNetwork) -> Void)?>(initialState: nil)
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -558,8 +581,8 @@ private final class BlockNetwork: URLProtocol, @unchecked Sendable {
             headerFields: ["Content-Type": "text/event-stream"]
         )!, cacheStoragePolicy: .notAllowed)
     }
-    func send(_ data: Data) { client?.urlProtocol(self, didLoad: data) }
-    func finish() { client?.urlProtocolDidFinishLoading(self) }
+    nonisolated func send(_ data: Data) { client?.urlProtocol(self, didLoad: data) }
+    nonisolated func finish() { client?.urlProtocolDidFinishLoading(self) }
     static func register() { URLProtocol.registerClass(BlockNetwork.self) }
     static func arm(_ script: @escaping @Sendable (BlockNetwork) -> Void) { state.withLock { $0 = script } }
     static func disarm() { state.withLock { $0 = nil } }

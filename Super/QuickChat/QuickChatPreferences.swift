@@ -78,11 +78,27 @@ final class QuickChatPreferences: ObservableObject {
         }
     }
 
+    @Published var isDebugModeEnabled: Bool {
+        didSet { defaults.set(isDebugModeEnabled, forKey: PreferenceKey.debugModeEnabled) }
+    }
+
+    @Published var alwaysKeepsWindowOpen: Bool {
+        didSet { defaults.set(alwaysKeepsWindowOpen, forKey: PreferenceKey.alwaysKeepsWindowOpen) }
+    }
+
+    var keepsWindowOpenForDebugging: Bool {
+        isDebugModeEnabled && alwaysKeepsWindowOpen
+    }
+
     @Published var systemPrompt: String {
         didSet { defaults.set(systemPrompt, forKey: PreferenceKey.systemPrompt) }
     }
     @Published var searchToolPrompt: String {
         didSet { defaults.set(searchToolPrompt, forKey: PreferenceKey.searchToolPrompt) }
+    }
+
+    @Published var isDateTimeToolEnabled: Bool {
+        didSet { defaults.set(isDateTimeToolEnabled, forKey: PreferenceKey.dateTimeToolEnabled) }
     }
 
     @Published var isSearchToolEnabled: Bool {
@@ -188,11 +204,14 @@ final class QuickChatPreferences: ObservableObject {
         alwaysCollapsesAgentWork = defaults.object(
             forKey: PreferenceKey.alwaysCollapsesAgentWork
         ) == nil || defaults.bool(forKey: PreferenceKey.alwaysCollapsesAgentWork)
+        isDebugModeEnabled = defaults.bool(forKey: PreferenceKey.debugModeEnabled)
+        alwaysKeepsWindowOpen = defaults.bool(forKey: PreferenceKey.alwaysKeepsWindowOpen)
         systemPrompt = defaults.string(forKey: PreferenceKey.systemPrompt)
             ?? Self.defaultSystemPrompt
         searchToolPrompt = defaults.string(forKey: PreferenceKey.searchToolPrompt)
             ?? Self.defaultSearchToolPrompt
         isSearchToolEnabled = defaults.bool(forKey: PreferenceKey.searchToolEnabled)
+        isDateTimeToolEnabled = defaults.bool(forKey: PreferenceKey.dateTimeToolEnabled)
         searchProvider = QuickChatSearchProvider(
             rawValue: defaults.string(forKey: PreferenceKey.searchProvider) ?? ""
         ) ?? .firecrawl
@@ -643,7 +662,8 @@ final class QuickChatPreferences: ObservableObject {
                     ),
                     parallelMode: parallelSearchMode
                 )
-                : nil
+                : nil,
+            isDateTimeToolEnabled: isDateTimeToolEnabled
         )
     }
 
@@ -777,9 +797,12 @@ final class QuickChatPreferences: ObservableObject {
             "super.quick-chat.automatically-collapses-agent-work"
         static let alwaysCollapsesAgentWork =
             "super.quick-chat.always-collapses-agent-work"
+        static let debugModeEnabled = "super.quick-chat.debug.enabled"
+        static let alwaysKeepsWindowOpen = "super.quick-chat.debug.always-keeps-window-open"
         static let systemPrompt = "super.quick-chat.system-prompt"
         static let searchToolPrompt = "super.quick-chat.search.prompt"
         static let searchToolEnabled = "super.quick-chat.search.enabled"
+        static let dateTimeToolEnabled = "super.quick-chat.date-time.enabled"
         static let searchProvider = "super.quick-chat.search.provider"
         static let parallelSearchMode = "super.quick-chat.search.parallel.mode"
     }

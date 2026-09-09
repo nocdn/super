@@ -209,6 +209,7 @@
 				4EBE48442FE9A8CD00188242 /* Sources */,
 				4EBE48452FE9A8CD00188242 /* Frameworks */,
 				4EBE48462FE9A8CD00188242 /* Resources */,
+				C90000020000000100000001 /* Bundle Quick Chat React UI */,
 				A1B2C3D40000000100000040 /* Embed Foundation Extensions */,
 				B70000010000000100000040 /* Embed Privileged Helper */,
 				B70000010000000100000041 /* Copy LaunchDaemons */,
@@ -340,6 +341,21 @@
 			);
 		};
 /* End PBXProject section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		C90000020000000100000001 /* Bundle Quick Chat React UI */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = ();
+			inputPaths = ();
+			name = "Bundle Quick Chat React UI";
+			outputPaths = ("$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/QuickChatWeb/index.html",);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "bash \"${SRCROOT}/Scripts/build-quick-chat-web.sh\" \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/QuickChatWeb\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXResourcesBuildPhase section */
 		4EBE48462FE9A8CD00188242 /* Resources */ = {
@@ -576,6 +592,7 @@
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
 				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = bartoszbak.org.Super;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
@@ -610,6 +627,7 @@
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
 				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = bartoszbak.org.Super;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;

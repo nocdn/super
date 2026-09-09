@@ -35,6 +35,7 @@ plutil -insert CFBundlePackageType -string "APPL" "${INFO}"
 plutil -insert LSUIElement -bool true "${INFO}"
 ln -sfn "${PRODUCTS}/textual_Textual.bundle" "${CONTENTS}/Resources/textual_Textual.bundle"
 ln -sfn "${PRODUCTS}/swiftui-math_SwiftUIMath.bundle" "${CONTENTS}/Resources/swiftui-math_SwiftUIMath.bundle"
+ln -sfn "${PRODUCTS}/Super.app/Contents/Resources/QuickChatWeb" "${CONTENTS}/Resources/QuickChatWeb"
 
 xcrun clang -dynamiclib "${ROOT}/Tests/QuickChatTestKeychain.c" \
   -framework Security -o "${TEMP_DIRECTORY}/empty-keychain.dylib"
@@ -45,7 +46,8 @@ xcrun swiftc \
   -Xlinker -rpath -Xlinker "${PRODUCTS}/Super.app/Contents/MacOS" \
   -Xlinker -rpath -Xlinker "${PRODUCTS}" \
   "${DYLIB}" "${ROOT}/Tests/QuickChatTranscriptLoadingTests.swift" \
-  -framework AppKit -framework SwiftUI \
+  "${ROOT}/Tests/QuickChatWebViewTests.swift" \
+  -framework AppKit -framework SwiftUI -framework WebKit \
   -o "${CONTENTS}/MacOS/QuickChatTranscriptLoadingTests"
 
 # Optional: --history-file <path> --conversation-id <id> (forwarded; never hardcoded).

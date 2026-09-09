@@ -73,3 +73,8 @@ fastlane/test_output
 *.tmp
 tmp/
 .temp/
+
+# Quick Chat's bundled React UI
+node_modules/
+QuickChatWeb/dist/
+QuickChatWeb/.installed-lock

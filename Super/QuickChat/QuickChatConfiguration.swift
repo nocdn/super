@@ -474,4 +474,7 @@ nonisolated struct QuickChatConfiguration: Sendable {
     let supportsTools: Bool
     let systemPrompt: String
     let searchTool: QuickChatSearchConfiguration?
+    var isDateTimeToolEnabled = false
+
+    var hasTools: Bool { searchTool != nil || isDateTimeToolEnabled }
 }

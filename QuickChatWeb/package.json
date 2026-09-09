@@ -1,0 +1,30 @@
+{
+  "name": "super-quick-chat",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "check": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test tests/*.test.ts"
+  },
+  "engines": { "node": ">=22" },
+  "dependencies": {
+    "@lisse/core": "0.7.2",
+    "@scritto/react": "0.1.0",
+    "@streamdown/math": "1.0.2",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "streamdown": "2.6.0",
+    "shiki": "3.23.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/cli": "^4.1.0",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "esbuild": "^0.27.0",
+    "tailwindcss": "^4.1.0",
+    "typescript": "^5.9.0"
+  }
+}

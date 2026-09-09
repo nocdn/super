@@ -26,7 +26,7 @@ Three native macOS menu bar apps.
 
 ## Quick Start
 
-Requires **macOS 26+** and **Xcode 26+**, not just Command Line Tools. Open Xcode once to finish setup and select it under **Xcode > Settings > Locations > Command Line Tools**.
+Requires **macOS 26+** and **Xcode 26+**, not just Command Line Tools. Super also requires **Node.js 22+** to build its bundled React Quick Chat UI (`brew install node`). Node is not needed to run the installed app. Open Xcode once to finish setup and select it under **Xcode > Settings > Locations > Command Line Tools**.
 
 ```bash
 git clone https://github.com/nocdn/super.git

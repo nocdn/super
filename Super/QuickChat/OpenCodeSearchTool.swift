@@ -31,6 +31,11 @@ enum OpenCodeSearchTool {
 
         let toolURL = toolDirectory.appendingPathComponent("super_web.js")
         try source.write(to: toolURL, atomically: true, encoding: .utf8)
+        try QuickChatDateTimeTool.openCodeSource.write(
+            to: toolDirectory.appendingPathComponent("\(QuickChatDateTimeTool.name).js"),
+            atomically: true,
+            encoding: .utf8
+        )
 
         let configurationURL = runtimeDirectory.appendingPathComponent("web-search-config.json")
         try updateConfiguration(configuration, at: configurationURL)

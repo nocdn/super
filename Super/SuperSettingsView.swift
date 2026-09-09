@@ -479,6 +479,27 @@ private struct QuickChatSettingsView: View {
                     subtitle: "Appended to main system prompt, explaining use of search tool."
                 )
             }
+
+            SwitchSettingRow(
+                isOn: $preferences.isDateTimeToolEnabled,
+                title: "Date and time tool",
+                subtitle: "Lets the model use get_date_time for the current date, time, weekday, and time zone. No API key needed."
+            )
+
+            // Keep Debug mode at the bottom of this page; add regular settings above it.
+            SwitchSettingRow(
+                isOn: $preferences.isDebugModeEnabled,
+                title: "Debug mode",
+                subtitle: "Shows additional options for testing Quick Chat."
+            )
+
+            if preferences.isDebugModeEnabled {
+                SwitchSettingRow(
+                    isOn: $preferences.alwaysKeepsWindowOpen,
+                    title: "Always keep window open",
+                    subtitle: "Keeps Quick Chat visible when it loses focus. Hide it only with left Command + right Command."
+                )
+            }
         }
     }
 }

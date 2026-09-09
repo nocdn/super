@@ -3769,7 +3769,7 @@ private final class HistoryBackspaceCaptureView: NSView {
 
 // MARK: - Attachments
 
-private enum AttachmentPasteboardPayload {
+enum AttachmentPasteboardPayload {
     case files([URL])
     case image(ChatAttachment)
 
@@ -4904,7 +4904,8 @@ private final class KeyablePanel: NSPanel {
 @MainActor
 final class OverlayPanelController {
     private var panel: NSPanel?
-    private var didPrewarmMarkdown = false
+    private var webController: QuickChatWebController?
+    private var lastInactivityGeneration = 0
     private var panelDidBecomeKeyObserver: NSObjectProtocol?
     private var panelDidResignKeyObserver: NSObjectProtocol?
     private var externalLinkFocusPolicy = ExternalLinkFocusPolicy.none
@@ -4919,7 +4920,15 @@ final class OverlayPanelController {
     }
 
     func shouldDismissAfterApplicationResign() -> Bool {
-        !preservesVisibilityForFocusLoss()
+        !QuickChatPreferences.shared.keepsWindowOpenForDebugging
+            && !preservesVisibilityForFocusLoss()
+    }
+
+    /// In debug keep-open mode, only the shortcut's direct setVisible(false)
+    /// path hides the panel. Escape, links and settings requests stay open.
+    func requestDismiss() {
+        guard !QuickChatPreferences.shared.keepsWindowOpenForDebugging else { return }
+        onRequestDismiss?()
     }
 
     deinit {
@@ -4935,10 +4944,6 @@ final class OverlayPanelController {
     func prewarm() {
         let startedAt = Date()
         _ = makePanelIfNeeded()
-        if !didPrewarmMarkdown {
-            didPrewarmMarkdown = true
-            EmptyRectangleOverlay.prewarmMarkdownRendering()
-        }
         HotkeyLogger.log(
             "perf.ui.panel.prewarm ms=\(HotkeyLogger.ms(since: startedAt))"
         )
@@ -4957,6 +4962,12 @@ final class OverlayPanelController {
         panel.orderFrontRegardless()
         panel.makeKeyAndOrderFront(nil)
         composerFocus.requestFocus(promptContext: lastForeignPromptContext)
+        webController?.presented(
+            context: lastForeignPromptContext,
+            reset: composerFocus.inactivityNewChatGeneration != lastInactivityGeneration,
+            commandHeld: NSEvent.modifierFlags.contains(.command)
+        )
+        lastInactivityGeneration = composerFocus.inactivityNewChatGeneration
         HotkeyLogger.log(
             "Panel ordered front. isVisible=\(panel.isVisible) frame=\(NSStringFromRect(panel.frame)) level=\(panel.level.rawValue) focusGen=\(composerFocus.generation) ms=\(HotkeyLogger.ms(since: showStartedAt))"
         )
@@ -4966,6 +4977,7 @@ final class OverlayPanelController {
         HotkeyLogger.log("OverlayPanelController.hide() isVisible=\(panel?.isVisible == true)")
         setPreservesVisibilityAfterExternalLink(false)
         composerFocus.prepareForPanelHide()
+        webController?.hidden()
         panel?.childWindows?.forEach { $0.orderOut(nil) }
         panel?.orderOut(nil)
     }
@@ -4986,18 +4998,12 @@ final class OverlayPanelController {
         }
 
         HotkeyLogger.log("Creating KeyablePanel")
-        let hosting = NSHostingController(
-            rootView: EmptyRectangleOverlay(
-                composerFocus: composerFocus,
-                onRequestDismiss: { [weak self] in
-                    self?.onRequestDismiss?()
-                },
-                onPreservePanelForExternalLink: { [weak self] preserves in
-                    self?.setPreservesVisibilityAfterExternalLink(preserves)
-                }
-            )
-        )
-        hosting.sizingOptions = []
+        let hosting = QuickChatWebController()
+        hosting.model.onDismiss = { [weak self] in self?.requestDismiss() }
+        hosting.model.onPreserveForLink = { [weak self] preserves in
+            self?.setPreservesVisibilityAfterExternalLink(preserves)
+        }
+        webController = hosting
         hosting.view.frame = NSRect(origin: .zero, size: EmptyRectangleOverlay.size)
         hosting.view.wantsLayer = true
         hosting.view.layer?.backgroundColor = NSColor.clear.cgColor
@@ -5039,6 +5045,7 @@ final class OverlayPanelController {
             queue: .main
         ) { [weak self, weak panel] _ in
             DispatchQueue.main.async {
+                self?.webController?.model.updateCommand(false)
                 guard let self,
                       let panel,
                       panel.isVisible,
@@ -5048,8 +5055,8 @@ final class OverlayPanelController {
                       panel.childWindows?.contains(where: \.isKeyWindow) != true else {
                     return
                 }
-                guard !self.preservesVisibilityForFocusLoss() else { return }
-                self.onRequestDismiss?()
+                guard self.shouldDismissAfterApplicationResign() else { return }
+                self.requestDismiss()
             }
         }
 

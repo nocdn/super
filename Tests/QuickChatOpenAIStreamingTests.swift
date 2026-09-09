@@ -22,6 +22,8 @@ enum OpenCodeClient {
 private enum QuickChatOpenAIStreamingTests {
     static func main() async throws {
         OpenAITestURLProtocol.registerBeforeURLSessionShared()
+        try dateTimeFormattingMatchesOpenCode()
+        try await dateTimeToolRoundTrips()
         try await handshakeStreamsSplitUTF8BeforeCompletion()
         try await compactReconciliationCases()
         try await searchEnabledFinalAnswerStaysBuffered()
@@ -30,6 +32,74 @@ private enum QuickChatOpenAIStreamingTests {
         try await unavailableSummaryRetriesWithoutDuplicatingText()
         try await cancellationStopsTransport()
         print("Quick Chat OpenAI streaming tests passed")
+    }
+
+    private static func dateTimeFormattingMatchesOpenCode() throws {
+        let instant = ISO8601DateFormatter().date(from: "2026-09-09T23:05:06Z")!
+        let result = try QuickChatDateTimeTool.result(at: instant, timeZone: TimeZone(identifier: "Asia/Tokyo")!)
+        let fields = try JSONSerialization.jsonObject(with: Data(result.utf8)) as! [String: Any]
+        precondition(fields["full_date"] as? String == "Thursday, September 10, 2026")
+        precondition(fields["time"] as? String == "08:05:06" && fields["utc_offset"] as? String == "+09:00")
+        let script = """
+        import assert from 'node:assert/strict';
+        const RealDate = Date;
+        globalThis.Date = class extends RealDate { constructor(...args) { super(...(args.length ? args : ['2026-09-09T23:05:06Z'])); } };
+        const { default: tool } = await import('data:text/javascript;base64,\(Data(QuickChatDateTimeTool.openCodeSource.utf8).base64EncodedString())');
+        assert.deepEqual(JSON.parse(await tool.execute({})), \(result));
+        await assert.rejects(tool.execute({unexpected: true}));
+        """
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["node", "--input-type=module", "-e", script]
+        process.environment = ProcessInfo.processInfo.environment.merging(["TZ": "Asia/Tokyo"]) { _, new in new }
+        try process.run()
+        process.waitUntilExit()
+        precondition(process.terminationStatus == 0, "OpenCode and native clocks must use the same result contract")
+    }
+
+    private static func dateTimeToolRoundTrips() async throws {
+        for provider in [QuickChatProvider.openAI, .fireworks] {
+            Mock.reset()
+            let started = Date().timeIntervalSince1970
+            if provider == .openAI {
+                Mock.finish([completed(text: "", extraOutput: [[
+                    "type": "function_call", "call_id": "clock", "name": "get_date_time", "arguments": "{}",
+                ]])])
+                Mock.finish([completed(text: "Clock checked.")])
+            } else {
+                Mock.finish([sse("", ["choices": [["message": ["content": "", "tool_calls": [[
+                    "id": "clock", "type": "function", "function": ["name": "get_date_time", "arguments": "{}"],
+                ]]], "finish_reason": "tool_calls"]]]), Data("data: [DONE]\n\n".utf8)])
+                Mock.finish([sse("", ["choices": [["message": ["content": "Clock checked."], "finish_reason": "stop"]]]), Data("data: [DONE]\n\n".utf8)])
+            }
+            let answer = try await consume(search: false, dateTime: true, provider: provider, into: PlaybackBox()).value
+            precondition(answer.text == "Clock checked." && Mock.requests.count == 2)
+            let first = requestJSON(Mock.requests[0])
+            let tools = first["tools"] as! [[String: Any]]
+            let definitions = tools.map { $0["function"] as? [String: Any] ?? $0 }
+            precondition(definitions.compactMap { $0["name"] as? String } == ["get_date_time"], "clock access must not enable web search")
+            let schema = definitions[0]["parameters"] as! [String: Any]
+            precondition((schema["properties"] as? [String: Any])?.isEmpty == true && schema["additionalProperties"] as? Bool == false)
+            let followUp = requestJSON(Mock.requests[1])
+            let items = followUp[provider == .openAI ? "input" : "messages"] as! [[String: Any]]
+            let output = items.first { $0["type"] as? String == "function_call_output" || $0["role"] as? String == "tool" }!
+            precondition((output["call_id"] ?? output["tool_call_id"]) as? String == "clock")
+            let text = output[provider == .openAI ? "output" : "content"] as! String
+            let fields = try JSONSerialization.jsonObject(with: Data(text.utf8)) as! [String: Any]
+            let timestamp = fields["unix_timestamp"] as! Double
+            precondition(timestamp >= started && timestamp <= Date().timeIntervalSince1970)
+            precondition(["full_date", "time", "weekday", "time_zone", "utc_offset", "utc_date_time"].allSatisfy { !(fields[$0] as? String ?? "").isEmpty })
+        }
+        Mock.reset()
+        Mock.finish([completed(text: "", extraOutput: [[
+            "type": "function_call", "call_id": "disabled-clock", "name": "get_date_time", "arguments": "{}",
+        ]])])
+        Mock.finish([completed(text: "Clock unavailable.")])
+        _ = try await consume(search: true, into: PlaybackBox()).value
+        precondition(!toolNames(requestJSON(Mock.requests[0])).contains("get_date_time"))
+        let items = requestJSON(Mock.requests[1])["input"] as! [[String: Any]]
+        let output = items.first { $0["type"] as? String == "function_call_output" }?["output"] as! String
+        precondition(output.contains("date and time tool is disabled") && !output.contains("unix_timestamp"))
     }
 
     private static func handshakeStreamsSplitUTF8BeforeCompletion() async throws {
@@ -293,7 +363,7 @@ nonisolated private final class OpenAITestURLProtocol: URLProtocol, @unchecked S
     private var work: Task<Void, Never>?
     static func registerBeforeURLSessionShared() { URLProtocol.registerClass(Self.self) }
     override class func canInit(with request: URLRequest) -> Bool {
-        precondition(request.url?.host == "api.openai.com", "unexpected network request in mocked test")
+        precondition(["api.openai.com", "api.fireworks.ai"].contains(request.url?.host ?? ""), "unexpected network request in mocked test")
         Mock.noteCanInit()
         return true
     }
@@ -316,17 +386,18 @@ nonisolated private final class OpenAITestURLProtocol: URLProtocol, @unchecked S
     func finish() { client?.urlProtocolDidFinishLoading(self) }
 }
 
-private func consume(search: Bool, into box: PlaybackBox) -> Task<Playback, Error> {
+private func consume(search: Bool, dateTime: Bool = false, provider: QuickChatProvider = .openAI, into box: PlaybackBox) -> Task<Playback, Error> {
     Task {
         let stream = QuickChatClient.streamChat(
             messages: [.init(role: "user", text: "Hi")],
             configuration: QuickChatConfiguration(
-                provider: .openAI, apiKey: "sk-test-dummy", modelID: "gpt-5.6-luna",
+                provider: provider, apiKey: "sk-test-dummy", modelID: "gpt-5.6-luna",
                 reasoningEffort: .low, reasoningVariant: nil, supportsReasoningEffort: true,
                 supportsAttachments: true, supportsTools: true, systemPrompt: "Test.",
                 searchTool: search ? QuickChatSearchConfiguration(
                     provider: .firecrawl, apiKey: "fc-test-dummy", prompt: "Search.", parallelMode: .fast
-                ) : nil
+                ) : nil,
+                isDateTimeToolEnabled: dateTime
             )
         )
         for try await event in stream { box.apply(event) }

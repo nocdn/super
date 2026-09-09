@@ -21,6 +21,7 @@ xcrun swiftc \
   -enable-upcoming-feature InferIsolatedConformances \
   -enable-upcoming-feature NonisolatedNonsendingByDefault \
   "${ROOT}/Super/QuickChat/QuickChatConfiguration.swift" \
+  "${ROOT}/Super/QuickChat/QuickChatDateTimeTool.swift" \
   "${ROOT}/Super/QuickChat/FirecrawlWebClient.swift" \
   "${ROOT}/Super/QuickChat/ParallelWebClient.swift" \
   "${ROOT}/Super/QuickChat/QuickChatClient.swift" \
