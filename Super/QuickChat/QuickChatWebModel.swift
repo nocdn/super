@@ -30,6 +30,7 @@ final class QuickChatWebModel {
     private(set) var promptHistoryIndex: Int?
     private(set) var canUndoDelete = false
     @ObservationIgnored var onDismiss: () -> Void = {}
+    @ObservationIgnored var onEscapeDismiss: () -> Void = {}
     @ObservationIgnored var onPreserveForLink: (Bool) -> Void = { _ in }
     @ObservationIgnored private var tasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var prompts: [String] = []
@@ -167,7 +168,7 @@ final class QuickChatWebModel {
         if queued { queuedIntent = nil }
         else if editingID != nil { cancelEdit() }
         else if isShowingHistory { toggleHistory() }
-        else { onDismiss() }
+        else { onEscapeDismiss() }
     }
 
     func toggleHistory() {

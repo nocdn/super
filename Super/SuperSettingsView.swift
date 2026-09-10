@@ -342,6 +342,20 @@ private struct QuickChatSettingsView: View {
                 .accessibilityLabel("New chat timeout in seconds")
             }
 
+            SettingsMenuRow(
+                title: "Window width",
+                subtitle: "Width of the Quick Chat window.",
+                selection: $preferences.windowWidth,
+                items: QuickChatWindowDimension.allCases.map { (id: $0, title: $0.title) }
+            )
+
+            SettingsMenuRow(
+                title: "Window height",
+                subtitle: "Height of the Quick Chat window.",
+                selection: $preferences.windowHeight,
+                items: QuickChatWindowDimension.allCases.map { (id: $0, title: $0.title) }
+            )
+
             SwitchSettingRow(
                 isOn: $preferences.alwaysCollapsesAgentWork,
                 title: "Always collapse model work",
@@ -497,7 +511,7 @@ private struct QuickChatSettingsView: View {
                 SwitchSettingRow(
                     isOn: $preferences.alwaysKeepsWindowOpen,
                     title: "Always keep window open",
-                    subtitle: "Keeps Quick Chat visible when it loses focus. Hide it only with left Command + right Command."
+                    subtitle: "Keeps Quick Chat visible when it loses focus. Hide it with Escape while focused or left Command + right Command."
                 )
             }
         }

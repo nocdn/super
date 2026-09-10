@@ -60,7 +60,8 @@ export function App() {
   return <Popovers.Provider value={openPopover}>
     <main className="quick-chat" aria-label="Quick Chat">
       <div className={`chat-surface ${controls.isShowingHistory ? "covered" : ""}`} inert={controls.isShowingHistory} aria-hidden={controls.isShowingHistory}>
-        <Transcript conversationID={conversationID} bottomGeneration={controls.bottomGeneration} focusGeneration={controls.focusGeneration} hidden={controls.isShowingHistory}
+        <Transcript conversationID={conversationID} bottomGeneration={controls.bottomGeneration} focusGeneration={controls.focusGeneration}
+          hidden={controls.isShowingHistory} generating={controls.generating}
           autoCollapse={controls.autoCollapse} alwaysCollapse={controls.alwaysCollapse} />
         <Composer controls={controls} />
       </div>
@@ -70,11 +71,12 @@ export function App() {
   </Popovers.Provider>;
 }
 
-const Transcript = memo(function Transcript({ conversationID, bottomGeneration, focusGeneration, hidden, autoCollapse, alwaysCollapse }: {
-  conversationID: string; bottomGeneration: number; focusGeneration: number; hidden: boolean; autoCollapse: boolean; alwaysCollapse: boolean;
+const Transcript = memo(function Transcript({ conversationID, bottomGeneration, focusGeneration, hidden, generating, autoCollapse, alwaysCollapse }: {
+  conversationID: string; bottomGeneration: number; focusGeneration: number; hidden: boolean; generating: boolean;
+  autoCollapse: boolean; alwaysCollapse: boolean;
 }) {
   const order = useChat(state => state.order);
-  const { scroller, content } = useTranscriptScroll(conversationID, bottomGeneration, focusGeneration, hidden);
+  const { scroller, content } = useTranscriptScroll(conversationID, bottomGeneration, focusGeneration, hidden, generating);
   useLayoutEffect(() => {
     let frame = requestAnimationFrame(() => {
       frame = requestAnimationFrame(() => send({ type: "rendered", milliseconds: performance.now() - conversationReceivedAt }));
@@ -118,11 +120,26 @@ const MessageRow = memo(function MessageRow({ id, autoCollapse, alwaysCollapse }
 
 function UserMessage({ message }: { message: Message }) {
   const editing = useChat(state => state.controls?.editingID === message.id);
+  const hasEarlierMessage = useChat(state => {
+    const index = state.order.indexOf(message.id);
+    return index > 0 && state.order.slice(0, index).some(id => {
+      const role = state.messages.get(id)?.role;
+      return role === "user" || role === "assistant";
+    });
+  });
   const editFiles = useChat(state => state.controls?.editedAttachments);
   const converting = useChat(state => state.controls?.editedConverting);
   const canSubmit = useChat(state => state.controls?.canSubmitEdit ?? false);
   const bubble = useRef<HTMLDivElement>(null);
   const minimumSize = useRef({ width: 0, height: 0 });
+  const [entering, setEntering] = useState(!message.restored && hasEarlierMessage);
+  useEffect(() => {
+    if (!entering) return;
+    // Hidden WebViews can suspend animationend; release the transform layer
+    // before the next paint after the 450ms submission scroll finishes.
+    const timer = setTimeout(() => setEntering(false), 470);
+    return () => clearTimeout(timer);
+  }, [entering]);
   const edit = () => {
     const rect = bubble.current?.getBoundingClientRect();
     if (rect) minimumSize.current = { width: rect.width, height: rect.height };
@@ -134,7 +151,10 @@ function UserMessage({ message }: { message: Message }) {
   };
   const files = editing ? editFiles ?? [] : message.attachments;
   const attachmentsPresent = usePresence(files.length > 0, 300);
-  return <div className={`user-stack ${editing ? "editing" : ""}`}>
+  return <div className={`user-stack ${editing ? "editing" : ""} ${entering ? "entering" : ""}`}
+    onAnimationEnd={event => {
+      if (event.animationName === "user-message-enter" && event.target === event.currentTarget) setEntering(false);
+    }}>
     {attachmentsPresent && <Attachments attachments={files} converting={editing ? converting : undefined} placement="message" removable={editing} />}
     <div className="user-content">
       <div className={`user-actions ${editing ? "editing" : ""}`}>
@@ -157,7 +177,7 @@ function MessageEditor({ id, initialText, minimumSize }: { id: string; initialTe
   const [text, setText] = useState(initialText);
   return <div className="edit-grid" style={{ minWidth: minimumSize.width, minHeight: minimumSize.height }}>
     <div aria-hidden="true" className="edit-mirror">{text || " "}{text.endsWith("\n") ? " " : ""}</div>
-    <textarea className="message-editor" aria-label="Edit message" value={text} spellCheck={false}
+    <textarea className="message-editor" aria-label="Edit message" value={text} rows={1} cols={1} spellCheck={false}
       onChange={event => { setText(event.target.value); send({ type: "editText", id, text: event.target.value }); }}
       onKeyDown={event => {
         if (event.nativeEvent.isComposing || event.keyCode === 229) return;
@@ -211,17 +231,18 @@ function ActivityPanel({ message, autoCollapse, alwaysCollapse }: { message: Mes
     if (finished && !previousFinished.current && (autoCollapse || alwaysCollapse)) setOverride(false);
     previousFinished.current = finished;
   }, [finished, autoCollapse, alwaysCollapse]);
-  useEffect(() => { if (alwaysCollapse) setOverride(false); }, [alwaysCollapse]);
+  useEffect(() => {
+    if (alwaysCollapse && (finished || message.activities.length > 0)) setOverride(false);
+  }, [alwaysCollapse, finished, message.activities.length]);
   if (message.workStartedAt === undefined && !message.isStreaming && !message.activities.length) return null;
-  const canExpand = finished || message.activities.length > 0;
-  const expanded = !canExpand || (override ?? (!alwaysCollapse && (!finished || !autoCollapse)));
+  const expanded = override ?? (!finished && !message.activities.length || !alwaysCollapse && (!finished || !autoCollapse));
   const active = message.activities.findLast(activity => activity.status === "active") ?? message.activities.at(-1);
   const phase = active ? ({ reasoning: "Reasoning", search: "Searching", readPages: "Reading" }[active.kind]) : "Preparing";
   const endedAt = message.isError ? message.timestamp : message.workEndedAt ?? (finished ? message.timestamp : now);
   const seconds = Math.floor(Math.max(0, (endedAt - (message.workStartedAt ?? message.timestamp)) / 1000));
   const label = `${message.isError ? "Errored in" : finished ? "Answered in" : `${phase} for`} ${seconds}s`;
   return <div className={`activity-panel ${message.content ? "has-response" : ""}`}>
-    <button className="activity-header" aria-label={label} aria-expanded={expanded} onClick={() => canExpand && setOverride(!expanded)}>
+    <button className="activity-header" aria-label={label} aria-expanded={expanded} onClick={() => setOverride(!expanded)}>
       <Scritto className="activity-text" value={label} />
       <span className={`disclosure ${expanded ? "expanded" : ""}`}><Icon name="chevron" /></span>
     </button>

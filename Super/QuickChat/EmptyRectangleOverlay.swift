@@ -6,6 +6,7 @@
 //
 
 import AppKit
+import Combine
 import Observation
 import SharedUI
 import SwiftUI
@@ -64,7 +65,7 @@ private final class InlineMessageFocusRequest {
 
 /// Floating chat surface with a bottom-anchored Liquid Glass message field.
 struct EmptyRectangleOverlay: View {
-    static let size = CGSize(width: 600, height: 480)
+    static var size: CGSize { QuickChatPreferences.shared.windowSize }
     /// Moderate continuous corner radius — a bit softer than a standard card.
     static let cornerRadius: CGFloat = 28
 
@@ -4912,8 +4913,24 @@ final class OverlayPanelController {
     private var externalLinkFocusArmTask: Task<Void, Never>?
     private var externalLinkFocusArmGeneration = 0
     private let composerFocus = OverlayComposerFocus()
+    private var panelSizeObservation: AnyCancellable?
     private var lastForeignPromptContext = QuickChatCapturedPromptContext.empty
     var onRequestDismiss: (() -> Void)?
+
+    init() {
+        let preferences = QuickChatPreferences.shared
+        panelSizeObservation = Publishers.CombineLatest(
+            preferences.$windowWidth,
+            preferences.$windowHeight
+        )
+        .dropFirst()
+        .sink { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self, let panel = self.panel else { return }
+                self.positionCentered(panel)
+            }
+        }
+    }
 
     var isVisible: Bool {
         panel?.isVisible == true
@@ -4924,10 +4941,15 @@ final class OverlayPanelController {
             && !preservesVisibilityForFocusLoss()
     }
 
-    /// In debug keep-open mode, only the shortcut's direct setVisible(false)
-    /// path hides the panel. Escape, links and settings requests stay open.
+    /// Debug keep-open ignores indirect UI dismissal requests. Cmd+Cmd bypasses
+    /// this method, while Escape has its own focused-window path below.
     func requestDismiss() {
         guard !QuickChatPreferences.shared.keepsWindowOpenForDebugging else { return }
+        onRequestDismiss?()
+    }
+
+    func requestEscapeDismiss() {
+        guard panel?.isKeyWindow == true else { return }
         onRequestDismiss?()
     }
 
@@ -5000,6 +5022,7 @@ final class OverlayPanelController {
         HotkeyLogger.log("Creating KeyablePanel")
         let hosting = QuickChatWebController()
         hosting.model.onDismiss = { [weak self] in self?.requestDismiss() }
+        hosting.model.onEscapeDismiss = { [weak self] in self?.requestEscapeDismiss() }
         hosting.model.onPreserveForLink = { [weak self] preserves in
             self?.setPreservesVisibilityAfterExternalLink(preserves)
         }

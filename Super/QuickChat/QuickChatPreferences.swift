@@ -1,6 +1,34 @@
 import Combine
 import Foundation
 
+nonisolated enum QuickChatWindowDimension: String, CaseIterable, Identifiable, Sendable {
+    case small
+    case medium
+    case large
+
+    var id: Self { self }
+
+    var title: String {
+        rawValue.capitalized
+    }
+
+    var width: CGFloat {
+        switch self {
+        case .small: 600
+        case .medium: 720
+        case .large: 840
+        }
+    }
+
+    var height: CGFloat {
+        switch self {
+        case .small: 480
+        case .medium: 600
+        case .large: 640
+        }
+    }
+}
+
 @MainActor
 final class QuickChatPreferences: ObservableObject {
     static let shared = QuickChatPreferences()
@@ -58,6 +86,18 @@ final class QuickChatPreferences: ObservableObject {
             }
             defaults.set(newChatTimeoutSeconds, forKey: PreferenceKey.newChatTimeoutSeconds)
         }
+    }
+
+    @Published var windowWidth: QuickChatWindowDimension {
+        didSet { defaults.set(windowWidth.rawValue, forKey: PreferenceKey.windowWidth) }
+    }
+
+    @Published var windowHeight: QuickChatWindowDimension {
+        didSet { defaults.set(windowHeight.rawValue, forKey: PreferenceKey.windowHeight) }
+    }
+
+    var windowSize: CGSize {
+        CGSize(width: windowWidth.width, height: windowHeight.height)
     }
 
     @Published var automaticallyCollapsesAgentWork: Bool {
@@ -198,6 +238,12 @@ final class QuickChatPreferences: ObservableObject {
             (defaults.object(forKey: PreferenceKey.newChatTimeoutSeconds) as? NSNumber)?.intValue
                 ?? 1800
         )
+        windowWidth = QuickChatWindowDimension(
+            rawValue: defaults.string(forKey: PreferenceKey.windowWidth) ?? ""
+        ) ?? .medium
+        windowHeight = QuickChatWindowDimension(
+            rawValue: defaults.string(forKey: PreferenceKey.windowHeight) ?? ""
+        ) ?? .small
         automaticallyCollapsesAgentWork = defaults.object(
             forKey: PreferenceKey.automaticallyCollapsesAgentWork
         ) == nil || defaults.bool(forKey: PreferenceKey.automaticallyCollapsesAgentWork)
@@ -793,6 +839,8 @@ final class QuickChatPreferences: ObservableObject {
         static let openAIReasoningEffort = "super.quick-chat.openai.reasoning-effort"
         static let openCodeReasoningEffort = "super.quick-chat.opencode.reasoning-effort"
         static let newChatTimeoutSeconds = "super.quick-chat.new-chat-timeout-seconds"
+        static let windowWidth = "super.quick-chat.window.width"
+        static let windowHeight = "super.quick-chat.window.height"
         static let automaticallyCollapsesAgentWork =
             "super.quick-chat.automatically-collapses-agent-work"
         static let alwaysCollapsesAgentWork =

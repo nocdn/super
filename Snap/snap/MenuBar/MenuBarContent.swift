@@ -42,6 +42,14 @@ struct MenuBarContent: View {
             }
             .keyboardShortcut(settings.screenshotSelectionShortcut?.swiftUIShortcut)
 
+            Button("Repeat Last Area Capture") {
+                Task { await SystemScreenshotService.recaptureLastSelectionToClipboard() }
+            }
+            .keyboardShortcut(
+                settings.screenshotSelectionShortcut?.areaRecaptureVariant?.swiftUIShortcut
+            )
+            .disabled(state.lastAreaCapture == nil)
+
             Button("Screenshot Window") {
                 Task { await SystemScreenshotService.captureActiveWindowToClipboard() }
             }

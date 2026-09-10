@@ -143,6 +143,10 @@ final class AreaScreenshotController: NSObject {
         phase.id != nil || continuation != nil || !windows.isEmpty
     }
 
+    var hasActiveNonScreenshotSelection: Bool {
+        phase.id != nil && activePurpose != .screenshot
+    }
+
     private override init() {
         super.init()
     }
@@ -200,6 +204,11 @@ final class AreaScreenshotController: NSObject {
         guard phase.id == selection.id,
               selection.purpose == .recording else { return }
         tearDown(resumingWith: nil)
+    }
+
+    func cancelActiveScreenshotSelection() {
+        guard activePurpose == .screenshot, phase.id != nil else { return }
+        cancelCurrentSelection(logCancellation: false)
     }
 
     // MARK: - Lifecycle
@@ -355,6 +364,13 @@ final class AreaScreenshotController: NSObject {
             )
             screenshotFeedbackTrace = trace
             trace.mark(.mouseUp, at: mouseUpTimestamp)
+            if let capture = LastAreaCapture.remembered(
+                globalRect: rect,
+                displayFrame: activeScreen.frame,
+                displayID: activeScreen.displayID
+            ) {
+                AppState.shared.rememberAreaCapture(capture)
+            }
         }
 
         let flags = modifierFlags.intersection(.deviceIndependentFlagsMask)

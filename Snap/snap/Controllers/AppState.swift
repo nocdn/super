@@ -51,6 +51,7 @@ final class AppState: ObservableObject {
     private(set) var retiringHeldMeasurements: [HeldMeasurement] = []
     private(set) var retiringHeldMeasurementOpacities: [UUID: CGFloat] = [:]
     @Published private(set) var lastMeasurementSelection: CGRect?
+    @Published private(set) var lastAreaCapture: LastAreaCapture?
 
     // MARK: - Live overlay data
 
@@ -187,6 +188,16 @@ final class AppState: ObservableObject {
         if lastMeasurementSelection != selection {
             lastMeasurementSelection = selection
         }
+    }
+
+    func rememberAreaCapture(_ capture: LastAreaCapture) {
+        if lastAreaCapture != capture {
+            lastAreaCapture = capture
+        }
+    }
+
+    func clearLastAreaCapture() {
+        lastAreaCapture = nil
     }
 
     private func resetMeasurementState() {

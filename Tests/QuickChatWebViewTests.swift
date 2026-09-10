@@ -29,6 +29,7 @@ enum QuickChatWebViewTests {
                                 agentActivities: [.init(id: "search", kind: .search, title: "Search", details: [], status: .completed)])
         controller.model.chat.loadConversation(id: UUID(), messages: [user, reply], isSearchEnabled: false)
         waitJS(web, "document.querySelectorAll('.asset-icon img').length === 6", label: "original message SVG images")
+        check(bool(web, "!document.querySelector('.user-stack').classList.contains('entering') && !document.querySelector('.user-stack').getAnimations().length"), "restored user messages do not replay their entrance")
         check(bool(web, "(() => { const text = document.querySelector('.activity-text'); return text.value === 'Answered in 0s' && text.shadowRoot && !text.getAnimations().length && !text.shadowRoot.getAnimations().length; })()"), "restored activity text renders immediately without replaying a roll")
         // Decode and sample alpha from the actual SVGs in WebKit. This catches
         // blank/solid-square icons without snapshot files or reference images.
@@ -80,7 +81,36 @@ enum QuickChatWebViewTests {
         js(web, "[...document.querySelectorAll('.activity-header')].at(-1).click()")
         waitJS(web, "[...document.querySelectorAll('.activity-placeholder scritto-text')].at(-1)?.value === 'Response failed'", label: "errors never claim response prepared")
         checkDateTimeSettings()
+        checkEditGeometry(controller)
         print("Quick Chat SVG and code-block rendering tests passed")
+    }
+
+    static func checkEditGeometry(_ controller: QuickChatWebController) {
+        let web = controller.webView!
+        func beginEditing(_ text: String) {
+            let message = ChatMessage(role: .user, content: text)
+            controller.model.chat.loadConversation(id: UUID(), messages: [message], isSearchEnabled: false)
+            waitJS(web, "document.querySelector('.user-bubble')?.textContent === \(json(text))", label: "edit geometry fixture")
+            js(web, "(() => { const rect=document.querySelector('.user-bubble').getBoundingClientRect(); window.editStartWidth=rect.width; window.editStartHeight=rect.height; return true; })()")
+            click(web, ".user-actions [aria-label='Edit message']")
+            waitJS(web, "document.activeElement?.classList.contains('message-editor')", label: "edit geometry focus")
+            check(bool(web, "(() => { const rect=document.querySelector('.user-bubble').getBoundingClientRect(); return Math.abs(rect.width-window.editStartWidth)<.5 && Math.abs(rect.height-window.editStartHeight)<.5; })()"), "entering edit preserves the exact bubble size")
+        }
+
+        beginEditing("hey there")
+        input(web, selector: ".message-editor", value: "hey there with enough additional text to make this bubble wider")
+        waitJS(web, "document.querySelector('.user-bubble').getBoundingClientRect().width > window.editStartWidth + 100", label: "longer edit grows horizontally")
+        check(number(web, "document.querySelector('.user-bubble').getBoundingClientRect().width") <= 350, "edited bubble respects its width limit")
+        input(web, selector: ".message-editor", value: "hey")
+        waitJS(web, "Math.abs(document.querySelector('.user-bubble').getBoundingClientRect().width-window.editStartWidth)<.5", label: "shorter edit retains its original minimum width")
+        key(web, selector: ".message-editor", key: "Escape")
+
+        beginEditing("how do i get this type of date in TS?, Wed, 08 Sep 2026 15:40:00 GMT\n\nwhere i can provide a unix epoch time")
+        key(web, selector: ".message-editor", key: "Escape")
+    }
+
+    static func json(_ value: String) -> String {
+        String(data: try! JSONEncoder().encode(value), encoding: .utf8)!
     }
 
     static func checkDateTimeSettings() {
@@ -142,9 +172,13 @@ enum QuickChatWebViewTests {
     static func debugWindowPolicy() {
         let preferences = QuickChatPreferences.shared
         check(!preferences.isDebugModeEnabled && !preferences.alwaysKeepsWindowOpen, "debug settings default off")
+        check(preferences.windowWidth == .medium && preferences.windowHeight == .small
+              && preferences.windowSize == CGSize(width: 720, height: 480), "Quick Chat window defaults to Medium width and Small height")
         defer {
             preferences.isDebugModeEnabled = false
             preferences.alwaysKeepsWindowOpen = false
+            preferences.windowWidth = .medium
+            preferences.windowHeight = .small
         }
         let controller = OverlayPanelController()
         var dismissals = 0
@@ -159,6 +193,14 @@ enum QuickChatWebViewTests {
         window.orderBack(nil)
         defer { controller.hide() }
 
+        preferences.windowWidth = .medium
+        preferences.windowHeight = .large
+        wait("independent Quick Chat dimensions") {
+            window.frame.size == CGSize(width: 720, height: 640)
+        }
+        check(UserDefaults.standard.string(forKey: "super.quick-chat.window.width") == "medium"
+              && UserDefaults.standard.string(forKey: "super.quick-chat.window.height") == "large", "Quick Chat dimensions persist")
+
         preferences.alwaysKeepsWindowOpen = true
         check(controller.shouldDismissAfterApplicationResign(), "keep-open requires Debug mode")
         preferences.isDebugModeEnabled = true
@@ -169,7 +211,13 @@ enum QuickChatWebViewTests {
         webController.model.escape()
         controller.requestDismiss() // Shared by external-link/settings actions.
         pump(0.05)
-        check(dismissals == 0 && controller.isVisible, "panel focus loss and UI dismissal requests keep the window open")
+        check(dismissals == 0 && controller.isVisible, "unfocused Escape, focus loss and UI dismissal requests keep the window open")
+
+        window.makeKeyAndOrderFront(nil)
+        check(window.isKeyWindow, "test panel can receive focused Escape")
+        webController.model.escape()
+        pump(0.05)
+        check(dismissals == 1, "focused Escape dismisses the debug keep-open panel")
 
         // Exercise the actual shortcut toggle path without starting global input
         // monitoring or requesting Accessibility permissions.
@@ -182,7 +230,7 @@ enum QuickChatWebViewTests {
         preferences.alwaysKeepsWindowOpen = false
         check(controller.shouldDismissAfterApplicationResign(), "disabling keep-open restores focus dismissal")
         controller.requestDismiss()
-        check(dismissals == 1, "normal UI dismissal is restored")
+        check(dismissals == 2, "normal UI dismissal is restored")
         preferences.alwaysKeepsWindowOpen = true
         preferences.isDebugModeEnabled = false
         check(controller.shouldDismissAfterApplicationResign(), "disabling Debug mode deactivates its saved option")
@@ -248,11 +296,13 @@ enum QuickChatWebViewTests {
         model.toggleHistory()
         waitJS(web, "!document.querySelector('.chat-surface').inert", label: "return to chat")
         scroll(web, bottom: false)
+        waitJS(web, "(() => { const s=getComputedStyle(document.querySelector('#transcript')); return parseFloat(s.getPropertyValue('--fade-top')) < .05 && parseFloat(s.getPropertyValue('--fade-bottom')) > .95 && s.maskImage.split('linear-gradient').length === 3 && (String(s.maskComposite).includes('exclude') || String(s.webkitMaskComposite).includes('xor')); })()", label: "progressive top scroll mask")
         let reading = number(web, "document.querySelector('#transcript').scrollTop")
         pump(0.2)
         check(abs(number(web, "document.querySelector('#transcript').scrollTop") - reading) < 2, "idle scroll position")
         check(visible(web, first: true), "actual first message visible")
         scroll(web, bottom: true)
+        waitJS(web, "(() => { const s=getComputedStyle(document.querySelector('#transcript')); return parseFloat(s.getPropertyValue('--fade-top')) > .95 && parseFloat(s.getPropertyValue('--fade-bottom')) < .05; })()", label: "progressive bottom scroll mask")
         check(visible(web, first: false), "actual last message visible")
         rubberBandingDoesNotClamp(web)
 
@@ -276,8 +326,10 @@ enum QuickChatWebViewTests {
         // authoritative completion and pinning while reading older messages.
         streaming(controller, messages: messages)
         editAndQueueActions(controller)
+        shortResponsePosition(controller, messages: messages)
         attachmentActions(controller)
         historyDeleteUndo(controller)
+        firstMessageDoesNotAnimate(controller)
         print("Quick Chat React/WebKit tests passed")
     }
 
@@ -359,8 +411,12 @@ enum QuickChatWebViewTests {
             }
             input(web, selector: "#composer-input", value: "A new prompt")
             key(web, selector: "#composer-input", key: "Enter")
+            waitJS(web, "[...document.querySelectorAll('.user-stack')].at(-1)?.classList.contains('entering')", label: "new user message entrance")
+            check(bool(web, "(() => { const stack=[...document.querySelectorAll('.user-stack')].at(-1); const animation=stack.getAnimations()[0]; const timing=animation?.effect.getTiming(); const first=new DOMMatrix(animation?.effect.getKeyframes()[0]?.transform); return timing?.duration===450 && Math.abs(first.e+100)<.01 && getComputedStyle(stack).animationTimingFunction==='cubic-bezier(0.19, 1, 0.22, 1)'; })()"), "user message entrance matches the submission scroll timing")
             wait("live provider delta", timeout: 6) { model.chat.streamingAssistant?.displayedMessage.content.contains("const value") == true }
             waitJS(web, "[...document.querySelectorAll('.markdown [data-streamdown=strong]')].some(n=>n.textContent==='Live' && Number(getComputedStyle(n).fontWeight)>=600)", label: "Markdown before completion")
+            wait("new user message scrolls just below the first-message inset") { userAtSubmissionInset(web) }
+            check(number(web, "parseFloat(getComputedStyle(document.querySelector('.transcript-content')).getPropertyValue('--response-room'))") > 20, "streaming reserves room below the submitted message")
             check(bool(web, "[...document.querySelectorAll('.code-copy')].at(-1).disabled"), "incomplete code cannot be copied")
             check(bool(web, "window.retainedFirst === document.querySelector('[data-message-id]')"), "stream updates preserve earlier DOM")
             if away { scroll(web, bottom: false) }
@@ -372,6 +428,7 @@ enum QuickChatWebViewTests {
             released.withLock { $0 = true }
             wait("stream complete", timeout: 6) { !model.chat.isGenerating }
             waitJS(web, "[...document.querySelectorAll('.markdown')].at(-1).textContent.includes('Finished.')", label: "authoritative final answer")
+            waitJS(web, "parseFloat(getComputedStyle(document.querySelector('.transcript-content')).getPropertyValue('--response-room')) < 1", label: "completion removes temporary response room")
             check(bool(web, "![...document.querySelectorAll('.code-copy')].at(-1).disabled"), "finished code can be copied")
             checkCodeClipping(web)
             waitForSharpActions(web)
@@ -446,6 +503,13 @@ enum QuickChatWebViewTests {
         wait("held transport ready") { started.withLock { $0 } }
         scroll(web, bottom: true)
         waitJS(web, "[...document.querySelectorAll('.activity-text')].at(-1)?.value.startsWith('Preparing for ')", label: "live Scritto status")
+        js(web, "(() => { const header=[...document.querySelectorAll('.activity-header')].at(-1); if (header.getAttribute('aria-expanded') !== 'true') header.click(); return true; })()")
+        waitJS(web, "!![...document.querySelectorAll('.activity-panel')].at(-1)?.querySelector('.activity-placeholder .spinner')", label: "Preparing activity opens")
+        check(number(web, "[...document.querySelectorAll('.activity-placeholder .spinner')].at(-1)?.getBoundingClientRect().width") == 13, "Preparing uses the smaller activity spinner")
+        js(web, "[...document.querySelectorAll('.activity-header')].at(-1).click()")
+        waitJS(web, "[...document.querySelectorAll('.activity-header')].at(-1)?.getAttribute('aria-expanded') === 'false' && ![...document.querySelectorAll('.activity-panel')].at(-1)?.querySelector('.activity-steps')", label: "Preparing activity collapses")
+        js(web, "[...document.querySelectorAll('.activity-header')].at(-1).click()")
+        waitJS(web, "[...document.querySelectorAll('.activity-header')].at(-1)?.getAttribute('aria-expanded') === 'true' && !![...document.querySelectorAll('.activity-panel')].at(-1)?.querySelector('.activity-placeholder .spinner')", label: "Preparing activity expands")
         js(web, """
             (() => {
               window.workText = [...document.querySelectorAll('.activity-text')].at(-1);
@@ -493,6 +557,52 @@ enum QuickChatWebViewTests {
         stopped.withLock { $0 = true }
         check(model.chat.messages.last?.content == "Partial reply", "stop preserves received text")
         BlockNetwork.disarm()
+    }
+
+    static func shortResponsePosition(_ controller: QuickChatWebController, messages: [ChatMessage]) {
+        let model = controller.model, web = controller.webView!
+        model.chat.loadConversation(id: UUID(), messages: messages, isSearchEnabled: false)
+        waitJS(web, "document.querySelectorAll('[data-message-id]').length === \(messages.count)", label: "short-response fixture")
+        let released = OSAllocatedUnfairLock(initialState: false)
+        BlockNetwork.arm { loader in
+            loader.startSSE()
+            while !released.withLock({ $0 }) { usleep(10_000) }
+            complete(loader, text: "Short answer.")
+        }
+        input(web, selector: "#composer-input", value: "Give me a short answer")
+        key(web, selector: "#composer-input", key: "Enter")
+        wait("short response started") { model.chat.isGenerating }
+        wait("short-response user reaches its inset") { userAtSubmissionInset(web) }
+        check(number(web, "parseFloat(getComputedStyle(document.querySelector('.transcript-content')).getPropertyValue('--response-room'))") > 20, "short response reserves room while generating")
+        released.withLock { $0 = true }
+        wait("short response completed", timeout: 6) { !model.chat.isGenerating && model.chat.messages.last?.content == "Short answer." }
+        wait("short completed response stays near the top") { userAtSubmissionInset(web) }
+        check(number(web, "parseFloat(getComputedStyle(document.querySelector('.transcript-content')).getPropertyValue('--response-room'))") > 20, "short completed response keeps only its unused room")
+        BlockNetwork.disarm()
+    }
+
+    static func firstMessageDoesNotAnimate(_ controller: QuickChatWebController) {
+        let model = controller.model, web = controller.webView!
+        if model.isShowingHistory { model.toggleHistory() }
+        model.newChat(showsNotice: false)
+        let released = OSAllocatedUnfairLock(initialState: false)
+        BlockNetwork.arm { loader in
+            loader.startSSE()
+            while !released.withLock({ $0 }) { usleep(10_000) }
+            complete(loader, text: "First reply.")
+        }
+        input(web, selector: "#composer-input", value: "First prompt")
+        key(web, selector: "#composer-input", key: "Enter")
+        wait("first fresh message rendered") { model.chat.isGenerating && model.chat.messages.first?.content == "First prompt" }
+        waitJS(web, "document.querySelectorAll('.message.user').length === 1", label: "first fresh user message")
+        check(bool(web, "!document.querySelector('.user-stack').classList.contains('entering') && !document.querySelector('.user-stack').getAnimations().length"), "first fresh user message has no entrance motion")
+        released.withLock { $0 = true }
+        wait("first response completed", timeout: 6) { !model.chat.isGenerating }
+        BlockNetwork.disarm()
+    }
+
+    static func userAtSubmissionInset(_ web: WKWebView) -> Bool {
+        bool(web, "(() => { const viewport=document.querySelector('#transcript').getBoundingClientRect(); const content=document.querySelector('.transcript-content'); const user=[...document.querySelectorAll('.message.user')].at(-1).getBoundingClientRect(); return Math.abs(user.top-viewport.top-parseFloat(getComputedStyle(content).paddingTop)-8)<2; })()")
     }
 
     static func attachmentActions(_ controller: QuickChatWebController) {

@@ -10,12 +10,16 @@
   --color-ring: #0088ff;
 }
 
+@property --fade-top { syntax: "<number>"; inherits: false; initial-value: 0; }
+@property --fade-bottom { syntax: "<number>"; inherits: false; initial-value: 0; }
+@property --fade-left { syntax: "<number>"; inherits: false; initial-value: 0; }
+@property --fade-right { syntax: "<number>"; inherits: false; initial-value: 0; }
+
 :root { color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, sans-serif; font-size: 14px;
   --surface: #fff; --text: rgba(0,0,0,.85); --secondary: rgba(0,0,0,.50); --faint: rgba(0,0,0,.42);
   --code-bg: #f7f7f9; --border: #e5e5e6; --subtle: rgba(0,0,0,.055); --glass: rgba(255,255,255,.78);
   --code-panel-bg: #fff; --code-header-bg: #fafafa; --code-panel-border: #e4e4e7; --code-label: #737373;
   --popup: rgba(246,246,246,.97); --selection: rgba(0,0,0,.095);
-  --fade-start: 1; --fade-end: 1;
 }
 @media (prefers-color-scheme: dark) {
   :root { --surface: #1e1e1e; --text: rgba(255,255,255,.85); --secondary: rgba(255,255,255,.55); --faint: rgba(255,255,255,.42);
@@ -39,9 +43,28 @@ textarea { resize: none; margin: 0; -webkit-user-select: text; user-select: text
 .chat-surface.covered { opacity: 0; visibility: hidden; transition: opacity 80ms cubic-bezier(.26,.08,.25,1), visibility 0s 80ms; }
 /* Keep vertical edge bounce in the transcript instead of chaining to the locked page. */
 .transcript { flex: 1; min-height: 0; margin: 12px 4px 6px 0; overflow-x: hidden; overflow-y: auto; overflow-anchor: none; outline: none; overscroll-behavior-x: none; overscroll-behavior-y: contain; }
-.transcript-content { display: flex; flex-direction: column; gap: 22px; padding: 10px 21px 10px 22px; min-width: 0; }
-.scroll-fade { --depth: min(40px, 12%); mask-image: linear-gradient(to bottom, rgba(0,0,0,var(--fade-start)) 0, #000 var(--depth), #000 calc(100% - var(--depth)), rgba(0,0,0,var(--fade-end)) 100%); }
-.horizontal-fade { mask-image: linear-gradient(to right, rgba(0,0,0,var(--fade-start)) 0, #000 min(40px,12%), #000 max(calc(100% - 40px),88%), rgba(0,0,0,var(--fade-end)) 100%); }
+.transcript-content { --response-room: 0px; display: flex; flex-direction: column; gap: 22px; padding: 10px 21px calc(10px + var(--response-room)) 22px; min-width: 0; }
+/* Bálint's two-layer mask grows with scroll distance while keeping the scrollbar crisp. */
+.scroll-fade { --fade-top: 0; --fade-bottom: 0; --scroll-fade-width: 40px; --scroll-fade-range: 48px; --scroll-mask-width: calc(100% - 4px);
+  -webkit-mask-image: linear-gradient(to bottom,#fff,#fff),linear-gradient(to bottom,#fff,transparent calc(var(--fade-top)*var(--scroll-fade-width)),transparent calc(100% - var(--fade-bottom)*var(--scroll-fade-width)),#fff);
+  mask-image: linear-gradient(to bottom,#fff,#fff),linear-gradient(to bottom,#fff,transparent calc(var(--fade-top)*var(--scroll-fade-width)),transparent calc(100% - var(--fade-bottom)*var(--scroll-fade-width)),#fff);
+  -webkit-mask-composite: xor; mask-composite: exclude; -webkit-mask-size: 100% 100%,var(--scroll-mask-width) 100%; mask-size: 100% 100%,var(--scroll-mask-width) 100%;
+  -webkit-mask-position: center,left; mask-position: center,left; -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat; }
+.horizontal-fade { --fade-left: 0; --fade-right: 0; --scroll-fade-width: 40px; --scroll-fade-range: 48px; --scroll-mask-height: calc(100% - 4px);
+  -webkit-mask-image: linear-gradient(to right,#fff,#fff),linear-gradient(to right,#fff,transparent calc(var(--fade-left)*var(--scroll-fade-width)),transparent calc(100% - var(--fade-right)*var(--scroll-fade-width)),#fff);
+  mask-image: linear-gradient(to right,#fff,#fff),linear-gradient(to right,#fff,transparent calc(var(--fade-left)*var(--scroll-fade-width)),transparent calc(100% - var(--fade-right)*var(--scroll-fade-width)),#fff);
+  -webkit-mask-composite: xor; mask-composite: exclude; -webkit-mask-size: 100% 100%,100% var(--scroll-mask-height); mask-size: 100% 100%,100% var(--scroll-mask-height);
+  -webkit-mask-position: center,top; mask-position: center,top; -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat; }
+@supports (animation-timeline: scroll()) {
+  @keyframes scroll-fade-top { from { --fade-top: 0; } to { --fade-top: 1; } }
+  @keyframes scroll-fade-bottom { from { --fade-bottom: 1; } to { --fade-bottom: 0; } }
+  @keyframes scroll-fade-left { from { --fade-left: 0; } to { --fade-left: 1; } }
+  @keyframes scroll-fade-right { from { --fade-right: 1; } to { --fade-right: 0; } }
+  .scroll-fade { animation-name: scroll-fade-top,scroll-fade-bottom; animation-duration: auto; animation-timing-function: linear,linear;
+    animation-timeline: scroll(self y); animation-range: 0 var(--scroll-fade-range),calc(100% - var(--scroll-fade-range)) 100%; animation-fill-mode: both; }
+  .horizontal-fade { animation-name: scroll-fade-left,scroll-fade-right; animation-duration: auto; animation-timing-function: linear,linear;
+    animation-timeline: scroll(self x); animation-range: 0 var(--scroll-fade-range),calc(100% - var(--scroll-fade-range)) 100%; animation-fill-mode: both; }
+}
 /* Shared thin, inset scrollbars for transcripts, history, attachments and popovers. */
 ::-webkit-scrollbar { width: 2px; height: 2px; background: transparent; }
 ::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--secondary) 60%, transparent); border-radius: 8px; }
@@ -52,13 +75,14 @@ textarea { resize: none; margin: 0; -webkit-user-select: text; user-select: text
 .message { min-width: 0; overflow-wrap: anywhere; }
 .message.user { display: flex; justify-content: flex-end; padding-left: 48px; }
 .user-stack { max-width: 400px; min-width: 0; display: flex; flex-direction: column; align-items: flex-end; gap: 7px; }
+.user-stack.entering { animation: user-message-enter 450ms cubic-bezier(.19,1,.22,1) backwards; }
 .user-content { display: flex; align-items: center; justify-content: flex-end; gap: 12px; max-width: 400px; }
 .user-bubble { background: #f6f6f6; color: rgba(0,0,0,.88); border-radius: 18px; padding: 8px 12px; font-size: 14px; line-height: 17px; white-space: pre-wrap; max-width: 350px; min-width: 0; }
 .user-bubble.editing { padding: 0; }
-.edit-grid { display: grid; max-width: 350px; }
+.edit-grid { display: inline-grid; width: max-content; max-width: 350px; }
 .edit-mirror, .message-editor { grid-area: 1 / 1; padding: 8px 12px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 17px; }
 .edit-mirror { visibility: hidden; min-height: 33px; max-width: 350px; }
-.message-editor { width: 100%; height: 100%; overflow: hidden; color: rgba(0,0,0,.88); }
+.message-editor { width: 100%; min-width: 0; max-width: 100%; height: 100%; overflow: hidden; color: rgba(0,0,0,.88); }
 .user-actions { width: 38px; flex-shrink: 0; display: flex; justify-content: flex-end; gap: 7.2px; }
 .user-actions .action { opacity: 0; pointer-events: none; }
 .user-stack:hover .user-actions .action, .user-stack:focus-within .user-actions .action, .user-actions.editing .action { opacity: 1; pointer-events: auto; }
@@ -92,6 +116,7 @@ textarea { resize: none; margin: 0; -webkit-user-select: text; user-select: text
 .activity-steps { padding-top: 12px; }
 .activity-placeholder { display: flex; align-items: center; gap: 8px; }
 .prepared-icon { flex: 0 0 17px; }
+.activity-placeholder .spinner { width: 13px; height: 13px; flex-basis: 13px; }
 .activity-placeholder > .symbol, .activity-step > span > .symbol { width: 18px; height: 18px; flex-basis: 18px; }
 .activity-step { position: relative; display: flex; align-items: flex-start; gap: 9px; }
 .activity-step.connected { padding-bottom: 22px; }
@@ -234,8 +259,10 @@ textarea { resize: none; margin: 0; -webkit-user-select: text; user-select: text
 .markdown hr { margin: 24px 0; border: 0; height: 3px; background: var(--border); }
 .markdown .katex-display { overflow-x: auto; overflow-y: hidden; }
 @keyframes action-enter { from { opacity: 0; filter: blur(1.2px); transform: scale(.98); } to { opacity: 1; filter: none; transform: none; } }
+@keyframes user-message-enter { from { transform: translateX(-100px); } }
 @keyframes phase-enter { from { opacity: .3; filter: blur(1px); transform: translateY(2px); } to { opacity: 1; filter: none; transform: none; } }
 @keyframes history-enter { from { opacity: 0; } to { opacity: 1; } }
 @keyframes loader-fade { from { opacity: 1; } to { opacity: .15; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: 0ms !important; animation-delay: 0ms !important; transition-duration: 0ms !important; } }
 @media (prefers-reduced-motion: reduce) { .spinner path { animation: none !important; opacity: .6; } }
+@media (prefers-reduced-motion: reduce) { .scroll-fade, .horizontal-fade { animation-duration: auto !important; } }

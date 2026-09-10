@@ -20,6 +20,7 @@ enum ScreenshotDeliveryService {
         allowsAutomaticSave: Bool = true,
         feedbackTrace: ScreenshotFeedbackTrace? = nil
     ) async throws {
+        try Task.checkCancellation()
         let settings = AppSettings.shared
         let shouldCopy = forceCopyToClipboard || settings.pictureAutomaticallyCopies
         var didSave = false
@@ -55,6 +56,7 @@ enum ScreenshotDeliveryService {
                         fileNameStem: fileNameStem
                     )
                 }.value
+                try Task.checkCancellation()
                 didSave = true
                 SnapLog.info(.capture, "automatically saved \(destination.lastPathComponent)")
             } catch {
@@ -63,6 +65,7 @@ enum ScreenshotDeliveryService {
         }
 
         let previewPlacement = settings.picturePreviewPlacement
+        try Task.checkCancellation()
         if previewPlacement != .disabled {
             ScreenshotPreviewController.shared.present(
                 image,

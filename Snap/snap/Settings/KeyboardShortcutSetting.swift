@@ -33,6 +33,24 @@ struct SnapKeyboardShortcutSettingRow: View {
                    HotkeyManager.isReservedMeasurementHistoryShortcut(shortcut) {
                     return "Reserved for measurement undo and redo."
                 }
+                if action == .screenshotSelection,
+                   let shortcut,
+                   shortcut.areaRecaptureVariant == nil {
+                    return "Option is reserved for repeating the last captured area."
+                }
+                if let shortcut,
+                   action != .screenshotSelection,
+                   shortcut == settings.screenshotSelectionShortcut?.areaRecaptureVariant {
+                    return "Reserved for repeating the last captured area."
+                }
+                if action == .screenshotSelection,
+                   let repeated = shortcut?.areaRecaptureVariant,
+                   let conflict = settings.actionUsingShortcut(
+                       repeated,
+                       excluding: .screenshotSelection
+                   ) {
+                    return "Its Option variant is already used by \(conflict.title)."
+                }
                 if let shortcut,
                    let conflict = settings.actionUsingShortcut(shortcut, excluding: action) {
                     return "Already used by \(conflict.title)."

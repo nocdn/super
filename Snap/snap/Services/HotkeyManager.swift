@@ -19,6 +19,7 @@ final class HotkeyManager {
     private var appResignObserver: NSObjectProtocol?
     private var carbonEventHandler: EventHandlerRef?
     private var configuredHotKeys: [AppShortcutAction: EventHotKeyRef] = [:]
+    private var areaRecaptureHotKey: EventHotKeyRef?
     private var alternateRecordingFormatHotKey: EventHotKeyRef?
     private var configuredActionSuppressedForAlternate: AppShortcutAction?
     private var escapeHotKey: EventHotKeyRef?
@@ -53,6 +54,7 @@ final class HotkeyManager {
     private static let postSelectionRecordHotKeyID: UInt32 = 11
     private static let postSelectionSaveHotKeyID: UInt32 = 12
     private static let postSelectionAnnotatedHotKeyID: UInt32 = 13
+    private static let areaRecaptureHotKeyID: UInt32 = 22
 #if DEBUG
     private static let customConversionTestHotKeyID: UInt32 = 21
 #endif
@@ -438,6 +440,13 @@ final class HotkeyManager {
              Self.postSelectionSaveHotKeyID,
              Self.postSelectionAnnotatedHotKeyID:
             performPostSelectionHotKey(eventHotKeyID.id)
+        case Self.areaRecaptureHotKeyID:
+            guard !ColorSamplerService.shared.isActive else {
+                NSSound.beep()
+                return noErr
+            }
+            SnapLog.info(.hotkey, "Option variant repeated last area capture")
+            Task { await SystemScreenshotService.recaptureLastSelectionToClipboard() }
         default:
             return OSStatus(eventNotHandledErr)
         }
@@ -516,6 +525,7 @@ final class HotkeyManager {
         for action in AppShortcutAction.allCases where action != .alternateRecordingFormat {
             registerConfiguredHotKey(action)
         }
+        registerAreaRecaptureHotKey()
     }
 
     private func registerConfiguredHotKey(_ action: AppShortcutAction) {
@@ -533,6 +543,28 @@ final class HotkeyManager {
             label: "\(shortcut.displayString) \(action.title)"
         ) else { return }
         configuredHotKeys[action] = hotKey
+    }
+
+    private func registerAreaRecaptureHotKey() {
+        guard areaRecaptureHotKey == nil,
+              let shortcut = AppSettings.shared.screenshotSelectionShortcut?.areaRecaptureVariant
+        else { return }
+        guard AppSettings.shared.actionUsingShortcut(
+            shortcut,
+            excluding: .screenshotSelection
+        ) == nil else {
+            SnapLog.warning(
+                .hotkey,
+                "\(shortcut.displayString) repeat last area conflicts with another shortcut"
+            )
+            return
+        }
+        areaRecaptureHotKey = registerCarbonHotKey(
+            keyCode: shortcut.keyCode,
+            modifiers: shortcut.carbonModifiers,
+            id: Self.areaRecaptureHotKeyID,
+            label: "\(shortcut.displayString) repeat last area capture"
+        )
     }
 
     private func updateAlternateRecordingFormatRegistration() {
@@ -584,6 +616,10 @@ final class HotkeyManager {
     }
 
     private func unregisterConfiguredHotKeys() {
+        if let areaRecaptureHotKey {
+            UnregisterEventHotKey(areaRecaptureHotKey)
+            self.areaRecaptureHotKey = nil
+        }
         for hotKey in configuredHotKeys.values {
             UnregisterEventHotKey(hotKey)
         }

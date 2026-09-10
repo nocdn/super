@@ -40,9 +40,12 @@ npm run build
 - A restricted scheme handler serves bundled assets, existing SF Symbols and
   native-generated thumbnails of current attachments. CSP blocks network,
   frames, forms and scripts in generated Markdown
-- CSS preserves the 600×480 layout with a simple bordered composer, subtle shadow,
+- CSS defaults to 720×480 with a simple bordered composer, subtle shadow,
   custom SVG spinners and thin inset scrollbars. Lisse smooths code-panel corners
   and draws their borders; Scritto animates activity labels and elapsed counters
+- Width and height can independently use Small, Medium or Large settings; Small width
+  retains the original 600px size. Progressive
+  scroll-position masks preserve the scrollbar and use a JavaScript fallback
 - Optional native `get_date_time` tooling is controlled from Quick Chat settings,
   independently of web search. Debug settings can keep the panel open until Cmd+Cmd
 

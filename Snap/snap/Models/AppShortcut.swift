@@ -68,7 +68,7 @@ nonisolated enum AppShortcutAction: String, CaseIterable, Identifiable, Sendable
         case .screenshotScreen:
             return "Keyboard shortcut to capture the entire screen."
         case .screenshotSelection:
-            return "Keyboard shortcut to select an area to capture."
+            return "Keyboard shortcut to select an area to capture. Add Option to repeat the last area."
         case .screenshotWindow:
             return "Keyboard shortcut to capture the active window."
         case .screenshotPage:

@@ -12,6 +12,9 @@ import ScreenCaptureKit
 
 @MainActor
 enum SystemScreenshotService {
+    private static var areaCaptureTask: Task<Void, Never>?
+    private static var areaCaptureGeneration = 0
+
     /// Full display under the mouse (or main display) → clipboard. No UI.
     static func captureScreenToClipboard() async {
         let pickerLease = ColorPickerSession.shared.beginCaptureLease()
@@ -48,9 +51,46 @@ enum SystemScreenshotService {
 
     /// Custom direct-manipulation selection → clipboard + preview.
     static func captureSelectionToClipboard() async {
+        await startAreaCapture(repeatsLastArea: false)
+    }
+
+    /// Fresh pixels from the last area selection → the normal flash and preview.
+    static func recaptureLastSelectionToClipboard() async {
+        await startAreaCapture(repeatsLastArea: true)
+    }
+
+    private static func startAreaCapture(repeatsLastArea: Bool) async {
+        if repeatsLastArea,
+           (AreaScreenshotController.shared.hasActiveNonScreenshotSelection
+                || MeasurementSession.shared.isSelectionRecordingActive
+                || FullScreenRecordingService.shared.isActive) {
+            NSSound.beep()
+            SnapLog.warning(.capture, "repeat area capture ignored during active OCR or recording")
+            return
+        }
+        areaCaptureTask?.cancel()
+        AreaScreenshotController.shared.cancelActiveScreenshotSelection()
+        areaCaptureGeneration &+= 1
+        let generation = areaCaptureGeneration
+        let task = Task { @MainActor in
+            if repeatsLastArea {
+                await performLastAreaRecapture()
+            } else {
+                await performSelectionCapture()
+            }
+        }
+        areaCaptureTask = task
+        await task.value
+        if areaCaptureGeneration == generation {
+            areaCaptureTask = nil
+        }
+    }
+
+    private static func performSelectionCapture() async {
         let focusRestoration = prepareMeasurementSession()
         defer { focusRestoration?.restore() }
         guard await ensurePermission() else { return }
+        guard !Task.isCancelled else { return }
         let frozenDisplays: [AreaScreenshotController.FrozenDisplay]
         if AppSettings.shared.freezeScreenWhileSelectingArea {
             // Capture the desktop in the same inactive-app state shown during
@@ -60,6 +100,7 @@ enum SystemScreenshotService {
         } else {
             frozenDisplays = []
         }
+        guard !Task.isCancelled else { return }
         guard let selection = await AreaScreenshotController.shared.selectRegion(
             frozenDisplays: frozenDisplays
         ) else {
@@ -72,6 +113,7 @@ enum SystemScreenshotService {
         }
 
         do {
+            try Task.checkCancellation()
             let image: CGImage
             if let frozenImage = selection.frozenImage {
                 image = frozenImage
@@ -92,6 +134,7 @@ enum SystemScreenshotService {
                     displayID: selection.displayID
                 )
             }
+            try Task.checkCancellation()
             try await ScreenshotDeliveryService.deliver(
                 image,
                 from: selection.rect,
@@ -101,8 +144,63 @@ enum SystemScreenshotService {
                 .capture,
                 "selection capture delivered \(image.width)×\(image.height) \(SnapLog.r(selection.rect))"
             )
+        } catch is CancellationError {
+            SnapLog.info(.capture, "selection capture superseded")
         } catch {
             SnapLog.error(.capture, "selection capture failed: \(error.localizedDescription)")
+        }
+    }
+
+    private static func performLastAreaRecapture() async {
+        guard !ColorSamplerService.shared.isActive else {
+            NSSound.beep()
+            return
+        }
+        guard let lastArea = AppState.shared.lastAreaCapture else {
+            NSSound.beep()
+            SnapLog.warning(.capture, "repeat area capture: no previous selection")
+            return
+        }
+        let focusRestoration = prepareMeasurementSession()
+        defer { focusRestoration?.restore() }
+        guard await ensurePermission(), !Task.isCancelled else { return }
+
+        do {
+            let target = try await captureLastArea(
+                lastArea,
+                showsCursor: showsSystemCursor
+            )
+            try Task.checkCancellation()
+            let image = HeldMeasurementScreenshotRenderer.compositingPersistentChrome(
+                target.image,
+                captureFrame: target.rect,
+                displayFrame: target.screen.frame,
+                displayID: lastArea.displayID
+            )
+            try Task.checkCancellation()
+            // ScreenshotPreviewController supplies the same white source flash
+            // and corner transition used after a manual area selection.
+            try await ScreenshotDeliveryService.deliver(
+                image,
+                from: target.rect,
+                on: target.screen
+            )
+            SnapLog.info(
+                .capture,
+                "repeat area capture delivered \(image.width)×\(image.height) "
+                    + SnapLog.r(target.rect)
+            )
+        } catch is CancellationError {
+            SnapLog.info(.capture, "repeat area capture superseded")
+        } catch let error as ScreenshotError {
+            if case .noDisplay = error {
+                AppState.shared.clearLastAreaCapture()
+            } else if case .invalidRegion = error {
+                AppState.shared.clearLastAreaCapture()
+            }
+            SnapLog.error(.capture, "repeat area capture failed: \(error.localizedDescription)")
+        } catch {
+            SnapLog.error(.capture, "repeat area capture failed: \(error.localizedDescription)")
         }
     }
 
@@ -767,6 +865,52 @@ enum SystemScreenshotService {
             contentFilter: filter,
             configuration: config
         )
+    }
+
+    private static func captureLastArea(
+        _ area: LastAreaCapture,
+        showsCursor: Bool
+    ) async throws -> (image: CGImage, rect: CGRect, screen: NSScreen) {
+        let content = try await SCShareableContent.excludingDesktopWindows(
+            false,
+            onScreenWindowsOnly: false
+        )
+        guard let screen = NSScreen.screens.first(where: {
+            $0.displayID == area.displayID
+        }), let rect = area.globalRect(on: screen.frame) else {
+            throw ScreenshotError.invalidRegion
+        }
+        guard let display = content.displays.first(where: {
+            $0.displayID == area.displayID
+        }) else {
+            throw ScreenshotError.noDisplay
+        }
+
+        let filter = SCContentFilter(
+            display: display,
+            excludingWindows: windowsToExclude(from: content)
+        )
+        let sourceRect = ScreenGeometry.quartzSourceRect(for: rect, on: screen)
+        let scale = screen.backingScaleFactor
+        let config = makeStreamConfiguration(
+            width: max(1, Int((sourceRect.width * scale).rounded())),
+            height: max(1, Int((sourceRect.height * scale).rounded())),
+            showsCursor: showsCursor
+        )
+        config.sourceRect = sourceRect
+        let image = try await SCScreenshotManager.captureImage(
+            contentFilter: filter,
+            configuration: config
+        )
+
+        guard let currentScreen = NSScreen.screens.first(where: {
+            $0.displayID == area.displayID
+        }), currentScreen.frame == screen.frame,
+              currentScreen.backingScaleFactor == scale,
+              area.globalRect(on: currentScreen.frame) == rect else {
+            throw ScreenshotError.invalidRegion
+        }
+        return (image, rect, currentScreen)
     }
 
     private static func captureWindow(
