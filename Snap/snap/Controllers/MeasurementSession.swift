@@ -59,6 +59,7 @@ private actor EdgeDetectionService {
 private struct MeasurementClickCandidate {
     let frame: OverlayFrame
     let visibleAxes: MeasurementRayAxes
+    let tolerance: MeasurementTolerance
 }
 
 private struct HeldPillFallbackClickCandidate {
@@ -87,6 +88,17 @@ final class MeasurementSession: NSObject, ObservableObject {
     private var toleranceScrollAccumulator: CGFloat = 0
     private var toleranceScrollGestureHandled = false
     private var toleranceScrubFeedbackTask: Task<Void, Never>?
+    private var toleranceScrollTarget: UUID?
+    private var toleranceScrollGestureActive = false
+    private var heldOptionKeyState = HeldMeasurementOptionKeyState()
+    private var heldOptionTimer: Timer?
+    private var lastObservedHeldOptionPressed: Bool?
+    private var heldMeasurementEditTasks: [UUID: Task<Void, Never>] = [:]
+    private var pendingHeldMeasurements: [UUID: HeldMeasurement] = [:]
+    private var heldToleranceFeedbackTasks: [UUID: Task<Void, Never>] = [:]
+#if DEBUG
+    private var heldMeasurementTestBuffer: PixelBuffer?
+#endif
     @Published private var selectionRecordingPhase = SelectionRecordingPhase.idle {
         didSet { HotkeyManager.shared.recordingStateDidChange() }
     }
@@ -132,6 +144,7 @@ final class MeasurementSession: NSObject, ObservableObject {
     private var selectionFadeAnimation: ScalarDisplayAnimation?
     private var snapChromeAnimation: ScalarDisplayAnimation?
     private var rayCapAnimation: ScalarDisplayAnimation?
+    private var heldRayCapAnimations: [UUID: ScalarDisplayAnimation] = [:]
     private var horizontalRayAnimation: ScalarDisplayAnimation?
     private var verticalRayAnimation: ScalarDisplayAnimation?
     private var transientChromeAnimation: ScalarDisplayAnimation?
@@ -184,6 +197,8 @@ final class MeasurementSession: NSObject, ObservableObject {
     func start(restoredSelection: CGRect? = nil) {
         guard !isRunning else { return }
         isRunning = true
+        heldOptionKeyState = HeldMeasurementOptionKeyState()
+        _ = heldOptionKeyState.update(isPressed: NSEvent.modifierFlags.contains(.option), hoveredMeasurementID: nil)
         isRestoredSelectionMode = restoredSelection != nil
         sessionRevision += 1
         toleranceRevision += 1
@@ -232,6 +247,10 @@ final class MeasurementSession: NSObject, ObservableObject {
         guard isRunning else { return }
         let hadSelectionRecording = selectionRecordingPhase != .idle
         isRunning = false
+        heldOptionTimer?.invalidate()
+        heldOptionTimer = nil
+        lastObservedHeldOptionPressed = nil
+        cancelHeldMeasurementEdits()
         isRestoredSelectionMode = false
         sessionRevision += 1
         isLiveMeasurementActive = false
@@ -407,7 +426,7 @@ final class MeasurementSession: NSObject, ObservableObject {
         isRayCapRevealPending = false
         clearExpandableSelection()
         removeMouseMonitors()
-        if heldMeasurementRemovalAnimations.isEmpty {
+        if !hasActiveDisplayAnimation {
             overlayController.stopDisplayLink()
         }
 
@@ -985,8 +1004,7 @@ final class MeasurementSession: NSObject, ObservableObject {
             }
         }
         localScrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
-            self?.handleToleranceScroll(event)
-            return event
+            self?.handleToleranceScroll(event) == true ? nil : event
         }
     }
 
@@ -1005,27 +1023,41 @@ final class MeasurementSession: NSObject, ObservableObject {
         toleranceScrollResetTask = nil
         toleranceScrollAccumulator = 0
         toleranceScrollGestureHandled = false
+        toleranceScrollGestureActive = false
+        toleranceScrollTarget = nil
         toleranceScrubFeedbackTask?.cancel()
         toleranceScrubFeedbackTask = nil
     }
 
-    private func handleToleranceScroll(_ event: NSEvent) {
+    @discardableResult
+    func handleToleranceScroll(_ event: NSEvent, heldMeasurementID: UUID? = nil) -> Bool {
         guard isRunning,
-              isLiveMeasurementActive,
-              !isRestoredSelectionMode,
               !isEscapeTransitioning,
-              !isStartingSelectionRecording,
-              !isFinalizingSelectionRecording,
-              !AppState.shared.isRecordingSelection else { return }
+              !isSelectionRecordingActive,
+              !overlayController.isMenuOpen else { return false }
+
+        let hoveredID = heldMeasurementID ?? self.heldMeasurementID(at: NSEvent.mouseLocation)
+        if !event.hasPreciseScrollingDeltas || event.phase.contains(.began) || !toleranceScrollGestureActive {
+            if toleranceScrollTarget != hoveredID {
+                toleranceScrollAccumulator = 0
+                toleranceScrollGestureHandled = false
+            }
+            toleranceScrollTarget = hoveredID
+        }
+        let target = toleranceScrollTarget
+        guard target != nil || (isLiveMeasurementActive && !isRestoredSelectionMode) else { return false }
+        toleranceScrollGestureActive = event.hasPreciseScrollingDeltas
+        scheduleToleranceScrollReset()
 
         if AppSettings.shared.scrollToScrubTolerances {
-            handleContinuousToleranceScroll(event)
+            handleContinuousToleranceScroll(event, heldMeasurementID: target)
         } else {
-            handleDiscreteToleranceScroll(event)
+            handleDiscreteToleranceScroll(event, heldMeasurementID: target)
         }
+        return target != nil
     }
 
-    private func handleDiscreteToleranceScroll(_ event: NSEvent) {
+    private func handleDiscreteToleranceScroll(_ event: NSEvent, heldMeasurementID: UUID?) {
         if event.phase.contains(.began) {
             toleranceScrollAccumulator = 0
             toleranceScrollGestureHandled = false
@@ -1036,14 +1068,13 @@ final class MeasurementSession: NSObject, ObservableObject {
 
         if !event.hasPreciseScrollingDeltas {
             if rawY < 0 {
-                makeToleranceStricter()
+                adjustTolerance(by: 1, heldMeasurementID: heldMeasurementID)
             } else {
-                makeToleranceMoreLenient()
+                adjustTolerance(by: -1, heldMeasurementID: heldMeasurementID)
             }
             return
         }
 
-        scheduleToleranceScrollReset()
         guard !toleranceScrollGestureHandled else { return }
 
         toleranceScrollAccumulator += rawY
@@ -1051,15 +1082,15 @@ final class MeasurementSession: NSObject, ObservableObject {
 
         toleranceScrollGestureHandled = true
         if toleranceScrollAccumulator < 0 {
-            makeToleranceStricter()
+            adjustTolerance(by: 1, heldMeasurementID: heldMeasurementID)
         } else {
-            makeToleranceMoreLenient()
+            adjustTolerance(by: -1, heldMeasurementID: heldMeasurementID)
         }
     }
 
     /// Continuous mode: allow multiple steps per gesture so the full 1…100
     /// range can be scrubbed fluidly.
-    private func handleContinuousToleranceScroll(_ event: NSEvent) {
+    private func handleContinuousToleranceScroll(_ event: NSEvent, heldMeasurementID: UUID?) {
         if event.phase.contains(.began) {
             toleranceScrollAccumulator = 0
         }
@@ -1068,24 +1099,19 @@ final class MeasurementSession: NSObject, ObservableObject {
         guard abs(rawY) > abs(event.scrollingDeltaX), abs(rawY) > 0 else { return }
 
         if !event.hasPreciseScrollingDeltas {
-            adjustTolerance(by: rawY < 0 ? 1 : -1)
+            adjustTolerance(by: rawY < 0 ? 1 : -1, heldMeasurementID: heldMeasurementID)
             return
         }
 
         toleranceScrollAccumulator += rawY
-        var stepped = false
         while abs(toleranceScrollAccumulator) >= continuousToleranceScrollThreshold {
             if toleranceScrollAccumulator < 0 {
-                adjustTolerance(by: 1)
+                adjustTolerance(by: 1, heldMeasurementID: heldMeasurementID)
                 toleranceScrollAccumulator += continuousToleranceScrollThreshold
             } else {
-                adjustTolerance(by: -1)
+                adjustTolerance(by: -1, heldMeasurementID: heldMeasurementID)
                 toleranceScrollAccumulator -= continuousToleranceScrollThreshold
             }
-            stepped = true
-        }
-        if stepped {
-            scheduleToleranceScrollReset()
         }
     }
 
@@ -1097,6 +1123,8 @@ final class MeasurementSession: NSObject, ObservableObject {
             self.toleranceScrollResetTask = nil
             self.toleranceScrollAccumulator = 0
             self.toleranceScrollGestureHandled = false
+            self.toleranceScrollGestureActive = false
+            self.toleranceScrollTarget = nil
         }
     }
 
@@ -1192,7 +1220,8 @@ final class MeasurementSession: NSObject, ObservableObject {
                 frame.includesRayCaps = state.showsRayCaps && frame.includesRayCaps
                 return MeasurementClickCandidate(
                     frame: frame,
-                    visibleAxes: state.visibleRayAxes
+                    visibleAxes: state.visibleRayAxes,
+                    tolerance: state.measurementTolerance
                 )
             }
 
@@ -1271,7 +1300,8 @@ final class MeasurementSession: NSObject, ObservableObject {
                     if let candidate, candidate.frame.bounds != nil {
                         state.pinSnapMeasurement(
                             candidate.frame,
-                            visibleAxes: candidate.visibleAxes
+                            visibleAxes: candidate.visibleAxes,
+                            tolerance: candidate.tolerance
                         )
                         SnapLog.info(
                             .session,
@@ -1400,6 +1430,7 @@ final class MeasurementSession: NSObject, ObservableObject {
     func measurementEditStateDidChange() {
         guard isRunning else { return }
         let state = AppState.shared
+        updateHeldOptionMonitor()
         let restoredIDs = state.retiringHeldMeasurements.compactMap { measurement in
             state.heldMeasurements.contains(where: { $0.id == measurement.id })
                 ? measurement.id
@@ -1435,6 +1466,7 @@ final class MeasurementSession: NSObject, ObservableObject {
             || selectionFadeAnimation != nil
             || snapChromeAnimation != nil
             || rayCapAnimation != nil
+            || !heldRayCapAnimations.isEmpty
             || horizontalRayAnimation != nil
             || verticalRayAnimation != nil
             || transientChromeAnimation != nil
@@ -1475,7 +1507,191 @@ final class MeasurementSession: NSObject, ObservableObject {
         requestOverlayRender()
     }
 
-    private func adjustTolerance(by offset: Int) {
+    private var canEditHeldMeasurements: Bool {
+        isRunning && !isEscapeTransitioning && !isSelectionRecordingActive
+            && !AppState.shared.isDraggingSelection && !overlayController.isMenuOpen
+    }
+
+    private func updateHeldOptionMonitor() {
+        guard isRunning, !AppState.shared.heldMeasurements.isEmpty else {
+            heldOptionTimer?.invalidate()
+            heldOptionTimer = nil
+            lastObservedHeldOptionPressed = nil
+            return
+        }
+        guard heldOptionTimer == nil else { return }
+        // Nonactivating pills cannot rely on receiving modifier events while
+        // another app owns keyboard focus. Keep this alive after live mode exits.
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.pollHeldOptionFlags() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        heldOptionTimer = timer
+    }
+
+    private func pollHeldOptionFlags(_ flags: NSEvent.ModifierFlags? = nil, at point: CGPoint? = nil) {
+        let flags = flags ?? NSEvent.modifierFlags
+        guard flags.contains(.option) != lastObservedHeldOptionPressed else { return }
+        handleHeldMeasurementOptionFlags(
+            flags, allowsEditing: HotkeyManager.shared.allowsHeldMeasurementEditing, at: point
+        )
+    }
+
+    func handleHeldMeasurementOptionFlags(
+        _ flags: NSEvent.ModifierFlags,
+        allowsEditing: Bool,
+        at point: CGPoint? = nil
+    ) {
+        lastObservedHeldOptionPressed = flags.contains(.option)
+        let hoveredID = allowsEditing && canEditHeldMeasurements
+            ? heldMeasurementID(at: point ?? NSEvent.mouseLocation) : nil
+        guard let id = heldOptionKeyState.update(
+            isPressed: flags.contains(.option), hoveredMeasurementID: hoveredID
+        ), var measurement = editableHeldMeasurement(id: id) else { return }
+        SnapLog.notice(.measure, "held Option toggle id=\(id) caps=\(!measurement.drawsRayCaps)")
+        measurement.toggleRayCaps()
+        remeasureHeldMeasurement(measurement)
+    }
+
+    private func editableHeldMeasurement(id: UUID) -> HeldMeasurement? {
+        guard canEditHeldMeasurements,
+              let current = AppState.shared.heldMeasurements.first(where: { $0.id == id }) else { return nil }
+        return pendingHeldMeasurements[id] ?? current
+    }
+
+    private func adjustHeldMeasurementTolerance(id: UUID, by offset: Int) {
+        guard var measurement = editableHeldMeasurement(id: id) else { return }
+        var current = measurement.tolerance
+        if AppSettings.shared.scrollToScrubTolerances, !current.isContinuous {
+            current = .scrubbing(Int(current.edgeThreshold.rounded()))
+        } else if !AppSettings.shared.scrollToScrubTolerances, current.isContinuous {
+            current = .defaultLevel
+        }
+        let next = current.stepped(by: offset)
+        showHeldToleranceFeedback(next.displayName, id: id)
+        guard next != measurement.tolerance else { return }
+        measurement.tolerance = next
+        if !next.isContinuous {
+            NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+        }
+        remeasureHeldMeasurement(measurement)
+    }
+
+    private func showHeldToleranceFeedback(_ text: String, id: UUID) {
+        AppState.shared.heldMeasurementToleranceFeedback[id] = text
+        requestOverlayRender()
+        heldToleranceFeedbackTasks[id]?.cancel()
+        heldToleranceFeedbackTasks[id] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.heldToleranceFeedbackTasks[id] = nil
+            AppState.shared.heldMeasurementToleranceFeedback[id] = nil
+            self.requestOverlayRender()
+        }
+    }
+
+    private func remeasureHeldMeasurement(_ desired: HeldMeasurement) {
+        let state = AppState.shared
+        guard canEditHeldMeasurements,
+              let original = state.heldMeasurements.first(where: { $0.id == desired.id }),
+              let target = DisplayCaptureTarget.containing(desired.detectionOrigin) else { return }
+#if DEBUG
+        if heldMeasurementTestBuffer == nil { activateForHeldMeasurementInteraction() }
+#else
+        activateForHeldMeasurementInteraction()
+#endif
+        let revision = sessionRevision
+        let guides = state.guides
+        let excludedWindows = CaptureExclusionRegistry.shared.windowNumbers
+        pendingHeldMeasurements[desired.id] = desired
+        SnapLog.notice(.measure, "held edit requested id=\(desired.id) tolerance=\(desired.tolerance.displayName) caps=\(desired.drawsRayCaps) live=\(isLiveMeasurementActive)")
+        // Finish the in-flight capture instead of cancelling it on every scroll
+        // tick. Detection then uses the newest requested settings on those pixels.
+        guard heldMeasurementEditTasks[desired.id] == nil else { return }
+        heldMeasurementEditTasks[desired.id] = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if !Task.isCancelled {
+                    self.heldMeasurementEditTasks[desired.id] = nil
+                    self.pendingHeldMeasurements[desired.id] = nil
+                }
+            }
+            if let configuration = self.captureConfigurationTask { await configuration.value }
+            guard !Task.isCancelled else { return }
+            let buffer: PixelBuffer?
+#if DEBUG
+            if let testBuffer = self.heldMeasurementTestBuffer {
+                buffer = testBuffer
+            } else {
+                buffer = await ScreenCaptureService.shared.buffer(
+                    for: target, forceRefresh: false, allowStaleWhileRefreshing: false,
+                    excludingWindowNumbers: excludedWindows
+                )
+            }
+#else
+            buffer = await ScreenCaptureService.shared.buffer(
+                for: target, forceRefresh: false, allowStaleWhileRefreshing: false,
+                excludingWindowNumbers: excludedWindows
+            )
+#endif
+            guard !Task.isCancelled else { return }
+            guard let buffer else {
+                SnapLog.warning(.measure, "held edit capture failed id=\(desired.id)")
+                state.showToast("Could not refresh this measurement")
+                return
+            }
+            var expectedOriginal = original
+            while let latest = self.pendingHeldMeasurements[desired.id] {
+                let frame = await EdgeDetectionService.shared.measure(
+                    at: latest.detectionOrigin,
+                    in: buffer,
+                    guides: guides,
+                    tolerance: latest.tolerance,
+                    includeRayCaps: latest.drawsRayCaps
+                )
+                guard !Task.isCancelled else { return }
+                guard self.isRunning, self.sessionRevision == revision,
+                      !self.isEscapeTransitioning, !self.isSelectionRecordingActive,
+                      state.guides == guides,
+                      state.heldMeasurements.contains(expectedOriginal) else {
+                    SnapLog.notice(.measure, "held edit discarded id=\(desired.id) session=\(self.sessionRevision == revision) original=\(state.heldMeasurements.contains(expectedOriginal))")
+                    return
+                }
+                guard let updated = latest.remeasured(with: frame) else {
+                    state.showToast("Could not refresh this measurement")
+                    return
+                }
+                if expectedOriginal.drawsRayCaps != updated.drawsRayCaps {
+                    self.animateHeldRayCaps(from: expectedOriginal, to: updated)
+                }
+                state.replaceHeldMeasurement(expectedOriginal, with: updated)
+                SnapLog.notice(.measure, "held edit applied id=\(updated.id) dimensions=\(updated.label) tolerance=\(updated.tolerance.displayName) caps=\(updated.drawsRayCaps)")
+                expectedOriginal = updated
+                if self.pendingHeldMeasurements[desired.id] == latest {
+                    self.pendingHeldMeasurements[desired.id] = nil
+                }
+            }
+        }
+    }
+
+    func cancelHeldMeasurementEdits() {
+        heldMeasurementEditTasks.values.forEach { $0.cancel() }
+        heldMeasurementEditTasks.removeAll()
+        pendingHeldMeasurements.removeAll()
+        heldToleranceFeedbackTasks.values.forEach { $0.cancel() }
+        heldToleranceFeedbackTasks.removeAll()
+        AppState.shared.heldMeasurementToleranceFeedback.removeAll()
+        heldRayCapAnimations.removeAll()
+        AppState.shared.heldRayCapVisibility.removeAll()
+        stopDisplayLinkIfSuspendedAndIdle()
+        requestOverlayRender()
+    }
+
+    private func adjustTolerance(by offset: Int, heldMeasurementID: UUID? = nil) {
+        if let heldMeasurementID {
+            adjustHeldMeasurementTolerance(id: heldMeasurementID, by: offset)
+            return
+        }
         guard isRunning,
               isLiveMeasurementActive,
               !isEscapeTransitioning,
@@ -1552,7 +1768,7 @@ final class MeasurementSession: NSObject, ObservableObject {
         let optionHeld = NSEvent.modifierFlags
             .intersection(.deviceIndependentFlagsMask)
             .contains(.option)
-        let shouldShowRayCaps = !optionHeld
+        let shouldShowRayCaps = !optionHeld || heldOptionKeyState.targetsHeldMeasurement
         let state = AppState.shared
         guard state.showsRayCaps != shouldShowRayCaps else { return false }
 
@@ -2143,24 +2359,29 @@ final class MeasurementSession: NSObject, ObservableObject {
 
     private func animateRayCaps(to target: CGFloat) {
         let state = AppState.shared
-        let initial = state.rayCapVisibility
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-            || abs(initial - target) <= 0.001 {
-            state.rayCapVisibility = target
-            rayCapAnimation = nil
-            overlayRenderRequested = true
-            return
-        }
-        if rayCapAnimation?.destination == target {
-            return
-        }
-        rayCapAnimation = ScalarDisplayAnimation(
-            source: initial,
-            destination: target,
-            startedAt: CACurrentMediaTime(),
-            duration: MotionSpec.rayCapToggle,
-            curve: target > initial ? .easeOut : .easeIn
+        RayCapMotion.retarget(
+            &rayCapAnimation,
+            visibility: &state.rayCapVisibility,
+            to: target
         )
+        overlayRenderRequested = true
+    }
+
+    private func animateHeldRayCaps(from original: HeldMeasurement, to updated: HeldMeasurement) {
+        let state = AppState.shared
+        let id = updated.id
+        var visibility = state.heldRayCapVisibility[id] ?? (original.drawsRayCaps ? 1 : 0)
+        RayCapMotion.retarget(
+            &heldRayCapAnimations[id],
+            visibility: &visibility,
+            to: updated.drawsRayCaps ? 1 : 0
+        )
+        state.heldRayCapVisibility[id] = heldRayCapAnimations[id] == nil ? nil : visibility
+        if !isLiveMeasurementActive, heldRayCapAnimations[id] != nil {
+            overlayController.startDisplayLink { [weak self] timestamp in
+                self?.displayTick(timestamp: timestamp)
+            }
+        }
         overlayRenderRequested = true
     }
 
@@ -2260,14 +2481,28 @@ final class MeasurementSession: NSObject, ObservableObject {
             }
         }
 
-        if let animation = rayCapAnimation {
-            let sample = animation.sample(at: timestamp)
-            state.rayCapVisibility = sample.value
-            changed = true
-            if sample.finished {
-                rayCapAnimation = nil
-                state.rayCapVisibility = animation.destination
+        changed = RayCapMotion.advance(
+            &rayCapAnimation,
+            visibility: &state.rayCapVisibility,
+            at: timestamp
+        ) || changed
+
+        let hadHeldCapAnimations = !heldRayCapAnimations.isEmpty
+        for id in Array(heldRayCapAnimations.keys) {
+            guard state.heldMeasurements.contains(where: { $0.id == id })
+                    || state.retiringHeldMeasurements.contains(where: { $0.id == id }) else {
+                heldRayCapAnimations[id] = nil
+                state.heldRayCapVisibility[id] = nil
+                changed = true
+                continue
             }
+            var visibility = state.heldRayCapVisibility[id] ?? 0
+            changed = RayCapMotion.advance(
+                &heldRayCapAnimations[id],
+                visibility: &visibility,
+                at: timestamp
+            ) || changed
+            state.heldRayCapVisibility[id] = heldRayCapAnimations[id] == nil ? nil : visibility
         }
 
         if let animation = horizontalRayAnimation {
@@ -2335,6 +2570,9 @@ final class MeasurementSession: NSObject, ObservableObject {
         }
         if !completedHeldMeasurementIDs.isEmpty {
             measurementEditStateDidChange()
+            stopDisplayLinkIfSuspendedAndIdle()
+        }
+        if hadHeldCapAnimations, heldRayCapAnimations.isEmpty {
             stopDisplayLinkIfSuspendedAndIdle()
         }
 
@@ -2432,3 +2670,86 @@ final class MeasurementSession: NSObject, ObservableObject {
     }
 
 }
+
+#if DEBUG
+extension MeasurementSession {
+    /// Exercises suspended-session input through asynchronous publication using
+    /// synthetic pixels, without opening overlays, capturing the desktop, or
+    /// installing input monitors.
+    func runHeldMeasurementEditRegression() async throws {
+        func require(_ condition: Bool, _ message: String) throws {
+            guard condition else {
+                throw NSError(domain: "HeldMeasurementEditRegression", code: 1,
+                              userInfo: [NSLocalizedDescriptionKey: message])
+            }
+        }
+        func checkHeldCapAnimation(id: UUID) throws {
+            guard let animation = heldRayCapAnimations[id] else {
+                try require(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+                            "placed caps skipped their animation")
+                return
+            }
+            _ = updateAnimations(at: animation.startedAt + animation.duration / 2)
+            let progress = AppState.shared.heldRayCapVisibility[id] ?? -1
+            try require(progress > 0 && progress < 1, "placed caps did not animate in suspended mode")
+            _ = updateAnimations(at: animation.startedAt + animation.duration + 0.001)
+            try require(heldRayCapAnimations[id] == nil && AppState.shared.heldRayCapVisibility[id] == nil,
+                        "completed cap animation did not settle to its committed state")
+            try require(!hasActiveDisplayAnimation, "completed cap animation kept the display clock active")
+        }
+        let display = CGRect(x: 0, y: 0, width: 120, height: 100)
+        let context = CGContext(
+            data: nil, width: 120, height: 100, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        context.setFillColor(gray: 0, alpha: 1)
+        context.fill(display)
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fill(CGRect(x: 10, y: 10, width: 100, height: 80))
+        context.setFillColor(gray: 0.95, alpha: 1)
+        context.fill(CGRect(x: 30, y: 30, width: 60, height: 40))
+        context.setFillColor(gray: 0, alpha: 1)
+        context.fill(CGRect(x: 40, y: 54, width: 2, height: 2))
+        let buffer = PixelBuffer(cgImage: context.makeImage()!, scale: 1, globalOrigin: .zero,
+                                 displayBounds: display, displayID: 42)!
+        heldMeasurementTestBuffer = buffer
+        isRunning = true
+        isLiveMeasurementActive = false
+        let state = AppState.shared
+        state.isMeasuring = true
+        let frame = EdgeDetector.measure(atGlobal: CGPoint(x: 47, y: 50), in: buffer, guides: [],
+                                         tolerance: .continuous(10), includeRayCaps: true)
+        let original = HeldMeasurement.pinned(from: frame, visibleAxes: .both, tolerance: .continuous(10))!
+        state.heldMeasurements = [original]
+        let hover = CGPoint(x: original.pillOrigin.x + 8, y: original.pillOrigin.y + 8)
+        // No modifier events or prior scroll/activation: poll the first press,
+        // just as a background, nonactivating pill must do.
+        pollHeldOptionFlags([], at: hover)
+        pollHeldOptionFlags(.option, at: hover)
+        await heldMeasurementEditTasks[original.id]?.value
+        try require(!state.heldMeasurements[0].drawsRayCaps, "first Option press was ignored")
+        try checkHeldCapAnimation(id: original.id)
+        pollHeldOptionFlags([], at: hover)
+        try require(!state.heldMeasurements[0].drawsRayCaps, "release restored caps")
+        let uncapped = state.heldMeasurements[0]
+        // Rapid input must keep accumulating while capture/detection is pending.
+        for _ in 0..<3 { adjustHeldMeasurementTolerance(id: original.id, by: 30) }
+        await heldMeasurementEditTasks[original.id]?.value
+        let updated = state.heldMeasurements[0]
+        try require(updated.tolerance == .continuous(100), "tolerance did not publish")
+        try require(updated.label != uncapped.label, "rays did not move")
+        handleHeldMeasurementOptionFlags(.option, allowsEditing: true, at: hover)
+        await heldMeasurementEditTasks[original.id]?.value
+        try require(state.heldMeasurements[0].drawsRayCaps, "Option did not enable caps")
+        try checkHeldCapAnimation(id: original.id)
+        handleHeldMeasurementOptionFlags([], allowsEditing: true, at: hover)
+        try require(state.heldMeasurements[0].drawsRayCaps, "Option release changed caps")
+        try require(HeldMeasurementSnapshot.shared.current.measurements == state.heldMeasurements,
+                    "capture snapshot did not update")
+        cancelHeldMeasurementEdits()
+        heldOptionTimer?.invalidate()
+        heldOptionTimer = nil
+        isRunning = false
+    }
+}
+#endif

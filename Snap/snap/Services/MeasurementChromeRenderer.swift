@@ -61,6 +61,7 @@ nonisolated enum MeasurementChromeRenderer {
         color: NSColor,
         lineWidth: CGFloat = rayLineWidth,
         drawCaps: Bool = true,
+        capProgress: CGFloat = 1,
         horizontalProgress: CGFloat = 1,
         verticalProgress: CGFloat = 1
     ) {
@@ -88,6 +89,7 @@ nonisolated enum MeasurementChromeRenderer {
             box: box,
             color: color,
             lineWidth: lineWidth,
+            progress: capProgress,
             horizontalProgress: horizontalProgress,
             verticalProgress: verticalProgress
         )
@@ -104,6 +106,7 @@ nonisolated enum MeasurementChromeRenderer {
     ) {
         let progress = min(1, max(0, progress))
         guard progress > 0.001 else { return }
+        let color = color.withAlphaComponent(color.alphaComponent * progress)
         let horizontalProgress = min(1, max(0, horizontalProgress))
         let verticalProgress = min(1, max(0, verticalProgress))
         if verticalProgress > 0.001 {
@@ -143,33 +146,50 @@ nonisolated enum MeasurementChromeRenderer {
         _ measurement: HeldMeasurement,
         clampTo displayFrame: CGRect
     ) -> CGRect {
+        MeasurementPillLayout.measurementPillFrame(
+            for: measurement.label,
+            near: measurement.pillOrigin,
+            clampTo: displayFrame
+        )
+    }
+
+    static func drawHeldLines(
+        _ measurement: HeldMeasurement,
+        offset: CGPoint = .zero,
+        capProgress: CGFloat? = nil
+    ) {
+        func local(_ point: CGPoint) -> CGPoint {
+            CGPoint(x: point.x + offset.x, y: point.y + offset.y)
+        }
+        let cursor: CGPoint
+        let box: CGRect
+        let axes: MeasurementRayAxes
         switch measurement.kind {
         case .horizontal(let y, let x1, let x2, _):
-            return labelFrame(
-                measurement.label,
-                near: CGPoint(x: (x1 + x2) / 2, y: y + 8),
-                clampTo: displayFrame
-            )
+            cursor = CGPoint(x: (x1 + x2) / 2, y: y)
+            box = CGRect(x: min(x1, x2), y: y, width: abs(x2 - x1), height: 0)
+            axes = .horizontal
         case .vertical(let x, let y1, let y2, _):
-            return labelFrame(
-                measurement.label,
-                near: CGPoint(x: x + 10, y: (y1 + y2) / 2),
-                clampTo: displayFrame
-            )
+            cursor = CGPoint(x: x, y: (y1 + y2) / 2)
+            box = CGRect(x: x, y: min(y1, y2), width: 0, height: abs(y2 - y1))
+            axes = .vertical
         case .box(let bounds):
-            let cursor = CGPoint(x: bounds.rect.midX, y: bounds.rect.midY)
-            return MeasurementPillLayout.measurementPillFrame(
-                for: measurement.label,
-                near: CGPoint(x: cursor.x + 14, y: cursor.y + 14),
-                clampTo: displayFrame
-            )
-        case .pinnedSnap(let cursor, _, _):
-            return MeasurementPillLayout.measurementPillFrame(
-                for: measurement.label,
-                near: CGPoint(x: cursor.x + 14, y: cursor.y + 14),
-                clampTo: displayFrame
-            )
+            cursor = CGPoint(x: bounds.rect.midX, y: bounds.rect.midY)
+            box = bounds.rect
+            axes = .both
+        case .pinnedSnap(let point, let bounds, _):
+            cursor = point
+            box = bounds.rect
+            axes = .both
         }
+        drawSnapCross(
+            cursor: local(cursor),
+            box: box.offsetBy(dx: offset.x, dy: offset.y),
+            color: heldColor,
+            capProgress: capProgress ?? (measurement.drawsRayCaps ? 1 : 0),
+            horizontalProgress: axes.contains(.horizontal) ? 1 : 0,
+            verticalProgress: axes.contains(.vertical) ? 1 : 0
+        )
     }
 
     static func heldMeasurementIsVisible(

@@ -32,6 +32,19 @@ struct SnapApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
 #if DEBUG
+        if ProcessInfo.processInfo.environment["SNAP_TEST_HELD_MEASUREMENT_EDITS"] == "1" {
+            Task { @MainActor in
+                do {
+                    try await MeasurementSession.shared.runHeldMeasurementEditRegression()
+                    print("Held measurement session regression passed")
+                    exit(0)
+                } catch {
+                    fputs("Held measurement session regression failed: \(error)\n", stderr)
+                    exit(1)
+                }
+            }
+            return
+        }
         if EdgeDetectorHarness.isRequested {
             do {
                 try EdgeDetectorHarness.run()
@@ -58,6 +71,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
+#if DEBUG
+        if ProcessInfo.processInfo.environment["SNAP_TEST_HELD_MEASUREMENT_EDITS"] == "1" { return }
+#endif
         // Re-check when returning from System Settings so the menu state updates
         // and the Screen → Input Monitoring → Accessibility chain can continue.
         Task {

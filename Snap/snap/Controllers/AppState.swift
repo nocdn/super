@@ -60,6 +60,9 @@ final class AppState: ObservableObject {
     /// When non-nil, the live size pill shows continuous-scrub feedback
     /// (`Tolerance: N`) instead of dimensions.
     var toleranceScrubDisplayValue: Int?
+    var heldMeasurementToleranceFeedback: [UUID: String] = [:]
+    /// Overrides the committed cap state only while placed T-caps animate.
+    var heldRayCapVisibility: [UUID: CGFloat] = [:]
     /// Option temporarily restores the original thin-ray detection and hides
     /// the perpendicular endpoint caps.
     var showsRayCaps = true
@@ -204,6 +207,8 @@ final class AppState: ObservableObject {
         overlayFrame = nil
         measurementTolerance = AppSettings.shared.initialMeasurementTolerance
         toleranceScrubDisplayValue = nil
+        heldMeasurementToleranceFeedback.removeAll()
+        heldRayCapVisibility.removeAll()
         showsRayCaps = true
         visibleRayAxes = .both
         horizontalRayVisibility = 1
@@ -268,8 +273,10 @@ final class AppState: ObservableObject {
         let x2 = bounds.rect.maxX
         let px = bounds.pixelWidth
         let held = HeldMeasurement(
-            kind: .horizontal(y: y, x1: x1, x2: x2, drawsCaps: true),
-            label: "\(px) px"
+            kind: .horizontal(y: y, x1: x1, x2: x2, drawsCaps: showsRayCaps && frame.includesRayCaps),
+            label: "\(px) px",
+            tolerance: measurementTolerance,
+            detectionOrigin: frame.cursorGlobal
         )
         applyMeasurementEdit { heldMeasurements.append(held) }
         showToast("Horizontal distance held")
@@ -282,8 +289,10 @@ final class AppState: ObservableObject {
         let y2 = bounds.rect.maxY
         let px = bounds.pixelHeight
         let held = HeldMeasurement(
-            kind: .vertical(x: x, y1: y1, y2: y2, drawsCaps: true),
-            label: "\(px) px"
+            kind: .vertical(x: x, y1: y1, y2: y2, drawsCaps: showsRayCaps && frame.includesRayCaps),
+            label: "\(px) px",
+            tolerance: measurementTolerance,
+            detectionOrigin: frame.cursorGlobal
         )
         applyMeasurementEdit { heldMeasurements.append(held) }
         showToast("Vertical distance held")
@@ -293,7 +302,7 @@ final class AppState: ObservableObject {
         guard let bounds = overlayFrame?.bounds ?? overlayFrame?.objectBox else { return }
         applyMeasurementEdit {
             heldMeasurements.append(
-                HeldMeasurement(kind: .box(bounds), label: bounds.dimensionString)
+                HeldMeasurement(kind: .box(bounds), label: bounds.dimensionString, tolerance: measurementTolerance)
             )
         }
         showToast("Measurement held")
@@ -301,13 +310,21 @@ final class AppState: ObservableObject {
 
     func pinSnapMeasurement(
         _ frame: OverlayFrame,
-        visibleAxes: MeasurementRayAxes
+        visibleAxes: MeasurementRayAxes,
+        tolerance: MeasurementTolerance
     ) {
         guard let held = HeldMeasurement.pinned(
             from: frame,
-            visibleAxes: visibleAxes
+            visibleAxes: visibleAxes,
+            tolerance: tolerance
         ) else { return }
         applyMeasurementEdit { heldMeasurements.append(held) }
+    }
+
+    func replaceHeldMeasurement(_ original: HeldMeasurement, with updated: HeldMeasurement) {
+        guard original.id == updated.id,
+              let index = heldMeasurements.firstIndex(of: original) else { return }
+        applyMeasurementEdit { heldMeasurements[index] = updated }
     }
 
     func clearHeldMeasurements() {
@@ -349,6 +366,7 @@ final class AppState: ObservableObject {
 
     @discardableResult
     func undoMeasurementEdit() -> Bool {
+        MeasurementSession.shared.cancelHeldMeasurementEdits()
         guard let previous = measurementEditHistory.undo(
             current: measurementEditSnapshot
         ) else { return false }
@@ -360,6 +378,7 @@ final class AppState: ObservableObject {
 
     @discardableResult
     func redoMeasurementEdit() -> Bool {
+        MeasurementSession.shared.cancelHeldMeasurementEdits()
         guard let next = measurementEditHistory.redo(
             current: measurementEditSnapshot
         ) else { return false }

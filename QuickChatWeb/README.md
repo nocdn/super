@@ -43,11 +43,14 @@ npm run build
 - CSS defaults to 720×480 with a simple bordered composer, subtle shadow,
   custom SVG spinners and thin inset scrollbars. Lisse smooths code-panel corners
   and draws their borders; Scritto animates activity labels and elapsed counters
+- A Radix-based adaptation of Vercel AI Elements' Chain of Thought component
+  provides accessible measured-height collapse and animated activity-step entrances
 - Width and height can independently use Small, Medium or Large settings; Small width
   retains the original 600px size. Progressive
   scroll-position masks preserve the scrollbar and use a JavaScript fallback
 - Optional native `get_date_time` tooling is controlled from Quick Chat settings,
-  independently of web search. Debug settings can keep the panel open until Cmd+Cmd
+  independently of web search. Debug settings keep focus loss from closing the panel;
+  focused Escape and Cmd+Cmd still close it
 
 The legacy SwiftUI renderer remains available to the isolated benchmark as a
 reference. The production panel uses React.

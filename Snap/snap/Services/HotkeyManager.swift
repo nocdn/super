@@ -796,6 +796,10 @@ final class HotkeyManager {
     @discardableResult
     private func handle(_ event: NSEvent, isGlobal: Bool) -> Bool {
         if event.type == .flagsChanged {
+            MeasurementSession.shared.handleHeldMeasurementOptionFlags(
+                event.modifierFlags,
+                allowsEditing: allowsHeldMeasurementEditing
+            )
             updateVisibleRayAxes(modifierFlags: event.modifierFlags)
             return false
         }
@@ -971,6 +975,10 @@ final class HotkeyManager {
         }
 
         return false
+    }
+
+    var allowsHeldMeasurementEditing: Bool {
+        !isRecordingShortcut && nativeSystemSelectorDepth == 0 && !nativeMenuActive
     }
 
     private func updateMeasurementRayKey(_ event: NSEvent, isHeld: Bool) -> Bool {

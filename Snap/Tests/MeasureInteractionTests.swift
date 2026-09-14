@@ -1,11 +1,20 @@
 import CoreGraphics
 import Foundation
 
+// This standalone runner never reads or initializes the app's preferences.
+enum SnapPreferenceKey {
+    static let lenientTolerance = "snap.tests.tolerance.lenient"
+    static let mediumTolerance = "snap.tests.tolerance.medium"
+    static let strictTolerance = "snap.tests.tolerance.strict"
+}
+
 @main
 private enum MeasureInteractionTests {
     static func main() {
         axisHoldMapping()
         axisSpecificPinning()
+        heldMeasurementRemeasurement()
+        heldOptionPressToggle()
         guideCaptureGeometry()
         measurementEditHistory()
         measurementSessionPolicy()
@@ -155,6 +164,91 @@ private enum MeasureInteractionTests {
         expect(history.redo(current: 0), equals: 1)
         expect(history.recordChange(from: 1, to: 3), equals: true)
         expect(history.redo(current: 3), equals: nil)
+    }
+
+    private static func heldOptionPressToggle() {
+        let first = UUID()
+        let second = UUID()
+        var key = HeldMeasurementOptionKeyState()
+        expect(key.update(isPressed: true, hoveredMeasurementID: first), equals: first)
+        expect(key.targetsHeldMeasurement, equals: true)
+        // Holding Option, moving to another pill, or changing another modifier
+        // must not toggle again. Release leaves the placed caps unchanged.
+        expect(key.update(isPressed: true, hoveredMeasurementID: second), equals: nil)
+        expect(key.update(isPressed: false, hoveredMeasurementID: first), equals: nil)
+        expect(key.targetsHeldMeasurement, equals: false)
+        expect(key.update(isPressed: true, hoveredMeasurementID: first), equals: first)
+        _ = key.update(isPressed: false, hoveredMeasurementID: nil)
+        expect(key.update(isPressed: true, hoveredMeasurementID: nil), equals: nil)
+        expect(key.update(isPressed: true, hoveredMeasurementID: first), equals: nil)
+        expect(key.targetsHeldMeasurement, equals: false)
+    }
+
+    private static func heldMeasurementRemeasurement() {
+        let display = CGRect(x: 0, y: 0, width: 120, height: 100)
+        let context = CGContext(
+            data: nil, width: 120, height: 100, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        context.setFillColor(gray: 0, alpha: 1)
+        context.fill(display)
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fill(CGRect(x: 10, y: 10, width: 100, height: 80))
+        context.setFillColor(gray: 0.95, alpha: 1)
+        context.fill(CGRect(x: 30, y: 30, width: 60, height: 40))
+        // This mark is beside the horizontal ray, inside its T-cap span.
+        context.setFillColor(gray: 0, alpha: 1)
+        context.fill(CGRect(x: 40, y: 54, width: 2, height: 2))
+        let buffer = PixelBuffer(
+            cgImage: context.makeImage()!, scale: 1, globalOrigin: .zero,
+            displayBounds: display, displayID: 42
+        )!
+        let origin = CGPoint(x: 47, y: 50)
+        let initialFrame = EdgeDetector.measure(
+            atGlobal: origin, in: buffer, guides: [],
+            tolerance: .continuous(10), includeRayCaps: false
+        )
+        for axes: MeasurementRayAxes in [.horizontal, .vertical, .both] {
+            let original = HeldMeasurement.pinned(
+                from: initialFrame, visibleAxes: axes, tolerance: .continuous(10)
+            )!
+            var desired = original
+            desired.tolerance = .continuous(100)
+            let widerFrame = EdgeDetector.measure(
+                atGlobal: desired.detectionOrigin, in: buffer, guides: [],
+                tolerance: desired.tolerance, includeRayCaps: desired.drawsRayCaps
+            )
+            let updated = desired.remeasured(with: widerFrame)!
+            expect(updated.id, equals: original.id)
+            expect(updated.detectionOrigin, equals: origin)
+            expect(updated.pillOrigin, equals: original.pillOrigin)
+            expect(updated.tolerance, equals: .continuous(100))
+            expect(updated.label == original.label, equals: false)
+            expect(original.tolerance, equals: .continuous(10))
+            expect(widerFrame.bounds!.pixelWidth > initialFrame.bounds!.pixelWidth, equals: true)
+
+            desired = updated
+            desired.toggleRayCaps()
+            let cappedFrame = EdgeDetector.measure(
+                atGlobal: desired.detectionOrigin, in: buffer, guides: [],
+                tolerance: desired.tolerance, includeRayCaps: desired.drawsRayCaps
+            )
+            let capped = desired.remeasured(with: cappedFrame)!
+            expect(capped.drawsRayCaps, equals: true)
+            expect(cappedFrame.bounds!.pixelWidth < widerFrame.bounds!.pixelWidth, equals: true)
+            expect(capped.pillOrigin, equals: original.pillOrigin)
+            desired = capped
+            desired.toggleRayCaps()
+            expect(desired.remeasured(with: widerFrame), equals: updated)
+
+            var history = MeasurementEditHistory<HeldMeasurement>()
+            _ = history.recordChange(from: original, to: updated)
+            _ = history.recordChange(from: updated, to: capped)
+            expect(history.undo(current: capped), equals: updated)
+            expect(history.undo(current: updated), equals: original)
+            expect(history.redo(current: original), equals: updated)
+        }
     }
 
     private static func measurementSessionPolicy() {

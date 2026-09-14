@@ -226,6 +226,51 @@ struct ScalarDisplayAnimation {
     }
 }
 
+/// One transition for live and placed T-caps, including interrupted toggles.
+@MainActor
+enum RayCapMotion {
+    static func retarget(
+        _ animation: inout ScalarDisplayAnimation?,
+        visibility: inout CGFloat,
+        to target: CGFloat,
+        at timestamp: CFTimeInterval = CACurrentMediaTime(),
+        reduceMotion: Bool? = nil
+    ) {
+        let initial = animation?.sample(at: timestamp).value ?? visibility
+        if (reduceMotion ?? NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+            || abs(initial - target) <= 0.001 {
+            visibility = target
+            animation = nil
+            return
+        }
+        guard animation?.destination != target else { return }
+        visibility = initial
+        animation = ScalarDisplayAnimation(
+            source: initial,
+            destination: target,
+            startedAt: timestamp,
+            duration: MotionSpec.rayCapToggle,
+            curve: target > initial ? .easeOut : .easeIn
+        )
+    }
+
+    @discardableResult
+    static func advance(
+        _ animation: inout ScalarDisplayAnimation?,
+        visibility: inout CGFloat,
+        at timestamp: CFTimeInterval
+    ) -> Bool {
+        guard let current = animation else { return false }
+        let sample = current.sample(at: timestamp)
+        visibility = sample.value
+        if sample.finished {
+            visibility = current.destination
+            animation = nil
+        }
+        return true
+    }
+}
+
 struct RectDisplayAnimation {
     let source: CGRect
     let destination: CGRect

@@ -31,6 +31,7 @@ final class OverlayWindowController: NSObject {
     private var heldMeasurementInteractionOrder: [HeldMeasurementInteractionKey] = []
     private var heldMeasurementMissMonitor: Any?
     private var activeMenu: NSMenu?
+    var isMenuOpen: Bool { activeMenu != nil }
     private var overlaysAreClickThrough = false
     private var overlayInvisibilityDepth = 0
     private var overlayWindowVisibilityStates: [
@@ -757,6 +758,11 @@ private final class HeldMeasurementInteractionView: NSView {
     private var mouseDownLocation: CGPoint?
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func scrollWheel(with event: NSEvent) {
+        guard let window = window as? HeldMeasurementInteractionWindow else { return }
+        MeasurementSession.shared.handleToleranceScroll(event, heldMeasurementID: window.measurementID)
+    }
 
     override func mouseDown(with event: NSEvent) {
         mouseDownLocation = event.locationInWindow

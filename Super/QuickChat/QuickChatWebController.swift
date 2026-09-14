@@ -10,7 +10,7 @@ final class QuickChatWebController: NSViewController, WKScriptMessageHandlerWith
     private(set) var isReady = false
     private(set) var lastRenderMilliseconds: Double?
     private let resources: QuickChatWebResources
-    private let codePasteboard: NSPasteboard
+    private let copyPasteboard: NSPasteboard
     private var preferenceObservation: AnyCancellable?
     private var lastMessages: [UUID: QuickChatWebMessage] = [:]
     private var lastControls: QuickChatWebControls?
@@ -24,10 +24,10 @@ final class QuickChatWebController: NSViewController, WKScriptMessageHandlerWith
     private var pageGeneration = 0
     private let encoder = JSONEncoder()
 
-    init(resourceRoot: URL? = nil, codePasteboard: NSPasteboard = .general) {
+    init(resourceRoot: URL? = nil, copyPasteboard: NSPasteboard = .general) {
         let root = resourceRoot ?? Bundle.main.resourceURL!.appendingPathComponent("QuickChatWeb", isDirectory: true)
         resources = QuickChatWebResources(root: root)
-        self.codePasteboard = codePasteboard
+        self.copyPasteboard = copyPasteboard
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -142,13 +142,15 @@ final class QuickChatWebController: NSViewController, WKScriptMessageHandlerWith
         case .cancelEdit: model.cancelEdit()
         case .submitEdit: if let id = action.id { model.submitEdit(id, text: action.text ?? "") }
         case .regenerate: if let id = action.id { model.regenerate(id) }
-        case .copy: if let id = action.id { model.chat.copyMessage(id) }
+        case .copy:
+            guard !model.isShowingHistory, let id = action.id else { return false }
+            return model.chat.copyMessage(id, pasteboard: copyPasteboard)
         case .copyCode:
             guard let id = action.id, let text = action.text, !text.isEmpty,
                   !model.isShowingHistory,
                   model.chat.messages.contains(where: { $0.id == id && $0.role == .assistant && !$0.isStreaming }) else { return false }
-            codePasteboard.clearContents()
-            return codePasteboard.setString(text, forType: .string)
+            copyPasteboard.clearContents()
+            return copyPasteboard.setString(text, forType: .string)
         case .branch: HotkeyLogger.log("branch action tapped (not wired)")
         case .attach: model.chooseAttachments(in: webView.window)
         case .removeAttachment: if let id = action.id { model.removeAttachment(id, editing: action.editing == true) }

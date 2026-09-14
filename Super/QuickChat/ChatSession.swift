@@ -353,21 +353,22 @@ final class ChatSession {
     }
 
     /// Copies a user or finished assistant message to the pasteboard.
-    func copyMessage(_ messageID: UUID) {
+    @discardableResult
+    func copyMessage(_ messageID: UUID, pasteboard: NSPasteboard = .general) -> Bool {
         guard let message = messages.first(where: { $0.id == messageID }),
               !message.content.isEmpty
-        else { return }
+        else { return false }
         // Don't copy a still-streaming assistant reply mid-generation.
         if message.role == .assistant, message.isStreaming {
-            return
+            return false
         }
 
-        let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        pasteboard.setString(message.content, forType: .string)
+        guard pasteboard.setString(message.content, forType: .string) else { return false }
         HotkeyLogger.log(
             "copied \(message.role.rawValue) message id=\(messageID) length=\(message.content.count)"
         )
+        return true
     }
 
     /// Missing or failed replies can be retried by submitting an unchanged edit.

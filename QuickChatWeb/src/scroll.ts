@@ -53,13 +53,11 @@ export function useTranscriptScroll(
   const anchor = useRef<{ element: HTMLElement; top: number } | null>(null);
   const responseUser = useRef<HTMLElement | null>(null);
   const responseRoom = useRef(0);
-  const generatingNow = useRef(generating);
-  generatingNow.current = generating;
   const previousConversation = useRef("");
   const previousBottom = useRef(-1);
   const previousGenerating = useRef(generating);
   const interactingUntil = useRef(0);
-  const startSubmissionScroll = useRef<(finished?: boolean) => void>(() => {});
+  const startSubmissionScroll = useRef(() => {});
   const finishResponseRoom = useRef(() => {});
   const clearResponseRoom = useRef(() => {});
 
@@ -80,9 +78,9 @@ export function useTranscriptScroll(
       responseRoom.current = next;
       inner.style.setProperty("--response-room", `${next}px`);
     };
-    const responseTarget = (includeFinished = false) => {
+    const responseTarget = () => {
       const user = responseUser.current;
-      if ((!generatingNow.current && !includeFinished) || !user?.isConnected) return undefined;
+      if (!user?.isConnected) return undefined;
       const paddingTop = parseFloat(getComputedStyle(inner).paddingTop) || 0;
       const target = Math.max(0, viewport.scrollTop + user.getBoundingClientRect().top
         - viewport.getBoundingClientRect().top - paddingTop - submissionScrollInset);
@@ -126,20 +124,18 @@ export function useTranscriptScroll(
       // Hidden WebViews can suspend animation frames; settle before their next paint.
       animationTimer = setTimeout(finish, submissionScrollDuration + 80);
     };
-    startSubmissionScroll.current = (finished = false) => {
+    startSubmissionScroll.current = () => {
       cancelSubmissionAnimation();
       setResponseRoom(0);
       responseUser.current = [...inner.querySelectorAll<HTMLElement>(".message.user")].at(-1) ?? null;
       anchor.current = null;
       interactingUntil.current = 0;
       pinned.current = true;
-      const target = responseTarget(finished);
-      if (finished) responseUser.current = null;
+      const target = responseTarget();
       if (target !== undefined) animateSubmission(target);
     };
     finishResponseRoom.current = () => {
-      responseTarget(true);
-      responseUser.current = null;
+      responseTarget();
     };
     clearResponseRoom.current = () => {
       cancelSubmissionAnimation();
@@ -241,7 +237,7 @@ export function useTranscriptScroll(
       previousConversation.current = conversationID;
       previousBottom.current = bottomGeneration;
       if (generating || submissionChanged) {
-        startSubmissionScroll.current(!generating);
+        startSubmissionScroll.current();
       } else {
         clearResponseRoom.current();
         if (!hidden) viewport.scrollTop = viewport.scrollHeight;

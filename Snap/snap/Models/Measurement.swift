@@ -98,16 +98,45 @@ struct HeldMeasurement: Identifiable, Equatable, Sendable {
     }
     var kind: Kind
     var label: String
+    var tolerance: MeasurementTolerance
+    /// Re-detect from the original click, even for a single-axis measurement.
+    let detectionOrigin: CGPoint
+    /// Keep the control under the pointer while its measured bounds change.
+    let pillOrigin: CGPoint
 
-    init(id: UUID = UUID(), kind: Kind, label: String) {
+    init(
+        id: UUID = UUID(),
+        kind: Kind,
+        label: String,
+        tolerance: MeasurementTolerance = .defaultLevel,
+        detectionOrigin: CGPoint? = nil
+    ) {
         self.id = id
         self.kind = kind
         self.label = label
+        self.tolerance = tolerance
+        let anchor: CGPoint
+        switch kind {
+        case .horizontal(let y, let x1, let x2, _):
+            anchor = CGPoint(x: (x1 + x2) / 2, y: y)
+            pillOrigin = CGPoint(x: anchor.x, y: y + 8)
+        case .vertical(let x, let y1, let y2, _):
+            anchor = CGPoint(x: x, y: (y1 + y2) / 2)
+            pillOrigin = CGPoint(x: x + 10, y: anchor.y)
+        case .box(let bounds):
+            anchor = CGPoint(x: bounds.rect.midX, y: bounds.rect.midY)
+            pillOrigin = CGPoint(x: anchor.x + 14, y: anchor.y + 14)
+        case .pinnedSnap(let cursor, _, _):
+            anchor = cursor
+            pillOrigin = CGPoint(x: cursor.x + 14, y: cursor.y + 14)
+        }
+        self.detectionOrigin = detectionOrigin ?? anchor
     }
 
     static func pinned(
         from frame: OverlayFrame,
-        visibleAxes: MeasurementRayAxes
+        visibleAxes: MeasurementRayAxes,
+        tolerance: MeasurementTolerance = .defaultLevel
     ) -> HeldMeasurement? {
         guard let bounds = frame.bounds else { return nil }
         switch visibleAxes {
@@ -119,7 +148,9 @@ struct HeldMeasurement: Identifiable, Equatable, Sendable {
                     x2: bounds.rect.maxX,
                     drawsCaps: frame.includesRayCaps
                 ),
-                label: "\(bounds.pixelWidth) px"
+                label: "\(bounds.pixelWidth) px",
+                tolerance: tolerance,
+                detectionOrigin: frame.cursorGlobal
             )
         case .vertical:
             return HeldMeasurement(
@@ -129,7 +160,9 @@ struct HeldMeasurement: Identifiable, Equatable, Sendable {
                     y2: bounds.rect.maxY,
                     drawsCaps: frame.includesRayCaps
                 ),
-                label: "\(bounds.pixelHeight) px"
+                label: "\(bounds.pixelHeight) px",
+                tolerance: tolerance,
+                detectionOrigin: frame.cursorGlobal
             )
         default:
             return HeldMeasurement(
@@ -138,9 +171,69 @@ struct HeldMeasurement: Identifiable, Equatable, Sendable {
                     bounds: bounds,
                     drawsRayCaps: frame.includesRayCaps
                 ),
-                label: bounds.dimensionString
+                label: bounds.dimensionString,
+                tolerance: tolerance,
+                detectionOrigin: frame.cursorGlobal
             )
         }
+    }
+
+    nonisolated var drawsRayCaps: Bool {
+        switch kind {
+        case .horizontal(_, _, _, let caps), .vertical(_, _, _, let caps): return caps
+        case .pinnedSnap(_, _, let caps): return caps
+        case .box: return true
+        }
+    }
+
+    mutating func toggleRayCaps() {
+        switch kind {
+        case .horizontal(let y, let x1, let x2, let caps):
+            kind = .horizontal(y: y, x1: x1, x2: x2, drawsCaps: !caps)
+        case .vertical(let x, let y1, let y2, let caps):
+            kind = .vertical(x: x, y1: y1, y2: y2, drawsCaps: !caps)
+        case .pinnedSnap(let cursor, let bounds, let caps):
+            kind = .pinnedSnap(cursor: cursor, bounds: bounds, drawsRayCaps: !caps)
+        case .box(let bounds):
+            kind = .pinnedSnap(cursor: detectionOrigin, bounds: bounds, drawsRayCaps: false)
+        }
+    }
+
+    func remeasured(with frame: OverlayFrame) -> Self? {
+        guard let bounds = frame.bounds else { return nil }
+        var result = self
+        switch kind {
+        case .horizontal:
+            result.kind = .horizontal(
+                y: detectionOrigin.y, x1: bounds.rect.minX, x2: bounds.rect.maxX,
+                drawsCaps: drawsRayCaps
+            )
+            result.label = "\(bounds.pixelWidth) px"
+        case .vertical:
+            result.kind = .vertical(
+                x: detectionOrigin.x, y1: bounds.rect.minY, y2: bounds.rect.maxY,
+                drawsCaps: drawsRayCaps
+            )
+            result.label = "\(bounds.pixelHeight) px"
+        case .box, .pinnedSnap:
+            result.kind = .pinnedSnap(cursor: detectionOrigin, bounds: bounds, drawsRayCaps: drawsRayCaps)
+            result.label = bounds.dimensionString
+        }
+        return result
+    }
+}
+
+/// An Option press belongs to the pill hovered at key-down until key-up.
+nonisolated struct HeldMeasurementOptionKeyState {
+    private var isPressed = false
+    private(set) var targetsHeldMeasurement = false
+
+    mutating func update(isPressed: Bool, hoveredMeasurementID: UUID?) -> UUID? {
+        defer { self.isPressed = isPressed }
+        if !isPressed { targetsHeldMeasurement = false }
+        guard isPressed, !self.isPressed else { return nil }
+        targetsHeldMeasurement = hoveredMeasurementID != nil
+        return hoveredMeasurementID
     }
 }
 

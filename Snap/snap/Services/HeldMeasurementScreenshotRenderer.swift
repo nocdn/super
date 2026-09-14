@@ -19,7 +19,6 @@ nonisolated enum HeldMeasurementScreenshotRenderer {
     }
 
     private static let guideColor = NSColor.systemTeal
-    private static let heldColor = MeasurementChromeRenderer.heldColor
     private static let rayLineWidth = MeasurementChromeRenderer.rayLineWidth
 
     /// Main-actor entry point used by every still capture path: draws the
@@ -168,177 +167,22 @@ nonisolated enum HeldMeasurementScreenshotRenderer {
         captureFrame: CGRect,
         displayFrame: CGRect
     ) {
-        func local(_ point: CGPoint) -> CGPoint {
-            CGPoint(
-                x: point.x - captureFrame.minX,
-                y: point.y - captureFrame.minY
-            )
-        }
-        func localRect(_ rect: CGRect) -> CGRect {
-            rect.offsetBy(dx: -captureFrame.minX, dy: -captureFrame.minY)
-        }
-
-        switch measurement.kind {
-        case .horizontal(let y, let x1, let x2, let drawsCaps):
-            let globalLine = CGRect(
-                x: min(x1, x2),
-                y: y - 1.5,
-                width: max(1, abs(x2 - x1)),
-                height: 3
-            )
-            guard globalLine.intersects(displayFrame) else { return }
-
-            let p1 = local(CGPoint(x: x1, y: y))
-            let p2 = local(CGPoint(x: x2, y: y))
-            switch layer {
-            case .linework:
-                MeasurementChromeRenderer.strokeLine(from: p1, to: p2, color: heldColor)
-                if drawsCaps {
-                    MeasurementChromeRenderer.strokeVerticalCap(at: p1, half: 6, color: heldColor)
-                    MeasurementChromeRenderer.strokeVerticalCap(at: p2, half: 6, color: heldColor)
-                }
-            case .labels:
-                drawLabel(
-                    measurement.label,
-                    nearGlobal: CGPoint(x: (x1 + x2) / 2, y: y + 8),
-                    captureFrame: captureFrame,
-                    displayFrame: displayFrame
-                )
-            }
-
-        case .vertical(let x, let y1, let y2, let drawsCaps):
-            let globalLine = CGRect(
-                x: x - 1.5,
-                y: min(y1, y2),
-                width: 3,
-                height: max(1, abs(y2 - y1))
-            )
-            guard globalLine.intersects(displayFrame) else { return }
-
-            let p1 = local(CGPoint(x: x, y: y1))
-            let p2 = local(CGPoint(x: x, y: y2))
-            switch layer {
-            case .linework:
-                MeasurementChromeRenderer.strokeLine(from: p1, to: p2, color: heldColor)
-                if drawsCaps {
-                    MeasurementChromeRenderer.strokeHorizontalCap(at: p1, half: 6, color: heldColor)
-                    MeasurementChromeRenderer.strokeHorizontalCap(at: p2, half: 6, color: heldColor)
-                }
-            case .labels:
-                drawLabel(
-                    measurement.label,
-                    nearGlobal: CGPoint(x: x + 10, y: (y1 + y2) / 2),
-                    captureFrame: captureFrame,
-                    displayFrame: displayFrame
-                )
-            }
-
-        case .box(let bounds):
-            guard bounds.rect.intersects(displayFrame) else { return }
-            let cursor = CGPoint(x: bounds.rect.midX, y: bounds.rect.midY)
-            drawSnapCross(
-                cursorGlobal: cursor,
-                measurementBounds: bounds,
-                captureFrame: captureFrame,
-                displayFrame: displayFrame,
-                local: local,
-                localRect: localRect,
-                layer: layer
-            )
-
-        case .pinnedSnap(let cursor, let bounds, let drawsRayCaps):
-            guard displayFrame.contains(cursor), bounds.rect.intersects(displayFrame) else {
-                return
-            }
-            drawSnapCross(
-                cursorGlobal: cursor,
-                measurementBounds: bounds,
-                captureFrame: captureFrame,
-                displayFrame: displayFrame,
-                local: local,
-                localRect: localRect,
-                drawCaps: drawsRayCaps,
-                layer: layer
-            )
-        }
-    }
-
-    private static func drawSnapCross(
-        cursorGlobal: CGPoint,
-        measurementBounds: MeasurementBounds,
-        captureFrame: CGRect,
-        displayFrame: CGRect,
-        local: (CGPoint) -> CGPoint,
-        localRect: (CGRect) -> CGRect,
-        drawCaps: Bool = true,
-        layer: Layer
-    ) {
-        let cursor = local(cursorGlobal)
-        let box = localRect(measurementBounds.rect)
         switch layer {
         case .linework:
-            MeasurementChromeRenderer.drawSnapCross(
-                cursor: cursor,
-                box: box,
-                color: heldColor,
-                lineWidth: rayLineWidth,
-                drawCaps: drawCaps
+            MeasurementChromeRenderer.drawHeldLines(
+                measurement,
+                offset: CGPoint(x: -captureFrame.minX, y: -captureFrame.minY)
             )
         case .labels:
-            drawMeasurementPill(
-                measurementBounds.dimensionString,
-                nearGlobal: CGPoint(x: cursorGlobal.x + 14, y: cursorGlobal.y + 14),
-                captureFrame: captureFrame,
-                displayFrame: displayFrame
+            let globalBox = MeasurementChromeRenderer.heldMeasurementPillFrame(measurement, clampTo: displayFrame)
+            guard globalBox.intersects(captureFrame) else { return }
+            let box = globalBox.offsetBy(dx: -captureFrame.minX, dy: -captureFrame.minY)
+            PillChrome.drawCapsule(in: box)
+            (measurement.label as NSString).draw(
+                at: CGPoint(x: box.minX + MeasurementPillLayout.padX, y: box.minY + MeasurementPillLayout.padY),
+                withAttributes: MeasurementPillLayout.textAttributes
             )
         }
-    }
-
-    private static func drawMeasurementPill(
-        _ text: String,
-        nearGlobal point: CGPoint,
-        captureFrame: CGRect,
-        displayFrame: CGRect
-    ) {
-        let globalBox = MeasurementPillLayout.measurementPillFrame(
-            for: text,
-            near: point,
-            clampTo: displayFrame
-        )
-        guard globalBox.intersects(captureFrame) else { return }
-        let box = globalBox.offsetBy(
-            dx: -captureFrame.minX,
-            dy: -captureFrame.minY
-        )
-
-        PillChrome.drawCapsule(in: box)
-        (text as NSString).draw(
-            at: CGPoint(
-                x: box.minX + MeasurementPillLayout.padX,
-                y: box.minY + MeasurementPillLayout.padY
-            ),
-            withAttributes: MeasurementPillLayout.textAttributes
-        )
-    }
-
-    private static func drawLabel(
-        _ text: String,
-        nearGlobal point: CGPoint,
-        captureFrame: CGRect,
-        displayFrame: CGRect
-    ) {
-        let globalBox = labelFrame(
-            text,
-            nearGlobal: point,
-            displayFrame: displayFrame
-        )
-        guard globalBox.intersects(captureFrame) else { return }
-
-        let box = globalBox.offsetBy(
-            dx: -captureFrame.minX,
-            dy: -captureFrame.minY
-        )
-        MeasurementChromeRenderer.drawLabel(text, in: box, color: heldColor)
     }
 
     /// Conservative global footprint used to avoid allocating a new full-size
@@ -347,32 +191,31 @@ nonisolated enum HeldMeasurementScreenshotRenderer {
         for measurement: HeldMeasurement,
         displayFrame: CGRect
     ) -> CGRect {
+        let linePadding = MeasurementRayStyle.capHalfLength + rayLineWidth / 2 + 1
         switch measurement.kind {
         case .horizontal(let y, let x1, let x2, _):
             let line = CGRect(
-                x: min(x1, x2) - 6,
-                y: y - 6,
-                width: max(1, abs(x2 - x1)) + 12,
-                height: 12
+                x: min(x1, x2) - linePadding,
+                y: y - linePadding,
+                width: max(1, abs(x2 - x1)) + linePadding * 2,
+                height: linePadding * 2
             )
-            let label = labelFrame(
-                measurement.label,
-                nearGlobal: CGPoint(x: (x1 + x2) / 2, y: y + 8),
-                displayFrame: displayFrame
+            let label = MeasurementChromeRenderer.heldMeasurementPillFrame(
+                measurement,
+                clampTo: displayFrame
             )
             return line.union(label).intersection(displayFrame)
 
         case .vertical(let x, let y1, let y2, _):
             let line = CGRect(
-                x: x - 6,
-                y: min(y1, y2) - 6,
-                width: 12,
-                height: max(1, abs(y2 - y1)) + 12
+                x: x - linePadding,
+                y: min(y1, y2) - linePadding,
+                width: linePadding * 2,
+                height: max(1, abs(y2 - y1)) + linePadding * 2
             )
-            let label = labelFrame(
-                measurement.label,
-                nearGlobal: CGPoint(x: x + 10, y: (y1 + y2) / 2),
-                displayFrame: displayFrame
+            let label = MeasurementChromeRenderer.heldMeasurementPillFrame(
+                measurement,
+                clampTo: displayFrame
             )
             return line.union(label).intersection(displayFrame)
 
@@ -380,14 +223,16 @@ nonisolated enum HeldMeasurementScreenshotRenderer {
             return snapFootprint(
                 cursor: CGPoint(x: bounds.rect.midX, y: bounds.rect.midY),
                 bounds: bounds,
-                displayFrame: displayFrame
+                displayFrame: displayFrame,
+                measurement: measurement
             )
 
         case .pinnedSnap(let cursor, let bounds, _):
             return snapFootprint(
                 cursor: cursor,
                 bounds: bounds,
-                displayFrame: displayFrame
+                displayFrame: displayFrame,
+                measurement: measurement
             )
         }
     }
@@ -408,7 +253,8 @@ nonisolated enum HeldMeasurementScreenshotRenderer {
     private static func snapFootprint(
         cursor: CGPoint,
         bounds: MeasurementBounds,
-        displayFrame: CGRect
+        displayFrame: CGRect,
+        measurement: HeldMeasurement
     ) -> CGRect {
         let strokePadding = rayLineWidth / 2 + 1
         let cap = MeasurementRayStyle.capHalfLength
@@ -424,20 +270,8 @@ nonisolated enum HeldMeasurementScreenshotRenderer {
             width: cap * 2 + strokePadding * 2,
             height: bounds.rect.height + strokePadding * 2
         )
-        let pill = MeasurementPillLayout.measurementPillFrame(
-            for: bounds.dimensionString,
-            near: CGPoint(x: cursor.x + 14, y: cursor.y + 14),
-            clampTo: displayFrame
-        )
+        let pill = MeasurementChromeRenderer.heldMeasurementPillFrame(measurement, clampTo: displayFrame)
         return horizontal.union(vertical).union(pill).intersection(displayFrame)
-    }
-
-    private static func labelFrame(
-        _ text: String,
-        nearGlobal point: CGPoint,
-        displayFrame: CGRect
-    ) -> CGRect {
-        MeasurementChromeRenderer.labelFrame(text, near: point, clampTo: displayFrame)
     }
 }
 

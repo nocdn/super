@@ -1,4 +1,5 @@
 import type { CSSProperties } from "react";
+import { AnimatePresence, motion } from "motion/react";
 import copy from "../../Super/Assets.xcassets/AssistantCopy.imageset/assistant-copy.svg";
 import branch from "../../Super/Assets.xcassets/AssistantBranch.imageset/assistant-branch.svg";
 import search from "../../Super/Assets.xcassets/AssistantSearch.imageset/assistant-search.svg";
@@ -43,6 +44,20 @@ export function CodeBlockGlyph({ name }: { name: "react" | "code" | "copy" | "ch
       : <><path d="m8 8-4 4 4 4m8-8 4 4-4 4m-3-12-2 16" /></>}
   </svg>;
 }
+
+export function CopyFeedbackIcon({ copied, variant }: { copied: boolean; variant: "message" | "code" }) {
+  return <AnimatePresence mode="popLayout" initial={false}>
+    <motion.span key={copied ? "check" : "copy"} aria-hidden="true" data-copy-feedback={copied ? "check" : "copy"}
+      className={`copy-feedback ${variant}`}
+      initial={{ opacity: 0, scale: .25, filter: "blur(4px)" }}
+      animate={{ opacity: 1, scale: 1, filter: "blur(0px)" }}
+      exit={{ opacity: 0, scale: .25, filter: "blur(4px)" }}
+      transition={{ type: "spring", duration: .3, bounce: 0 }}>
+      {variant === "code" ? <CodeBlockGlyph name={copied ? "check" : "copy"} /> : <Icon name={copied ? "check" : "copy"} />}
+    </motion.span>
+  </AnimatePresence>;
+}
+
 // InvisibleDetailsSpinner from emdash-loader-animation's animated-button page.
 const spinnerPaths = [
   "M8 1.3335V3.3335",

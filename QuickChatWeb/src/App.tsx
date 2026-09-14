@@ -4,10 +4,12 @@ import { createPortal } from "react-dom";
 import Scritto from "@scritto/react";
 import type { Attachment, Controls, Message, Option } from "./protocol";
 import { safeLink } from "./protocol";
-import { conversationReceivedAt, currentState, send, useChat } from "./store";
-import { Icon, Spinner } from "./icons";
+import { conversationReceivedAt, currentState, request, send, useChat } from "./store";
+import { CopyFeedbackIcon, Icon, Spinner } from "./icons";
 import { Markdown } from "./Markdown";
+import { plainReasoning } from "./reasoning-text";
 import { updateFade, useTranscriptScroll } from "./scroll";
+import { ChainOfThought, ChainOfThoughtContent, ChainOfThoughtHeader, ChainOfThoughtStep } from "./ChainOfThought";
 
 type PopoverKind = { kind: "model" | "search" } | { kind: "info" | "sources"; id: string };
 type PopoverState = PopoverKind & { anchor: HTMLElement };
@@ -163,7 +165,7 @@ function UserMessage({ message }: { message: Message }) {
           <Action name="close" label="Discard message changes" onClick={() => send({ type: "cancelEdit" })} />
         </> : <>
           <Action name="edit" label="Edit message" onClick={edit} />
-          {message.content && <Action name="copy" label="Copy message" onClick={() => send({ type: "copy", id: message.id })} />}
+          {message.content && <CopyAction id={message.id} label="Copy message" copiedLabel="Copied message" />}
         </>}
       </div>
       {(message.content || editing) && <div ref={bubble} className={`user-bubble ${editing ? "editing" : ""}`}>
@@ -194,6 +196,26 @@ function Action({ name, label, onClick, disabled, className = "" }: {
   return <button type="button" className={`action ${className}`} data-icon={name} title={label} aria-label={label} onClick={onClick} disabled={disabled}><Icon name={name} /></button>;
 }
 
+function CopyAction({ id, label, copiedLabel }: { id: string; label: string; copiedLabel: string }) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 1500);
+    return () => clearTimeout(timer);
+  }, [copied]);
+  const copy = async () => {
+    try {
+      await request({ type: "copy", id });
+      setCopied(true);
+    } catch { /* Native rejected stale, empty, or streaming content. */ }
+  };
+  const currentLabel = copied ? copiedLabel : label;
+  return <button type="button" className="action copy-action" data-icon="copy" data-copied={copied || undefined}
+    title={currentLabel} aria-label={currentLabel} onClick={copy}>
+    <CopyFeedbackIcon copied={copied} variant="message" />
+  </button>;
+}
+
 function AssistantActions({ message }: { message: Message }) {
   const open = useContext(Popovers);
   const [entering, setEntering] = useState(!message.restored);
@@ -209,7 +231,7 @@ function AssistantActions({ message }: { message: Message }) {
     onAnimationEnd={event => {
       if (event.animationName === "action-enter" && event.target === event.currentTarget.lastElementChild) setEntering(false);
     }}>
-    <Action name="copy" label="Copy" onClick={() => send({ type: "copy", id: message.id })} />
+    <CopyAction id={message.id} label="Copy" copiedLabel="Copied" />
     <Action name="branch" label="Branch" onClick={() => send({ type: "branch", id: message.id })} />
     {searched && <Action name="sources" label="Search" onClick={event => open({ kind: "sources", id: message.id }, event.currentTarget)} />}
     <Action name="regenerate" label="Regenerate" onClick={() => send({ type: "regenerate", id: message.id })} />
@@ -241,27 +263,28 @@ function ActivityPanel({ message, autoCollapse, alwaysCollapse }: { message: Mes
   const endedAt = message.isError ? message.timestamp : message.workEndedAt ?? (finished ? message.timestamp : now);
   const seconds = Math.floor(Math.max(0, (endedAt - (message.workStartedAt ?? message.timestamp)) / 1000));
   const label = `${message.isError ? "Errored in" : finished ? "Answered in" : `${phase} for`} ${seconds}s`;
-  return <div className={`activity-panel ${message.content ? "has-response" : ""}`}>
-    <button className="activity-header" aria-label={label} aria-expanded={expanded} onClick={() => setOverride(!expanded)}>
+  return <ChainOfThought className={`activity-panel ${message.content ? "has-response" : ""}`} open={expanded} onOpenChange={setOverride}>
+    <ChainOfThoughtHeader aria-label={label}>
+      <span className="activity-header-icon"><Icon name="brain" /></span>
       <Scritto className="activity-text" value={label} />
       <span className={`disclosure ${expanded ? "expanded" : ""}`}><Icon name="chevron" /></span>
-    </button>
-    {expanded && <div className="activity-steps">
+    </ChainOfThoughtHeader>
+    <ChainOfThoughtContent><div className="activity-steps">
       {!message.activities.length ? <div className="activity-placeholder">{finished ? <Icon name={message.isError ? "warning" : "completed"} /> : <Spinner />}<Scritto value={message.isError ? "Response failed" : finished ? "Response prepared" : "Preparing"} /></div>
-        : message.activities.map((activity, index) => <div key={activity.id} className={`activity-step ${index < message.activities.length - 1 ? "connected" : ""}`}>
-          <span className={activity.status === "failed" ? "failed" : ""}><Icon name={activity.status === "failed" ? "warning" : ({ reasoning: "brain", search: "search", readPages: "read" }[activity.kind])} /></span>
-          <div className="activity-details">
-            <div className="activity-title">{activity.title}{activity.status === "active" && <Spinner small />}</div>
-            {activity.kind === "reasoning" && activity.content && <div className="reasoning-content">{activity.content}</div>}
+        : message.activities.map((activity, index) => <ChainOfThoughtStep key={activity.id}
+          status={activity.status === "completed" ? "complete" : activity.status === "cancelled" ? "pending" : activity.status}
+          connected={index < message.activities.length - 1}
+          icon={<Icon name={activity.status === "failed" ? "warning" : ({ reasoning: "brain", search: "search", readPages: "read" }[activity.kind])} />}
+          label={<>{activity.title}{activity.status === "active" && <Spinner small />}</>}>
+            {activity.kind === "reasoning" && activity.content && <div className="reasoning-content">{plainReasoning(activity.content)}</div>}
             {!!activity.details.length && <div className="badges">{activity.details.map((detail, index) => {
               const url = safeLink(detail);
               return url ? <button key={index} className="badge" title={url} onClick={event => send({ type: "openLink", value: url, command: event.metaKey })}>{new URL(url).hostname || detail}</button>
                 : <span key={index} className="badge" title={detail}>{detail}</span>;
             })}</div>}
-          </div>
-        </div>)}
-    </div>}
-  </div>;
+        </ChainOfThoughtStep>)}
+    </div></ChainOfThoughtContent>
+  </ChainOfThought>;
 }
 
 function Attachments({ attachments, converting = [], placement, removable }: {

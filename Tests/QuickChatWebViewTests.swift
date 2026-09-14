@@ -11,7 +11,7 @@ enum QuickChatWebViewTests {
     static func renderingAssetsAndCode() {
         let pasteboard = NSPasteboard.withUniqueName()
         defer { pasteboard.releaseGlobally() }
-        let controller = QuickChatWebController(codePasteboard: pasteboard)
+        let controller = QuickChatWebController(copyPasteboard: pasteboard)
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: EmptyRectangleOverlay.size),
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -26,11 +26,21 @@ enum QuickChatWebViewTests {
         let user = ChatMessage(role: .user, content: "Show a React component")
         let reply = ChatMessage(role: .assistant,
                                 content: "```tsx title=\"app/page.tsx\"\n\(code)\n```\n\n```swift\nlet value = 1\n```",
-                                agentActivities: [.init(id: "search", kind: .search, title: "Search", details: [], status: .completed)])
+                                agentActivities: [
+                                    .init(id: "search", kind: .search, title: "Search", details: [], status: .completed),
+                                    .init(id: "reason", kind: .reasoning, title: "Reasoning", details: [],
+                                          content: "**Exploring token bucket recommendations**", status: .completed),
+                                ])
         controller.model.chat.loadConversation(id: UUID(), messages: [user, reply], isSearchEnabled: false)
         waitJS(web, "document.querySelectorAll('.asset-icon img').length === 6", label: "original message SVG images")
         check(bool(web, "!document.querySelector('.user-stack').classList.contains('entering') && !document.querySelector('.user-stack').getAnimations().length"), "restored user messages do not replay their entrance")
         check(bool(web, "(() => { const text = document.querySelector('.activity-text'); return text.value === 'Answered in 0s' && text.shadowRoot && !text.getAnimations().length && !text.shadowRoot.getAnimations().length; })()"), "restored activity text renders immediately without replaying a roll")
+        click(web, ".activity-header")
+        waitJS(web, "document.querySelector('.reasoning-content')?.textContent === 'Exploring token bucket recommendations'", label: "reasoning Markdown stripped for display")
+        check(bool(web, "(() => { const content=document.querySelector('.activity-content'); const step=document.querySelector('.activity-step'); return !!document.querySelector('.activity-header-icon .symbol-brain') && content?.dataset.state==='open' && parseFloat(getComputedStyle(content).getPropertyValue('--radix-collapsible-content-height'))>0 && getComputedStyle(content).animationName==='chain-of-thought-open' && getComputedStyle(step).animationName==='chain-of-thought-step'; })()"), "Vercel-style CoT structure and measured-height opening animation")
+        click(web, ".activity-header")
+        waitJS(web, "document.querySelector('.activity-content')?.dataset.state === 'closed'", label: "CoT closing state")
+        check(bool(web, "getComputedStyle(document.querySelector('.activity-content')).animationName === 'chain-of-thought-close'"), "CoT close animates its height before unmounting")
         // Decode and sample alpha from the actual SVGs in WebKit. This catches
         // blank/solid-square icons without snapshot files or reference images.
         check(bool(web, """
@@ -67,8 +77,19 @@ enum QuickChatWebViewTests {
         click(web, ".code-copy")
         wait("copy only code") { pasteboard.string(forType: .string) == code }
         waitJS(web, "document.querySelector('.code-copy').getAttribute('aria-label') === 'Copied code'", label: "copy acknowledgement")
+        checkCopyFeedback(web, selector: ".code-copy")
         let rejected = "await window.webkit.messageHandlers.superChat.postMessage({type:'copyCode',conversationID:'\(controller.model.chat.conversationID.uuidString)',id:'\(user.id.uuidString)',text:'wrong message'}).then(()=>false,()=>true)"
         check(bool(web, rejected, async: true) && pasteboard.string(forType: .string) == code, "code copy rejects non-assistant messages")
+        click(web, ".assistant-actions .copy-action")
+        wait("copy assistant message") { pasteboard.string(forType: .string) == reply.content }
+        waitJS(web, "document.querySelector('.assistant-actions .copy-action').getAttribute('aria-label') === 'Copied'", label: "assistant copy acknowledgement")
+        checkCopyFeedback(web, selector: ".assistant-actions .copy-action")
+        click(web, ".user-actions .copy-action")
+        wait("copy user message") { pasteboard.string(forType: .string) == user.content }
+        waitJS(web, "document.querySelector('.user-actions .copy-action').getAttribute('aria-label') === 'Copied message'", label: "user copy acknowledgement")
+        checkCopyFeedback(web, selector: ".user-actions .copy-action")
+        let rejectedMessage = "await window.webkit.messageHandlers.superChat.postMessage({type:'copy',conversationID:'\(controller.model.chat.conversationID.uuidString)',id:'\(UUID().uuidString)'}).then(()=>false,()=>true)"
+        check(bool(web, rejectedMessage, async: true) && pasteboard.string(forType: .string) == user.content, "message copy rejects stale message IDs without false feedback")
 
         let started = Date(timeIntervalSince1970: 1_780_000_000)
         let prepared = ChatMessage(role: .assistant, content: "Ready", agentWorkStartedAt: started, agentWorkEndedAt: started.addingTimeInterval(1))
@@ -83,6 +104,12 @@ enum QuickChatWebViewTests {
         checkDateTimeSettings()
         checkEditGeometry(controller)
         print("Quick Chat SVG and code-block rendering tests passed")
+    }
+
+    static func checkCopyFeedback(_ web: WKWebView, selector: String) {
+        let literal = json(selector)
+        waitJS(web, "!!document.querySelector(\(literal))?.querySelector('[data-copy-feedback=check]')", label: "animated copy check")
+        check(bool(web, "(() => { const icon=document.querySelector(\(literal))?.querySelector('[data-copy-feedback=check]'); const style=getComputedStyle(icon); return style.opacity==='0' && Math.abs(new DOMMatrix(style.transform).a-.25)<.001 && style.filter==='blur(4px)'; })()"), "copy check starts with the requested Motion blur and scale")
     }
 
     static func checkEditGeometry(_ controller: QuickChatWebController) {
@@ -532,6 +559,8 @@ enum QuickChatWebViewTests {
         model.updateCommand(false); model.updateCommand(true)
         key(web, selector: "#composer-input", key: "Enter", command: true)
         wait("search queue armed") { model.queued }
+        waitJS(web, "document.querySelector('.send-button .spinner')?.querySelectorAll('path').length === 8", label: "custom queued-send spinner")
+        check(bool(web, "(() => { const button=document.querySelector('.send-button'); const spinner=button.querySelector('.spinner'); const style=getComputedStyle(spinner); return button.getBoundingClientRect().width===25 && style.width==='14px' && style.height==='14px' && style.color==='rgb(255, 255, 255)'; })()"), "send spinner is larger and color-inverted without resizing its button")
         // The first request has already consumed its mocked transport. Arm the
         // second before releasing completion, so the queue cannot hit a network.
         respondOnce("Queued reply")

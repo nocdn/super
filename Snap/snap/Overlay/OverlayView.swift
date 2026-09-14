@@ -19,6 +19,8 @@ struct OverlayRenderSnapshot: Equatable {
     var measurementTolerance: MeasurementTolerance
     /// When set, live size pill shows continuous-scrub feedback instead of WxH.
     var toleranceScrubDisplayValue: Int?
+    var heldMeasurementToleranceFeedback: [UUID: String]
+    var heldRayCapVisibility: [UUID: CGFloat]
     var showsRayCaps: Bool
     var visibleRayAxes: MeasurementRayAxes
     var horizontalRayVisibility: CGFloat
@@ -49,6 +51,8 @@ struct OverlayRenderSnapshot: Equatable {
         overlayFrame = state.overlayFrame
         measurementTolerance = state.measurementTolerance
         toleranceScrubDisplayValue = state.toleranceScrubDisplayValue
+        heldMeasurementToleranceFeedback = state.heldMeasurementToleranceFeedback
+        heldRayCapVisibility = state.heldRayCapVisibility
         showsRayCaps = state.showsRayCaps
         visibleRayAxes = state.visibleRayAxes
         horizontalRayVisibility = state.horizontalRayVisibility
@@ -137,6 +141,8 @@ final class OverlayView: NSView {
         }
         if oldSnapshot.guides != newSnapshot.guides
             || oldSnapshot.heldMeasurements != newSnapshot.heldMeasurements
+            || oldSnapshot.heldMeasurementToleranceFeedback != newSnapshot.heldMeasurementToleranceFeedback
+            || oldSnapshot.heldRayCapVisibility != newSnapshot.heldRayCapVisibility
             || oldSnapshot.retiringHeldMeasurements != newSnapshot.retiringHeldMeasurements
             || oldSnapshot.retiringHeldMeasurementOpacities
                 != newSnapshot.retiringHeldMeasurementOpacities
@@ -269,7 +275,6 @@ final class OverlayView: NSView {
                     layer: .linework,
                     local: local,
                     localRect: localRect,
-                    drawRayCaps: state.showsRayCaps,
                     screenFrame: screenFrame
                 )
             }
@@ -284,7 +289,6 @@ final class OverlayView: NSView {
                     layer: .linework,
                     local: local,
                     localRect: localRect,
-                    drawRayCaps: state.showsRayCaps,
                     screenFrame: screenFrame
                 )
                 context?.restoreGState()
@@ -295,7 +299,6 @@ final class OverlayView: NSView {
                     layer: .labels,
                     local: local,
                     localRect: localRect,
-                    drawRayCaps: state.showsRayCaps,
                     screenFrame: screenFrame
                 )
             }
@@ -310,7 +313,6 @@ final class OverlayView: NSView {
                     layer: .labels,
                     local: local,
                     localRect: localRect,
-                    drawRayCaps: state.showsRayCaps,
                     screenFrame: screenFrame
                 )
                 context?.restoreGState()
@@ -407,7 +409,7 @@ final class OverlayView: NSView {
            let capBounds = frame.bounds {
             let context = NSGraphicsContext.current?.cgContext
             context?.saveGState()
-            context?.setAlpha(snapAlpha * state.rayCapVisibility)
+            context?.setAlpha(snapAlpha)
             MeasurementChromeRenderer.drawSnapRayCaps(
                 cursor: cursor,
                 box: localRect(capBounds.rect),
@@ -577,24 +579,6 @@ final class OverlayView: NSView {
         }
     }
 
-    private func strokeHCap(at point: CGPoint, half: CGFloat, color: NSColor, lineWidth: CGFloat = 1) {
-        MeasurementChromeRenderer.strokeHorizontalCap(
-            at: point,
-            half: half,
-            color: color,
-            lineWidth: lineWidth
-        )
-    }
-
-    private func strokeVCap(at point: CGPoint, half: CGFloat, color: NSColor, lineWidth: CGFloat = 1) {
-        MeasurementChromeRenderer.strokeVerticalCap(
-            at: point,
-            half: half,
-            color: color,
-            lineWidth: lineWidth
-        )
-    }
-
     private func drawObjectOutline(_ rect: CGRect, color: NSColor, label: String) {
         color.setStroke()
         let path = NSBezierPath(rect: rect.insetBy(dx: 0.5, dy: 0.5))
@@ -628,133 +612,34 @@ final class OverlayView: NSView {
         layer: HeldMeasurementLayer,
         local: (CGPoint) -> CGPoint,
         localRect: (CGRect) -> CGRect,
-        drawRayCaps: Bool,
         screenFrame: CGRect
     ) {
-        heldColor.setStroke()
-        let path = NSBezierPath()
-        path.lineWidth = 1
-
-        switch held.kind {
-        case .horizontal(let y, let x1, let x2, let drawsCaps):
-            let globalLine = CGRect(
-                x: min(x1, x2),
-                y: y - 1,
-                width: max(1, abs(x2 - x1)),
-                height: 2
-            )
-            guard heldMeasurementCanDraw(
-                anchor: CGPoint(x: (x1 + x2) / 2, y: y),
-                footprint: globalLine,
-                on: screenFrame
-            ) else { return }
-            let p1 = local(CGPoint(x: x1, y: y))
-            let p2 = local(CGPoint(x: x2, y: y))
-            switch layer {
-            case .linework:
-                path.move(to: p1)
-                path.line(to: p2)
-                path.stroke()
-                if drawsCaps {
-                    strokeVCap(at: p1, half: 6, color: heldColor)
-                    strokeVCap(at: p2, half: 6, color: heldColor)
-                }
-            case .labels:
-                drawLabel(held.label, near: CGPoint(x: (p1.x + p2.x) / 2, y: p1.y + 8), color: heldColor)
-            }
-        case .vertical(let x, let y1, let y2, let drawsCaps):
-            let globalLine = CGRect(
-                x: x - 1,
-                y: min(y1, y2),
-                width: 2,
-                height: max(1, abs(y2 - y1))
-            )
-            guard heldMeasurementCanDraw(
-                anchor: CGPoint(x: x, y: (y1 + y2) / 2),
-                footprint: globalLine,
-                on: screenFrame
-            ) else { return }
-            let p1 = local(CGPoint(x: x, y: y1))
-            let p2 = local(CGPoint(x: x, y: y2))
-            switch layer {
-            case .linework:
-                path.move(to: p1)
-                path.line(to: p2)
-                path.stroke()
-                if drawsCaps {
-                    strokeHCap(at: p1, half: 6, color: heldColor)
-                    strokeHCap(at: p2, half: 6, color: heldColor)
-                }
-            case .labels:
-                drawLabel(held.label, near: CGPoint(x: p1.x + 10, y: (p1.y + p2.y) / 2), color: heldColor)
-            }
-        case .box(let bounds):
-            let anchor = CGPoint(x: bounds.rect.midX, y: bounds.rect.midY)
-            guard heldMeasurementCanDraw(
-                anchor: anchor,
-                footprint: bounds.rect,
-                on: screenFrame
-            ) else { return }
-            let lr = localRect(bounds.rect)
-            let mid = CGPoint(x: lr.midX, y: lr.midY)
-            drawHeldSnapCross(
-                cursor: mid,
-                box: lr,
-                measurementBounds: bounds,
-                drawCaps: drawRayCaps,
-                layer: layer
-            )
-        case .pinnedSnap(let cursor, let measurementBounds, let drawsRayCaps):
-            guard screenFrame.contains(cursor) else { return }
-            guard heldMeasurementCanDraw(
-                anchor: cursor,
-                footprint: measurementBounds.rect,
-                on: screenFrame
-            ) else { return }
-            let pinnedCursor = local(cursor)
-            drawHeldSnapCross(
-                cursor: pinnedCursor,
-                box: localRect(measurementBounds.rect),
-                measurementBounds: measurementBounds,
-                drawCaps: drawsRayCaps,
-                layer: layer
-            )
-        }
-    }
-
-    private func drawHeldSnapCross(
-        cursor: CGPoint,
-        box: CGRect,
-        measurementBounds: MeasurementBounds,
-        drawCaps: Bool,
-        layer: HeldMeasurementLayer
-    ) {
+        guard MeasurementChromeRenderer.heldMeasurementIsVisible(
+            held, on: screenFrame,
+            allowAcrossDisplays: AppSettings.shared.allowMeasurementsAcrossDisplays
+        ) else { return }
         switch layer {
         case .linework:
-            MeasurementChromeRenderer.drawSnapCross(
-                cursor: cursor,
-                box: box,
-                color: heldColor,
-                lineWidth: rayLineWidth,
-                drawCaps: drawCaps
+            MeasurementChromeRenderer.drawHeldLines(
+                held,
+                offset: local(.zero),
+                capProgress: snapshot?.heldRayCapVisibility[held.id]
             )
         case .labels:
-            drawMeasurementPill(
-                measurementBounds.dimensionString,
-                near: CGPoint(x: cursor.x + 14, y: cursor.y + 14)
+            let box = localRect(MeasurementChromeRenderer.heldMeasurementPillFrame(held, clampTo: screenFrame))
+            fillPillBackground(box)
+            let feedback = snapshot?.heldMeasurementToleranceFeedback[held.id]
+            let text = (feedback ?? held.label) as NSString
+            let attrs = MeasurementPillLayout.textAttributes
+            let size = text.size(withAttributes: attrs)
+            text.draw(
+                at: CGPoint(
+                    x: feedback == nil ? box.minX + MeasurementPillLayout.padX : box.midX - size.width / 2,
+                    y: box.minY + MeasurementPillLayout.padY
+                ),
+                withAttributes: attrs
             )
         }
-    }
-
-    private func heldMeasurementCanDraw(
-        anchor: CGPoint,
-        footprint: CGRect,
-        on screenFrame: CGRect
-    ) -> Bool {
-        if !AppSettings.shared.allowMeasurementsAcrossDisplays {
-            return screenFrame.contains(anchor)
-        }
-        return footprint.intersects(screenFrame)
     }
 
     // MARK: - Labels / chrome

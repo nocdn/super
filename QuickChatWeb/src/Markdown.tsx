@@ -6,7 +6,7 @@ import { createMathPlugin } from "@streamdown/math";
 import "katex/dist/katex.min.css";
 import { safeLink } from "./protocol";
 import { request, send } from "./store";
-import { CodeBlockGlyph } from "./icons";
+import { CodeBlockGlyph, CopyFeedbackIcon } from "./icons";
 import { codeBlockInfo } from "./code-block-info";
 import { codeBlockStyle, codeCopyStyle, useCodeBlockCorners } from "./code-block-corners";
 
@@ -89,7 +89,7 @@ const HighlightedCode = memo(function HighlightedCode({ text, info }: { text: st
       <div className="code-block-header">
         <div className="code-block-heading"><CodeBlockGlyph name={isReact ? "react" : "code"} /><span title={label}>{label}</span></div>
         <button type="button" className="code-copy" style={codeCopyStyle} aria-label={copyLabel} title={copyLabel} disabled={streaming || !text} onClick={copy}>
-          <CodeBlockGlyph name={copyState === "copied" ? "check" : "copy"} />
+          <CopyFeedbackIcon copied={copyState === "copied"} variant="code" />
         </button>
       </div>
       <div className="code-block-body">
