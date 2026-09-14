@@ -984,8 +984,11 @@ final class PurePasteController {
     ) -> Int? {
         guard pasteboard.changeCount == expectedChangeCount else { return nil }
         let didSet = pasteboard.setData(Data(), forType: Self.heicConvertingType)
-        guard didSet,
-              pasteboard.changeCount == expectedChangeCount else { return nil }
+        // Notes owns the pasteboard item it publishes for an attachment and does not
+        // allow another process to append a marker type to that item. The marker is
+        // only loop-prevention metadata; failing to add it must not prevent us from
+        // converting the HEIC data already present in the RTFD payload.
+        guard pasteboard.changeCount == expectedChangeCount else { return nil }
         lastObservedChangeCount = pasteboard.changeCount
         SuperLog.info(
             "pure paste marked HEIC conversion in progress; setMarker=\(didSet); changeCount=\(pasteboard.changeCount)"
