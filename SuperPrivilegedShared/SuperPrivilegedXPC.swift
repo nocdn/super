@@ -31,7 +31,11 @@ public protocol SuperPrivilegedHelping {
     func setSleepDisabled(_ disabled: Bool, withReply reply: @escaping (NSError?) -> Void)
     func applyMaxFans(withReply reply: @escaping (NSError?) -> Void)
     func restoreFans(withReply reply: @escaping (NSError?) -> Void)
-    func heartbeat(withReply reply: @escaping (NSError?) -> Void)
+    func heartbeat(
+        holdMaxFans: Bool,
+        holdSleepDisabled: Bool,
+        withReply reply: @escaping (NSError?) -> Void
+    )
     func artifactIdentifier(withReply reply: @escaping (String?, NSError?) -> Void)
 }
 

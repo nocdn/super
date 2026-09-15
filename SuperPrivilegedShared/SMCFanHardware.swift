@@ -10,263 +10,288 @@ public struct SMCFanSnapshot: Sendable {
     public let dutyCycle: Float?
     public let mode: UInt8
 
+    var hasValidLimits: Bool {
+        minRPM.isFinite && maxRPM.isFinite && minRPM >= 0 && maxRPM > 0 && maxRPM >= minRPM
+    }
+
+    var hasMaximumTarget: Bool {
+        hasValidLimits && mode == 1 && targetRPM.isFinite
+            && targetRPM <= maxRPM && maxRPM - targetRPM < 5
+    }
+
     public var isAtSafeMaximum: Bool {
-        guard maxRPM > 0, mode == 1 else {
-            return false
-        }
-        if abs(targetRPM - maxRPM) < 5 {
-            return true
-        }
-        // M5 may ignore F{n}Tg and honor duty cycle instead (0...1).
-        if let dutyCycle, dutyCycle >= 0.98 {
-            return true
-        }
-        return false
+        // Tachometer readings fluctuate around the target. A target or a duty
+        // value alone does not prove that the fan actually spun up.
+        hasMaximumTarget && actualRPM.isFinite
+            && abs(actualRPM - maxRPM) <= maxRPM * 0.05
     }
 }
 
 public struct SMCFanStatus: Sendable {
     public let fans: [SMCFanSnapshot]
+    /// nil only when the diagnostic override key is confirmed absent.
+    public let forceTest: UInt8?
 
-    public init(fans: [SMCFanSnapshot]) {
+    public init(fans: [SMCFanSnapshot], forceTest: UInt8? = nil) {
         self.fans = fans
+        self.forceTest = forceTest
     }
 
     public var isAutomatic: Bool {
-        // 0 = auto command, 3 = system/thermalmonitord.
-        fans.allSatisfy { $0.mode == 0 || $0.mode == 3 }
+        // 0 = automatic, 3 = system control. Ftst must also be released.
+        !fans.isEmpty && (forceTest == nil || forceTest == 0)
+            && fans.allSatisfy { $0.mode == 0 || $0.mode == 3 }
     }
 
     public var isAtSafeMaximum: Bool {
-        fans.allSatisfy(\.isAtSafeMaximum)
+        !fans.isEmpty && (forceTest == nil || forceTest == 0)
+            && fans.allSatisfy(\.isAtSafeMaximum)
     }
 
     public var logDescription: String {
         let parts = fans.map { fan in
-            var line = "fan\(fan.index) actual=\(Int(fan.actualRPM)) target=\(Int(fan.targetRPM)) min=\(Int(fan.minRPM)) max=\(Int(fan.maxRPM)) mode=\(fan.mode)"
+            var line = "fan\(fan.index) actual=\(String(format: "%.0f", fan.actualRPM)) target=\(String(format: "%.0f", fan.targetRPM)) min=\(String(format: "%.0f", fan.minRPM)) max=\(String(format: "%.0f", fan.maxRPM)) mode=\(fan.mode)"
             if let duty = fan.dutyCycle {
                 line += " duty=\(String(format: "%.3f", duty))"
             }
             return line
         }
-        return parts.joined(separator: "; ")
+        return (parts + ["Ftst=\(forceTest.map(String.init) ?? "absent")"]).joined(separator: "; ")
     }
 }
 
-/// Direct SMC fan operations. Writes must run as root.
+/// Direct RPM control for hardware that accepts per-fan manual mode.
+/// Never writes fan limits, duty cycle, or enables the diagnostic thermal override.
 public struct SMCFanHardware: Sendable {
     public static let modeWriteTimeout: TimeInterval = 10
+    public static let spinUpTimeout: TimeInterval = 15
+    private static let targetConfirmationTimeout: TimeInterval = 2
+    private static let automaticConfirmationInterval: TimeInterval = 0.5
     public static let maxFanCount = 8
 
     private static let countKey = "FNum"
     private static let forceTestKey = "Ftst"
-    private static let modeUpper = "F%dMd"
-    private static let modeLower = "F%dmd"
-    private static let actual = "F%dAc"
-    private static let target = "F%dTg"
-    private static let minimum = "F%dMn"
-    private static let maximum = "F%dMx"
-    private static let dutyCycle = "F%dDc"
 
-    private let smc: SMCConnection
-    private let hasForceTest: Bool
+    private let smc: any SMCKeyAccess
+    private let now: @Sendable () -> TimeInterval
+    private let pause: @Sendable (TimeInterval) -> Void
+    private let isPrivileged: @Sendable () -> Bool
 
     public init() throws {
         guard let connection = SMCConnection() else {
             throw MaxFanSpeedError.smcUnavailable
         }
-        smc = connection
-        hasForceTest = connection.keyExists(Self.forceTestKey)
+        self.init(smc: connection)
+    }
+
+    /// Injected SMC and clock keep regression tests away from real fans and root.
+    init(
+        smc: any SMCKeyAccess,
+        now: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        pause: @escaping @Sendable (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
+        isPrivileged: @escaping @Sendable () -> Bool = { geteuid() == 0 }
+    ) {
+        self.smc = smc
+        self.now = now
+        self.pause = pause
+        self.isPrivileged = isPrivileged
     }
 
     public func status() throws -> SMCFanStatus {
         let count = try fanCount()
         let fans = try (0..<count).map { try fanSnapshot($0) }
-        return SMCFanStatus(fans: fans)
+        return SMCFanStatus(fans: fans, forceTest: try readForceTest())
+    }
+
+    /// Recovery depends only on control keys, even if RPM telemetry has failed.
+    public func isAutomatic() throws -> Bool {
+        let count = try fanCount()
+        let forceTest = try readForceTest()
+        guard forceTest == nil || forceTest == 0 else { return false }
+        for index in 0..<count {
+            let mode = try readMode(index)
+            guard mode == 0 || mode == 3 else { return false }
+        }
+        return true
     }
 
     public func applySafeMaximum() throws {
-        guard geteuid() == 0 else {
+        guard isPrivileged() else {
             throw MaxFanSpeedError.notRoot
         }
 
+        // Validate EVERY fan before taking any fan out of automatic control.
+        // Capture the validated maximum once; do not copy a second unchecked read.
+        let before = try status()
+        guard before.forceTest == nil || before.forceTest == 0 else {
+            throw MaxFanSpeedError.stateMismatch(
+                expected: "diagnostic thermal override disabled", actual: before.logDescription
+            )
+        }
+        let modeKeys = try before.fans.map { try modeKey(for: $0.index) }
+
         do {
-            let count = try fanCount()
-            try unlockFans(count: count)
-            Thread.sleep(forTimeInterval: 0.25)
-
-            for index in 0..<count {
-                try writeSafeMaximum(for: index)
+            for (fan, modeKey) in zip(before.fans, modeKeys) {
+                // Set the target immediately after manual mode, with no delay
+                // waiting for other fans. Hardware requiring Ftst=1 is refused.
+                guard smc.writeUInt8(modeKey, 1) else {
+                    throw MaxFanSpeedError.writeFailed(modeKey)
+                }
+                let targetKey = "F\(fan.index)Tg"
+                guard smc.writeFloat(targetKey, fan.maxRPM) else {
+                    throw MaxFanSpeedError.writeFailed(targetKey)
+                }
             }
 
-            let after = try status()
-            guard after.isAtSafeMaximum else {
-                throw MaxFanSpeedError.stateMismatch(expected: "safe-maximum", actual: after.logDescription)
+            let deadline = now() + Self.spinUpTimeout
+            let targetDeadline = now() + Self.targetConfirmationTimeout
+            var after = try status()
+            while true {
+                guard after.fans.count == before.fans.count,
+                      after.forceTest == nil || after.forceTest == 0 else {
+                    throw MaxFanSpeedError.stateMismatch(expected: "unchanged fan configuration", actual: after.logDescription)
+                }
+                if after.isAtSafeMaximum { return }
+                // AppleSMC can acknowledge writes while returning the old modes
+                // and targets briefly. Allow bounded propagation before failing.
+                if !after.fans.allSatisfy(\.hasMaximumTarget), now() >= targetDeadline {
+                    throw MaxFanSpeedError.stateMismatch(expected: "maximum RPM target", actual: after.logDescription)
+                }
+                guard now() < deadline else { break }
+                pause(0.1)
+                after = try status()
             }
+            throw MaxFanSpeedError.stateMismatch(expected: "maximum fan RPM", actual: after.logDescription)
         } catch {
-            // A partial manual-mode transition is less safe than returning to firmware control.
-            try? restoreAutomatic()
+            do {
+                try restoreAutomatic()
+            } catch let restoreError {
+                throw MaxFanSpeedError.restoreFailed(
+                    change: error.localizedDescription, restore: restoreError.localizedDescription
+                )
+            }
             throw error
         }
     }
 
     public func restoreAutomatic() throws {
-        guard geteuid() == 0 else {
+        guard isPrivileged() else {
             throw MaxFanSpeedError.notRoot
         }
 
-        let count = try fanCount()
-        var firstWriteFailure: String?
-        for index in 0..<count {
-            let modeKey = modeKey(for: index)
-            if !smc.writeUInt8(modeKey, 0), firstWriteFailure == nil {
-                firstWriteFailure = modeKey
-            }
-        }
-        if hasForceTest {
-            if !smc.writeUInt8(Self.forceTestKey, 0), firstWriteFailure == nil {
-                firstWriteFailure = Self.forceTestKey
-            }
-        }
-
-        // thermalmonitord releases mode 1 asynchronously after Ftst is cleared.
-        let deadline = ProcessInfo.processInfo.systemUptime + Self.modeWriteTimeout
-        var lastStatus: SMCFanStatus?
-        while ProcessInfo.processInfo.systemUptime < deadline {
-            if let current = try? status() {
-                lastStatus = current
-                if current.isAutomatic {
-                    return
+        let deadline = now() + Self.modeWriteTimeout
+        var acknowledgedModes = Set<String>()
+        var automaticSince: TimeInterval?
+        repeat {
+            // If FNum is temporarily unreadable, still release every discoverable
+            // fan and Ftst. Do not let one failed sensor strand the other fan.
+            let count = (try? fanCount()) ?? Self.maxFanCount
+            for index in 0..<count {
+                guard let key = try? modeKey(for: index) else { continue }
+                let mode = smc.readUInt8(key)
+                // Always issue an off command, even if cached readback still
+                // says auto after a just-acknowledged manual-mode write.
+                if !acknowledgedModes.contains(key) || (mode != 0 && mode != 3) {
+                    if smc.writeUInt8(key, 0) {
+                        acknowledgedModes.insert(key)
+                    } else {
+                        acknowledgedModes.remove(key)
+                    }
                 }
             }
-            Thread.sleep(forTimeInterval: 0.1)
-        }
+            // Release a diagnostic flag left by an older version, even when
+            // fan discovery failed. An unsuccessful probe is not "absent".
+            if smc.keyPresence(Self.forceTestKey) != false,
+               smc.readUInt8(Self.forceTestKey) != 0 {
+                _ = smc.writeUInt8(Self.forceTestKey, 0)
+            }
+            let controlKeys = try? (0..<fanCount()).map { try modeKey(for: $0) }
+            if let controlKeys, controlKeys.allSatisfy(acknowledgedModes.contains),
+               (try? isAutomatic()) == true {
+                if let automaticSince, now() - automaticSince >= Self.automaticConfirmationInterval {
+                    return
+                }
+                if automaticSince == nil { automaticSince = now() }
+            } else {
+                automaticSince = nil
+            }
+            pause(0.1)
+        } while now() < deadline
 
-        if let lastStatus {
-            throw MaxFanSpeedError.stateMismatch(expected: "automatic", actual: lastStatus.logDescription)
-        }
-        if let firstWriteFailure {
-            throw MaxFanSpeedError.writeFailed(firstWriteFailure)
-        }
-        throw MaxFanSpeedError.readFailed("fan status")
+        throw MaxFanSpeedError.stateMismatch(
+            expected: "automatic control with diagnostic override released",
+            actual: (try? status().logDescription) ?? "control keys could not be confirmed"
+        )
     }
 
     private func fanCount() throws -> Int {
-        guard let count = smc.readUInt8(Self.countKey).map(Int.init),
-              count > 0, count <= Self.maxFanCount else {
+        guard let count = smc.readUInt8(Self.countKey).map(Int.init) else {
+            throw MaxFanSpeedError.readFailed(Self.countKey)
+        }
+        guard count > 0, count <= Self.maxFanCount else {
             throw MaxFanSpeedError.noFans
         }
         return count
     }
 
     private func fanSnapshot(_ index: Int) throws -> SMCFanSnapshot {
-        guard let maxRPM = smc.readFloat(Self.key(Self.maximum, fan: index)) else {
-            throw MaxFanSpeedError.readFailed(Self.key(Self.maximum, fan: index))
+        func rpm(_ suffix: String) throws -> Float {
+            let key = "F\(index)\(suffix)"
+            guard let value = smc.readFloat(key), value >= 0 else {
+                throw MaxFanSpeedError.readFailed(key)
+            }
+            return value
         }
-        return SMCFanSnapshot(
+        let fan = SMCFanSnapshot(
             index: index,
-            actualRPM: smc.readFloat(Self.key(Self.actual, fan: index)) ?? 0,
-            targetRPM: smc.readFloat(Self.key(Self.target, fan: index)) ?? 0,
-            minRPM: smc.readFloat(Self.key(Self.minimum, fan: index)) ?? 0,
-            maxRPM: maxRPM,
-            dutyCycle: smc.readFloat(Self.key(Self.dutyCycle, fan: index)),
+            actualRPM: try rpm("Ac"),
+            targetRPM: try rpm("Tg"),
+            minRPM: try rpm("Mn"),
+            maxRPM: try rpm("Mx"),
+            dutyCycle: smc.readFloat("F\(index)Dc"),
             mode: try readMode(index)
         )
-    }
-
-    private func writeSafeMaximum(for index: Int) throws {
-        let fan = try fanSnapshot(index)
         guard fan.maxRPM > 0 else {
             throw MaxFanSpeedError.missingSafeMaximum(fan: index)
         }
-        guard fan.maxRPM >= fan.minRPM else {
+        guard fan.hasValidLimits else {
             throw MaxFanSpeedError.invalidLimits(fan: index, min: fan.minRPM, max: fan.maxRPM)
         }
-
-        let maxKey = Self.key(Self.maximum, fan: index)
-        let targetKey = Self.key(Self.target, fan: index)
-        let dutyKey = Self.key(Self.dutyCycle, fan: index)
-        let maxBytes = smc.readKey(maxKey)
-
-        var accepted = false
-        for _ in 0..<30 {
-            if maxBytes.success {
-                _ = smc.writeKey(targetKey, bytes: maxBytes.bytes)
-            } else {
-                _ = smc.writeFloat(targetKey, fan.maxRPM)
-            }
-            if smc.keyExists(dutyKey) {
-                _ = smc.writeFloat(dutyKey, 1.0)
-            }
-            Thread.sleep(forTimeInterval: 0.08)
-            if try fanSnapshot(index).isAtSafeMaximum {
-                accepted = true
-                break
-            }
-        }
-
-        if !accepted {
-            throw MaxFanSpeedError.stateMismatch(
-                expected: "safe-maximum",
-                actual: (try? fanSnapshot(index)).map {
-                    "fan\($0.index) target=\(Int($0.targetRPM)) max=\(Int($0.maxRPM)) duty=\($0.dutyCycle.map { String(format: "%.3f", $0) } ?? "none") mode=\($0.mode)"
-                } ?? "unread"
-            )
-        }
+        return fan
     }
 
-    private func modeKey(for index: Int) -> String {
-        let lower = Self.key(Self.modeLower, fan: index)
-        if smc.keyExists(lower) {
-            return lower
+    private func modeKey(for index: Int) throws -> String {
+        for key in ["F\(index)md", "F\(index)Md"] {
+            guard let exists = smc.keyPresence(key) else {
+                throw MaxFanSpeedError.readFailed(key)
+            }
+            if exists {
+                guard let info = smc.getKeyInfo(key), info.type == "ui8 ", info.size == 1 else {
+                    throw MaxFanSpeedError.readFailed(key)
+                }
+                return key
+            }
         }
-        return Self.key(Self.modeUpper, fan: index)
+        throw MaxFanSpeedError.readFailed("F\(index)Md/F\(index)md")
     }
 
     private func readMode(_ index: Int) throws -> UInt8 {
-        let key = modeKey(for: index)
-        guard let mode = smc.readUInt8(key) else {
+        let key = try modeKey(for: index)
+        guard let mode = smc.readUInt8(key), [0, 1, 3].contains(mode) else {
             throw MaxFanSpeedError.readFailed(key)
         }
         return mode
     }
 
-    private func unlockFans(count: Int) throws {
-        let modeKeys = (0..<count).map(modeKey(for:))
-        // Macs Fan Control writes each per-fan mode before publishing the global
-        // manual-mode flag. Retry the modes afterward for Macs that yield late.
-        for modeKey in modeKeys {
-            _ = smc.writeUInt8(modeKey, 1)
+    private func readForceTest() throws -> UInt8? {
+        guard let exists = smc.keyPresence(Self.forceTestKey) else {
+            throw MaxFanSpeedError.readFailed(Self.forceTestKey)
         }
-        if hasForceTest {
-            guard smc.writeUInt8(Self.forceTestKey, 1) else {
-                throw MaxFanSpeedError.writeFailed(Self.forceTestKey)
-            }
-            Thread.sleep(forTimeInterval: 0.5)
+        guard exists else { return nil }
+        guard let value = smc.readUInt8(Self.forceTestKey) else {
+            throw MaxFanSpeedError.readFailed(Self.forceTestKey)
         }
-
-        let deadline = ProcessInfo.processInfo.systemUptime + Self.modeWriteTimeout
-        while ProcessInfo.processInfo.systemUptime < deadline {
-            var allManual = true
-            for modeKey in modeKeys where smc.readUInt8(modeKey) != 1 {
-                allManual = false
-                _ = smc.writeUInt8(modeKey, 1)
-            }
-            if allManual {
-                return
-            }
-            Thread.sleep(forTimeInterval: 0.1)
-        }
-
-        for modeKey in modeKeys {
-            if smc.readUInt8(modeKey) != 1 {
-                throw MaxFanSpeedError.writeFailed(modeKey)
-            }
-        }
-    }
-
-    private static func key(_ template: String, fan: Int) -> String {
-        String(format: template, fan)
+        return value
     }
 }
 
@@ -279,6 +304,7 @@ public enum MaxFanSpeedError: LocalizedError, Sendable {
     case readFailed(String)
     case writeFailed(String)
     case stateMismatch(expected: String, actual: String)
+    case restoreFailed(change: String, restore: String)
     case busy
 
     public var errorDescription: String? {
@@ -286,19 +312,21 @@ public enum MaxFanSpeedError: LocalizedError, Sendable {
         case .smcUnavailable:
             return "Could not open AppleSMC."
         case .noFans:
-            return "This Mac did not report any fans."
+            return "This Mac did not report a supported number of fans."
         case .notRoot:
             return "Fan speed writes require administrator access."
         case .missingSafeMaximum(let fan):
             return "Fan \(fan) has no SMC maximum RPM."
         case .invalidLimits(let fan, let min, let max):
-            return "Fan \(fan) has invalid SMC limits (min \(Int(min)), max \(Int(max)))."
+            return "Fan \(fan) has invalid SMC limits (min \(min), max \(max))."
         case .readFailed(let key):
-            return "Could not read SMC key \(key)."
+            return "Could not read a supported value from SMC key \(key)."
         case .writeFailed(let key):
-            return "Could not write SMC key \(key)."
+            return "This Mac did not accept the fan control write to \(key)."
         case .stateMismatch(let expected, let actual):
             return "Fan state mismatch after change (expected \(expected); \(actual))."
+        case .restoreFailed(let change, let restore):
+            return "\(change) Automatic fan control could not be confirmed: \(restore) Super’s helper will keep retrying."
         case .busy:
             return "A fan speed change is already in progress."
         }

@@ -12,6 +12,9 @@ struct SuperApp: App {
         if DictateClipboardHelperRunner.shouldRun {
             exit(Int32(DictateClipboardHelperRunner.runFromStandardInput()))
         }
+        if let exitCode = SuperPrivilegedHelperClient.runFanDiagnosticCommandIfRequested() {
+            exit(exitCode)
+        }
         if let exitCode = SuperPrivilegedHelperClient.runMaintenanceCommandIfRequested() {
             exit(exitCode)
         }

@@ -2,12 +2,59 @@ import Darwin
 import Foundation
 import IOKit
 
+/// Narrow interface so fan safety checks can be tested without opening AppleSMC.
+protocol SMCKeyAccess: Sendable {
+    func keyPresence(_ key: String) -> Bool?
+    func getKeyInfo(_ key: String) -> (size: UInt32, type: String)?
+    func readKey(_ key: String) -> (success: Bool, bytes: [UInt8], size: UInt32)
+    func writeKey(_ key: String, bytes: [UInt8]) -> Bool
+}
+
+extension SMCKeyAccess {
+    func readUInt8(_ key: String) -> UInt8? {
+        guard let info = getKeyInfo(key), info.type == "ui8 ", info.size == 1 else {
+            return nil
+        }
+        let result = readKey(key)
+        guard result.success, result.size == 1, result.bytes.count == 1 else {
+            return nil
+        }
+        return result.bytes[0]
+    }
+
+    func readFloat(_ key: String) -> Float? {
+        guard let info = getKeyInfo(key), info.type == "flt ", info.size == 4 else {
+            return nil
+        }
+        let result = readKey(key)
+        guard result.success, result.size == 4, result.bytes.count == 4 else {
+            return nil
+        }
+        let value = result.bytes.withUnsafeBytes { $0.loadUnaligned(as: Float.self) }
+        return value.isFinite ? value : nil
+    }
+
+    func writeUInt8(_ key: String, _ value: UInt8) -> Bool {
+        guard let info = getKeyInfo(key), info.type == "ui8 ", info.size == 1 else {
+            return false
+        }
+        return writeKey(key, bytes: [value])
+    }
+
+    func writeFloat(_ key: String, _ value: Float) -> Bool {
+        guard value.isFinite,
+              let info = getKeyInfo(key), info.type == "flt ", info.size == 4 else {
+            return false
+        }
+        return withUnsafeBytes(of: value) { writeKey(key, bytes: Array($0)) }
+    }
+}
+
 /// IOKit interface to AppleSMC.
 ///
-/// Layout matches the AppleSMC `IOConnectCallStructMethod` parameter block used
-/// by Macs Fan Control’s helper and open-source Apple Silicon controllers
-/// (ThermalForge / macos-smc-fan). Reads work unprivileged; writes require root.
-public final class SMCConnection: @unchecked Sendable {
+/// Uses the reverse-engineered 80-byte AppleSMC parameter block. This is not a
+/// documented Apple fan-control API. Reads work unprivileged; writes require root.
+public final class SMCConnection: SMCKeyAccess, @unchecked Sendable {
     private enum Command: UInt8 {
         case readBytes = 5
         case writeBytes = 6
@@ -16,7 +63,7 @@ public final class SMCConnection: @unchecked Sendable {
 
     private static let handleIndex: UInt32 = 2
 
-    private struct Param {
+    struct Param {
         struct Version {
             var major: UInt8 = 0
             var minor: UInt8 = 0
@@ -61,7 +108,16 @@ public final class SMCConnection: @unchecked Sendable {
         )
     }
 
-    private let connection: io_connect_t
+    typealias Call = @Sendable (inout Param, inout Param, inout Int) -> kern_return_t
+
+    private let connection: io_connect_t?
+    private let testCall: Call?
+
+    /// Tests supply firmware responses; this initializer never opens hardware.
+    init(call: @escaping Call) {
+        connection = nil
+        testCall = call
+    }
 
     public init?() {
         var iterator: io_iterator_t = 0
@@ -86,58 +142,74 @@ public final class SMCConnection: @unchecked Sendable {
             return nil
         }
         connection = conn
+        testCall = nil
     }
 
     deinit {
-        IOServiceClose(connection)
+        if let connection {
+            IOServiceClose(connection)
+        }
     }
 
     public func keyExists(_ key: String) -> Bool {
-        getKeyInfo(key) != nil
+        keyPresence(key) == true
     }
 
-    public func getKeyInfo(_ key: String) -> (size: UInt32, type: String)? {
+    /// nil means a failed probe, which must not be mistaken for an absent key.
+    public func keyPresence(_ key: String) -> Bool? {
+        guard Self.isValidKey(key) else { return nil }
         var input = Param()
         var output = Param()
         input.key = Self.fourCharCode(key)
         input.data8 = Command.readKeyInfo.rawValue
-        guard call(&input, &output) == kIOReturnSuccess, output.keyInfo.dataSize > 0 else {
+        let result = call(&input, &output)
+        if result == kIOReturnNotFound { return false }
+        guard result == kIOReturnSuccess else { return nil }
+        if output.result == 0x84 { return false } // SMC key not found
+        guard output.result == 0, (1...32).contains(output.keyInfo.dataSize) else {
+            return nil
+        }
+        return true
+    }
+
+    public func getKeyInfo(_ key: String) -> (size: UInt32, type: String)? {
+        guard Self.isValidKey(key) else { return nil }
+        var input = Param()
+        var output = Param()
+        input.key = Self.fourCharCode(key)
+        input.data8 = Command.readKeyInfo.rawValue
+        guard call(&input, &output) == kIOReturnSuccess, output.result == 0,
+              (1...32).contains(output.keyInfo.dataSize) else {
             return nil
         }
         return (output.keyInfo.dataSize, Self.fourCharString(output.keyInfo.dataType))
     }
 
     public func readKey(_ key: String) -> (success: Bool, bytes: [UInt8], size: UInt32) {
+        guard let info = getKeyInfo(key) else {
+            return (false, [], 0)
+        }
         var input = Param()
-        var output = Param()
         input.key = Self.fourCharCode(key)
-        input.data8 = Command.readKeyInfo.rawValue
-        guard call(&input, &output) == kIOReturnSuccess else {
-            return (false, [], 0)
-        }
-
-        let dataSize = output.keyInfo.dataSize
-        guard dataSize > 0 else {
-            return (false, [], 0)
-        }
-
-        input.keyInfo.dataSize = dataSize
+        input.keyInfo.dataSize = info.size
         input.data8 = Command.readBytes.rawValue
         var value = Param()
-        guard call(&input, &value) == kIOReturnSuccess else {
+        guard call(&input, &value) == kIOReturnSuccess, value.result == 0 else {
             return (false, [], 0)
         }
 
-        let bytes = withUnsafeBytes(of: value.bytes) { Array($0.prefix(Int(dataSize))) }
-        return (true, bytes, dataSize)
+        let bytes = withUnsafeBytes(of: value.bytes) { Array($0.prefix(Int(info.size))) }
+        return (true, bytes, info.size)
     }
 
     public func writeKey(_ key: String, bytes: [UInt8]) -> Bool {
+        guard Self.isValidKey(key), (1...32).contains(bytes.count) else { return false }
         var input = Param()
         var info = Param()
         input.key = Self.fourCharCode(key)
         input.data8 = Command.readKeyInfo.rawValue
-        guard call(&input, &info) == kIOReturnSuccess, info.keyInfo.dataSize > 0 else {
+        guard call(&input, &info) == kIOReturnSuccess, info.result == 0,
+              info.keyInfo.dataSize == bytes.count else {
             return false
         }
 
@@ -151,45 +223,30 @@ public final class SMCConnection: @unchecked Sendable {
         return output.result == 0
     }
 
-    public func readUInt8(_ key: String) -> UInt8? {
-        let result = readKey(key)
-        guard result.success, !result.bytes.isEmpty else {
-            return nil
-        }
-        return result.bytes[0]
-    }
-
-    public func readFloat(_ key: String) -> Float? {
-        let result = readKey(key)
-        guard result.success, result.size == 4, result.bytes.count >= 4 else {
-            return nil
-        }
-        var value: Float = 0
-        memcpy(&value, result.bytes, 4)
-        return value
-    }
-
-    public func writeUInt8(_ key: String, _ value: UInt8) -> Bool {
-        writeKey(key, bytes: [value])
-    }
-
-    public func writeFloat(_ key: String, _ value: Float) -> Bool {
-        var v = value
-        let bytes = withUnsafeBytes(of: &v) { Array($0) }
-        return writeKey(key, bytes: bytes)
-    }
-
     private func call(_ input: inout Param, _ output: inout Param) -> kern_return_t {
         precondition(MemoryLayout<Param>.stride == 80, "AppleSMC param block must be 80 bytes")
         var outputSize = MemoryLayout<Param>.stride
-        return IOConnectCallStructMethod(
-            connection,
-            Self.handleIndex,
-            &input,
-            MemoryLayout<Param>.stride,
-            &output,
-            &outputSize
-        )
+        let result: kern_return_t
+        if let testCall {
+            result = testCall(&input, &output, &outputSize)
+        } else if let connection {
+            result = IOConnectCallStructMethod(
+                connection,
+                Self.handleIndex,
+                &input,
+                MemoryLayout<Param>.stride,
+                &output,
+                &outputSize
+            )
+        } else {
+            return kIOReturnNotOpen
+        }
+        guard result == kIOReturnSuccess else { return result }
+        return outputSize == MemoryLayout<Param>.stride ? kIOReturnSuccess : kIOReturnError
+    }
+
+    private static func isValidKey(_ key: String) -> Bool {
+        key.utf8.count == 4 && key.utf8.allSatisfy { (32...126).contains($0) }
     }
 
     private static func fourCharCode(_ key: String) -> UInt32 {

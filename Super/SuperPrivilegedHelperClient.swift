@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 import ServiceManagement
@@ -157,19 +158,19 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
         if !disabled {
             updateHold(.sleep, isActive: false)
         }
-        try invoke(installIfNeeded: true) { helper, reply in
+        try invoke(installIfNeeded: true, onSuccess: {
+            if disabled { self.updateHold(.sleep, isActive: true) }
+        }) { helper, reply in
             helper.setSleepDisabled(disabled, withReply: reply)
-        }
-        if disabled {
-            updateHold(.sleep, isActive: true)
         }
     }
 
     nonisolated func applyMaxFans() throws {
-        try invoke(installIfNeeded: true) { helper, reply in
+        try invoke(installIfNeeded: true, onSuccess: {
+            self.updateHold(.fans, isActive: true)
+        }) { helper, reply in
             helper.applyMaxFans(withReply: reply)
         }
-        updateHold(.fans, isActive: true)
     }
 
     nonisolated func restoreFans() throws {
@@ -211,6 +212,97 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
 
     nonisolated func installOrOpenSettings() throws {
         try ensureReady()
+    }
+
+    /// Runs before SuperAppState initializes, so diagnostics do not open Quick
+    /// Chat, load its preferences, access Keychain, or install/authorize a helper.
+    static func runFanDiagnosticCommandIfRequested() -> Int32? {
+        let arguments = ProcessInfo.processInfo.arguments
+        let checkHardware = arguments.contains("--fan-safety-check")
+        let restoreFans = arguments.contains("--fan-auto")
+        guard checkHardware || restoreFans || arguments.contains("--fan-status") else { return nil }
+
+        func report(_ message: String) {
+            FileHandle.standardOutput.write(Data((message + "\n").utf8))
+        }
+
+        var needsCleanup = false
+        defer {
+            if needsCleanup {
+                _ = shared.tryRestoreFansWithoutInstall()
+            }
+        }
+        do {
+            let hardware = try SMCFanHardware()
+            if restoreFans {
+                guard shared.tryRestoreFansWithoutInstall(), try hardware.isAutomatic() else {
+                    throw SuperPrivilegedXPCError.make("Automatic fan control could not be confirmed.")
+                }
+                report("Automatic control confirmed: \((try? hardware.status().logDescription) ?? "RPM telemetry unavailable")")
+                return 0
+            }
+            report("Initial: \(try hardware.status().logDescription)")
+            guard checkHardware else { return 0 }
+            guard NSRunningApplication.runningApplications(
+                withBundleIdentifier: SuperPrivilegedXPC.appBundleIdentifier
+            ).allSatisfy({ $0.processIdentifier == ProcessInfo.processInfo.processIdentifier }) else {
+                throw SuperPrivilegedXPCError.make("Quit Super before running --fan-safety-check so its feature holds cannot interfere.")
+            }
+            guard try hardware.isAutomatic() else {
+                throw SuperPrivilegedXPCError.make("Return the fans to automatic control before running this check.")
+            }
+            guard let identifier = bundledHelperArtifactIdentifier() else {
+                throw SuperPrivilegedHelperError.missingHelperBinary
+            }
+            try shared.executeOnClientQueue {
+                try shared.verifyRunningHelper(expectedArtifactIdentifier: identifier)
+            }
+
+            func apply() throws {
+                needsCleanup = true
+                try shared.invoke(installIfNeeded: false, onSuccess: {
+                    shared.updateHold(.fans, isActive: true)
+                }) { helper, reply in
+                    helper.applyMaxFans(withReply: reply)
+                }
+                let status = try hardware.status()
+                guard status.isAtSafeMaximum else {
+                    throw MaxFanSpeedError.stateMismatch(expected: "maximum RPM", actual: status.logDescription)
+                }
+                report("Maximum confirmed: \(status.logDescription)")
+            }
+
+            try apply()
+            Thread.sleep(forTimeInterval: 2)
+            report("Held maximum: \(try hardware.status().logDescription)")
+            guard shared.tryRestoreFansWithoutInstall(), try hardware.isAutomatic() else {
+                throw SuperPrivilegedXPCError.make("Automatic control was not confirmed after the off request.")
+            }
+            needsCleanup = false
+            report("Off confirmed: \(try hardware.status().logDescription)")
+
+            try apply()
+            // Stop only this diagnostic client's timer, keeping its last desired
+            // state unchanged. This exercises real watchdog expiry without
+            // deliberately crashing the app or sending an explicit off request.
+            try shared.executeOnClientQueue { shared.setHeartbeatTimerEnabled(false) }
+            let started = ProcessInfo.processInfo.systemUptime
+            report("Heartbeats stopped; waiting for automatic recovery...")
+            while ProcessInfo.processInfo.systemUptime - started < 40 {
+                if (try? hardware.isAutomatic()) == true {
+                    shared.updateHold(.fans, isActive: false)
+                    needsCleanup = false
+                    report("Watchdog restored automatic control after \(String(format: "%.1f", ProcessInfo.processInfo.systemUptime - started))s: \(try hardware.status().logDescription)")
+                    report("PASS: measured maximum, explicit off, and lost-heartbeat recovery")
+                    return 0
+                }
+                Thread.sleep(forTimeInterval: 0.5)
+            }
+            throw SuperPrivilegedXPCError.make("The helper did not restore automatic fan control within 40 seconds.")
+        } catch {
+            report("FAIL: \(error.localizedDescription)")
+            return 1
+        }
     }
 
     static func runMaintenanceCommandIfRequested() -> Int32? {
@@ -351,6 +443,7 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
 
     nonisolated private func invoke(
         installIfNeeded: Bool,
+        onSuccess: (() -> Void)? = nil,
         _ body: @escaping (SuperPrivilegedHelping, @escaping (NSError?) -> Void) -> Void
     ) throws {
         try executeOnClientQueue {
@@ -358,6 +451,8 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
                 try self.installIfNeeded()
             }
             try self.perform(body)
+            // Publish an acknowledged hold before a queued heartbeat can run.
+            onSuccess?()
         }
     }
 
@@ -630,8 +725,15 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
     }
 
     nonisolated private func ping(timeout: TimeInterval = startupTimeout) throws {
+        stateLock.lock()
+        let holds = activeHolds
+        stateLock.unlock()
         try perform(timeout: timeout) { helper, reply in
-            helper.heartbeat(withReply: reply)
+            helper.heartbeat(
+                holdMaxFans: holds.contains(.fans),
+                holdSleepDisabled: holds.contains(.sleep),
+                withReply: reply
+            )
         }
     }
 
@@ -764,10 +866,12 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
         } else {
             activeHolds.remove(hold)
         }
-        let shouldHeartbeat = !activeHolds.isEmpty
         stateLock.unlock()
 
         clientQueue.async {
+            self.stateLock.lock()
+            let shouldHeartbeat = !self.activeHolds.isEmpty
+            self.stateLock.unlock()
             self.setHeartbeatTimerEnabled(shouldHeartbeat)
         }
     }

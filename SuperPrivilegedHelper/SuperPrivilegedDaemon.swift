@@ -12,12 +12,10 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
 
     private let workQueue = DispatchQueue(label: "bartoszbak.org.Super.PrivilegedHelper.work")
     private let stateLock = NSLock()
-    private var heldMaxFans = false
-    private var fansNeedRestore = false
-    private var heldSleepDisabled = false
-    private var sleepNeedsRestore = false
-    private var lastHeartbeat: Date?
+    private var fanLease = PrivilegedHoldLease()
+    private var sleepLease = PrivilegedHoldLease()
     private var isSleeping = false
+    private var powerGeneration: UInt64 = 0
     private var rootPort: io_connect_t = 0
     private var notifyPort: IONotificationPortRef?
     private var notifier: io_object_t = 0
@@ -54,7 +52,11 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
         listener.resume()
 
         NSLog("SuperPrivilegedHelper listening; uid=%d euid=%d", getuid(), geteuid())
-        RunLoop.main.run()
+        // The listener delegate and IOKit refcon do not own the daemon. Keep its
+        // watchdog and power handlers alive even while no clients are connected.
+        withExtendedLifetime((daemon, listener)) {
+            RunLoop.main.run()
+        }
     }
 
     func listener(
@@ -154,10 +156,10 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
             do {
                 try self.runPmset(sleepDisabled: disabled)
                 self.stateLock.lock()
-                self.heldSleepDisabled = disabled
-                self.sleepNeedsRestore = false
                 if disabled {
-                    self.lastHeartbeat = Date()
+                    self.sleepLease.acquire(at: ProcessInfo.processInfo.systemUptime)
+                } else {
+                    self.sleepLease.didRestore()
                 }
                 self.stateLock.unlock()
                 NSLog("SuperPrivilegedHelper setSleepDisabled=%d ok", disabled ? 1 : 0)
@@ -182,20 +184,22 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
                 guard !sleeping else {
                     throw MaxFanSpeedError.busy
                 }
+                guard self.rootPort != 0, self.notifyPort != nil else {
+                    throw SuperPrivilegedXPCError.make("Fan control is unavailable because system sleep monitoring could not be started.")
+                }
                 try SMCFanHardware().applySafeMaximum()
                 self.stateLock.lock()
-                self.heldMaxFans = true
-                self.fansNeedRestore = false
-                self.lastHeartbeat = Date()
+                self.fanLease.acquire(at: ProcessInfo.processInfo.systemUptime)
                 self.stateLock.unlock()
                 NSLog("SuperPrivilegedHelper applyMaxFans ok")
                 reply(nil)
             } catch {
-                let isAutomatic = (try? SMCFanHardware().status().isAutomatic) == true
-                self.stateLock.lock()
-                self.heldMaxFans = false
-                self.fansNeedRestore = !isAutomatic
-                self.stateLock.unlock()
+                self.markFansForRestore()
+                do {
+                    try self.restoreFansToAutomatic()
+                } catch {
+                    NSLog("SuperPrivilegedHelper fan rollback will be retried: %@", error.localizedDescription)
+                }
                 NSLog("SuperPrivilegedHelper applyMaxFans failed: %@", error.localizedDescription)
                 reply(SuperPrivilegedXPCError.wrap(error))
             }
@@ -216,30 +220,32 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
         }
     }
 
-    func heartbeat(withReply reply: @escaping (NSError?) -> Void) {
-        stateLock.lock()
-        lastHeartbeat = Date()
-        let shouldReapplyFans = heldMaxFans && !isSleeping
-        stateLock.unlock()
-        reply(nil)
-
-        guard shouldReapplyFans else {
-            return
-        }
+    func heartbeat(
+        holdMaxFans: Bool,
+        holdSleepDisabled: Bool,
+        withReply reply: @escaping (NSError?) -> Void
+    ) {
         workQueue.async {
             self.stateLock.lock()
-            let stillHeld = self.heldMaxFans && !self.isSleeping
+            let uptime = ProcessInfo.processInfo.systemUptime
+            self.fanLease.heartbeat(requested: holdMaxFans, at: uptime)
+            self.sleepLease.heartbeat(requested: holdSleepDisabled, at: uptime)
+            let shouldReapplyFans = self.fanLease.isHeld && !self.isSleeping
             self.stateLock.unlock()
-            guard stillHeld else {
-                return
-            }
-            guard let status = try? SMCFanHardware().status(), !status.isAtSafeMaximum else {
-                return
-            }
+            reply(nil)
+
+            self.restoreIfClientGone(reason: "client released a hold")
+            guard shouldReapplyFans else { return }
             do {
-                try SMCFanHardware().applySafeMaximum()
+                let hardware = try SMCFanHardware()
+                guard try !hardware.status().isAtSafeMaximum else { return }
+                try hardware.applySafeMaximum()
                 NSLog("SuperPrivilegedHelper heartbeat re-applied max fans")
             } catch {
+                // Failed reads and failed re-applies both end the manual hold.
+                // Retain the restore request until hardware confirms recovery.
+                self.markFansForRestore()
+                try? self.restoreFansToAutomatic()
                 NSLog("SuperPrivilegedHelper heartbeat fan re-apply failed: %@", error.localizedDescription)
             }
         }
@@ -251,29 +257,27 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
 
     private func markFansForRestore() {
         stateLock.lock()
-        heldMaxFans = false
-        fansNeedRestore = true
+        fanLease.requestRestore()
         stateLock.unlock()
     }
 
     private func restoreFansToAutomatic() throws {
         try SMCFanHardware().restoreAutomatic()
         stateLock.lock()
-        fansNeedRestore = false
+        fanLease.didRestore()
         stateLock.unlock()
     }
 
     private func markSleepForRestore() {
         stateLock.lock()
-        heldSleepDisabled = false
-        sleepNeedsRestore = true
+        sleepLease.requestRestore()
         stateLock.unlock()
     }
 
     private func restoreSleepToDefault() throws {
         try runPmset(sleepDisabled: false)
         stateLock.lock()
-        sleepNeedsRestore = false
+        sleepLease.didRestore()
         stateLock.unlock()
     }
 
@@ -324,12 +328,12 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
     }
 
     private func adoptLeftoverHardwareState() {
-        if let status = try? SMCFanHardware().status(), !status.isAutomatic {
-            fansNeedRestore = true
-            NSLog("SuperPrivilegedHelper found leftover manual fans; queued automatic restore; %@", status.logDescription)
+        if (try? SMCFanHardware().isAutomatic()) != true {
+            fanLease.requestRestore()
+            NSLog("SuperPrivilegedHelper queued automatic fan restore for unconfirmed startup state")
         }
         if isSleepDisabled() {
-            sleepNeedsRestore = true
+            sleepLease.requestRestore()
             NSLog("SuperPrivilegedHelper found leftover SleepDisabled; queued restore")
         }
     }
@@ -346,21 +350,21 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
 
     private func restoreIfClientGone(reason: String) {
         stateLock.lock()
-        let sleeping = isSleeping
-        let lastBeat = lastHeartbeat
-        let holdFans = heldMaxFans
-        let restoreFans = fansNeedRestore
-        let holdSleep = heldSleepDisabled
-        let restoreSleep = sleepNeedsRestore
-        stateLock.unlock()
-
-        guard !sleeping else {
+        guard !isSleeping else {
+            stateLock.unlock()
             return
         }
+        let uptime = ProcessInfo.processInfo.systemUptime
+        fanLease.expire(at: uptime, timeout: Self.heartbeatTimeout)
+        sleepLease.expire(at: uptime, timeout: Self.heartbeatTimeout)
+        let restoreFans = fanLease.needsRestore
+        let restoreSleep = sleepLease.needsRestore
+        stateLock.unlock()
+
         if restoreFans {
             do {
                 try restoreFansToAutomatic()
-                NSLog("SuperPrivilegedHelper retry restored fans")
+                NSLog("SuperPrivilegedHelper restored fans (%@)", reason)
             } catch {
                 NSLog("SuperPrivilegedHelper retry fan restore failed: %@", error.localizedDescription)
             }
@@ -373,40 +377,14 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
                 NSLog("SuperPrivilegedHelper retry SleepDisabled restore failed: %@", error.localizedDescription)
             }
         }
-        guard holdFans || holdSleep else {
-            return
-        }
-        guard let lastBeat, Date().timeIntervalSince(lastBeat) > Self.heartbeatTimeout else {
-            return
-        }
-
-        NSLog("SuperPrivilegedHelper %@ — restoring held privileged state", reason)
-        if holdFans {
-            markFansForRestore()
-            do {
-                try restoreFansToAutomatic()
-                NSLog("SuperPrivilegedHelper watchdog restored fans")
-            } catch {
-                NSLog("SuperPrivilegedHelper watchdog fan restore failed: %@", error.localizedDescription)
-            }
-        }
-        if holdSleep {
-            markSleepForRestore()
-            do {
-                try restoreSleepToDefault()
-                NSLog("SuperPrivilegedHelper watchdog restored SleepDisabled")
-            } catch {
-                NSLog("SuperPrivilegedHelper watchdog SleepDisabled restore failed: %@", error.localizedDescription)
-            }
-        }
     }
 
     private func restoreEverything(reason: String) {
         stateLock.lock()
-        let holdFans = heldMaxFans
-        let restoreFans = fansNeedRestore
-        let holdSleep = heldSleepDisabled
-        let restoreSleep = sleepNeedsRestore
+        let holdFans = fanLease.isHeld
+        let restoreFans = fanLease.needsRestore
+        let holdSleep = sleepLease.isHeld
+        let restoreSleep = sleepLease.needsRestore
         stateLock.unlock()
 
         if holdFans || restoreFans {
@@ -480,12 +458,13 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
     private func handleWillSleep() {
         stateLock.lock()
         isSleeping = true
+        powerGeneration &+= 1
         stateLock.unlock()
 
         workQueue.sync {
             self.stateLock.lock()
-            let holdFans = self.heldMaxFans
-            let restoreFans = self.fansNeedRestore
+            let holdFans = self.fanLease.isHeld
+            let restoreFans = self.fanLease.needsRestore
             self.stateLock.unlock()
             guard holdFans || restoreFans else {
                 return
@@ -493,23 +472,29 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
 
             NSLog("SuperPrivilegedHelper restoring fans for sleep")
             do {
-                if holdFans {
-                    try SMCFanHardware().restoreAutomatic()
-                } else {
-                    try self.restoreFansToAutomatic()
-                }
+                try self.restoreFansToAutomatic()
             } catch {
+                self.markFansForRestore()
                 NSLog("SuperPrivilegedHelper sleep fan restore failed: %@", error.localizedDescription)
             }
         }
     }
 
     private func handleDidWake() {
+        stateLock.lock()
+        let generation = powerGeneration
+        stateLock.unlock()
         workQueue.asyncAfter(deadline: .now() + 2) {
             self.stateLock.lock()
+            guard generation == self.powerGeneration else {
+                self.stateLock.unlock()
+                return
+            }
             self.isSleeping = false
-            self.lastHeartbeat = Date()
-            let holdFans = self.heldMaxFans
+            let uptime = ProcessInfo.processInfo.systemUptime
+            self.fanLease.resumeAfterSleep(at: uptime)
+            self.sleepLease.resumeAfterSleep(at: uptime)
+            let holdFans = self.fanLease.isHeld
             self.stateLock.unlock()
 
             guard holdFans else {

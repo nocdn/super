@@ -467,11 +467,9 @@ final class SuperAppState: ObservableObject {
             }
 
             await MainActor.run {
-                // Off represents intent, not a promise that thermalmonitord has
-                // already acknowledged the transition. Never re-arm observers.
+                // Off ends the requested hold even if recovery needs more retries.
                 if failure == nil || !isEnabled {
                     self.maxFanSpeedEnabled = isEnabled
-                    self.maxFanSpeedController.setEnabled(isEnabled)
                     self.maxFanSpeedReminderController.setMaxFanSpeedEnabled(isEnabled)
                 }
                 if let failure {
@@ -744,7 +742,6 @@ final class SuperAppState: ObservableObject {
             let restored = maxFanSpeedController.tryRestoreWithoutPrompt()
             if restored {
                 maxFanSpeedEnabled = false
-                maxFanSpeedController.setEnabled(false)
                 maxFanSpeedReminderController.setMaxFanSpeedEnabled(false)
             } else {
                 SuperLog.warning("fans may still be at maximum after Super quit; the privileged helper will restore them if it is running")
