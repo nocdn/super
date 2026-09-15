@@ -989,7 +989,10 @@ final class MeasurementSession: NSObject, ObservableObject {
 
     private func installMouseMonitors() {
         clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .rightMouseDown]) { [weak self] event in
-            let location = event.locationInWindow
+            // Use the same global AppKit coordinates as the rays and drag
+            // updates. Capture before dispatch so a later cursor move cannot
+            // change which display owns the mouse-down point.
+            let location = NSEvent.mouseLocation
             Task { @MainActor in
                 self?.handleClick(event, at: location)
             }

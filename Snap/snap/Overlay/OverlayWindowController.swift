@@ -539,8 +539,8 @@ final class OverlayWindowController: NSObject {
         guard heldMeasurementMissMonitor == nil else { return }
         heldMeasurementMissMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: .leftMouseDown
-        ) { [weak self] event in
-            let point = event.locationInWindow
+        ) { [weak self] _ in
+            let point = NSEvent.mouseLocation
             Task { @MainActor in
                 guard let window = self?.heldMeasurementInteractionWindow(at: point) else {
                     return
