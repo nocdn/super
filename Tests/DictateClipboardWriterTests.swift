@@ -16,6 +16,11 @@ private enum DictateTextInserterTests {
         semanticKeyResolverChoosesTheMatchingCandidate()
         pasteTargetDecisionRequiresEditableFocus()
         pasteEvidenceRequiresExactTargetSpecificChange()
+        unverifiedAcceptanceNeedsSustainedMatchedUnknowns()
+        appVerificationMemorySkipsAfterSustainedUnknowns()
+        skipPollCounterFiresOnTheNthInconclusivePoll()
+        accessibilityWarmGateCoversOneAppPerMinute()
+        try await modifierWaitIsBounded()
         accessibilityElementConversionChecksTypeIDs()
         manualAccessibilityOnlyEnablesSupportedDisabledApplications()
         keyboardFocusTakesPrecedenceOverFrontmostApplication()
@@ -215,6 +220,139 @@ private enum DictateTextInserterTests {
             previousSelectedRange: selection,
             currentSelectedRange: CFRange(location: 5, length: 0)
         ) == .unknown)
+    }
+
+    private static func unverifiedAcceptanceNeedsSustainedMatchedUnknowns() {
+        var tracker = DictateUnverifiedAcceptanceTracker(threshold: 4)
+        precondition(!tracker.note(acceptance: .unknown, targetMatches: true))
+        precondition(!tracker.note(acceptance: .unknown, targetMatches: true))
+        precondition(!tracker.note(acceptance: .unknown, targetMatches: true))
+        precondition(tracker.note(acceptance: .unknown, targetMatches: true))
+
+        // A decisive verdict restarts the count.
+        var interrupted = DictateUnverifiedAcceptanceTracker(threshold: 4)
+        precondition(!interrupted.note(acceptance: .unknown, targetMatches: true))
+        precondition(!interrupted.note(acceptance: .unknown, targetMatches: true))
+        precondition(!interrupted.note(acceptance: .rejected, targetMatches: true))
+        precondition(!interrupted.note(acceptance: .unknown, targetMatches: true))
+        precondition(!interrupted.note(acceptance: .unknown, targetMatches: true))
+        precondition(!interrupted.note(acceptance: .unknown, targetMatches: true))
+        precondition(interrupted.note(acceptance: .unknown, targetMatches: true))
+
+        // Focus moving elsewhere never counts, even when inconclusive.
+        var moved = DictateUnverifiedAcceptanceTracker(threshold: 2)
+        precondition(!moved.note(acceptance: .unknown, targetMatches: false))
+        precondition(!moved.note(acceptance: .unknown, targetMatches: false))
+        precondition(!moved.note(acceptance: .unknown, targetMatches: false))
+
+        // An acceptance resets, so a later streak starts over.
+        var reset = DictateUnverifiedAcceptanceTracker(threshold: 2)
+        precondition(!reset.note(acceptance: .unknown, targetMatches: true))
+        reset.reset()
+        precondition(!reset.note(acceptance: .unknown, targetMatches: true))
+        precondition(reset.note(acceptance: .unknown, targetMatches: true))
+    }
+
+    private static func modifierWaitIsBounded() async throws {
+        // Released modifiers return immediately.
+        try await DictateTextInserter.waitForPhysicalModifierRelease(
+            limit: .seconds(5),
+            sleep: { _ in },
+            isPressed: { false }
+        )
+        // A stuck modifier fails fast instead of hanging insertion forever.
+        do {
+            try await DictateTextInserter.waitForPhysicalModifierRelease(
+                limit: .milliseconds(50),
+                sleep: { _ in },
+                isPressed: { true }
+            )
+            preconditionFailure("stuck modifiers must fail the wait")
+        } catch let error as DictateTextInserterError {
+            precondition(error == .modifierWaitFailed)
+        }
+    }
+
+    private static func appVerificationMemorySkipsAfterSustainedUnknowns() {
+        var memory = DictateAppVerificationMemory()
+        // Unknown apps and fresh apps get full verification.
+        precondition(!memory.plan(for: nil))
+        precondition(!memory.plan(for: "com.example.OpenCode"))
+
+        // Three consecutive inconclusive runs qualify the app.
+        memory.note(bundleID: "com.example.OpenCode", outcome: .fallbackUnknown)
+        precondition(!memory.plan(for: "com.example.OpenCode"))
+        memory.note(bundleID: "com.example.OpenCode", outcome: .acceptedUnverified)
+        memory.note(bundleID: "com.example.OpenCode", outcome: .fallbackUnknown)
+        precondition(memory.plan(for: "com.example.OpenCode"))
+
+        // A rejection restores full scrutiny immediately, but graduation
+        // on confirmations needs them consecutive (see the flake test below).
+        memory.note(bundleID: "com.example.OpenCode", outcome: .acceptedConclusive)
+        precondition(memory.plan(for: "com.example.OpenCode"), "a lone confirmation must not graduate")
+        memory.note(bundleID: "com.example.OpenCode", outcome: .acceptedConclusive)
+        precondition(!memory.plan(for: "com.example.OpenCode"), "two consecutive confirmations graduate")
+        memory.note(bundleID: "com.example.OpenCode", outcome: .acceptedUnverified)
+        memory.note(bundleID: "com.example.OpenCode", outcome: .acceptedUnverified)
+        memory.note(bundleID: "com.example.OpenCode", outcome: .acceptedUnverified)
+        precondition(memory.plan(for: "com.example.OpenCode"))
+        memory.note(bundleID: "com.example.OpenCode", outcome: .fallbackRejected)
+        precondition(!memory.plan(for: "com.example.OpenCode"))
+
+        // Apps are independent.
+        memory.note(bundleID: "com.example.OpenCode", outcome: .fallbackUnknown)
+        memory.note(bundleID: "com.example.OpenCode", outcome: .fallbackUnknown)
+        memory.note(bundleID: "com.example.OpenCode", outcome: .fallbackUnknown)
+        precondition(memory.plan(for: "com.example.OpenCode"))
+        precondition(!memory.plan(for: "com.apple.TextEdit"))
+
+        // Every twentieth run re-probes with full verification.
+        var reprobed = false
+        for _ in 0..<DictateAppVerificationMemory.reprobeEveryRuns {
+            reprobed = reprobed || !memory.plan(for: "com.example.OpenCode")
+        }
+        precondition(reprobed, "the re-probe cadence must return to full verification")
+
+        // Graduation needs sustained conclusive evidence, not one flake:
+        // a single confirmation among inconclusive runs must not eject.
+        var flaky = DictateAppVerificationMemory()
+        flaky.note(bundleID: "com.example.OpenCode", outcome: .fallbackUnknown)
+        flaky.note(bundleID: "com.example.OpenCode", outcome: .acceptedUnverified)
+        flaky.note(bundleID: "com.example.OpenCode", outcome: .fallbackUnknown)
+        precondition(flaky.plan(for: "com.example.OpenCode"), "three inconclusive runs must qualify")
+        flaky.note(bundleID: "com.example.OpenCode", outcome: .acceptedConclusive)
+        precondition(flaky.plan(for: "com.example.OpenCode"), "one flake must not graduate")
+        flaky.note(bundleID: "com.example.OpenCode", outcome: .acceptedUnverified)
+        flaky.note(bundleID: "com.example.OpenCode", outcome: .acceptedConclusive)
+        precondition(flaky.plan(for: "com.example.OpenCode"), "an interleaved inconclusive must reset the graduation count")
+        flaky.note(bundleID: "com.example.OpenCode", outcome: .acceptedConclusive)
+        flaky.note(bundleID: "com.example.OpenCode", outcome: .acceptedConclusive)
+        precondition(!flaky.plan(for: "com.example.OpenCode"), "two consecutive confirmations must graduate")
+    }
+
+    private static func skipPollCounterFiresOnTheNthInconclusivePoll() {
+        var counter = DictateSkipPollCounter(limit: 2)
+        precondition(!counter.note(), "the first inconclusive poll must not accept")
+        precondition(counter.note(), "the second inconclusive poll must accept")
+        precondition(counter.note(), "further polls stay accepted")
+        counter.reset()
+        precondition(!counter.note(), "reset must restart the count")
+        var single = DictateSkipPollCounter(limit: 1)
+        precondition(single.note(), "limit 1 accepts immediately")
+        let clamped = DictateSkipPollCounter(limit: 0)
+        precondition(clamped.limit == 1, "non-positive limits must clamp to 1")
+    }
+
+    private static func accessibilityWarmGateCoversOneAppPerMinute() {
+        var gate = DictateAccessibilityWarmGate()
+        let start = ContinuousClock().now
+        precondition(gate.shouldWarm(pid: 100, now: start))
+        gate.noteWarmed(pid: 100, at: start)
+        precondition(!gate.shouldWarm(pid: 100, now: start + .seconds(59)))
+        precondition(gate.shouldWarm(pid: 100, now: start + .seconds(61)))
+        precondition(gate.shouldWarm(pid: 200, now: start + .seconds(1)))
+        gate.reset()
+        precondition(gate.shouldWarm(pid: 100, now: start + .seconds(1)))
     }
 
     private static func accessibilityElementConversionChecksTypeIDs() {

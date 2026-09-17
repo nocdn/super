@@ -597,6 +597,12 @@ private struct DictateSettingsView: View {
             return "Pulse Pro is the only Smallest.ai transcription model. English only."
         case .deepgram:
             return "Nova-3 and Nova-2 batch models. Nova-3 is recommended."
+        case .assemblyAI:
+            return "Dictation API on Universal-3.5 Pro. Returns cleaned dictation ready to send."
+        case .assemblyAISync:
+            return "Sync transcription plus an on-device rewrite. Fast, private, English only."
+        case .localParakeet:
+            return "Parakeet TDT 0.6B v3 runs fully on-device. No internet or API key needed."
         }
     }
 
@@ -618,24 +624,53 @@ private struct DictateSettingsView: View {
                 selection: $preferences.provider,
                 menuWidth: 160
             ) {
-                ForEach(DictateProvider.allCases) { provider in
+                ForEach(DictateProvider.onlineProviders) { provider in
                     Text(provider.displayName).tag(provider)
                 }
             }
 
-            SettingsAPIKeyRow(
-                title: preferences.provider.apiKeyTitle,
-                apiKey: apiKeyBinding,
-                onSubmit: {
-                    preferences.retryAPIKeyStorage(for: preferences.provider)
-                    if preferences.provider == .openRouter {
-                        preferences.refreshOpenRouterModels()
-                    }
-                }
+            SwitchSettingRow(
+                isOn: Binding(
+                    get: { preferences.useOnlineModels },
+                    set: { preferences.setUseOnlineModels($0) }
+                ),
+                title: "Online models",
+                subtitle: "Off forces on-device transcription only (Parakeet), no internet needed."
             )
 
-            if let error = preferences.apiKeyStorageError {
-                inlineError(error)
+            if preferences.provider == .assemblyAI
+                || preferences.provider == .assemblyAISync {
+                HStack {
+                    SettingLabel(
+                        title: "AssemblyAI mode",
+                        subtitle: "Dictation API cleans up in the cloud. Sync + local is faster and private."
+                    )
+                    Spacer()
+                    Picker("", selection: $preferences.provider) {
+                        Text("Dictation API").tag(DictateProvider.assemblyAI)
+                        Text("Sync + local").tag(DictateProvider.assemblyAISync)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
+                }
+            }
+
+            if preferences.provider.requiresAPIKey {
+                SettingsAPIKeyRow(
+                    title: preferences.provider.apiKeyTitle,
+                    apiKey: apiKeyBinding,
+                    onSubmit: {
+                        preferences.retryAPIKeyStorage(for: preferences.provider)
+                        if preferences.provider == .openRouter {
+                            preferences.refreshOpenRouterModels()
+                        }
+                    }
+                )
+
+                if let error = preferences.apiKeyStorageError {
+                    inlineError(error)
+                }
             }
 
             SettingsModelAvailabilityRow(
@@ -661,6 +696,45 @@ private struct DictateSettingsView: View {
 
             if let error = preferences.runtimeError {
                 inlineError(error)
+            }
+
+            if preferences.provider == .assemblyAISync
+                || preferences.provider == .localParakeet {
+                SwitchSettingRow(
+                    isOn: $preferences.localRewriteEnabled,
+                    title: "Clean up transcript",
+                    subtitle: "On-device cleanup with S1-mini by Superwhisper. Off pastes the verbatim transcript."
+                )
+
+                HStack {
+                    SettingLabel(
+                        title: "Local rewrite status",
+                        subtitle: "S1-mini by Superwhisper runs on this Mac; transcripts never leave it for cleanup."
+                    )
+                    Spacer()
+                    Text(preferences.s1MiniStatusText)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if preferences.provider == .localParakeet || preferences.parakeetOfflineFallback {
+                HStack {
+                    SettingLabel(
+                        title: "On-device transcription status",
+                        subtitle: "Parakeet TDT 0.6B v3 runs on this Mac; audio never leaves it."
+                    )
+                    Spacer()
+                    Text(preferences.parakeetStatusText)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if preferences.useOnlineModels {
+                SwitchSettingRow(
+                    isOn: $preferences.parakeetOfflineFallback,
+                    title: "Offline fallback",
+                    subtitle: "When the cloud can't be reached, transcribe on-device with Parakeet instead of failing."
+                )
             }
 
             DictateShortcutRecorderRow(

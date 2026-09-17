@@ -151,14 +151,14 @@ final class DictateTextInserter {
     nonisolated static let syntheticEventMarker = DictateSyntheticEvent.marker
 
     private static let commandKeyCode = CGKeyCode(55)
-    private static let blockingModifierFlags: CGEventFlags = [
+    nonisolated private static let blockingModifierFlags: CGEventFlags = [
         .maskCommand,
         .maskAlternate,
         .maskShift,
         .maskControl,
         .maskSecondaryFn,
     ]
-    private static let modifierKeyCodes = [
+    nonisolated private static let modifierKeyCodes = [
         CGKeyCode(55), // Left Command
         CGKeyCode(54), // Right Command
         CGKeyCode(58), // Left Option
@@ -184,6 +184,7 @@ final class DictateTextInserter {
     private let transcriptWriter: TranscriptWriter
     private let pasteTargetChecker: any DictatePasteTargetChecking
     private let restorationFailureHandler: RestorationFailureHandler
+    private let log: (String) -> Void
     private let mutationCoordinator: DictateClipboardMutationCoordinator
     private let restorationState: DictateClipboardRestorationState
 
@@ -197,7 +198,11 @@ final class DictateTextInserter {
         pasteboard: NSPasteboard = .general,
         snapshotWorker: (any DictateClipboardSnapshotWorking)? = nil,
         postPaste: @escaping PostPaste = DictateTextInserter.postCommandV,
-        waitForModifiers: @escaping WaitForModifiers = DictateTextInserter.waitForPhysicalModifierRelease,
+        waitForModifiers: @escaping WaitForModifiers = {
+            try await DictateTextInserter.waitForPhysicalModifierRelease(
+                limit: .seconds(30)
+            )
+        },
         sleep: @escaping Sleep = { duration in
             try await Task.sleep(for: duration)
         },
@@ -212,6 +217,7 @@ final class DictateTextInserter {
         restorationFailureHandler: @escaping RestorationFailureHandler = { error in
             NSLog("Dictate clipboard restoration failed: %@", error.localizedDescription)
         },
+        log: @escaping (String) -> Void = { _ in },
         mutationCoordinator: DictateClipboardMutationCoordinator? = nil
     ) {
         let mutationCoordinator = mutationCoordinator ?? .shared
@@ -235,6 +241,7 @@ final class DictateTextInserter {
         self.pasteTargetChecker = pasteTargetChecker
             ?? DictateAccessibilityPasteTargetChecker()
         self.restorationFailureHandler = restorationFailureHandler
+        self.log = log
         self.mutationCoordinator = mutationCoordinator
         restorationState = DictateClipboardRestorationState(
             pasteboard: pasteboard,
@@ -246,8 +253,7 @@ final class DictateTextInserter {
     /// Best-effort preparation only holds the mutation transaction while the clipboard
     /// is captured. The completed snapshot can then wait for the network request
     /// without blocking other clipboard features.
-    func prepare() async {
-        discardPreparedSnapshot()
+    func prepare() async {        discardPreparedSnapshot()
         await pasteTargetChecker.prepareAccessibility()
         guard !Task.isCancelled,
               let transaction = mutationCoordinator.beginIfAvailable(
@@ -270,6 +276,13 @@ final class DictateTextInserter {
             endSpeculativeTransaction(for: capture)
         }
         inFlightPreparedCapture = nil
+    }
+
+    /// Warms the target app's accessibility tree while recording runs, so
+    /// the post-transcription opt-in plus its tree-settle sleep is already
+    /// paid. Safe to call redundantly: the checker gates repeats per app.
+    func warmPasteTargetAccessibility() async {
+        await pasteTargetChecker.prepareAccessibility()
     }
 
     @discardableResult
@@ -456,8 +469,19 @@ final class DictateTextInserter {
 
         guard acceptance == .accepted else {
             retainTranscriptAsClipboardFallback()
+            log(
+                "Dictate paste acceptance; result=\(Self.acceptanceLogValue(acceptance))"
+            )
+            pasteTargetChecker.noteRunVerdict(
+                acceptance == .rejected ? .fallbackRejected : .fallbackUnknown
+            )
             return .copiedToClipboard(.pasteNotObserved)
         }
+        pasteTargetChecker.noteRunVerdict(
+            pasteTargetChecker.lastAcceptanceWasConclusive
+                ? .acceptedConclusive
+                : .acceptedUnverified
+        )
         if let restorationGeneration {
             scheduleRestoration(generation: restorationGeneration)
         }
@@ -470,6 +494,16 @@ final class DictateTextInserter {
 
     nonisolated static func isSyntheticInsertionEvent(_ event: NSEvent) -> Bool {
         DictateSyntheticEvent.isMarked(event)
+    }
+
+    nonisolated static func acceptanceLogValue(
+        _ acceptance: DictatePasteAcceptance
+    ) -> String {
+        switch acceptance {
+        case .accepted: return "accepted"
+        case .rejected: return "rejected"
+        case .unknown: return "unknown"
+        }
     }
 
     func prepareForTermination() async -> Bool {
@@ -837,9 +871,13 @@ final class DictateTextInserter {
     private func pollForPasteAcceptance(
         of text: String
     ) async throws -> DictatePasteAcceptance {
+        let limit = pasteTargetChecker.verificationAttemptLimitOverride
+            ?? pasteVerificationAttemptLimit
+        let settle = pasteTargetChecker.verificationSettleDelayOverride
+            ?? pasteSettleDelay
         var latest = DictatePasteAcceptance.unknown
-        for _ in 0..<pasteVerificationAttemptLimit {
-            try await sleep(pasteSettleDelay)
+        for _ in 0..<limit {
+            try await sleep(settle)
             try Task.checkCancellation()
             latest = pasteTargetChecker.verifyPaste(of: text)
             if latest == .accepted {
@@ -850,12 +888,31 @@ final class DictateTextInserter {
     }
 
     private static func waitForPhysicalModifierRelease() async throws {
-        while physicalModifiersArePressed {
-            try await Task.sleep(for: .milliseconds(10))
+        try await waitForPhysicalModifierRelease(limit: .seconds(30))
+    }
+
+    /// Bounded so a stuck modifier state (synthetic holds, Bluetooth
+    /// glitches) fails insertion instead of hanging it forever; the failure
+    /// path keeps the transcript on the clipboard. A physically held
+    /// modifier still simply waits, up to the bound.
+    static func waitForPhysicalModifierRelease(
+        limit: Duration,
+        sleep: Sleep = { duration in
+            try await Task.sleep(for: duration)
+        },
+        isPressed: @Sendable () -> Bool = { physicalModifiersArePressed }
+    ) async throws {
+        let deadline = ContinuousClock.now + limit
+        while isPressed() {
+            guard ContinuousClock.now < deadline else {
+                throw DictateTextInserterError.modifierWaitFailed
+            }
+            try await sleep(.milliseconds(10))
         }
     }
 
-    private static var physicalModifiersArePressed: Bool {
+    /// Pure HID query; safe from any thread.
+    nonisolated private static var physicalModifiersArePressed: Bool {
         let flags = CGEventSource.flagsState(.hidSystemState)
         if flags.rawValue & blockingModifierFlags.rawValue != 0 {
             return true

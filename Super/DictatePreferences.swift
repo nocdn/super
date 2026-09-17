@@ -7,6 +7,9 @@ nonisolated enum DictateProvider: String, CaseIterable, Identifiable, Sendable {
     case openRouter = "openrouter"
     case smallestAI = "smallest-ai"
     case deepgram
+    case assemblyAI = "assemblyai"
+    case assemblyAISync = "assemblyai-sync"
+    case localParakeet = "local-parakeet"
 
     var id: String { rawValue }
 
@@ -15,15 +18,74 @@ nonisolated enum DictateProvider: String, CaseIterable, Identifiable, Sendable {
         case .openRouter: return "OpenRouter"
         case .smallestAI: return "Smallest.ai"
         case .deepgram: return "Deepgram"
+        case .assemblyAI: return "AssemblyAI"
+        case .assemblyAISync: return "AssemblyAI Sync"
+        case .localParakeet: return "Parakeet (on-device)"
         }
     }
 
     var apiKeyLabel: String {
-        "\(displayName) API Key"
+        switch self {
+        case .assemblyAISync:
+            // Shares the AssemblyAI key: one key, two endpoints.
+            return "AssemblyAI API Key"
+        default:
+            return "\(displayName) API Key"
+        }
     }
 
     var apiKeyTitle: String {
         apiKeyLabel
+    }
+
+    /// Keychain account backing this provider. Sync shares AssemblyAI's
+    /// account so the existing key just works.
+    var keychainAccount: DictateProvider {
+        switch self {
+        case .assemblyAISync: return .assemblyAI
+        default: return self
+        }
+    }
+
+    /// Local providers need no API key at all.
+    var requiresAPIKey: Bool {
+        switch self {
+        case .localParakeet: return false
+        default: return true
+        }
+    }
+
+    /// Online vs forced-local split for the settings switch. Parakeet is
+    /// intentionally not in the provider picker; the switch is its path.
+    var isLocal: Bool {
+        switch self {
+        case .localParakeet: return true
+        default: return false
+        }
+    }
+
+    nonisolated static var onlineProviders: [DictateProvider] {
+        allCases.filter { !$0.isLocal }
+    }
+}
+
+/// Pure transition for the Online-models switch. The switch is derived
+/// (on iff the provider is online); flipping it moves provider while
+/// remembering the last online choice for the way back.
+nonisolated enum DictateOnlineMode {
+    static func toggled(
+        current: DictateProvider,
+        lastOnline: DictateProvider,
+        on: Bool
+    ) -> (provider: DictateProvider, lastOnline: DictateProvider) {
+        let lastOnline = lastOnline.isLocal ? .assemblyAI : lastOnline
+        if on {
+            // Restoring online: back to the remembered choice (or stay).
+            return current.isLocal ? (lastOnline, lastOnline) : (current, current)
+        } else {
+            // Forcing local: remember the online choice for the way back.
+            return (.localParakeet, current.isLocal ? lastOnline : current)
+        }
     }
 }
 
@@ -54,12 +116,27 @@ nonisolated enum DictateProviderCatalog {
         id: "nova-2",
         displayName: "Nova-2"
     )
+    static let assemblyDictation = DictateModel(
+        id: "dictation",
+        displayName: "Dictation (Universal-3.5 Pro)"
+    )
+    static let assemblySyncLocal = DictateModel(
+        id: "sync-s1mini",
+        displayName: "Sync + S1-mini rewrite (local)"
+    )
+    static let parakeetLocal = DictateModel(
+        id: "parakeet-tdt-0.6b-v3",
+        displayName: "Parakeet TDT 0.6B v3 (on-device)"
+    )
 
     static func models(for provider: DictateProvider) -> [DictateModel] {
         switch provider {
         case .openRouter: return [maiTranscribe]
         case .smallestAI: return [pulsePro]
         case .deepgram: return [nova3, nova2]
+        case .assemblyAI: return [assemblyDictation]
+        case .assemblyAISync: return [assemblySyncLocal]
+        case .localParakeet: return [parakeetLocal]
         }
     }
 
@@ -176,10 +253,22 @@ final class DictatePreferences: ObservableObject {
         didSet {
             guard provider != oldValue else { return }
             defaults.set(provider.rawValue, forKey: PreferenceKey.provider)
+            if !provider.isLocal {
+                lastOnlineProvider = provider
+                defaults.set(provider.rawValue, forKey: PreferenceKey.lastOnlineProvider)
+            }
             if provider == .openRouter {
                 refreshOpenRouterModels()
             } else {
                 cancelOpenRouterModelDiscovery()
+            }
+            if provider == .assemblyAISync {
+                // Start the model fetch now so it isn't first paid for
+                // mid-dictation: downloads in the background, rewrite
+                // falls back to verbatim until ready.
+                Task {
+                    await DictateS1MiniServer.shared.ensureReady()
+                }
             }
         }
     }
@@ -191,14 +280,37 @@ final class DictatePreferences: ObservableObject {
             )
         }
     }
+    @Published var localRewriteEnabled: Bool {
+        didSet {
+            defaults.set(
+                localRewriteEnabled,
+                forKey: PreferenceKey.localRewriteEnabled
+            )
+        }
+    }
+    @Published var parakeetOfflineFallback: Bool {
+        didSet {
+            defaults.set(
+                parakeetOfflineFallback,
+                forKey: PreferenceKey.parakeetOfflineFallback
+            )
+        }
+    }
 
     @Published private(set) var openRouterModels: [DictateModel]
     @Published private(set) var openRouterModelID: String
     @Published private(set) var smallestAIModelID: String
     @Published private(set) var deepgramModelID: String
+    @Published private(set) var assemblyAIModelID: String
+    @Published private(set) var assemblyAISyncModelID: String
+    @Published private(set) var parakeetModelID: String
     @Published private(set) var openRouterAPIKey: String
     @Published private(set) var smallestAIAPIKey: String
     @Published private(set) var deepgramAPIKey: String
+    @Published private(set) var assemblyAIAPIKey: String
+    @Published private(set) var s1MiniStatusText: String
+    @Published private(set) var parakeetStatusText: String
+    private(set) var lastOnlineProvider: DictateProvider
 
     @Published private(set) var isLoadingOpenRouterModels = false
     @Published private(set) var openRouterModelsError: String?
@@ -222,10 +334,20 @@ final class DictatePreferences: ObservableObject {
         let storedDeepgramModelID = Self.storedDeepgramModelID(
             defaults.string(forKey: PreferenceKey.deepgramModel)
         )
+        let storedAssemblyAIModelID = Self.storedAssemblyAIModelID(
+            defaults.string(forKey: PreferenceKey.assemblyAIModel)
+        )
+        let storedAssemblyAISyncModelID = Self.storedAssemblyAISyncModelID(
+            defaults.string(forKey: PreferenceKey.assemblyAISyncModel)
+        )
+        let storedParakeetModelID = Self.storedParakeetModelID(
+            defaults.string(forKey: PreferenceKey.parakeetModel)
+        )
 
         var loadedOpenRouterAPIKey = ""
         var loadedSmallestAIAPIKey = ""
         var loadedDeepgramAPIKey = ""
+        var loadedAssemblyAIAPIKey = ""
         var keyStoreErrors: [DictateProvider: String] = [:]
         do {
             loadedOpenRouterAPIKey = try keyStore.apiKey(for: .openRouter)
@@ -242,25 +364,50 @@ final class DictatePreferences: ObservableObject {
         } catch {
             keyStoreErrors[.deepgram] = error.localizedDescription
         }
+        do {
+            loadedAssemblyAIAPIKey = try keyStore.apiKey(for: .assemblyAI)
+        } catch {
+            keyStoreErrors[.assemblyAI] = error.localizedDescription
+        }
 
         self.defaults = defaults
         self.keyStore = keyStore
         provider = DictateProvider(
             rawValue: defaults.string(forKey: PreferenceKey.provider) ?? ""
-        ) ?? .openRouter
+        ) ?? .assemblyAI
         copyTranscriptToClipboard = defaults.bool(
             forKey: PreferenceKey.copyTranscriptToClipboard
         )
+        localRewriteEnabled = defaults.object(
+            forKey: PreferenceKey.localRewriteEnabled
+        ) as? Bool ?? false
+        parakeetOfflineFallback = defaults.object(
+            forKey: PreferenceKey.parakeetOfflineFallback
+        ) as? Bool ?? true
+        let storedLastOnline = DictateProvider(
+            rawValue: defaults.string(forKey: PreferenceKey.lastOnlineProvider) ?? ""
+        )
+        lastOnlineProvider = if let storedLastOnline, !storedLastOnline.isLocal {
+            storedLastOnline
+        } else {
+            .assemblyAI
+        }
         openRouterModelID = storedOpenRouterModelID
         smallestAIModelID = DictateProviderCatalog.pulsePro.id
         deepgramModelID = storedDeepgramModelID
+        assemblyAIModelID = storedAssemblyAIModelID
+        assemblyAISyncModelID = storedAssemblyAISyncModelID
+        parakeetModelID = storedParakeetModelID
         openRouterModels = DictateOpenRouterModelReconciler.fallbackModels(
             preserving: storedOpenRouterModelID
         )
         openRouterAPIKey = loadedOpenRouterAPIKey
         smallestAIAPIKey = loadedSmallestAIAPIKey
         deepgramAPIKey = loadedDeepgramAPIKey
+        assemblyAIAPIKey = loadedAssemblyAIAPIKey
         apiKeyStorageErrors = keyStoreErrors
+        s1MiniStatusText = "Local rewrite is not running."
+        parakeetStatusText = "On-device transcription is not running."
 
         if defaults.string(forKey: PreferenceKey.smallestAIModel)
             != DictateProviderCatalog.pulsePro.id {
@@ -282,6 +429,27 @@ final class DictatePreferences: ObservableObject {
             defaults.set(
                 storedDeepgramModelID,
                 forKey: PreferenceKey.deepgramModel
+            )
+        }
+        if defaults.string(forKey: PreferenceKey.assemblyAIModel)
+            != storedAssemblyAIModelID {
+            defaults.set(
+                storedAssemblyAIModelID,
+                forKey: PreferenceKey.assemblyAIModel
+            )
+        }
+        if defaults.string(forKey: PreferenceKey.assemblyAISyncModel)
+            != storedAssemblyAISyncModelID {
+            defaults.set(
+                storedAssemblyAISyncModelID,
+                forKey: PreferenceKey.assemblyAISyncModel
+            )
+        }
+        if defaults.string(forKey: PreferenceKey.parakeetModel)
+            != storedParakeetModelID {
+            defaults.set(
+                storedParakeetModelID,
+                forKey: PreferenceKey.parakeetModel
             )
         }
         if provider == .openRouter {
@@ -335,6 +503,9 @@ final class DictatePreferences: ObservableObject {
         case .openRouter: return openRouterModels
         case .smallestAI: return [DictateProviderCatalog.pulsePro]
         case .deepgram: return DictateProviderCatalog.models(for: .deepgram)
+        case .assemblyAI: return [DictateProviderCatalog.assemblyDictation]
+        case .assemblyAISync: return [DictateProviderCatalog.assemblySyncLocal]
+        case .localParakeet: return [DictateProviderCatalog.parakeetLocal]
         }
     }
 
@@ -343,6 +514,9 @@ final class DictatePreferences: ObservableObject {
         case .openRouter: return openRouterModelID
         case .smallestAI: return smallestAIModelID
         case .deepgram: return deepgramModelID
+        case .assemblyAI: return assemblyAIModelID
+        case .assemblyAISync: return assemblyAISyncModelID
+        case .localParakeet: return parakeetModelID
         }
     }
 
@@ -365,18 +539,39 @@ final class DictatePreferences: ObservableObject {
             guard deepgramModelID != modelID else { return }
             deepgramModelID = modelID
             defaults.set(modelID, forKey: PreferenceKey.deepgramModel)
+        case .assemblyAI:
+            guard assemblyAIModelID != modelID else { return }
+            assemblyAIModelID = modelID
+            defaults.set(modelID, forKey: PreferenceKey.assemblyAIModel)
+        case .assemblyAISync:
+            guard assemblyAISyncModelID != modelID else { return }
+            assemblyAISyncModelID = modelID
+            defaults.set(modelID, forKey: PreferenceKey.assemblyAISyncModel)
+        case .localParakeet:
+            guard parakeetModelID != modelID else { return }
+            parakeetModelID = modelID
+            defaults.set(modelID, forKey: PreferenceKey.parakeetModel)
         }
     }
 
+    /// The AssemblyAI key is shared: Sync reads and writes the same stored
+    /// key as Dictation so the existing key just works. Local providers
+    /// hold no key at all.
     func apiKey(for provider: DictateProvider) -> String {
         switch provider {
         case .openRouter: return openRouterAPIKey
         case .smallestAI: return smallestAIAPIKey
         case .deepgram: return deepgramAPIKey
+        case .assemblyAI, .assemblyAISync: return assemblyAIAPIKey
+        case .localParakeet: return ""
         }
     }
 
     func setAPIKey(_ apiKey: String, for provider: DictateProvider) {
+        guard provider.requiresAPIKey else {
+            apiKeyStorageErrors.removeValue(forKey: provider)
+            return
+        }
         let valueChanged = self.apiKey(for: provider) != apiKey
         guard valueChanged || apiKeyStorageErrors[provider] != nil else { return }
 
@@ -389,6 +584,10 @@ final class DictatePreferences: ObservableObject {
                 smallestAIAPIKey = apiKey
             case .deepgram:
                 deepgramAPIKey = apiKey
+            case .assemblyAI, .assemblyAISync:
+                assemblyAIAPIKey = apiKey
+            case .localParakeet:
+                break // Unreachable: guarded above, kept for exhaustiveness.
             }
         }
 
@@ -436,6 +635,24 @@ final class DictatePreferences: ObservableObject {
         )
     }
 
+    var useOnlineModels: Bool {
+        !provider.isLocal
+    }
+
+    func setUseOnlineModels(_ enabled: Bool) {
+        let transition = DictateOnlineMode.toggled(
+            current: provider,
+            lastOnline: lastOnlineProvider,
+            on: enabled
+        )
+        lastOnlineProvider = transition.lastOnline
+        defaults.set(
+            transition.lastOnline.rawValue,
+            forKey: PreferenceKey.lastOnlineProvider
+        )
+        provider = transition.provider
+    }
+
     func configuration() -> DictateProviderConfiguration {
         configuration(for: provider)
     }
@@ -454,6 +671,12 @@ final class DictatePreferences: ObservableObject {
             return "Pulse Pro is the only Smallest.ai transcription model."
         case .deepgram:
             return "Nova-3 and Nova-2 batch transcription models are available."
+        case .assemblyAI:
+            return "Dictation API on Universal-3.5 Pro. Returns cleaned dictation ready to send."
+        case .assemblyAISync:
+            return "Sync transcription with on-device rewrite (S1-mini by Superwhisper). Fast and private."
+        case .localParakeet:
+            return "Fully on-device transcription (Parakeet TDT 0.6B v3). Works without internet."
         case .openRouter:
             let count = openRouterModels.count
             let noun = count == 1 ? "model" : "models"
@@ -547,6 +770,35 @@ final class DictatePreferences: ObservableObject {
         }) ? modelID : DictateProviderCatalog.nova3.id
     }
 
+    private static func storedAssemblyAIModelID(_ value: String?) -> String {
+        let modelID = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return DictateProviderCatalog.models(for: .assemblyAI).contains(where: {
+            $0.id == modelID
+        }) ? modelID : DictateProviderCatalog.assemblyDictation.id
+    }
+
+    private static func storedAssemblyAISyncModelID(_ value: String?) -> String {
+        let modelID = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return DictateProviderCatalog.models(for: .assemblyAISync).contains(where: {
+            $0.id == modelID
+        }) ? modelID : DictateProviderCatalog.assemblySyncLocal.id
+    }
+
+    private static func storedParakeetModelID(_ value: String?) -> String {
+        let modelID = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return DictateProviderCatalog.models(for: .localParakeet).contains(where: {
+            $0.id == modelID
+        }) ? modelID : DictateProviderCatalog.parakeetLocal.id
+    }
+
+    func setS1MiniStatusText(_ text: String) {
+        s1MiniStatusText = text
+    }
+
+    func setParakeetStatusText(_ text: String) {
+        parakeetStatusText = text
+    }
+
     private static func boundedMessage(_ message: String) -> String? {
         let collapsed = message
             .components(separatedBy: .whitespacesAndNewlines)
@@ -561,6 +813,12 @@ final class DictatePreferences: ObservableObject {
         static let openRouterModel = "super.dictate.openrouter.model"
         static let smallestAIModel = "super.dictate.smallest-ai.model"
         static let deepgramModel = "super.dictate.deepgram.model"
+        static let assemblyAIModel = "super.dictate.assemblyai.model"
+        static let assemblyAISyncModel = "super.dictate.assemblyai-sync.model"
+        static let localRewriteEnabled = "super.dictate.local-rewrite.enabled"
+        static let lastOnlineProvider = "super.dictate.last-online-provider"
+        static let parakeetModel = "super.dictate.parakeet.model"
+        static let parakeetOfflineFallback = "super.dictate.parakeet.offline-fallback"
         static let copyTranscriptToClipboard = "super.dictate.copy-to-clipboard"
     }
 }
@@ -628,7 +886,7 @@ private final class DictateAPIKeyStore {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: provider.rawValue,
+            kSecAttrAccount as String: provider.keychainAccount.rawValue,
         ]
     }
 

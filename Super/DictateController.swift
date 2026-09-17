@@ -21,7 +21,9 @@ final class DictateController {
     private var transcriptionID: UUID?
     private var connectionWarmupTask: Task<Void, Never>?
     private var lastConnectionWarmup: (provider: DictateProvider, startedAt: CFTimeInterval)?
+    private var accessibilityWarmupTask: Task<Void, Never>?
     private var clipboardPreparationTask: Task<Void, Never>?
+    private var assemblyAILiveUpload: DictateAssemblyAILiveUpload?
 
     init() {
         textInserter = DictateTextInserter(pasteTargetChecker: DictateAccessibilityPasteTargetChecker(
@@ -33,7 +35,7 @@ final class DictateController {
                 "Dictate clipboard restoration failed; error=\(failure.message)"
             )
             NSSound.beep()
-        })
+        }, log: { SuperLog.info($0) })
         holdMonitor.onHoldBegan = { [weak self] triggerTimestamp in
             self?.beginHold(triggerTimestamp: triggerTimestamp)
         }
@@ -120,6 +122,8 @@ final class DictateController {
         connectionWarmupTask = nil
         holdMonitor.stop()
         cancelCurrentHold(immediate: true)
+        DictateS1MiniServer.shared.stop()
+        DictateParakeetServer.shared.stop()
     }
 
     func prepareForTermination() async -> Bool {
@@ -159,6 +163,9 @@ final class DictateController {
             return
         }
         warmTranscriptionConnection()
+        warmPasteTargetAccessibility()
+        Self.ensureS1MiniIfNeeded()
+        Self.ensureParakeetIfNeeded()
         startTask?.cancel()
         startTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -196,17 +203,33 @@ final class DictateController {
                 }
                 return
             }
+            var liveUpload: DictateAssemblyAILiveUpload?
             do {
-                let levelSource = try audioCapture.start()
+                // Created before capture so the tap hook handed to start()
+                // sees every buffer from the first tap.
+                liveUpload = Self.makeLiveUploadIfSupported()
+                let tapHook: ((AVAudioPCMBuffer) -> Void)? = liveUpload.map {
+                    session in
+                    { [weak session] buffer in
+                        session?.appendTapBuffer(buffer)
+                    }
+                }
+                let capture = try audioCapture.start(tapHook: tapHook)
                 guard activeHoldID == holdID else {
+                    liveUpload?.cancel()
                     audioCapture.stopAndDiscard()
                     return
                 }
                 capturingHoldID = holdID
-                pillPresenter.connect(levelSource: levelSource)
+                pillPresenter.connect(levelSource: capture.levelSource)
+                assemblyAILiveUpload = liveUpload
+                if liveUpload != nil {
+                    SuperLog.info("Dictate live upload started")
+                }
                 SuperLog.info("Dictate microphone capture started")
                 guard holdMonitor.reconcilePhysicalState() else { return }
             } catch {
+                liveUpload?.cancel()
                 let failure = DictateOperationFailure(error)
                 SuperLog.error(
                     "Dictate microphone capture could not start; error=\(failure.message)"
@@ -228,6 +251,63 @@ final class DictateController {
             finishCurrentHold()
         case .cancelled:
             cancelCurrentHold()
+        }
+    }
+
+    /// Opens the chunked AssemblyAI upload so the server transcribes while
+    /// the user speaks. Nil (single POST) unless a streaming AssemblyAI
+    /// provider is selected and an API key is stored.
+    private static func makeLiveUploadIfSupported() -> DictateAssemblyAILiveUpload? {
+        let provider = DictatePreferences.shared.provider
+        let target: DictateLiveUploadTarget
+        switch provider {
+        case .assemblyAI:
+            target = .assemblyAIDictation
+        case .assemblyAISync:
+            target = .assemblyAISync
+        default:
+            return nil
+        }
+        let apiKey = DictatePreferences.shared.apiKey(for: provider)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return DictateAssemblyAILiveUpload.start(apiKey: apiKey, target: target)
+    }
+
+    /// Starts (or reuses) the resident S1-mini server while recording runs,
+    /// so the local rewrite is hot when a transcript arrives. Only when
+    /// cleanup is enabled and a verbatim pipeline may need it (Sync,
+    /// Parakeet, or the offline fallback); startup never blocks dictation.
+    private static func ensureS1MiniIfNeeded() {
+        guard DictatePreferences.shared.localRewriteEnabled else { return }
+        let provider = DictatePreferences.shared.provider
+        guard provider == .assemblyAISync
+            || provider == .localParakeet
+            || DictatePreferences.shared.parakeetOfflineFallback else { return }
+        Task {
+            await DictateS1MiniServer.shared.ensureReady()
+        }
+    }
+
+    /// Preloads the on-device transcription model while recording runs, so
+    /// a cold first hold still overlaps the load with speech. Only when
+    /// Parakeet is the provider or the offline fallback is enabled.
+    private static func ensureParakeetIfNeeded() {
+        let provider = DictatePreferences.shared.provider
+        guard provider == .localParakeet
+            || DictatePreferences.shared.parakeetOfflineFallback else { return }
+        Task {
+            await DictateParakeetServer.shared.ensureReady()
+        }
+    }
+
+    /// Pays the target app's accessibility opt-in plus its tree-settle
+    /// sleep while recording runs, so insertion after transcription finds
+    /// a warm tree. Redundant with the insertion-time call by design: the
+    /// checker gates repeats per app.
+    private func warmPasteTargetAccessibility() {
+        accessibilityWarmupTask?.cancel()
+        accessibilityWarmupTask = Task { @MainActor [weak self] in
+            await self?.textInserter.warmPasteTargetAccessibility()
         }
     }
 
@@ -266,25 +346,39 @@ final class DictateController {
         capturingHoldID = nil
         startTask?.cancel()
         startTask = nil
+        // Claimed here so every early return below aborts the stream instead
+        // of orphaning an upload the server would wait on until timeout.
+        let liveUpload = assemblyAILiveUpload
+        assemblyAILiveUpload = nil
         guard shouldProcess, let configuration else {
+            liveUpload?.cancel()
             audioCapture.stopAndDiscard()
             pillPresenter.dismiss()
             SuperLog.info("Dictate ended without a valid recording")
             return
         }
+        let teardownStartedAt = CACurrentMediaTime()
         guard let recording = audioCapture.stopAndTakeRecording(),
               !recording.isEmpty else {
+            liveUpload?.cancel()
             pillPresenter.dismiss()
             SuperLog.info("Dictate ended without recorded samples")
             return
         }
+        accessibilityWarmupTask?.cancel()
+        accessibilityWarmupTask = nil
+        SuperLog.info(
+            "Dictate hold teardown; stopMilliseconds=\(Self.millisecondsDescription(CACurrentMediaTime() - teardownStartedAt))"
+        )
         guard recording.captureIsComplete, !recording.hasCaptureError else {
+            liveUpload?.cancel()
             Self.discard(recording)
             reportCaptureFailure(DictateAudioCaptureError.captureStorageFailed)
             pillPresenter.dismiss()
             return
         }
         guard !recording.limitReached else {
+            liveUpload?.cancel()
             Self.discard(recording)
             reportCaptureFailure(DictateAudioCaptureError.durationLimitReached)
             pillPresenter.dismiss()
@@ -292,11 +386,28 @@ final class DictateController {
         }
 
         let keepInClipboard = DictatePreferences.shared.copyTranscriptToClipboard
+        let offlineFallbackEnabled = DictatePreferences.shared.parakeetOfflineFallback
         pillPresenter.beginProcessing()
+        // Sync streams live only within the server deadline budget; longer
+        // recordings finalize a stream the server would 504 on arrival, so
+        // they go single-POST instead of paying for a doomed upload.
+        let streamableUpload: DictateAssemblyAILiveUpload?
+        if configuration.provider == .assemblyAISync,
+           !DictateAssemblyAISync.streamsLive(audioDuration: recording.duration) {
+            liveUpload?.cancel()
+            SuperLog.info(
+                "Dictate live upload skipped; recording exceeds the Sync stream budget"
+            )
+            streamableUpload = nil
+        } else {
+            streamableUpload = liveUpload
+        }
         startTranscription(
             recording: recording,
             configuration: configuration,
-            keepInClipboard: keepInClipboard
+            keepInClipboard: keepInClipboard,
+            offlineFallbackEnabled: offlineFallbackEnabled,
+            liveUpload: streamableUpload
         )
     }
 
@@ -320,6 +431,10 @@ final class DictateController {
         startTask?.cancel()
         startTask = nil
         cancelTranscription()
+        assemblyAILiveUpload?.cancel()
+        assemblyAILiveUpload = nil
+        accessibilityWarmupTask?.cancel()
+        accessibilityWarmupTask = nil
         audioCapture.stopAndDiscard()
         if immediate {
             pillPresenter.dismissImmediately()
@@ -332,14 +447,23 @@ final class DictateController {
     private func startTranscription(
         recording: DictateAudioAccumulator.SealedCapture,
         configuration: DictateProviderConfiguration,
-        keepInClipboard: Bool
+        keepInClipboard: Bool,
+        offlineFallbackEnabled: Bool,
+        liveUpload: DictateAssemblyAILiveUpload? = nil
     ) {
         let processingStartedAt = CACurrentMediaTime()
         let operationID = UUID()
         transcriptionID = operationID
         refreshMonitor()
+        let uploadMode: String
+        switch configuration.provider {
+        case .assemblyAI, .assemblyAISync:
+            uploadMode = liveUpload != nil ? "live" : "single"
+        default:
+            uploadMode = "single"
+        }
         SuperLog.info(
-            "Dictate transcription processing began; provider=\(configuration.provider.rawValue); model=\(Self.logValue(configuration.modelID)); format=wav; preparation=incremental; originalDurationSeconds=\(Self.durationDescription(recording.duration))"
+            "Dictate transcription processing began; provider=\(configuration.provider.rawValue); model=\(Self.logValue(configuration.modelID)); format=wav; preparation=incremental; upload=\(uploadMode); originalDurationSeconds=\(Self.durationDescription(recording.duration))"
         )
 
         let task = Task.detached(priority: .userInitiated) { [weak self] in
@@ -349,8 +473,10 @@ final class DictateController {
 
             do {
                 try Task.checkCancellation()
-                guard !configuration.apiKey.isEmpty else {
-                    throw DictateTranscriptionError.missingAPIKey(configuration.provider)
+                if configuration.provider.requiresAPIKey {
+                    guard !configuration.apiKey.isEmpty else {
+                        throw DictateTranscriptionError.missingAPIKey(configuration.provider)
+                    }
                 }
                 guard !configuration.modelID.isEmpty else {
                     throw DictateTranscriptionError.missingModel(configuration.provider)
@@ -360,6 +486,7 @@ final class DictateController {
                     preparedAudio = try await recording.prepare()
                 } catch {
                     prepareDuration = max(0, CACurrentMediaTime() - prepareStartedAt)
+                    liveUpload?.cancel()
                     throw error
                 }
                 prepareDuration = max(0, CACurrentMediaTime() - prepareStartedAt)
@@ -372,15 +499,50 @@ final class DictateController {
                 let networkStartedAt = CACurrentMediaTime()
                 let transcript: String
                 do {
-                    transcript = try await DictateTranscriptionClient.transcribe(
-                        audioData: preparedAudio.data,
-                        format: preparedAudio.format,
-                        mimeType: preparedAudio.mimeType,
-                        configuration: configuration
-                    )
+                    if configuration.provider == .assemblyAISync {
+                        transcript = try await Self.transcribeSyncWithLocalRewrite(
+                            preparedAudio: preparedAudio,
+                            configuration: configuration,
+                            liveUpload: liveUpload
+                        )
+                    } else if configuration.provider == .localParakeet {
+                        transcript = try await Self.transcribeParakeetWithLocalRewrite(
+                            preparedAudio: preparedAudio
+                        )
+                    } else {
+                        transcript = try await Self.transcribeWithLiveFallback(
+                            preparedAudio: preparedAudio,
+                            configuration: configuration,
+                            liveUpload: liveUpload
+                        )
+                    }
                 } catch {
                     networkDuration = max(0, CACurrentMediaTime() - networkStartedAt)
-                    throw error
+                    liveUpload?.cancel()
+                    // Offline fallback: the cloud was unreachable and the
+                    // user opted into on-device transcription. The prepared
+                    // WAV is ready, so retry locally instead of failing.
+                    if let transcriptionError = error as? DictateTranscriptionError,
+                       transcriptionError.isOfflineFallbackTrigger,
+                       configuration.provider != .localParakeet,
+                       offlineFallbackEnabled {
+                        SuperLog.warning(
+                            "Dictate cloud unreachable; falling back to on-device transcription"
+                        )
+                        do {
+                            transcript = try await Self.transcribeParakeetWithLocalRewrite(
+                                preparedAudio: preparedAudio
+                            )
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            // Report the root cause (no internet), not the
+                            // fallback's failure.
+                            throw transcriptionError
+                        }
+                    } else {
+                        throw error
+                    }
                 }
                 networkDuration = max(0, CACurrentMediaTime() - networkStartedAt)
                 try Task.checkCancellation()
@@ -411,6 +573,7 @@ final class DictateController {
                     metrics: metrics
                 )
             } catch is CancellationError {
+                liveUpload?.cancel()
                 let metrics = DictateTranscriptionMetrics(
                     originalDuration: recording.duration,
                     trimmedDuration: preparedAudio?.processedDuration,
@@ -448,6 +611,276 @@ final class DictateController {
             }
         }
         transcriptionTask = task
+    }
+
+    /// Finalizes a live AssemblyAI upload when one is in flight, falling back
+    /// to the regular single POST for any live failure. Bodies cannot be
+    /// replayed, but the finished WAV is ready, so the retry costs one
+    /// extra request instead of the dictation.
+    private static func transcribeWithLiveFallback(
+        preparedAudio: DictatePreparedAudio,
+        configuration: DictateProviderConfiguration,
+        liveUpload: DictateAssemblyAILiveUpload?
+    ) async throws -> String {
+        guard configuration.provider == .assemblyAI, let liveUpload else {
+            return try await DictateTranscriptionClient.transcribe(
+                audioData: preparedAudio.data,
+                format: preparedAudio.format,
+                mimeType: preparedAudio.mimeType,
+                configuration: configuration
+            )
+        }
+        let modelID = configuration.modelID.trimmingCharacters(
+            in: .whitespacesAndNewlines
+        )
+        guard !modelID.isEmpty else {
+            liveUpload.cancel()
+            throw DictateTranscriptionError.missingModel(.assemblyAI)
+        }
+        guard modelID == DictateProviderCatalog.assemblyDictation.id else {
+            liveUpload.cancel()
+            throw DictateTranscriptionError.invalidModel(.assemblyAI)
+        }
+        do {
+            let transcript = try await liveUpload.finish()
+            SuperLog.info(
+                "Dictate live upload finished; streamedDurationSeconds=\(durationDescription(liveUpload.streamedDuration))"
+            )
+            // prepare() already confirmed speech exists, so a blank live
+            // result means the stream itself was faulty; the finished WAV
+            // deserves one regular attempt instead of an empty dictation.
+            guard !transcript.trimmingCharacters(
+                in: .whitespacesAndNewlines
+            ).isEmpty else {
+                SuperLog.warning(
+                    "Dictate live upload returned an empty transcript; falling back to single POST"
+                )
+                return try await DictateTranscriptionClient.transcribe(
+                    audioData: preparedAudio.data,
+                    format: preparedAudio.format,
+                    mimeType: preparedAudio.mimeType,
+                    configuration: configuration
+                )
+            }
+            return transcript
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as DictateTranscriptionError
+            where error.isLiveUploadTerminal {
+            throw error
+        } catch {
+            SuperLog.warning(
+                "Dictate live upload failed; falling back to single POST; error=\(DictateOperationFailure(error).message)"
+            )
+            return try await DictateTranscriptionClient.transcribe(
+                audioData: preparedAudio.data,
+                format: preparedAudio.format,
+                mimeType: preparedAudio.mimeType,
+                configuration: configuration
+            )
+        }
+    }
+
+    /// Sync pipeline: verbatim transcript from the chunked (or fallback
+    /// single-POST) Sync upload, then the on-device S1-mini rewrite. Any
+    /// rewrite failure degrades to verbatim — the dictation is never lost
+    /// to the local stage. A Sync transport failure retries once against
+    /// the Dictation endpoint before surfacing.
+    private static func transcribeSyncWithLocalRewrite(
+        preparedAudio: DictatePreparedAudio,
+        configuration: DictateProviderConfiguration,
+        liveUpload: DictateAssemblyAILiveUpload?
+    ) async throws -> String {
+        let modelID = configuration.modelID.trimmingCharacters(
+            in: .whitespacesAndNewlines
+        )
+        guard !modelID.isEmpty else {
+            liveUpload?.cancel()
+            throw DictateTranscriptionError.missingModel(.assemblyAISync)
+        }
+        guard modelID == DictateProviderCatalog.assemblySyncLocal.id else {
+            liveUpload?.cancel()
+            throw DictateTranscriptionError.invalidModel(.assemblyAISync)
+        }
+        let verbatim = try await transcribeSyncVerbatim(
+            preparedAudio: preparedAudio,
+            configuration: configuration,
+            liveUpload: liveUpload
+        )
+        let trimmedVerbatim = verbatim.trimmingCharacters(
+            in: .whitespacesAndNewlines
+        )
+        guard !trimmedVerbatim.isEmpty else {
+            throw DictateTranscriptionError.emptyTranscript(.assemblyAISync)
+        }
+        guard DictatePreferences.shared.localRewriteEnabled else {
+            SuperLog.info("Dictate local rewrite disabled; using Sync verbatim")
+            return trimmedVerbatim
+        }
+        guard let s1BaseURL = DictateS1MiniServer.shared.baseURL else {
+            SuperLog.warning(
+                "Dictate local rewrite unavailable; using Sync verbatim"
+            )
+            return trimmedVerbatim
+        }
+        let rewriteStartedAt = CACurrentMediaTime()
+        do {
+            let result = try await DictateS1MiniRewriter(baseURL: s1BaseURL)
+                .rewrite(trimmedVerbatim)
+            let milliseconds = max(
+                0,
+                CACurrentMediaTime() - rewriteStartedAt
+            )
+            SuperLog.info(
+                "Dictate local rewrite finished; milliseconds=\(millisecondsDescription(milliseconds)); promptTokens=\(result.promptTokens.map(String.init) ?? "unavailable"); completionTokens=\(result.completionTokens.map(String.init) ?? "unavailable"); tokensPerSecond=\(result.tokensPerSecond.map { String(format: "%.0f", $0) } ?? "unavailable")"
+            )
+            guard !result.text.isEmpty else {
+                // Filler-only input rewrites to "": keep the verbatim so
+                // content is never lost to the cleanup stage.
+                return trimmedVerbatim
+            }
+            return result.text
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            SuperLog.warning(
+                "Dictate local rewrite failed; using Sync verbatim; error=\(DictateOperationFailure(error).message)"
+            )
+            return trimmedVerbatim
+        }
+    }
+
+    /// Verbatim Sync transcript with the same live-then-single fallback
+    /// shape as the Dictation path. A Sync transport failure retries once
+    /// against the Dictation endpoint (same key) before surfacing.
+    private static func transcribeSyncVerbatim(
+        preparedAudio: DictatePreparedAudio,
+        configuration: DictateProviderConfiguration,
+        liveUpload: DictateAssemblyAILiveUpload?
+    ) async throws -> String {
+        if let liveUpload {
+            do {
+                let transcript = try await liveUpload.finish()
+                SuperLog.info(
+                    "Dictate live upload finished; streamedDurationSeconds=\(durationDescription(liveUpload.streamedDuration))"
+                )
+                guard !transcript.trimmingCharacters(
+                    in: .whitespacesAndNewlines
+                ).isEmpty else {
+                    SuperLog.warning(
+                        "Dictate live upload returned an empty transcript; falling back to single POST"
+                    )
+                    return try await singleSyncTranscript(
+                        preparedAudio: preparedAudio,
+                        configuration: configuration
+                    )
+                }
+                return transcript
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as DictateTranscriptionError
+                where error.isLiveUploadTerminal {
+                throw error
+            } catch {
+                SuperLog.warning(
+                    "Dictate live upload failed; falling back to single POST; error=\(DictateOperationFailure(error).message)"
+                )
+                return try await singleSyncTranscript(
+                    preparedAudio: preparedAudio,
+                    configuration: configuration
+                )
+            }
+        }
+        return try await singleSyncTranscript(
+            preparedAudio: preparedAudio,
+            configuration: configuration
+        )
+    }
+
+    /// On-device pipeline: Parakeet verbatim, then the S1-mini rewrite when
+    /// its server is ready. Used as a primary provider and as the offline
+    /// fallback. Rewrite failure degrades to verbatim, never to an error.
+    private static func transcribeParakeetWithLocalRewrite(
+        preparedAudio: DictatePreparedAudio
+    ) async throws -> String {
+        let verbatim: String
+        do {
+            verbatim = try await DictateTranscriptionClient.transcribe(
+                audioData: preparedAudio.data,
+                format: preparedAudio.format,
+                mimeType: preparedAudio.mimeType,
+                configuration: DictateProviderConfiguration(
+                    provider: .localParakeet,
+                    modelID: DictateProviderCatalog.parakeetLocal.id,
+                    apiKey: ""
+                )
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            SuperLog.warning(
+                "Dictate on-device transcription failed; error=\(DictateOperationFailure(error).message)"
+            )
+            throw error
+        }
+        guard DictatePreferences.shared.localRewriteEnabled,
+              let s1BaseURL = DictateS1MiniServer.shared.baseURL else {
+            SuperLog.info(
+                "Dictate on-device rewrite disabled or unavailable; using Parakeet verbatim"
+            )
+            return verbatim
+        }
+        let rewriteStartedAt = CACurrentMediaTime()
+        do {
+            let result = try await DictateS1MiniRewriter(baseURL: s1BaseURL)
+                .rewrite(verbatim)
+            SuperLog.info(
+                "Dictate on-device rewrite finished; milliseconds=\(millisecondsDescription(max(0, CACurrentMediaTime() - rewriteStartedAt))); completionTokens=\(result.completionTokens.map(String.init) ?? "unavailable")"
+            )
+            return result.text.isEmpty ? verbatim : result.text
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            SuperLog.warning(
+                "Dictate on-device rewrite failed; using Parakeet verbatim; error=\(DictateOperationFailure(error).message)"
+            )
+            return verbatim
+        }
+    }
+
+    private static func singleSyncTranscript(        preparedAudio: DictatePreparedAudio,
+        configuration: DictateProviderConfiguration
+    ) async throws -> String {
+        do {
+            return try await DictateTranscriptionClient.transcribe(
+                audioData: preparedAudio.data,
+                format: preparedAudio.format,
+                mimeType: preparedAudio.mimeType,
+                configuration: configuration
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as DictateTranscriptionError
+            where error.isLiveUploadTerminal {
+            // Wrong model or oversize audio: retrying elsewhere is pointless.
+            throw error
+        } catch {
+            // Last resort: the Dictation endpoint with the same key.
+            SuperLog.warning(
+                "Dictate Sync request failed; retrying Dictation endpoint; error=\(DictateOperationFailure(error).message)"
+            )
+            let fallback = DictateProviderConfiguration(
+                provider: .assemblyAI,
+                modelID: DictateProviderCatalog.assemblyDictation.id,
+                apiKey: configuration.apiKey
+            )
+            return try await DictateTranscriptionClient.transcribe(
+                audioData: preparedAudio.data,
+                format: preparedAudio.format,
+                mimeType: preparedAudio.mimeType,
+                configuration: fallback
+            )
+        }
     }
 
     private func prepareClipboardForTranscription(operationID: UUID) {
@@ -800,6 +1233,11 @@ private final class DictateAudioLevelSource: @unchecked Sendable {
 
 @MainActor
 private final class TemporaryMicrophoneCaptureController {
+    struct CaptureSession {
+        let levelSource: DictateAudioLevelSource
+        let format: AVAudioFormat
+    }
+
     var onCaptureInvalidated: (() -> Void)?
     var onCaptureTerminated: ((DictateAudioCaptureError) -> Void)?
 
@@ -811,7 +1249,12 @@ private final class TemporaryMicrophoneCaptureController {
 
     var isCapturing: Bool { engine?.isRunning == true }
 
-    func start() throws -> DictateAudioLevelSource {
+    /// The tap hook runs on the realtime audio thread and must only touch
+    /// the hook itself, never actor state; pass a closure that captures a
+    /// Sendable session weakly.
+    func start(
+        tapHook: ((AVAudioPCMBuffer) -> Void)? = nil
+    ) throws -> CaptureSession {
         stopAndDiscard()
 
         let engine = AVAudioEngine()
@@ -846,12 +1289,14 @@ private final class TemporaryMicrophoneCaptureController {
                 self.onCaptureInvalidated?()
             }
         }
+        // No snapshot needed: the hook is fixed before the engine starts.
         inputNode.installTap(
             onBus: 0,
             bufferSize: 1_024,
             format: format
         ) { buffer, _ in
             levelSource.update(from: buffer)
+            tapHook?(buffer)
             if accumulator.append(from: buffer) {
                 let terminalError: DictateAudioCaptureError = accumulator.hasCaptureError
                     ? .captureStorageFailed
@@ -878,7 +1323,7 @@ private final class TemporaryMicrophoneCaptureController {
             throw error
         }
 
-        return levelSource
+        return CaptureSession(levelSource: levelSource, format: format)
     }
 
     func stopAndTakeRecording() -> DictateAudioAccumulator.SealedCapture? {

@@ -69,6 +69,28 @@ nonisolated enum DictateTranscriptionError: LocalizedError, Sendable {
             return "Could not reach \(provider.displayName). Check your connection and try again."
         }
     }
+
+    /// Live-upload failures that a single-POST retry cannot fix, so the
+    /// controller surfaces them instead of paying for a doomed request.
+    var isLiveUploadTerminal: Bool {
+        switch self {
+        case .missingModel, .invalidModel, .recordingTooLarge:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Cloud unreachable: the offline-fallback trigger. Timeouts stay
+    /// cloud errors (the server was reached, just slow).
+    var isOfflineFallbackTrigger: Bool {
+        switch self {
+        case .networkUnavailable, .networkFailure:
+            return true
+        default:
+            return false
+        }
+    }
 }
 
 nonisolated enum DictateURLSessionFactory {
@@ -102,6 +124,29 @@ nonisolated enum DictateTranscriptionTiming {
     }
 }
 
+nonisolated enum DictateAssemblyAISync {
+    static let endpoint = URL(
+        string: "https://sync.assemblyai.com/transcribe"
+    )!
+    static let warmEndpoint = URL(
+        string: "https://sync.assemblyai.com/warm"
+    )!
+    static let modelHeaderField = "X-AAI-Model"
+    static let modelHeaderValue = "universal-3-5-pro"
+    static let requestTimeout: TimeInterval = 60
+
+    /// Sync answers within a 30-second server deadline measured from
+    /// request start. A chunked stream lives as long as the recording, so
+    /// only recordings comfortably under the deadline may stream; longer
+    /// ones go single-POST (whose own 30s budget starts at key-up).
+    static let maximumLiveStreamDuration: TimeInterval = 25
+
+    static func streamsLive(audioDuration: TimeInterval) -> Bool {
+        audioDuration.isFinite && audioDuration >= 0
+            && audioDuration <= maximumLiveStreamDuration
+    }
+}
+
 nonisolated enum DictateTranscriptionClient {
     private static let openRouterEndpoint = URL(
         string: "https://openrouter.ai/api/v1/audio/transcriptions"
@@ -112,10 +157,22 @@ nonisolated enum DictateTranscriptionClient {
     private static let deepgramEndpoint = URL(
         string: "https://api.deepgram.com/v1/listen"
     )!
+    private static let assemblyAIEndpoint = URL(
+        string: "https://dictation.assemblyai.com/v1/transcribe/live"
+    )!
     private static let requestTimeout: TimeInterval = 120
+    private static let assemblyAIRequestTimeout: TimeInterval = 90
+    /// Dictation accepts at most 120 seconds of 16-bit mono WAV per call.
+    /// Fail fast instead of uploading audio the server would reject with 413.
+    private static let maximumAssemblyAIAudioBytes =
+        120 * 16_000 * 2 + 8_192
     private static let maximumResponseBytes = 2_000_000
     private static let maximumErrorBytes = 4_096
     private static let session = DictateURLSessionFactory.makeSession()
+
+    /// Sync accepts at most 2 minutes per request; same fail-fast bound.
+    static let maximumAssemblyAISyncAudioBytes =
+        120 * 16_000 * 2 + 8_192
 
     static func warmupRequest(provider: DictateProvider) -> URLRequest {
         let url: URL
@@ -125,6 +182,16 @@ nonisolated enum DictateTranscriptionClient {
         case .deepgram:
             // Public single-model metadata avoids downloading the full catalog.
             url = URL(string: "https://api.deepgram.com/v1/models/bf05427e-a1f1-4ced-a976-38b2f3533d8d")!
+        case .assemblyAI:
+            // Unauthenticated no-op that leaves a pooled connection behind.
+            url = URL(string: "https://dictation.assemblyai.com/warm")!
+        case .assemblyAISync:
+            // Same no-op on the Sync host. Pre-warming is per host, so the
+            // dictation warmup is no use to Sync requests.
+            url = DictateAssemblyAISync.warmEndpoint
+        case .localParakeet:
+            // The sidecar itself is the warmup: baseURL is nil until ready.
+            url = DictateParakeetServer.healthURL
         case .openRouter:
             url = URL(string: "https://openrouter.ai/api/v1/models?limit=1")!
         }
@@ -134,6 +201,13 @@ nonisolated enum DictateTranscriptionClient {
             timeoutInterval: 5
         )
         request.httpMethod = "GET"
+        if provider == .assemblyAISync {
+            // The warmed path must match the transcription request's.
+            request.setValue(
+                DictateAssemblyAISync.modelHeaderValue,
+                forHTTPHeaderField: DictateAssemblyAISync.modelHeaderField
+            )
+        }
         return request
     }
 
@@ -183,11 +257,13 @@ nonisolated enum DictateTranscriptionClient {
         let apiKey = configuration.apiKey.trimmingCharacters(
             in: .whitespacesAndNewlines
         )
-        guard !apiKey.isEmpty else {
-            throw DictateTranscriptionError.missingAPIKey(configuration.provider)
-        }
-        guard isSafeHeaderValue(apiKey, maximumCharacters: 8_192) else {
-            throw DictateTranscriptionError.invalidAPIKey(configuration.provider)
+        if configuration.provider.requiresAPIKey {
+            guard !apiKey.isEmpty else {
+                throw DictateTranscriptionError.missingAPIKey(configuration.provider)
+            }
+            guard isSafeHeaderValue(apiKey, maximumCharacters: 8_192) else {
+                throw DictateTranscriptionError.invalidAPIKey(configuration.provider)
+            }
         }
 
         let modelID = configuration.modelID.trimmingCharacters(
@@ -246,6 +322,54 @@ nonisolated enum DictateTranscriptionClient {
                     mimeType: mimeType,
                     modelID: modelID,
                     apiKey: apiKey
+                )
+            case .assemblyAI:
+                guard modelID == DictateProviderCatalog.assemblyDictation.id else {
+                    throw DictateTranscriptionError.invalidModel(.assemblyAI)
+                }
+                guard format.caseInsensitiveCompare("wav") == .orderedSame,
+                      ["audio/wav", "audio/x-wav"].contains(mimeType) else {
+                    throw DictateTranscriptionError.unsupportedAudioFormat(.assemblyAI)
+                }
+                guard audioData.count <= maximumAssemblyAIAudioBytes else {
+                    throw DictateTranscriptionError.recordingTooLarge(.assemblyAI)
+                }
+                transcript = try await transcribeWithAssemblyAI(
+                    audioData: audioData,
+                    format: format,
+                    mimeType: mimeType,
+                    apiKey: apiKey
+                )
+            case .assemblyAISync:
+                // Verbatim Sync transcript. The local S1-mini rewrite (or
+                // its absence) is applied by the caller, not here, so this
+                // stays a pure STT primitive for the pipeline.
+                guard modelID == DictateProviderCatalog.assemblySyncLocal.id else {
+                    throw DictateTranscriptionError.invalidModel(.assemblyAISync)
+                }
+                guard format.caseInsensitiveCompare("wav") == .orderedSame,
+                      ["audio/wav", "audio/x-wav"].contains(mimeType) else {
+                    throw DictateTranscriptionError.unsupportedAudioFormat(.assemblyAISync)
+                }
+                guard audioData.count <= maximumAssemblyAISyncAudioBytes else {
+                    throw DictateTranscriptionError.recordingTooLarge(.assemblyAISync)
+                }
+                transcript = try await transcribeWithAssemblyAISync(
+                    audioData: audioData,
+                    format: format,
+                    mimeType: mimeType,
+                    apiKey: apiKey
+                )
+            case .localParakeet:
+                guard modelID == DictateProviderCatalog.parakeetLocal.id else {
+                    throw DictateTranscriptionError.invalidModel(.localParakeet)
+                }
+                guard format.caseInsensitiveCompare("wav") == .orderedSame,
+                      ["audio/wav", "audio/x-wav"].contains(mimeType) else {
+                    throw DictateTranscriptionError.unsupportedAudioFormat(.localParakeet)
+                }
+                transcript = try await transcribeWithParakeet(
+                    audioData: audioData
                 )
             }
 
@@ -327,6 +451,62 @@ nonisolated enum DictateTranscriptionClient {
         )
         let data = try await perform(request, provider: .deepgram)
         return try deepgramTranscript(from: data)
+    }
+
+    private static func transcribeWithAssemblyAI(
+        audioData: Data,
+        format: String,
+        mimeType: String,
+        apiKey: String
+    ) async throws -> String {
+        let boundary = "Super-Dictate-\(UUID().uuidString)"
+        let request = assemblyAIRequest(
+            audioData: audioData,
+            format: format,
+            mimeType: mimeType,
+            apiKey: apiKey,
+            boundary: boundary
+        )
+        let data = try await perform(request, provider: .assemblyAI)
+        logAssemblyAIServerTiming(data)
+        return try assemblyAIFinalText(from: data)
+    }
+
+    private static func transcribeWithAssemblyAISync(
+        audioData: Data,
+        format: String,
+        mimeType: String,
+        apiKey: String
+    ) async throws -> String {
+        let boundary = "Super-Dictate-\(UUID().uuidString)"
+        let request = assemblyAISyncRequest(
+            audioData: audioData,
+            format: format,
+            mimeType: mimeType,
+            apiKey: apiKey,
+            boundary: boundary
+        )
+        let data = try await perform(request, provider: .assemblyAISync)
+        logAssemblyAIServerTiming(data)
+        return try assemblyAISyncTranscript(from: data)
+    }
+
+    /// On-device transcription via the resident sidecar. Waits (bounded)
+    /// for a warming server so a cold first hold still works, slowly.
+    private static func transcribeWithParakeet(
+        audioData: Data
+    ) async throws -> String {
+        await DictateParakeetServer.shared.ensureReady()
+        try Task.checkCancellation()
+        guard let baseURL = await DictateParakeetServer.shared.baseURL else {
+            throw DictateParakeetError.serverUnavailable
+        }
+        let result = try await DictateParakeetTranscriber(baseURL: baseURL)
+            .transcribe(audioData: audioData)
+        SuperLog.info(
+            "Dictate on-device transcription finished; inferenceMilliseconds=\(result.inferenceMs.map(String.init) ?? "unavailable"); audioDurationMs=\(result.audioDurationMs.map(String.init) ?? "unavailable")"
+        )
+        return result.text
     }
 
     private static func perform(
@@ -461,6 +641,178 @@ nonisolated enum DictateTranscriptionClient {
             throw DictateTranscriptionError.malformedResponse(.deepgram)
         }
         return transcript
+    }
+
+    /// Dictation takes one POST with two multipart parts: the `config` JSON
+    /// object first, then the audio. Config `{}` means defaults, including
+    /// the default cleanup rewrite. Auth is the raw API key, no `Bearer`.
+    static func assemblyAIRequest(
+        audioData: Data,
+        format: String,
+        mimeType: String,
+        apiKey: String,
+        boundary: String
+    ) -> URLRequest {
+        let body = assemblyAIMultipartBody(
+            audioData: audioData,
+            format: format,
+            mimeType: mimeType,
+            boundary: boundary
+        )
+        var request = URLRequest(
+            url: assemblyAIEndpoint,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: assemblyAIRequestTimeout
+        )
+        request.httpMethod = "POST"
+        request.httpBody = body
+        request.setValue(apiKey, forHTTPHeaderField: "Authorization")
+        request.setValue(
+            "multipart/form-data; boundary=\(boundary)",
+            forHTTPHeaderField: "Content-Type"
+        )
+        request.setValue(String(body.count), forHTTPHeaderField: "Content-Length")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        return request
+    }
+
+    /// The cleaned-up dictation in `llm_response`, falling back to the
+    /// verbatim `text` when the best-effort rewrite failed or came back blank.
+    static func assemblyAIFinalText(from data: Data) throws -> String {
+        let response: AssemblyAIResponse
+        do {
+            let decoder = JSONDecoder()
+            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            response = try decoder.decode(AssemblyAIResponse.self, from: data)
+        } catch {
+            throw DictateTranscriptionError.malformedResponse(.assemblyAI)
+        }
+        if let rewrite = response.llmResponse?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            !rewrite.isEmpty {
+            return rewrite
+        }
+        return response.text
+    }
+
+    /// Sync's verbatim transcript. No rewrite exists here: the caller
+    /// applies the local S1-mini rewrite (or none) on top.
+    static func assemblyAISyncTranscript(from data: Data) throws -> String {
+        struct Response: Decodable {
+            let text: String
+        }
+        do {
+            return try JSONDecoder().decode(Response.self, from: data).text
+        } catch {
+            throw DictateTranscriptionError.malformedResponse(.assemblyAISync)
+        }
+    }
+
+    /// Sync single-POST request: audio part only, model in a header.
+    static func assemblyAISyncRequest(
+        audioData: Data,
+        format: String,
+        mimeType: String,
+        apiKey: String,
+        boundary: String
+    ) -> URLRequest {
+        let body = assemblyAISyncMultipartBody(
+            audioData: audioData,
+            format: format,
+            mimeType: mimeType,
+            boundary: boundary
+        )
+        var request = URLRequest(
+            url: DictateAssemblyAISync.endpoint,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: DictateAssemblyAISync.requestTimeout
+        )
+        request.httpMethod = "POST"
+        request.httpBody = body
+        request.setValue(apiKey, forHTTPHeaderField: "Authorization")
+        request.setValue(
+            DictateAssemblyAISync.modelHeaderValue,
+            forHTTPHeaderField: DictateAssemblyAISync.modelHeaderField
+        )
+        request.setValue(
+            "multipart/form-data; boundary=\(boundary)",
+            forHTTPHeaderField: "Content-Type"
+        )
+        request.setValue(String(body.count), forHTTPHeaderField: "Content-Length")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        return request
+    }
+
+    private static func assemblyAISyncMultipartBody(
+        audioData: Data,
+        format: String,
+        mimeType: String,
+        boundary: String
+    ) -> Data {
+        let prefix = [
+            "--\(boundary)\r\n",
+            "Content-Disposition: form-data; name=\"audio\"; filename=\"audio.\(format)\"\r\n",
+            "Content-Type: \(mimeType)\r\n",
+            "\r\n",
+        ].joined()
+        let suffix = "\r\n--\(boundary)--\r\n"
+        let prefixData = Data(prefix.utf8)
+        let suffixData = Data(suffix.utf8)
+        var body = Data()
+        if audioData.count <= Int.max - prefixData.count - suffixData.count {
+            body.reserveCapacity(prefixData.count + audioData.count + suffixData.count)
+        }
+        body.append(prefixData)
+        body.append(audioData)
+        body.append(suffixData)
+        return body
+    }
+
+    /// Best-effort server-side split (upload vs. transcription vs. auth) so
+    /// logs can show where AssemblyAI time goes. Never throws or redacts:
+    /// the timing fields carry no key material. Shared with live uploads.
+    static func logAssemblyAIServerTiming(_ data: Data) {
+        guard let json = try? JSONSerialization.jsonObject(with: data),
+              let fields = json as? [String: Any]
+        else { return }
+        func milliseconds(_ key: String) -> String {
+            if let value = fields[key] as? NSNumber {
+                return String(format: "%.1f", value.doubleValue)
+            }
+            return "unavailable"
+        }
+        let message = "Dictate AssemblyAI server timing; requestTimeMs=\(milliseconds("request_time_ms")); syncTimeMs=\(milliseconds("sync_time_ms")); authTimeMs=\(milliseconds("auth_time_ms")); audioDurationMs=\(milliseconds("audio_duration_ms"))"
+        Task { @MainActor in SuperLog.info(message) }
+    }
+
+    private static func assemblyAIMultipartBody(
+        audioData: Data,
+        format: String,
+        mimeType: String,
+        boundary: String
+    ) -> Data {
+        let prefix = [
+            "--\(boundary)\r\n",
+            "Content-Disposition: form-data; name=\"config\"\r\n",
+            "Content-Type: application/json\r\n",
+            "\r\n",
+            "{}\r\n",
+            "--\(boundary)\r\n",
+            "Content-Disposition: form-data; name=\"audio\"; filename=\"audio.\(format)\"\r\n",
+            "Content-Type: \(mimeType)\r\n",
+            "\r\n",
+        ].joined()
+        let suffix = "\r\n--\(boundary)--\r\n"
+        let prefixData = Data(prefix.utf8)
+        let suffixData = Data(suffix.utf8)
+        var body = Data()
+        if audioData.count <= Int.max - prefixData.count - suffixData.count {
+            body.reserveCapacity(prefixData.count + audioData.count + suffixData.count)
+        }
+        body.append(prefixData)
+        body.append(audioData)
+        body.append(suffixData)
+        return body
     }
 
     private static func multipartBody(
@@ -653,6 +1005,12 @@ nonisolated enum DictateTranscriptionClient {
         struct Alternative: Decodable {
             let transcript: String
         }
+    }
+
+    private struct AssemblyAIResponse: Decodable {
+        let text: String
+        let llmResponse: String?
+        let llmError: String?
     }
 }
 

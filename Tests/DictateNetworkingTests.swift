@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 
 @main
@@ -8,6 +9,23 @@ private enum DictateNetworkingTests {
         warmupRequestsAreCredentialFreeAndSameOrigin()
         deepgramCatalogContainsOnlyCurrentBatchModels()
         deepgramResponsesDecodeTheFirstTranscript()
+        assemblyAICatalogContainsOnlyDictation()
+        assemblyAIResponsesPreferTheRewrite()
+        assemblyAILiveFramingIsConfigFirst()
+        assemblyAILivePCMConversionIsClampedLE()
+        assemblyAILiveUploadValidatesBeforeNetworking()
+        assemblyAISyncCatalogContainsOnlyLocalRewrite()
+        assemblyAISyncRequestsSendAudioOnly()
+        assemblyAISyncResponsesDecodeVerbatim()
+        assemblyAISyncLiveTargetUsesSyncEndpoint()
+        s1MiniPromptMatchesTheModelCard()
+        s1MiniTokenCapTracksInputLength()
+        parakeetCatalogContainsOnlyLocalModel()
+        parakeetNeedsNoAPIKey()
+        parakeetWarmupIsLocalhostAndCredentialFree()
+        offlineFallbackTriggersOnlyWhenUnreachable()
+        onlineSwitchKeepsLastOnlineChoice()
+        localModelsAreExcludedFromThePicker()
         openRouterDefaultMigratesToMAI2()
         HTTPFailuresUseStableLocalMappings()
         realTimeFactorCalculations()
@@ -186,12 +204,73 @@ private enum DictateNetworkingTests {
             deepgram.value(forHTTPHeaderField: "Accept") == "application/json",
             "Deepgram accept header changed"
         )
+
+        let assemblyAI = DictateTranscriptionClient.assemblyAIRequest(
+            audioData: audio,
+            format: "wav",
+            mimeType: "audio/wav",
+            apiKey: "test-assemblyai-key",
+            boundary: boundary
+        )
+        expect(
+            assemblyAI.url?.absoluteString
+                == "https://dictation.assemblyai.com/v1/transcribe/live",
+            "AssemblyAI Dictation endpoint changed"
+        )
+        expect(assemblyAI.httpMethod == "POST", "AssemblyAI must use POST")
+        expect(
+            assemblyAI.timeoutInterval == 90,
+            "AssemblyAI transcription timeout changed"
+        )
+        expect(
+            assemblyAI.cachePolicy == .reloadIgnoringLocalCacheData,
+            "AssemblyAI request must ignore caches"
+        )
+        expect(
+            assemblyAI.value(forHTTPHeaderField: "Authorization")
+                == "test-assemblyai-key",
+            "AssemblyAI must send the raw API key without a Bearer prefix"
+        )
+        expect(
+            assemblyAI.value(forHTTPHeaderField: "Content-Type")
+                == "multipart/form-data; boundary=\(boundary)",
+            "AssemblyAI content type changed"
+        )
+        expect(
+            assemblyAI.value(forHTTPHeaderField: "Accept") == "application/json",
+            "AssemblyAI accept header changed"
+        )
+
+        let assemblyPrefix = [
+            "--\(boundary)\r\n",
+            "Content-Disposition: form-data; name=\"config\"\r\n",
+            "Content-Type: application/json\r\n",
+            "\r\n",
+            "{}\r\n",
+            "--\(boundary)\r\n",
+            "Content-Disposition: form-data; name=\"audio\"; filename=\"audio.wav\"\r\n",
+            "Content-Type: audio/wav\r\n",
+            "\r\n",
+        ].joined()
+        var expectedAssemblyBody = Data(assemblyPrefix.utf8)
+        expectedAssemblyBody.append(audio)
+        expectedAssemblyBody.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        expect(
+            assemblyAI.httpBody == expectedAssemblyBody,
+            "AssemblyAI must send config first, then the WAV audio part"
+        )
+        expect(
+            assemblyAI.value(forHTTPHeaderField: "Content-Length")
+                == String(expectedAssemblyBody.count),
+            "AssemblyAI content length changed"
+        )
     }
 
     private static func warmupRequestsAreCredentialFreeAndSameOrigin() {
         let endpoints: [(DictateProvider, String)] = [
             (.smallestAI, "https://api.smallest.ai/health"),
             (.deepgram, "https://api.deepgram.com/v1/models/bf05427e-a1f1-4ced-a976-38b2f3533d8d"),
+            (.assemblyAI, "https://dictation.assemblyai.com/warm"),
             (.openRouter, "https://openrouter.ai/api/v1/models?limit=1"),
         ]
         for (provider, endpoint) in endpoints {
@@ -232,6 +311,482 @@ private enum DictateNetworkingTests {
             expect(transcript == "Deepgram works", "Deepgram transcript decoded incorrectly")
         } catch {
             preconditionFailure("Deepgram response should decode: \(error)")
+        }
+    }
+
+    private static func assemblyAICatalogContainsOnlyDictation() {
+        let models = DictateProviderCatalog.models(for: .assemblyAI)
+        expect(
+            models == [DictateProviderCatalog.assemblyDictation],
+            "AssemblyAI must expose only the Dictation model"
+        )
+        expect(
+            DictateProviderCatalog.defaultModelID(for: .assemblyAI) == "dictation",
+            "Dictation must be AssemblyAI's default"
+        )
+        expect(
+            DictateProviderCatalog.assemblyDictation.displayName
+                == "Dictation (Universal-3.5 Pro)",
+            "AssemblyAI model display name changed"
+        )
+    }
+
+    private static func assemblyAIResponsesPreferTheRewrite() {
+        let rewritten = Data(
+            #"{"text":"um so can we uh move the meeting","llm_response":"Can we move the meeting?","llm_error":null}"#.utf8
+        )
+        do {
+            let transcript = try DictateTranscriptionClient.assemblyAIFinalText(
+                from: rewritten
+            )
+            expect(
+                transcript == "Can we move the meeting?",
+                "AssemblyAI must prefer llm_response over verbatim text"
+            )
+        } catch {
+            preconditionFailure("AssemblyAI rewrite should decode: \(error)")
+        }
+
+        let rewriteTimedOut = Data(
+            #"{"text":"verbatim fallback","llm_response":null,"llm_error":"timeout"}"#.utf8
+        )
+        do {
+            let transcript = try DictateTranscriptionClient.assemblyAIFinalText(
+                from: rewriteTimedOut
+            )
+            expect(
+                transcript == "verbatim fallback",
+                "AssemblyAI must fall back to text when the rewrite fails"
+            )
+        } catch {
+            preconditionFailure("AssemblyAI fallback should decode: \(error)")
+        }
+
+        let blankRewrite = Data(
+            #"{"text":"verbatim fallback","llm_response":"  ","llm_error":null}"#.utf8
+        )
+        do {
+            let transcript = try DictateTranscriptionClient.assemblyAIFinalText(
+                from: blankRewrite
+            )
+            expect(
+                transcript == "verbatim fallback",
+                "AssemblyAI must fall back to text when the rewrite is blank"
+            )
+        } catch {
+            preconditionFailure("AssemblyAI blank rewrite should decode: \(error)")
+        }
+    }
+
+    private static func assemblyAILiveFramingIsConfigFirst() {
+        let boundary = "Super-Dictate-Live-Test"
+        let config = DictateAssemblyAILiveUpload.configJSONData()
+        expect(
+            String(data: config, encoding: .utf8)
+                == #"{"sample_rate":16000,"channels":1}"#,
+            "Live upload config must declare 16 kHz mono PCM"
+        )
+        let prefix = DictateAssemblyAILiveUpload.multipartPrefix(
+            configJSON: config,
+            boundary: boundary
+        )
+        let expectedPrefix = [
+            "--\(boundary)\r\n",
+            "Content-Disposition: form-data; name=\"config\"\r\n",
+            "Content-Type: application/json\r\n",
+            "\r\n",
+            #"{"sample_rate":16000,"channels":1}"# + "\r\n",
+            "--\(boundary)\r\n",
+            "Content-Disposition: form-data; name=\"audio\"; filename=\"audio.pcm\"\r\n",
+            "Content-Type: audio/pcm\r\n",
+            "\r\n",
+        ].joined()
+        expect(
+            prefix == Data(expectedPrefix.utf8),
+            "Live upload must send config first, then PCM audio bytes"
+        )
+        expect(
+            DictateAssemblyAILiveUpload.multipartSuffix(boundary: boundary)
+                == Data("\r\n--\(boundary)--\r\n".utf8),
+            "Live upload must close the audio part with the boundary"
+        )
+        expect(
+            DictateAssemblyAILiveUpload.maximumStreamedSamples == 1_920_000,
+            "Live upload must cap streamed audio at 120 seconds of 16 kHz"
+        )
+    }
+
+    private static func assemblyAILivePCMConversionIsClampedLE() {
+        let samples: [Float] = [0, 1, -1, 0.5, 2, -3, .nan]
+        var data = Data()
+        samples.withUnsafeBufferPointer {
+            DictateAssemblyAILiveUpload.appendInt16LE($0, to: &data)
+        }
+        let expected: [UInt8] = [
+            0x00, 0x00, // silence
+            0xFF, 0x7F, // full scale
+            0x01, 0x80, // full scale negative (-32767)
+            0x00, 0x40, // half scale
+            0xFF, 0x7F, // clamped
+            0x01, 0x80, // clamped
+            0x00, 0x00, // NaN becomes silence
+        ]
+        expect(
+            [UInt8](data) == expected,
+            "Live upload PCM conversion must clamp and encode little-endian"
+        )
+    }
+
+    private static func assemblyAILiveUploadValidatesBeforeNetworking() {        expect(
+            DictateAssemblyAILiveUpload.start(apiKey: "") == nil,
+            "Live upload must refuse an empty API key before networking"
+        )
+        let supported = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 48_000,
+            channels: 1,
+            interleaved: false
+        )!
+        expect(
+            DictateAssemblyAILiveUpload.isSupportedSourceFormat(supported),
+            "Live upload must accept standard Float32 capture formats"
+        )
+        let unsupportedRate = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 192_000,
+            channels: 1,
+            interleaved: false
+        )!
+        expect(
+            !DictateAssemblyAILiveUpload.isSupportedSourceFormat(unsupportedRate),
+            "Live upload must refuse unsupported capture rates"
+        )
+    }
+
+    private static func assemblyAISyncCatalogContainsOnlyLocalRewrite() {
+        let models = DictateProviderCatalog.models(for: .assemblyAISync)
+        expect(
+            models == [DictateProviderCatalog.assemblySyncLocal],
+            "AssemblyAI Sync must expose only the local-rewrite model"
+        )
+        expect(
+            DictateProviderCatalog.defaultModelID(for: .assemblyAISync)
+                == "sync-s1mini",
+            "Sync + S1-mini must be the Sync default"
+        )
+        expect(
+            DictateProvider.assemblyAISync.keychainAccount == .assemblyAI,
+            "Sync must share the AssemblyAI keychain account"
+        )
+        expect(
+            DictateProvider.assemblyAISync.apiKeyLabel == "AssemblyAI API Key",
+            "Sync must present the shared AssemblyAI key label"
+        )
+    }
+
+    private static func assemblyAISyncRequestsSendAudioOnly() {
+        let audio = Data("RIFFtestWAVE".utf8)
+        let boundary = "Super-Dictate-Test-Boundary"
+        let request = DictateTranscriptionClient.assemblyAISyncRequest(
+            audioData: audio,
+            format: "wav",
+            mimeType: "audio/wav",
+            apiKey: "test-assemblyai-key",
+            boundary: boundary
+        )
+        expect(
+            request.url?.absoluteString
+                == "https://sync.assemblyai.com/transcribe",
+            "AssemblyAI Sync endpoint changed"
+        )
+        expect(request.httpMethod == "POST", "Sync must use POST")
+        expect(
+            request.timeoutInterval == 60,
+            "Sync transcription timeout changed"
+        )
+        expect(
+            request.value(forHTTPHeaderField: "Authorization")
+                == "test-assemblyai-key",
+            "Sync must send the raw API key without a Bearer prefix"
+        )
+        expect(
+            request.value(forHTTPHeaderField: "X-AAI-Model")
+                == "universal-3-5-pro",
+            "Sync must select the model via header"
+        )
+        let prefix = [
+            "--\(boundary)\r\n",
+            "Content-Disposition: form-data; name=\"audio\"; filename=\"audio.wav\"\r\n",
+            "Content-Type: audio/wav\r\n",
+            "\r\n",
+        ].joined()
+        var expectedBody = Data(prefix.utf8)
+        expectedBody.append(audio)
+        expectedBody.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        expect(
+            request.httpBody == expectedBody,
+            "Sync must send a single audio part with no config"
+        )
+        expect(
+            request.value(forHTTPHeaderField: "Content-Length")
+                == String(expectedBody.count),
+            "Sync content length changed"
+        )
+
+        let warmup = DictateTranscriptionClient.warmupRequest(
+            provider: .assemblyAISync
+        )
+        expect(
+            warmup.url?.absoluteString == "https://sync.assemblyai.com/warm",
+            "Sync warmup must target the Sync host, not the global one"
+        )
+        expect(warmup.httpMethod == "GET", "Warmup must not invoke inference")
+        expect(
+            warmup.value(forHTTPHeaderField: "X-AAI-Model")
+                == "universal-3-5-pro",
+            "Sync warmup must declare the model header"
+        )
+        expect(
+            warmup.value(forHTTPHeaderField: "Authorization") == nil,
+            "Warmup must not send a key"
+        )
+    }
+
+    private static func assemblyAISyncResponsesDecodeVerbatim() {
+        let response = Data(
+            #"{"text":"um ship it tuesday sorry wednesday","words":[],"audio_duration_ms":3200,"request_time_ms":250}"#.utf8
+        )
+        do {
+            let transcript = try DictateTranscriptionClient.assemblyAISyncTranscript(
+                from: response
+            )
+            expect(
+                transcript == "um ship it tuesday sorry wednesday",
+                "Sync must return the verbatim text untouched"
+            )
+        } catch {
+            preconditionFailure("Sync response should decode: \(error)")
+        }
+        do {
+            _ = try DictateTranscriptionClient.assemblyAISyncTranscript(
+                from: Data("{}".utf8)
+            )
+            preconditionFailure("Sync must reject responses without text")
+        } catch {
+            // Expected.
+        }
+    }
+
+    private static func assemblyAISyncLiveTargetUsesSyncEndpoint() {
+        expect(
+            DictateAssemblyAISync.maximumLiveStreamDuration == 25,
+            "Sync stream budget must stay under the 30s server deadline"
+        )
+        expect(
+            DictateAssemblyAISync.streamsLive(audioDuration: 11.4),
+            "An 11s recording must stream live"
+        )
+        expect(
+            DictateAssemblyAISync.streamsLive(audioDuration: 25),
+            "A recording at the budget streams live"
+        )
+        expect(
+            !DictateAssemblyAISync.streamsLive(audioDuration: 29.9),
+            "A 30s recording must go single-POST, not a doomed stream"
+        )
+        expect(
+            !DictateAssemblyAISync.streamsLive(audioDuration: .infinity),
+            "Non-finite durations must not stream"
+        )        // Live PCM streaming reuses the config-first framing: verified
+        // against Sync directly (accepted, transcribed incrementally).
+        expect(
+            DictateLiveUploadTarget.assemblyAISync.provider == .assemblyAISync,
+            "Sync live target must attribute errors to the Sync provider"
+        )
+        expect(
+            DictateLiveUploadTarget.assemblyAISync.endpoint.absoluteString
+                == "https://sync.assemblyai.com/transcribe",
+            "Sync live target endpoint changed"
+        )
+        expect(
+            DictateLiveUploadTarget.assemblyAISync.extraHeaders["X-AAI-Model"]
+                == "universal-3-5-pro",
+            "Sync live target must carry the model header"
+        )
+        expect(
+            DictateLiveUploadTarget.assemblyAISync.requestTimeout == 60,
+            "Sync live target timeout changed"
+        )
+    }
+
+    private static func s1MiniPromptMatchesTheModelCard() {
+        expect(
+            DictateS1MiniPrompt.systemPrompt
+                == "You are a text normalizer for speech-to-text transcripts. The input begins " +
+                "with a control line specifying the styling, structure, and context settings; " +
+                "clean the transcript to match those settings and output only the cleaned text.",
+            "S1-mini system prompt must match the model card exactly"
+        )
+        expect(
+            DictateS1MiniPrompt.controlLine()
+                == "[Styling: semi-formal] [Structure: prose] [Context: general]",
+            "S1-mini control line defaults changed"
+        )
+        expect(
+            DictateS1MiniPrompt.userContent(transcript: "um hi")
+                == "[Styling: semi-formal] [Structure: prose] [Context: general]\num hi",
+            "S1-mini user content must be control line, newline, transcript"
+        )
+    }
+
+    private static func s1MiniTokenCapTracksInputLength() {
+        expect(
+            DictateS1MiniPrompt.maximumTokens(forInputTokens: 100) == 162,
+            "Token cap must be 1.3x input + 32"
+        )
+        expect(
+            DictateS1MiniPrompt.maximumTokens(forInputTokens: 0) == 32,
+            "Token cap must keep a floor for empty input"
+        )
+        expect(
+            DictateS1MiniPrompt.maximumTokens(forInputTokens: -5) == 32,
+            "Token cap must clamp negative input"
+        )
+    }
+
+    private static func parakeetCatalogContainsOnlyLocalModel() {
+        let models = DictateProviderCatalog.models(for: .localParakeet)
+        expect(
+            models == [DictateProviderCatalog.parakeetLocal],
+            "Parakeet must expose only its on-device model"
+        )
+        expect(
+            DictateProviderCatalog.defaultModelID(for: .localParakeet)
+                == "parakeet-tdt-0.6b-v3",
+            "Parakeet model id changed"
+        )
+    }
+
+    private static func parakeetNeedsNoAPIKey() {
+        expect(
+            !DictateProvider.localParakeet.requiresAPIKey,
+            "On-device transcription must not require an API key"
+        )
+        for provider in DictateProvider.allCases where provider != .localParakeet {
+            expect(
+                provider.requiresAPIKey,
+                "\(provider.displayName) must still require an API key"
+            )
+        }
+    }
+
+    private static func parakeetWarmupIsLocalhostAndCredentialFree() {
+        let request = DictateTranscriptionClient.warmupRequest(
+            provider: .localParakeet
+        )
+        expect(
+            request.url?.absoluteString == "http://127.0.0.1:17871/health",
+            "Parakeet warmup must target the local sidecar"
+        )
+        expect(request.httpMethod == "GET", "Warmup must not invoke inference")
+        expect(request.httpBody == nil, "Warmup must not send audio")
+        expect(
+            request.value(forHTTPHeaderField: "Authorization") == nil,
+            "Warmup must not send a key"
+        )
+        expect(
+            request.url?.host == "127.0.0.1",
+            "Parakeet warmup must stay on loopback"
+        )
+    }
+
+    private static func offlineFallbackTriggersOnlyWhenUnreachable() {
+        for provider in DictateProvider.allCases {
+            let unreachable = DictateTranscriptionError.networkUnavailable(provider)
+            let failure = DictateTranscriptionError.networkFailure(provider)
+            expect(
+                unreachable.isOfflineFallbackTrigger,
+                "networkUnavailable must trigger the offline fallback"
+            )
+            expect(
+                failure.isOfflineFallbackTrigger,
+                "networkFailure must trigger the offline fallback"
+            )
+            expect(
+                !DictateTranscriptionError.timedOut(provider).isOfflineFallbackTrigger,
+                "Timeouts must stay cloud errors, not fallback triggers"
+            )
+            expect(
+                !DictateTranscriptionError.unauthorized(provider).isOfflineFallbackTrigger,
+                "Auth failures must stay cloud errors, not fallback triggers"
+            )
+            expect(
+                !DictateTranscriptionError
+                    .serviceUnavailable(provider, statusCode: 503)
+                    .isOfflineFallbackTrigger,
+                "Server errors must stay cloud errors, not fallback triggers"
+            )
+        }
+    }
+
+    private static func onlineSwitchKeepsLastOnlineChoice() {
+        // Forcing local remembers the online choice for the way back.
+        var off = DictateOnlineMode.toggled(
+            current: .assemblyAI, lastOnline: .assemblyAI, on: false
+        )
+        expect(
+            off.provider == .localParakeet && off.lastOnline == .assemblyAI,
+            "switching off must force Parakeet and remember AssemblyAI"
+        )
+        // Idempotent while already local.
+        off = DictateOnlineMode.toggled(
+            current: .localParakeet, lastOnline: .deepgram, on: false
+        )
+        expect(
+            off.provider == .localParakeet && off.lastOnline == .deepgram,
+            "switching off while local must preserve the memory"
+        )
+        // Switching on restores the remembered choice.
+        let on = DictateOnlineMode.toggled(
+            current: .localParakeet, lastOnline: .deepgram, on: true
+        )
+        expect(
+            on.provider == .deepgram && on.lastOnline == .deepgram,
+            "switching on must restore the remembered provider"
+        )
+        // A stale local memory sanitizes to the default.
+        let sanitized = DictateOnlineMode.toggled(
+            current: .localParakeet, lastOnline: .localParakeet, on: true
+        )
+        expect(
+            sanitized.provider == .assemblyAI,
+            "a local memory must sanitize to the Dictation default"
+        )
+        // Redundant on while online refreshes the memory.
+        let refreshed = DictateOnlineMode.toggled(
+            current: .openRouter, lastOnline: .deepgram, on: true
+        )
+        expect(
+            refreshed.provider == .openRouter && refreshed.lastOnline == .openRouter,
+            "switching on while online must keep and remember the current choice"
+        )
+    }
+
+    private static func localModelsAreExcludedFromThePicker() {
+        expect(
+            !DictateProvider.onlineProviders.contains(.localParakeet),
+            "Parakeet must not appear in the provider picker"
+        )
+        expect(
+            DictateProvider.onlineProviders.count == DictateProvider.allCases.count - 1,
+            "only the local provider is excluded from the picker"
+        )
+        expect(
+            DictateProvider.localParakeet.isLocal,
+            "Parakeet must report itself local"
+        )
+        for provider in DictateProvider.onlineProviders {
+            expect(!provider.isLocal, "\(provider.displayName) must report itself online")
         }
     }
 

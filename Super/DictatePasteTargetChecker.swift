@@ -106,6 +106,162 @@ nonisolated enum DictatePasteEvidenceDecision {
     }
 }
 
+nonisolated struct DictateUnverifiedAcceptanceTracker: Equatable, Sendable {
+    static let defaultThreshold = 4
+
+    private let threshold: Int
+    private var consecutiveMatches = 0
+
+    init(threshold: Int = defaultThreshold) {
+        self.threshold = max(1, threshold)
+    }
+
+    /// Notes one verification attempt. Returns true once `threshold`
+    /// consecutive attempts are inconclusive for the still-focused target:
+    /// the post succeeded and the element never contradicted the paste, so
+    /// the paste almost certainly landed and the accessibility tree simply
+    /// never confirms it (Electron/Chromium renderers). Any decisive verdict
+    /// or focus change restarts the count, preserving the slow honest path
+    /// for real failures.
+    mutating func note(
+        acceptance: DictatePasteAcceptance,
+        targetMatches: Bool
+    ) -> Bool {
+        guard acceptance == .unknown, targetMatches else {
+            consecutiveMatches = 0
+            return false
+        }
+        consecutiveMatches += 1
+        return consecutiveMatches >= threshold
+    }
+
+    mutating func reset() {
+        consecutiveMatches = 0
+    }
+}
+
+/// Counts inconclusive tripwire polls for an app the verification memory
+/// flagged as unverifiable. Fires on the Nth consecutive inconclusive poll
+/// — whatever made it inconclusive (stale tree, transiently empty focus) —
+/// because only a decisive verdict (.accepted evidence or .rejected) may
+/// interrupt the count. Pure so the cadence is unit-testable; the checker
+/// owns one and resets it per run.
+nonisolated struct DictateSkipPollCounter: Sendable {
+    let limit: Int
+    private(set) var count = 0
+
+    init(limit: Int = DictateAppVerificationMemory.shortPollLimit) {
+        self.limit = max(1, limit)
+    }
+
+    mutating func note() -> Bool {
+        count += 1
+        return count >= limit
+    }
+
+    mutating func reset() {
+        count = 0
+    }
+}
+
+nonisolated enum DictatePasteVerificationOutcome: Equatable, Sendable {
+    case acceptedConclusive
+    case acceptedUnverified
+    case fallbackUnknown
+    case fallbackRejected
+}
+
+/// Remembers which applications never confirm a paste through their
+/// accessibility tree (Electron/Chromium renderers), so repeat dictations
+/// into them skip the doomed full poll loop. A short tripwire check plus a
+/// periodic full re-probe keep a genuine failure detectable: any decisive
+/// verdict, or a re-probe that finally confirms, returns the app to full
+/// verification.
+nonisolated struct DictateAppVerificationMemory: Equatable, Sendable {
+    static let skipAfterStreak = 3
+    static let reprobeEveryRuns = 20
+    static let shortPollLimit = 2
+    /// Consecutive conclusive accepts needed to graduate an app back to
+    /// full verification. One lucky confirmation among dozens of
+    /// inconclusive runs is noise, not a behavior change.
+    static let conclusiveToGraduate = 2
+
+    var streaks: [String: Int] = [:]
+    var runs: [String: Int] = [:]
+    var consecutiveConclusive: [String: Int] = [:]
+
+    /// True when this run should use the short tripwire check instead of
+    /// the full poll loop. Counts the run; every `reprobeEveryRuns`-th run
+    /// for a skipped app does full verification to detect behavior change.
+    mutating func plan(for bundleID: String?) -> Bool {
+        guard let bundleID else { return false }
+        let count = runs[bundleID, default: 0] + 1
+        runs[bundleID] = count
+        guard (streaks[bundleID] ?? 0) >= Self.skipAfterStreak else {
+            return false
+        }
+        return count % Self.reprobeEveryRuns != 0
+    }
+
+    mutating func note(bundleID: String?, outcome: DictatePasteVerificationOutcome) {
+        guard let bundleID else { return }
+        switch outcome {
+        case .acceptedConclusive:
+            let count = consecutiveConclusive[bundleID, default: 0] + 1
+            consecutiveConclusive[bundleID] = count
+            if count >= Self.conclusiveToGraduate {
+                streaks[bundleID] = 0
+                consecutiveConclusive[bundleID] = 0
+            }
+        case .fallbackRejected:
+            // Credible failure signal: restore full scrutiny now.
+            streaks[bundleID] = 0
+            consecutiveConclusive[bundleID] = 0
+        case .acceptedUnverified, .fallbackUnknown:
+            // Inconclusive: the tree never confirmed nor contradicted.
+            // (A genuine failure reads .rejected — value provably unchanged
+            // — so it resets instead of counting here.)
+            streaks[bundleID, default: 0] += 1
+            consecutiveConclusive[bundleID] = 0
+        }
+    }
+}
+
+/// Gates the accessibility opt-in so the enable call plus its 50ms tree
+/// settle runs once per frontmost app per minute instead of twice per
+/// dictation (once during the network wait, once after it).
+nonisolated struct DictateAccessibilityWarmGate: Sendable {
+    static let freshness: Duration = .seconds(60)
+
+    private var warmedPID: pid_t?
+    private var warmedAt: ContinuousClock.Instant?
+
+    mutating func shouldWarm(
+        pid: pid_t,
+        now: ContinuousClock.Instant = ContinuousClock().now
+    ) -> Bool {
+        guard let warmedPID, let warmedAt,
+              warmedPID == pid,
+              now - warmedAt < Self.freshness else {
+            return true
+        }
+        return false
+    }
+
+    mutating func noteWarmed(
+        pid: pid_t,
+        at: ContinuousClock.Instant = ContinuousClock().now
+    ) {
+        warmedPID = pid
+        warmedAt = at
+    }
+
+    mutating func reset() {
+        warmedPID = nil
+        warmedAt = nil
+    }
+}
+
 nonisolated enum DictateAXElementResolver {
     private static let messagingTimeout: Float = 0.25
 
@@ -187,10 +343,23 @@ protocol DictatePasteTargetChecking: AnyObject {
     func prepareForPaste() -> Bool
     func verifyPaste(of text: String) -> DictatePasteAcceptance
     func reset()
+    /// Short poll limit for apps the memory flags as unverifiable; nil
+    /// keeps the inserter's full limit.
+    var verificationAttemptLimitOverride: Int? { get }
+    /// Shorter settle between tripwire polls; nil keeps the default.
+    var verificationSettleDelayOverride: Duration? { get }
+    /// False when the latest .accepted came from a short-circuit rather
+    /// than observed evidence.
+    var lastAcceptanceWasConclusive: Bool { get }
+    func noteRunVerdict(_ verdict: DictatePasteVerificationOutcome)
 }
 
 extension DictatePasteTargetChecking {
     func prepareAccessibility() async {}
+    var verificationAttemptLimitOverride: Int? { nil }
+    var verificationSettleDelayOverride: Duration? { nil }
+    var lastAcceptanceWasConclusive: Bool { true }
+    func noteRunVerdict(_ verdict: DictatePasteVerificationOutcome) {}
 }
 
 @MainActor
@@ -204,19 +373,53 @@ final class DictateAccessibilityPasteTargetChecker: DictatePasteTargetChecking {
     }
 
     private var observation: Observation?
+    private var unverifiedTracker = DictateUnverifiedAcceptanceTracker()
+    private var memory: DictateAppVerificationMemory
+    private var warmGate = DictateAccessibilityWarmGate()
+    private var currentBundleID: String?
+    private var skippingVerification = false
+    private var skipPollCounter = DictateSkipPollCounter()
+    private var shortCircuitFired = false
+    private let userDefaults: UserDefaults
     private let log: (String) -> Void
 
-    init(log: @escaping (String) -> Void = { _ in }) {
+    init(
+        log: @escaping (String) -> Void = { _ in },
+        userDefaults: UserDefaults = .standard
+    ) {
         self.log = log
+        self.userDefaults = userDefaults
+        self.memory = Self.loadMemory(from: userDefaults)
+    }
+
+    var verificationAttemptLimitOverride: Int? {
+        skippingVerification ? DictateAppVerificationMemory.shortPollLimit : nil
+    }
+
+    var verificationSettleDelayOverride: Duration? {
+        skippingVerification ? .milliseconds(15) : nil
+    }
+
+    var lastAcceptanceWasConclusive: Bool {
+        !shortCircuitFired
+    }
+
+    func noteRunVerdict(_ verdict: DictatePasteVerificationOutcome) {
+        memory.note(bundleID: currentBundleID, outcome: verdict)
+        Self.saveMemory(memory, to: userDefaults)
     }
 
     func prepareAccessibility() async {
         guard !Task.isCancelled, AXIsProcessTrusted(),
               let processID = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
+        guard warmGate.shouldWarm(pid: processID) else { return }
         let enabled = await Task.detached(priority: .userInitiated) {
             DictateAXElementResolver.enableManualAccessibility(for: processID)
         }.value
-        guard enabled, !Task.isCancelled else { return }
+        guard !Task.isCancelled else { return }
+        // Already enabled counts as warm too; only a failed opt-in retries.
+        warmGate.noteWarmed(pid: processID)
+        guard enabled else { return }
         log("Dictate enabled application accessibility; processID=\(processID)")
         // Renderer accessibility trees are populated asynchronously after opt-in.
         try? await Task.sleep(for: .milliseconds(50))
@@ -224,6 +427,14 @@ final class DictateAccessibilityPasteTargetChecker: DictatePasteTargetChecking {
 
     func prepareForPaste() -> Bool {
         observation = nil
+        unverifiedTracker.reset()
+        shortCircuitFired = false
+        skipPollCounter.reset()
+        currentBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        skippingVerification = memory.plan(for: currentBundleID)
+        if skippingVerification {
+            log("Dictate using short verification for \(currentBundleID ?? "unknown app")")
+        }
         let trusted = AXIsProcessTrusted()
         let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
         guard trusted, let focused = focusedElement() else {
@@ -263,22 +474,105 @@ final class DictateAccessibilityPasteTargetChecker: DictatePasteTargetChecking {
     func verifyPaste(of text: String) -> DictatePasteAcceptance {
         guard let observation,
               let focused = focusedElement() else {
+            unverifiedTracker.reset()
+            if skippingVerification {
+                return resolveSkipPoll(acceptance: .unknown)
+            }
             return .unknown
         }
 
+        let targetMatches = CFEqual(focused, observation.element)
         let currentValue = boundedValue(from: focused)
-        return DictatePasteEvidenceDecision.acceptance(
-            targetMatches: CFEqual(focused, observation.element),
+        let acceptance = DictatePasteEvidenceDecision.acceptance(
+            targetMatches: targetMatches,
             pastedText: text,
             previousValue: observation.value,
             currentValue: currentValue,
             previousSelectedRange: observation.selectedRange,
             currentSelectedRange: selectedTextRange(from: focused)
         )
+        if acceptance == .accepted {
+            unverifiedTracker.reset()
+            return .accepted
+        }
+        if skippingVerification {
+            return resolveSkipPoll(acceptance: acceptance)
+        }
+        if unverifiedTracker.note(
+            acceptance: acceptance,
+            targetMatches: targetMatches
+        ) {
+            log("Dictate paste accepted without accessibility confirmation")
+            unverifiedTracker.reset()
+            shortCircuitFired = true
+            return .accepted
+        }
+        return acceptance
+    }
+
+    /// Resolves one skip-mode tripwire poll. Evidence .accepted never
+    /// reaches here (it returns conclusively above). Otherwise the last
+    /// poll decides: a sustained contradiction (.rejected with a full
+    /// settle behind it) falls back honestly, while anything else accepts —
+    /// including an early .rejected ~15ms after posting, which usually
+    /// means the app hasn't processed the paste yet rather than failed it.
+    private func resolveSkipPoll(
+        acceptance: DictatePasteAcceptance
+    ) -> DictatePasteAcceptance {
+        let isLastPoll = skipPollCounter.note()
+        if acceptance == .rejected, isLastPoll {
+            return .rejected
+        }
+        if isLastPoll {
+            log("Dictate paste accepted by short verification")
+            shortCircuitFired = true
+            return .accepted
+        }
+        return .unknown
     }
 
     func reset() {
         observation = nil
+        unverifiedTracker.reset()
+        currentBundleID = nil
+        skippingVerification = false
+        skipPollCounter.reset()
+        shortCircuitFired = false
+    }
+
+    private static let streaksKey = "super.dictate.verify-streaks"
+    private static let runsKey = "super.dictate.verify-runs"
+    private static let conclusiveKey = "super.dictate.verify-conclusive"
+
+    private static func loadMemory(
+        from userDefaults: UserDefaults
+    ) -> DictateAppVerificationMemory {
+        var memory = DictateAppVerificationMemory()
+        if let streaks = userDefaults.dictionary(forKey: streaksKey) as? [String: Int] {
+            for (key, value) in streaks {
+                memory.streaks[key] = value
+            }
+        }
+        if let runs = userDefaults.dictionary(forKey: runsKey) as? [String: Int] {
+            for (key, value) in runs {
+                memory.runs[key] = value
+            }
+        }
+        if let conclusive = userDefaults.dictionary(forKey: conclusiveKey) as? [String: Int] {
+            for (key, value) in conclusive {
+                memory.consecutiveConclusive[key] = value
+            }
+        }
+        return memory
+    }
+
+    private static func saveMemory(
+        _ memory: DictateAppVerificationMemory,
+        to userDefaults: UserDefaults
+    ) {
+        userDefaults.set(memory.streaks, forKey: streaksKey)
+        userDefaults.set(memory.runs, forKey: runsKey)
+        userDefaults.set(memory.consecutiveConclusive, forKey: conclusiveKey)
     }
 
     private func focusedElement() -> AXUIElement? {

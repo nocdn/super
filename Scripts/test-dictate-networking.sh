@@ -11,12 +11,17 @@ trap 'rm -rf "${TEMP_DIRECTORY}"' EXIT
 xcrun swiftc \
   -parse-as-library \
   -swift-version 5 \
+  -framework AVFoundation \
   -framework Combine \
   -framework Security \
   -framework SwiftUI \
   "${ROOT}/Super/DictatePreferences.swift" \
   "${ROOT}/Super/SuperLog.swift" \
   "${ROOT}/Super/DictateTranscriptionClient.swift" \
+  "${ROOT}/Super/DictateAudioProcessor.swift" \
+  "${ROOT}/Super/DictateAssemblyAILiveUpload.swift" \
+  "${ROOT}/Super/DictateS1Mini.swift" \
+  "${ROOT}/Super/DictateParakeet.swift" \
   "${ROOT}/Tests/DictateNetworkingTests.swift" \
   -o "${OUTPUT}"
 
