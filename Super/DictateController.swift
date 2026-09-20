@@ -208,11 +208,11 @@ final class DictateController {
                 // Created before capture so the tap hook handed to start()
                 // sees every buffer from the first tap.
                 liveUpload = Self.makeLiveUploadIfSupported()
-                let tapHook: ((AVAudioPCMBuffer) -> Void)? = liveUpload.map {
-                    session in
-                    { [weak session] buffer in
-                        session?.appendTapBuffer(buffer)
+                let tapHook: ((AVAudioPCMBuffer) -> Void)?
+                        liveUpload?.appendTapBuffer(buffer)
                     }
+                } else {
+                    tapHook = nil
                 }
                 let capture = try audioCapture.start(tapHook: tapHook)
                 guard activeHoldID == holdID else {
@@ -225,6 +225,9 @@ final class DictateController {
                 assemblyAILiveUpload = liveUpload
                 if liveUpload != nil {
                     SuperLog.info("Dictate live upload started")
+                }
+                    SuperLog.info(
+                    )
                 }
                 SuperLog.info("Dictate microphone capture started")
                 guard holdMonitor.reconcilePhysicalState() else { return }
@@ -271,6 +274,30 @@ final class DictateController {
         let apiKey = DictatePreferences.shared.apiKey(for: provider)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return DictateAssemblyAILiveUpload.start(apiKey: apiKey, target: target)
+    }
+
+    /// user speaks, exactly like the app's fast path. Nil (HTTP single
+    /// POST) without a session token or while the stream path is in
+    /// connect-failure backoff.
+        else {
+            return nil
+        }
+        let disableFormatting = DictatePreferences.shared.currentModelID
+        let languageProtoValues = DictatePreferences.shared
+        let focusedApp = NSWorkspace.shared.frontmostApplication
+            .flatMap { application -> (name: String, bundleID: String)? in
+                guard let name = application.localizedName,
+                      let bundleID = application.bundleIdentifier,
+                      !name.isEmpty, !bundleID.isEmpty else {
+                    return nil
+                }
+                return (name: name, bundleID: bundleID)
+            }
+            session: session,
+            disableFormatting: disableFormatting,
+            languages: languageProtoValues,
+            focusedApp: focusedApp
+        )
     }
 
     /// Starts (or reuses) the resident S1-mini server while recording runs,
@@ -402,12 +429,17 @@ final class DictateController {
         } else {
             streamableUpload = liveUpload
         }
+        // single-POST over HTTP rather than paying for a doomed stream.
+            SuperLog.info(
+            )
+        } else {
+        }
         startTranscription(
             recording: recording,
             configuration: configuration,
             keepInClipboard: keepInClipboard,
             offlineFallbackEnabled: offlineFallbackEnabled,
-            liveUpload: streamableUpload
+            liveUpload: streamableUpload,
         )
     }
 
@@ -449,7 +481,7 @@ final class DictateController {
         configuration: DictateProviderConfiguration,
         keepInClipboard: Bool,
         offlineFallbackEnabled: Bool,
-        liveUpload: DictateAssemblyAILiveUpload? = nil
+        liveUpload: DictateAssemblyAILiveUpload? = nil,
     ) {
         let processingStartedAt = CACurrentMediaTime()
         let operationID = UUID()
@@ -504,6 +536,9 @@ final class DictateController {
                             preparedAudio: preparedAudio,
                             configuration: configuration,
                             liveUpload: liveUpload
+                        )
+                            preparedAudio: preparedAudio,
+                            configuration: configuration,
                         )
                     } else if configuration.provider == .localParakeet {
                         transcript = try await Self.transcribeParakeetWithLocalRewrite(
@@ -589,6 +624,7 @@ final class DictateController {
                     metrics: metrics
                 )
             } catch {
+                liveUpload?.cancel()
                 let failure = DictateOperationFailure(
                     error,
                     redacting: configuration.apiKey
@@ -611,6 +647,43 @@ final class DictateController {
             }
         }
         transcriptionTask = task
+    }
+
+    /// audio since key-down. Any failure — or a blank stream result —
+    /// falls back to the HTTP single-POST provider with the finished WAV,
+    /// propagates: a cancelled dictation never pays for the fallback.
+        preparedAudio: DictatePreparedAudio,
+        configuration: DictateProviderConfiguration,
+    ) async throws -> String {
+        guard let liveStream else {
+            return try await DictateTranscriptionClient.transcribe(
+                audioData: preparedAudio.data,
+                format: preparedAudio.format,
+                mimeType: preparedAudio.mimeType,
+                configuration: configuration
+            )
+        }
+        do {
+            let transcript = try await liveStream.finish()
+            let summary = liveStream.sentFrameSummary
+            SuperLog.info(
+            )
+            guard !transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+                .isEmpty else {
+            }
+            return transcript
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            SuperLog.warning(
+            )
+            return try await DictateTranscriptionClient.transcribe(
+                audioData: preparedAudio.data,
+                format: preparedAudio.format,
+                mimeType: preparedAudio.mimeType,
+                configuration: configuration
+            )
+        }
     }
 
     /// Finalizes a live AssemblyAI upload when one is in flight, falling back

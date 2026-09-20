@@ -49,6 +49,7 @@ final class SuperAppState: ObservableObject {
     private var permissionState: RequiredPermissionState
     private var permissionRefreshTimer: Timer?
     private var noSleepLidCloseRefreshTimer: Timer?
+    private var noSleepLidCloseRefreshInFlight = false
     private var settingsCancellables = Set<AnyCancellable>()
     private var noSleepLidCloseEnabledBySuper = false
     private var noSleepLidCloseLaunchRestorePending = true
@@ -987,8 +988,56 @@ final class SuperAppState: ObservableObject {
         noSleepLidCloseRefreshTimer?.invalidate()
         // Keep the menu checkmark aligned with the real kernel flag (e.g. if something
         // else changes `pmset`, or a timed external tool clears SleepDisabled).
+        // pmset reads take ~100ms: run them off the main thread so the periodic
+        // refresh never hitches UI; state is applied back on the main thread.
         noSleepLidCloseRefreshTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
-            self?.refreshNoSleepLidCloseFromSystem(reason: "periodic refresh")
+            self?.refreshNoSleepLidCloseFromSystemInBackground(reason: "periodic refresh")
+        }
+    }
+
+    /// Background variant of `refreshNoSleepLidCloseFromSystem` for the periodic
+    /// timer. The blocking `pmset` read runs on a utility task; the synchronous
+    /// variant stays for rare user-initiated paths (toggle-busy, snooze) that need
+    /// the fresh value before deciding.
+    private func refreshNoSleepLidCloseFromSystemInBackground(reason: String) {
+        if noSleepLidCloseLaunchRestorePending {
+            restoreNormalLidSleepOnLaunch()
+            return
+        }
+        guard !noSleepLidCloseIsBusy, !noSleepLidCloseRefreshInFlight else {
+            return
+        }
+
+        noSleepLidCloseRefreshInFlight = true
+        let controller = noSleepLidCloseController
+        Task.detached(priority: .utility) { [weak self] in
+            let actual: Bool?
+            let refreshError: Error?
+            do {
+                actual = try controller.sleepDisabledState()
+                refreshError = nil
+            } catch {
+                actual = nil
+                refreshError = error
+            }
+
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.noSleepLidCloseRefreshInFlight = false
+                if let refreshError {
+                    SuperLog.error("could not refresh no sleep lid close state; reason=\(reason)", error: refreshError)
+                    return
+                }
+                guard let actual else { return }
+                if actual != self.noSleepLidCloseEnabled {
+                    SuperLog.info("no sleep lid close state refreshed; reason=\(reason); previous=\(self.noSleepLidCloseEnabled); actual=\(actual)")
+                    self.noSleepLidCloseEnabled = actual
+                    if !actual {
+                        self.noSleepLidCloseEnabledBySuper = false
+                    }
+                }
+                self.noSleepLidCloseReminderController.setNoSleepEnabled(actual)
+            }
         }
     }
 

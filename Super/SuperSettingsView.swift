@@ -618,41 +618,52 @@ private struct DictateSettingsView: View {
             )
             .disabled(!appState.featurePermissionsGranted && !appState.dictateEnabled)
 
-            SettingsMenuRow(
-                title: "Provider",
-                subtitle: "The transcription provider used by Dictate.",
-                selection: $preferences.provider,
-                menuWidth: 160
-            ) {
-                ForEach(DictateProvider.onlineProviders) { provider in
-                    Text(provider.displayName).tag(provider)
-                }
-            }
-
             SwitchSettingRow(
                 isOn: Binding(
-                    get: { preferences.useOnlineModels },
-                    set: { preferences.setUseOnlineModels($0) }
+                    get: { !preferences.useOnlineModels },
+                    set: { preferences.setUseOnlineModels(!$0) }
                 ),
-                title: "Online models",
-                subtitle: "Off forces on-device transcription only (Parakeet), no internet needed."
+                title: "Offline mode",
+                subtitle: "If enabled, forced on-device transcriptions only (Parakeet), no internet needed."
             )
+
+            if preferences.useOnlineModels {
+                SettingsMenuRow(
+                    title: "Provider",
+                    subtitle: "The transcription provider used by Dictate.",
+                    selection: $preferences.provider,
+                    menuWidth: 160
+                ) {
+                    ForEach(DictateProvider.pickerProviders) { provider in
+                        Text(provider.displayName).tag(provider)
+                    }
+                }
 
             if preferences.provider == .assemblyAI
                 || preferences.provider == .assemblyAISync {
-                HStack {
-                    SettingLabel(
-                        title: "AssemblyAI mode",
-                        subtitle: "Dictation API cleans up in the cloud. Sync + local is faster and private."
-                    )
-                    Spacer()
-                    Picker("", selection: $preferences.provider) {
-                        Text("Dictation API").tag(DictateProvider.assemblyAI)
-                        Text("Sync + local").tag(DictateProvider.assemblyAISync)
+                SettingsMenuRow(
+                    title: "AssemblyAI mode",
+                    subtitle: "Dictation API cleans up in the cloud. Sync is fastest verbatim; Sync + Local adds on-device cleanup.",
+                    selection: Binding(
+                        get: {
+                            DictateAssemblyAIMode.current(
+                                provider: preferences.provider,
+                                localRewriteEnabled: preferences.localRewriteEnabled
+                            ) ?? .dictation
+                        },
+                        set: {
+                            let applied = $0.applied()
+                            preferences.provider = applied.provider
+                            if let localRewriteEnabled = applied.localRewriteEnabled {
+                                preferences.localRewriteEnabled = localRewriteEnabled
+                            }
+                        }
+                    ),
+                    menuWidth: 160
+                ) {
+                    ForEach(DictateAssemblyAIMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .fixedSize()
                 }
             }
 
@@ -673,25 +684,96 @@ private struct DictateSettingsView: View {
                 }
             }
 
-            SettingsModelAvailabilityRow(
-                title: "Available \(preferences.provider.displayName) models",
-                subtitle: modelStatusText,
-                isLoading: preferences.isLoadingOpenRouterModels,
-                isRefreshDisabled: preferences.isLoadingOpenRouterModels,
-                onRefresh: preferences.provider == .openRouter
-                    ? { preferences.refreshOpenRouterModels() }
-                    : nil
-            )
-
-            SettingsMenuRow(
-                title: "Model",
-                subtitle: "The model used by this provider.",
-                selection: modelBinding,
-                menuWidth: 220
-            ) {
-                ForEach(preferences.modelsForCurrentProvider) { model in
-                    Text(model.displayName).tag(model.id)
+                HStack {
+                    SettingLabel(
+                    )
+                    Spacer()
+                    HStack(spacing: 0) {
+                        case .ready:
+                            Text("Ready")
+                                .foregroundStyle(
+                                    Color(red: 0.13, green: 0.55, blue: 0.28)
+                                )
+                        case .expired:
+                            Text("Expired")
+                                .foregroundStyle(.orange)
+                                .fontWeight(.semibold)
+                        case .missing:
+                            Text("No session")
+                                .foregroundStyle(.red)
+                                .fontWeight(.semibold)
+                        }
+                        PlaceholderHelpButton(
+                                PlaceholderHelpItem(token: row.key, description: row.value)
+                            },
+                            valueMonospaced: true,
+                        )
+                    }
                 }
+                .task(id: preferences.provider) {
+                }
+            }
+
+            if preferences.provider != .assemblyAI
+                && preferences.provider != .assemblyAISync {
+                // The availability row earns its keep for OpenRouter's live
+                // themselves in the picker below.
+                    SettingsModelAvailabilityRow(
+                        title: "Available \(preferences.provider.displayName) models",
+                        subtitle: modelStatusText,
+                        isLoading: preferences.isLoadingOpenRouterModels,
+                        isRefreshDisabled: preferences.isLoadingOpenRouterModels,
+                        onRefresh: preferences.provider == .openRouter
+                            ? { preferences.refreshOpenRouterModels() }
+                            : nil
+                    )
+                }
+
+                SettingsMenuRow(
+                    title: "Model",
+                    subtitle: "The model used by this provider.",
+                    selection: modelBinding,
+                    menuWidth: 220
+                ) {
+                    ForEach(preferences.modelsForCurrentProvider) { model in
+                        Text(model.displayName).tag(model.id)
+                    }
+                }
+            }
+
+                HStack {
+                    SettingLabel(
+                        title: "Languages",
+                    )
+                    Spacer()
+                    // Toggle items draw native checkmarks; the id keyed on
+                    // the selection rebuilds the menu so marks never go
+                    // stale across reopen (the macOS Menu snapshot bug).
+                    Menu {
+                            Toggle(
+                                    for: language.code
+                                )
+                            ) {
+                                Text(language.displayName)
+                            }
+                        }
+                    } label: {
+                            .foregroundStyle(.secondary)
+                    }
+                    .fixedSize()
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        SettingLabel(
+                            title: "Dictionary",
+                        )
+                    }
+                    SettingsPlaceholderTextEditor(
+                        style: .plain,
+                    )
+                }
+            }
             }
 
             if let error = preferences.runtimeError {
@@ -717,6 +799,14 @@ private struct DictateSettingsView: View {
                 }
             }
 
+            if preferences.useOnlineModels {
+                SwitchSettingRow(
+                    isOn: $preferences.parakeetOfflineFallback,
+                    title: "Offline fallback",
+                    subtitle: "When the cloud can't be reached, transcribe on-device with Parakeet instead of failing."
+                )
+            }
+
             if preferences.provider == .localParakeet || preferences.parakeetOfflineFallback {
                 HStack {
                     SettingLabel(
@@ -727,14 +817,6 @@ private struct DictateSettingsView: View {
                     Text(preferences.parakeetStatusText)
                         .foregroundStyle(.secondary)
                 }
-            }
-
-            if preferences.useOnlineModels {
-                SwitchSettingRow(
-                    isOn: $preferences.parakeetOfflineFallback,
-                    title: "Offline fallback",
-                    subtitle: "When the cloud can't be reached, transcribe on-device with Parakeet instead of failing."
-                )
             }
 
             DictateShortcutRecorderRow(

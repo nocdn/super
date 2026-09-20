@@ -5,19 +5,24 @@ public struct SettingsPlaceholderTextEditor: NSViewRepresentable {
     @Binding var text: String
     var accessibilityLabel: String
     var style: PlaceholderHighlightStyle
+    /// Whole-field validation state: true tints every character red so
+    /// malformed input (e.g. a broken comma list) is visible while typing.
+    var invalidText: Bool
 
     public init(
         text: Binding<String>,
         accessibilityLabel: String,
-        style: PlaceholderHighlightStyle
+        style: PlaceholderHighlightStyle,
+        invalidText: Bool = false
     ) {
         _text = text
         self.accessibilityLabel = accessibilityLabel
         self.style = style
+        self.invalidText = invalidText
     }
 
     public func makeCoordinator() -> Coordinator {
-        Coordinator(text: $text, style: style)
+        Coordinator(text: $text, style: style, invalidText: invalidText)
     }
 
     public func makeNSView(context: Context) -> NSScrollView {
@@ -43,6 +48,7 @@ public struct SettingsPlaceholderTextEditor: NSViewRepresentable {
     public func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.text = $text
         context.coordinator.style = style
+        context.coordinator.invalidText = invalidText
         guard let textView = scrollView.documentView as? NSTextView else { return }
         textView.setAccessibilityLabel(accessibilityLabel)
         if textView.string != text {
@@ -54,11 +60,13 @@ public struct SettingsPlaceholderTextEditor: NSViewRepresentable {
     public final class Coordinator: NSObject, NSTextViewDelegate {
         var text: Binding<String>
         var style: PlaceholderHighlightStyle
+        var invalidText: Bool
         private var isApplyingHighlight = false
 
-        init(text: Binding<String>, style: PlaceholderHighlightStyle) {
+        init(text: Binding<String>, style: PlaceholderHighlightStyle, invalidText: Bool) {
             self.text = text
             self.style = style
+            self.invalidText = invalidText
         }
 
         public func textDidChange(_ notification: Notification) {
@@ -92,6 +100,13 @@ public struct SettingsPlaceholderTextEditor: NSViewRepresentable {
             defer { isApplyingHighlight = false }
             storage.beginEditing()
             PlaceholderHighlighting.apply(to: storage, style: style)
+            if invalidText, storage.length > 0 {
+                storage.addAttribute(
+                    .foregroundColor,
+                    value: NSColor.systemRed,
+                    range: NSRange(location: 0, length: storage.length)
+                )
+            }
             storage.endEditing()
             updateTypingAttributes(in: textView)
         }
@@ -99,11 +114,13 @@ public struct SettingsPlaceholderTextEditor: NSViewRepresentable {
         private func updateTypingAttributes(in textView: NSTextView) {
             var attributes = textView.typingAttributes
             attributes[.font] = NSFont.systemFont(ofSize: NSFont.systemFontSize)
-            attributes[.foregroundColor] = PlaceholderHighlighting.typingColor(
-                in: textView.string,
-                insertionLocation: textView.selectedRange().location,
-                style: style
-            )
+            attributes[.foregroundColor] = invalidText
+                ? NSColor.systemRed
+                : PlaceholderHighlighting.typingColor(
+                    in: textView.string,
+                    insertionLocation: textView.selectedRange().location,
+                    style: style
+                )
             textView.typingAttributes = attributes
         }
     }

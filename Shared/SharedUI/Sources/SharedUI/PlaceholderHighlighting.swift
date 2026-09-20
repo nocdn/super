@@ -6,6 +6,8 @@ public enum PlaceholderHighlightStyle: Sendable {
     case anyBraces
     /// Only listed `{token}` names are blue; `{date-{…}}` inner braces are pink (prompts).
     case knownTokens([String])
+    /// No highlighting — plain text areas such as comma-separated lists.
+    case plain
 }
 
 public enum PlaceholderHighlighting {
@@ -28,6 +30,8 @@ public enum PlaceholderHighlighting {
             applyAnyBraces(to: storage)
         case .knownTokens(let tokens):
             applyKnownTokens(tokens, to: storage)
+        case .plain:
+            break
         }
         applyCustomDateFormat(to: storage)
     }
@@ -80,6 +84,9 @@ public enum PlaceholderHighlighting {
                ) as? NSColor {
                 return color
             }
+            return .labelColor
+
+        case .plain:
             return .labelColor
         }
     }

@@ -50,6 +50,7 @@ nonisolated enum DictateTranscriptionError: LocalizedError, Sendable {
         case let .emptyTranscript(provider):
             return "\(provider.displayName) returned an empty transcript."
         case let .unauthorized(provider):
+            }
             return "\(provider.displayName) rejected the API key. Check it in Super Settings → Dictate."
         case let .forbidden(provider):
             return "\(provider.displayName) denied access. Check your API key and model access."
@@ -86,6 +87,16 @@ nonisolated enum DictateTranscriptionError: LocalizedError, Sendable {
     var isOfflineFallbackTrigger: Bool {
         switch self {
         case .networkUnavailable, .networkFailure:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// trigger.
+    var isUnauthorized: Bool {
+        switch self {
+        case .unauthorized:
             return true
         default:
             return false
@@ -189,6 +200,8 @@ nonisolated enum DictateTranscriptionClient {
             // Same no-op on the Sync host. Pre-warming is per host, so the
             // dictation warmup is no use to Sync requests.
             url = DictateAssemblyAISync.warmEndpoint
+            // Unauthenticated same-origin ping: /warmup demands a token,
+            // /geo answers 200 anonymously and still pools the connection.
         case .localParakeet:
             // The sidecar itself is the warmup: baseURL is nil until ready.
             url = DictateParakeetServer.healthURL
@@ -360,6 +373,16 @@ nonisolated enum DictateTranscriptionClient {
                     mimeType: mimeType,
                     apiKey: apiKey
                 )
+                    where: { $0.id == modelID }
+                ) else {
+                }
+                guard format.caseInsensitiveCompare("wav") == .orderedSame,
+                      ["audio/wav", "audio/x-wav"].contains(mimeType) else {
+                }
+                }
+                    audioData: audioData,
+                    modelID: modelID
+                )
             case .localParakeet:
                 guard modelID == DictateProviderCatalog.parakeetLocal.id else {
                     throw DictateTranscriptionError.invalidModel(.localParakeet)
@@ -489,6 +512,134 @@ nonisolated enum DictateTranscriptionClient {
         let data = try await perform(request, provider: .assemblyAISync)
         logAssemblyAIServerTiming(data)
         return try assemblyAISyncTranscript(from: data)
+    }
+
+    /// raw `Authorization` header. A 401 retries once on a force-reloaded
+    /// since it was cached, or a nearly-expired cached token slipped past
+    /// the margin. Every request and response is logged in full (modulo
+    /// token/audio redaction) so the wire format can be diffed against a
+    /// capture of the real app.
+        audioData: Data,
+        modelID: String
+    ) async throws -> String {
+        let (languages, dictionary) = await MainActor.run {
+            (
+            )
+        }
+        let sessionID = UUID().uuidString
+        let transcriptEntityUUID = UUID().uuidString
+            audioData: audioData,
+            modelID: modelID,
+            accessToken: firstToken,
+            sessionID: sessionID,
+            transcriptEntityUUID: transcriptEntityUUID,
+            languages: languages,
+            dictionary: dictionary
+        )
+            firstRequest,
+            audioData: audioData,
+            modelID: modelID,
+            accessToken: firstToken,
+            sessionID: sessionID,
+            transcriptEntityUUID: transcriptEntityUUID,
+            languages: languages,
+            dictionary: dictionary
+        )
+        do {
+            let startedAt = Date()
+            let (data, http) = try await performWithDiagnostics(
+                firstRequest,
+            )
+                data: data,
+                httpStatusCode: http.statusCode,
+                elapsedSeconds: Date().timeIntervalSince(startedAt)
+            )
+        } catch let error as DictateTranscriptionError
+            where error.isUnauthorized {
+                .accessToken(forceReload: true)
+            )
+                audioData: audioData,
+                modelID: modelID,
+                accessToken: secondToken,
+                sessionID: sessionID,
+                transcriptEntityUUID: transcriptEntityUUID,
+                languages: languages,
+                dictionary: dictionary
+            )
+                secondRequest,
+                audioData: audioData,
+                modelID: modelID,
+                accessToken: secondToken,
+                sessionID: sessionID,
+                transcriptEntityUUID: transcriptEntityUUID,
+                languages: languages,
+                dictionary: dictionary
+            )
+            let startedAt = Date()
+            let (data, http) = try await performWithDiagnostics(
+                secondRequest,
+            )
+                data: data,
+                httpStatusCode: http.statusCode,
+                elapsedSeconds: Date().timeIntervalSince(startedAt)
+            )
+        }
+    }
+
+    /// the HTTP status, all response headers, and a bounded error body
+    /// are recorded in Super.log before the standard error mapping, so a
+    /// rejected header or malformed body can be inspected after the fact.
+    private static func performWithDiagnostics(
+        _ request: URLRequest,
+        provider: DictateProvider
+    ) async throws -> (Data, HTTPURLResponse) {
+        try Task.checkCancellation()
+        let (bytes, response) = try await session.bytes(
+            for: request,
+            delegate: DictateRequestMetricsDelegate(
+                provider: provider,
+                phase: "transcription"
+            )
+        )
+        try Task.checkCancellation()
+        guard let http = response as? HTTPURLResponse else {
+            throw DictateTranscriptionError.invalidResponse(provider)
+        }
+
+        guard (200...299).contains(http.statusCode) else {
+            let prefix = (try? await boundedData(
+                from: bytes,
+                maximumBytes: 2_048,
+                provider: provider
+            )) ?? Data()
+            let headers = http.allHeaderFields
+                .sorted { String(describing: $0.key) < String(describing: $1.key) }
+                .compactMap { key, value -> String? in
+                    let name = String(describing: key).lowercased()
+                    guard !name.contains("cookie"), !name.contains("authorization") else {
+                        return nil
+                    }
+                    return "\(key)=\(value)"
+                }
+                .joined(separator: "; ")
+            let body = String(data: prefix, encoding: .utf8)
+                ?? "<\(prefix.count) binary bytes>"
+                "Dictate \(provider.displayName) HTTP failure; status=\(http.statusCode); headers=\(headers); body=\(body)"
+            )
+            throw httpError(statusCode: http.statusCode, provider: provider)
+        }
+
+        if let contentLength = http.value(forHTTPHeaderField: "Content-Length")
+            .flatMap(Int.init),
+           contentLength > maximumResponseBytes {
+            throw DictateTranscriptionError.responseTooLarge(provider)
+        }
+        let data = try await boundedData(
+            from: bytes,
+            maximumBytes: maximumResponseBytes,
+            provider: provider
+        )
+        return (data, http)
     }
 
     /// On-device transcription via the resident sidecar. Waits (bounded)

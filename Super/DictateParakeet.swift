@@ -157,7 +157,7 @@ final class DictateParakeetServer {
         case .starting:
             return "On-device transcription is loading Parakeet…"
         case .ready:
-            return "On-device transcription is ready (Parakeet TDT 0.6B v3)."
+            return "Ready"
         case let .failed(message):
             return "On-device transcription unavailable: \(message)"
         }
@@ -239,7 +239,14 @@ final class DictateParakeetServer {
         process.standardError = pipe
         // Drained continuously: a resident server that blocks on a full
         // pipe would wedge dictation months later for want of log space.
-        pipe.fileHandleForReading.readabilityHandler = { _ in }
+        // NB: the handler must actually read, otherwise the dispatch source
+        // stays signaled and refires in a tight loop burning CPU.
+        pipe.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+            }
+        }
         do {
             try process.run()
         } catch {

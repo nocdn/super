@@ -16,15 +16,21 @@ public struct PlaceholderHelpPopover: View {
     let items: [PlaceholderHelpItem]
     var footer: String?
     var tokenWidth: CGFloat
+    /// False (default): key column monospaced, value column regular — the
+    /// placeholder layout. True: key column regular, value column
+    /// monospaced — the status layout.
+    var valueMonospaced: Bool
 
     public init(
         items: [PlaceholderHelpItem],
         footer: String? = nil,
-        tokenWidth: CGFloat = 154
+        tokenWidth: CGFloat = 154,
+        valueMonospaced: Bool = false
     ) {
         self.items = items
         self.footer = footer
         self.tokenWidth = tokenWidth
+        self.valueMonospaced = valueMonospaced
     }
 
     public var body: some View {
@@ -32,9 +38,10 @@ public struct PlaceholderHelpPopover: View {
             ForEach(items) { item in
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
                     Text(item.token)
-                        .font(.system(.body, design: .monospaced))
+                        .font(.system(.body, design: valueMonospaced ? .default : .monospaced))
                         .frame(width: tokenWidth, alignment: .leading)
                     Text(item.description)
+                        .font(.system(.body, design: valueMonospaced ? .monospaced : .default))
                         .foregroundStyle(.secondary)
                 }
             }
@@ -53,7 +60,9 @@ public struct PlaceholderHelpButton: View {
     let items: [PlaceholderHelpItem]
     var footer: String?
     var tokenWidth: CGFloat
+    var valueMonospaced: Bool
     var accessibilityLabel: String
+    var helpText: String
 
     @State private var showsHelp = false
 
@@ -61,12 +70,16 @@ public struct PlaceholderHelpButton: View {
         items: [PlaceholderHelpItem],
         footer: String? = nil,
         tokenWidth: CGFloat = 154,
-        accessibilityLabel: String = "Show available placeholders"
+        valueMonospaced: Bool = false,
+        accessibilityLabel: String = "Show available placeholders",
+        helpText: String = "Show available placeholders"
     ) {
         self.items = items
         self.footer = footer
         self.tokenWidth = tokenWidth
+        self.valueMonospaced = valueMonospaced
         self.accessibilityLabel = accessibilityLabel
+        self.helpText = helpText
     }
 
     public var body: some View {
@@ -77,13 +90,14 @@ public struct PlaceholderHelpButton: View {
         }
         .padding(.leading, 4)
         .buttonStyle(.borderless)
-        .help("Show available placeholders")
+        .help(helpText)
         .accessibilityLabel(accessibilityLabel)
         .popover(isPresented: $showsHelp, arrowEdge: .trailing) {
             PlaceholderHelpPopover(
                 items: items,
                 footer: footer,
-                tokenWidth: tokenWidth
+                tokenWidth: tokenWidth,
+                valueMonospaced: valueMonospaced
             )
         }
     }

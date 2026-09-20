@@ -3,7 +3,7 @@ import Foundation
 
 @main
 private enum DictateNetworkingTests {
-    static func main() {
+    static func main() throws {
         sessionFactoryUsesIsolatedEphemeralConfiguration()
         transcriptionRequestsPreserveProviderSchemas()
         warmupRequestsAreCredentialFreeAndSameOrigin()
@@ -26,6 +26,7 @@ private enum DictateNetworkingTests {
         offlineFallbackTriggersOnlyWhenUnreachable()
         onlineSwitchKeepsLastOnlineChoice()
         localModelsAreExcludedFromThePicker()
+        assemblyAIModeDropdownMapsProviderAndFlag()
         openRouterDefaultMigratesToMAI2()
         HTTPFailuresUseStableLocalMappings()
         realTimeFactorCalculations()
@@ -672,7 +673,8 @@ private enum DictateNetworkingTests {
             !DictateProvider.localParakeet.requiresAPIKey,
             "On-device transcription must not require an API key"
         )
-        for provider in DictateProvider.allCases where provider != .localParakeet {
+        // app's session token instead of a stored API key.
+        for provider in DictateProvider.allCases
             expect(
                 provider.requiresAPIKey,
                 "\(provider.displayName) must still require an API key"
@@ -774,19 +776,93 @@ private enum DictateNetworkingTests {
 
     private static func localModelsAreExcludedFromThePicker() {
         expect(
-            !DictateProvider.onlineProviders.contains(.localParakeet),
+            !DictateProvider.pickerProviders.contains(.localParakeet),
             "Parakeet must not appear in the provider picker"
         )
         expect(
-            DictateProvider.onlineProviders.count == DictateProvider.allCases.count - 1,
-            "only the local provider is excluded from the picker"
+            !DictateProvider.pickerProviders.contains(.assemblyAISync),
+            "AssemblyAI Sync must not appear in the provider picker"
+        )
+        expect(
+            DictateProvider.pickerProviders.count == DictateProvider.allCases.count - 2,
+            "only the switch- and mode-owned providers are excluded"
         )
         expect(
             DictateProvider.localParakeet.isLocal,
             "Parakeet must report itself local"
         )
-        for provider in DictateProvider.onlineProviders {
+        for provider in DictateProvider.pickerProviders {
             expect(!provider.isLocal, "\(provider.displayName) must report itself online")
+        }
+    }
+
+    private static func assemblyAIModeDropdownMapsProviderAndFlag() {
+        // Derivation: Dictation ignores the flag, Sync splits on it.
+        expect(
+            DictateAssemblyAIMode.current(
+                provider: .assemblyAI, localRewriteEnabled: false
+            ) == .dictation,
+            "Dictation API must show regardless of the cleanup flag"
+        )
+        expect(
+            DictateAssemblyAIMode.current(
+                provider: .assemblyAI, localRewriteEnabled: true
+            ) == .dictation,
+            "Dictation API must show regardless of the cleanup flag"
+        )
+        expect(
+            DictateAssemblyAIMode.current(
+                provider: .assemblyAISync, localRewriteEnabled: false
+            ) == .sync,
+            "Sync without cleanup must show Sync"
+        )
+        expect(
+            DictateAssemblyAIMode.current(
+                provider: .assemblyAISync, localRewriteEnabled: true
+            ) == .syncLocal,
+            "Sync with cleanup must show Sync + Local"
+        )
+        expect(
+            DictateAssemblyAIMode.current(
+                provider: .deepgram, localRewriteEnabled: true
+            ) == nil,
+            "non-AssemblyAI providers must hide the mode row"
+        )
+        // Application: Sync choices set the flag, Dictation leaves it.
+        let sync = DictateAssemblyAIMode.sync.applied()
+        expect(
+            sync.provider == .assemblyAISync && sync.localRewriteEnabled == false,
+            "picking Sync must disable cleanup"
+        )
+        let syncLocal = DictateAssemblyAIMode.syncLocal.applied()
+        expect(
+            syncLocal.provider == .assemblyAISync && syncLocal.localRewriteEnabled == true,
+            "picking Sync + Local must enable cleanup"
+        )
+        let dictation = DictateAssemblyAIMode.dictation.applied()
+        expect(
+            dictation.provider == .assemblyAI && dictation.localRewriteEnabled == nil,
+            "picking Dictation API must leave the cleanup flag alone"
+        )
+        // Round trips.
+        for mode in DictateAssemblyAIMode.allCases {
+            let applied = mode.applied()
+            let flag = applied.localRewriteEnabled ?? false
+            let back = DictateAssemblyAIMode.current(
+                provider: applied.provider, localRewriteEnabled: flag
+            )
+            // Dictation round-trips under either flag value by construction.
+            if mode == .dictation {
+                expect(
+                    back == .dictation,
+                    "Dictation API must round-trip"
+                )
+            } else {
+                expect(
+                    back == mode,
+                    "\(mode.displayName) must round-trip"
+                )
+            }
         }
     }
 
@@ -926,6 +1002,746 @@ private enum DictateNetworkingTests {
         expect(
             fallback.contains(where: { $0.id == stored }),
             "fallback after discovery failure must preserve the stored selection"
+        )
+    }
+
+        expect(
+            models.map(\.id) == [
+            ],
+        )
+        expect(
+        )
+        expect(
+            "formatted model must map to the transcribe-align-format pipeline"
+        )
+        expect(
+            "verbatim model must map to the transcribe-only pipeline"
+        )
+        expect(
+        )
+    }
+
+        expect(
+        )
+        expect(
+        )
+        expect(
+        )
+    }
+
+        let audio = Data([0x52, 0x49, 0x46, 0x46, 0x00, 0x01, 0x57, 0x41])
+            audioData: audio,
+            sessionID: "session-uuid",
+            transcriptEntityUUID: "entity-uuid"
+        )
+        expect(
+        )
+        expect(
+            request.cachePolicy == .reloadIgnoringLocalCacheData,
+        )
+        expect(
+            request.value(forHTTPHeaderField: "Authorization")
+        )
+        expect(
+            request.value(forHTTPHeaderField: "Content-Type") == "application/json",
+        )
+        expect(
+            request.value(forHTTPHeaderField: "Accept") == "application/json",
+        )
+        expect(
+        )
+        guard let body = request.httpBody,
+              let object = (try? JSONSerialization.jsonObject(with: body))
+                  as? [String: Any],
+              let inner = object["request"] as? [String: Any] else {
+        }
+        expect(
+        )
+        expect(
+            inner["audio"] as? String == audio.base64EncodedString(),
+        )
+        expect(
+            inner["audio_packets"] is NSNull,
+        )
+        expect(
+        )
+        expect(
+            (inner["language"] as? [String]) == ["en"],
+        )
+        expect(
+            inner["app"] as? String == "other",
+        )
+        guard let metadata = inner["metadata"] as? [String: Any] else {
+        }
+        expect(
+            metadata["session_id"] as? String == "session-uuid",
+        )
+        expect(
+            metadata["transcript_entity_uuid"] as? String == "entity-uuid",
+        )
+        expect(
+        )
+        expect(
+            metadata["client_platform"] as? String == "darwin",
+        )
+        expect(
+            inner["prev_detected_language"] is NSNull,
+        )
+        expect(
+            (inner["debug_mode"] as? Bool) == false && (inner["test_mode"] as? Bool) == false,
+        )
+        guard let context = inner["context"] as? [String: Any],
+              let textbox = context["textbox_contents"] as? [String: Any] else {
+        }
+        expect(
+            (textbox["isEditable"] as? Bool) == true,
+        )
+
+            audioData: audio,
+            sessionID: "session-uuid",
+            transcriptEntityUUID: "entity-uuid"
+        )
+        guard let verbatimBody = verbatim.httpBody,
+              let verbatimObject = (try? JSONSerialization.jsonObject(with: verbatimBody))
+                  as? [String: Any],
+              let verbatimInner = verbatimObject["request"] as? [String: Any] else {
+        }
+        expect(
+            "verbatim model must send the transcribe-only pipeline"
+        )
+    }
+
+        let formattedJSON = """
+        {"status":"formatted","asr_time":0.79,"asr_text":"okay um so i hope you're doing well","llm_time":0.31,"llm_text":"Okay so I hope you're doing well.","detected_language":"en","total_time":1.11}
+        """
+            from: Data(formattedJSON.utf8),
+        )
+        expect(
+            formatted == "Okay so I hope you're doing well.",
+            "formatted model must prefer the rewritten llm_text"
+        )
+            from: Data(formattedJSON.utf8),
+        )
+        expect(
+            verbatim == "okay um so i hope you're doing well",
+            "verbatim model must return the raw asr_text"
+        )
+
+        let rewriteFailedJSON = """
+        {"status":"raw_transcript","asr_text":"hello there","llm_text":""}
+        """
+            from: Data(rewriteFailedJSON.utf8),
+        )
+        expect(
+            fallback == "hello there",
+            "formatted model must fall back to asr_text when the rewrite is blank"
+        )
+
+        let emptyJSON = """
+        {"status":"empty","asr_text":"","llm_text":null}
+        """
+        do {
+                from: Data(emptyJSON.utf8),
+            )
+        } catch let error as DictateTranscriptionError {
+            if case .emptyTranscript = error {} else {
+                preconditionFailure("expected emptyTranscript, got \(error)")
+            }
+        }
+
+        do {
+                from: Data("not json".utf8),
+            )
+        } catch let error as DictateTranscriptionError {
+            if case .malformedResponse = error {} else {
+                preconditionFailure("expected malformedResponse, got \(error)")
+            }
+        }
+    }
+
+        let appFormat = """
+        {"sb-dodjkfqhwrzqjwkfnthl-auth-token":"{\\"access_token\\":\\"token-a\\",\\"refresh_token\\":\\"refresh-a\\",\\"expires_at\\":2000000000,\\"user\\":{\\"email\\":\\"test@example.com\\"}}"}
+        """
+            Data(appFormat.utf8)
+        ) else {
+            preconditionFailure("the wrapped app session format must parse")
+        }
+        expect(
+            appParsed.session.accessToken == "token-a",
+            "app-format access token must decode"
+        )
+        expect(
+            appParsed.session.refreshToken == "refresh-a",
+            "app-format refresh token must decode"
+        )
+        expect(
+            appParsed.session.email == "test@example.com",
+            "app-format email must decode"
+        )
+        expect(
+            appParsed.session.authTokenStorageKey
+                == "sb-dodjkfqhwrzqjwkfnthl-auth-token",
+            "app-format storage key must be remembered for write-back"
+        )
+        expect(
+            !appParsed.session.needsRefresh(now: 1_900_000_000),
+            "a session with time left must not need a refresh"
+        )
+        expect(
+            appParsed.session.needsRefresh(now: 1_999_999_999),
+            "a session inside the margin must need a refresh"
+        )
+
+            payload: appParsed.payload,
+            authTokenStorageKey: appParsed.session.authTokenStorageKey
+            preconditionFailure("app-format write-back must round-trip")
+        }
+        expect(
+            roundTripParsed.session.accessToken == "token-a",
+            "write-back must preserve the session fields"
+        )
+        expect(
+            roundTripParsed.session.authTokenStorageKey
+                == appParsed.session.authTokenStorageKey,
+            "write-back must preserve the wrapped storage format"
+        )
+
+        let plainFormat = """
+        {"access_token":"token-b","refresh_token":"refresh-b","expires_at":0,"user":{"email":"test2@example.com"}}
+        """
+            Data(plainFormat.utf8)
+        ) else {
+            preconditionFailure("the portable plain session format must parse")
+        }
+        expect(
+            plainParsed.session.accessToken == "token-b",
+            "plain-format access token must decode"
+        )
+        expect(
+            plainParsed.session.authTokenStorageKey == nil,
+            "plain format must carry no storage key"
+        )
+        expect(
+            plainParsed.session.needsRefresh(now: 1),
+            "a zero expiry must read as needing a refresh"
+        )
+            payload: plainParsed.payload,
+            authTokenStorageKey: nil
+            plainRoundTrip
+        ) else {
+            preconditionFailure("plain-format write-back must round-trip")
+        }
+        expect(
+            plainRoundTripParsed.session.refreshToken == "refresh-b",
+            "plain write-back must preserve the refresh token"
+        )
+        expect(
+            plainRoundTripParsed.session.authTokenStorageKey == nil,
+            "plain write-back must stay plain"
+        )
+
+        expect(
+            "a session without tokens must not parse"
+        )
+        expect(
+            "non-JSON session data must not parse"
+        )
+    }
+
+            refreshToken: "refresh-token-under-test"
+        )
+        expect(
+            request.url?.absoluteString
+        )
+        expect(request.httpMethod == "POST", "token refresh must use POST")
+        expect(
+            request.timeoutInterval == 30,
+            "token refresh timeout changed"
+        )
+        expect(
+            request.value(forHTTPHeaderField: "apikey")
+            "token refresh must carry the public anon key"
+        )
+        expect(
+            request.value(forHTTPHeaderField: "Content-Type") == "application/json",
+            "token refresh must post JSON"
+        )
+        expect(
+            request.value(forHTTPHeaderField: "Authorization") == nil,
+            "token refresh must not send a bearer token"
+        )
+        guard let body = request.httpBody,
+              let object = (try? JSONSerialization.jsonObject(with: body))
+                  as? [String: Any] else {
+            preconditionFailure("token refresh body must decode")
+        }
+        expect(
+            object["refresh_token"] as? String == "refresh-token-under-test",
+            "token refresh body must carry only the refresh token"
+        )
+    }
+
+        expect(
+        )
+        expect(
+            "any non-empty recording inside the bound is valid"
+        )
+        expect(
+            "the bound itself is valid"
+        )
+        expect(
+            "empty audio is invalid"
+        )
+        expect(
+            "audio past the bound must fail fast"
+        )
+    }
+
+        let longToken = String(repeating: "a", count: 40)
+            + "SECRET-MIDDLE"
+            + String(repeating: "z", count: 40)
+        expect(
+            fingerprint == "\(longToken.prefix(10))…\(longToken.suffix(6)) (93 chars)",
+            "token fingerprint format changed"
+        )
+        expect(
+            "short tokens fingerprint to their length"
+        )
+
+            audioBase64: "QUJDREVG",
+            accessToken: longToken,
+            sessionID: "session-uuid",
+            transcriptEntityUUID: "entity-uuid",
+            languages: ["en"]
+        )
+        expect(
+            description.contains(fingerprint),
+            "the redacted body must show the token fingerprint"
+        )
+        expect(
+            !description.contains(longToken),
+            "the redacted body must not contain the full token"
+        )
+        expect(
+            description.contains("<8 b64 chars>"),
+            "audio must be reduced to its base64 length"
+        )
+        expect(
+            !description.contains("QUJDREVG"),
+            "the raw audio base64 must not survive redaction"
+        )
+        expect(
+            description.contains("\"pipeline\":[\"transcribe\"]"),
+            "the pipeline must stay intact for wire-format diffing"
+        )
+        expect(
+            description.contains("\"isEditable\":true"),
+            "the context block must stay intact for wire-format diffing"
+        )
+
+        expect(
+            "empty previews render as empty"
+        )
+        expect(
+            "previews collapse whitespace onto one line"
+        )
+        let longText = String(repeating: "word ", count: 60)
+        expect(
+            preview.hasSuffix("…\"") && preview.count <= 25,
+            "previews cap their length with an ellipsis"
+        )
+    }
+
+        func base64URL(_ text: String) -> String {
+            Data(text.utf8).base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "")
+        }
+        let payload = """
+        """
+        let token = "\(base64URL("{}")).\(base64URL(payload)).signature"
+            preconditionFailure("JWT claims must decode")
+        }
+        expect(claims["sub"] == "user-uuid", "JWT sub claim must decode")
+        expect(claims["exp"] == "2000000000", "JWT exp claim must decode")
+        expect(claims["session_id"] == "sid-1", "JWT session_id claim must decode")
+        expect(claims["email"] == "a@b.c", "JWT email claim must decode")
+        expect(
+            "non-JWT strings must not decode claims"
+        )
+        expect(
+            claimsDescription.contains("session_id=sid-1")
+                && claimsDescription.contains("exp=2000000000"),
+            "the claims description must include identity and expiry"
+        )
+
+        func makeWav(dataBytes: Int) -> Data {
+            var wav = Data()
+            func appendU32(_ value: Int) {
+                wav.append(UInt8(value & 0xff))
+                wav.append(UInt8((value >> 8) & 0xff))
+                wav.append(UInt8((value >> 16) & 0xff))
+                wav.append(UInt8((value >> 24) & 0xff))
+            }
+            func appendU16(_ value: Int) {
+                wav.append(UInt8(value & 0xff))
+                wav.append(UInt8((value >> 8) & 0xff))
+            }
+            wav.append(Data("RIFF".utf8))
+            appendU32(36 + dataBytes)
+            wav.append(Data("WAVE".utf8))
+            wav.append(Data("fmt ".utf8))
+            appendU32(16)
+            appendU16(1)
+            appendU16(1)
+            appendU32(16_000)
+            appendU32(32_000)
+            appendU16(2)
+            appendU16(16)
+            wav.append(Data("data".utf8))
+            appendU32(dataBytes)
+            wav.append(Data(repeating: 0, count: dataBytes))
+            return wav
+        }
+        expect(
+                == "PCM16 mono 16000Hz 1.00s 32000B",
+            "the WAV summary must read the header exactly"
+        )
+        expect(
+                == "PCM16 mono 16000Hz 0.50s 16000B",
+            "the WAV duration must derive from the data chunk size"
+        )
+        expect(
+            "non-RIFF audio must report unparsed"
+        )
+    }
+
+            disableFormatting: false
+        )
+        expect(
+            request.url?.absoluteString
+        )
+        expect(
+        )
+        expect(
+            request.value(forHTTPHeaderField: "TE") == "trailers",
+        )
+        expect(
+        )
+        expect(
+            request.value(forHTTPHeaderField: "authorization")
+        )
+        expect(
+            request.value(forHTTPHeaderField: "baseten-authorization")
+            "the app's embedded inference key must ride along"
+        )
+        expect(
+            request.value(forHTTPHeaderField: "baseten-model-id")
+            "the model deployment id must match the app's"
+        )
+        expect(
+            request.value(forHTTPHeaderField: "x-baseten-environment") == "production",
+            "the model environment must match the app's"
+        )
+        expect(
+            request.value(forHTTPHeaderField: "flow-debug") == "false",
+            "flow debugging must stay off"
+        )
+        expect(
+            request.value(forHTTPHeaderField: "disable-formatting") == "false",
+            "the formatted model must leave formatting enabled"
+        )
+        expect(
+        )
+            disableFormatting: true
+        )
+        expect(
+            verbatim.value(forHTTPHeaderField: "disable-formatting") == "true",
+            "the verbatim model must disable server formatting"
+        )
+    }
+
+        // Regression for the varint overflow crash: 200 requires two bytes.
+        writer.writeString(field: 1, String(repeating: "a", count: 200))
+        expect(
+            writer.data.count == 3 + 200,
+            "a 200-char string must encode as tag + two-byte length + payload"
+        )
+        expect(
+            writer.data[1] == 0xC8 && writer.data[2] == 0x01,
+            "the 200 length must encode as the multi-byte varint C8 01"
+        )
+
+                    userID: "user-uuid",
+                    sessionID: "session-uuid",
+                    requestID: "request-uuid",
+                    ),
+                    debug: false,
+                    referralCode: "",
+                    alwaysWaitScribe: false
+                ),
+                        firstName: "Bartek",
+                        lastName: "Bak",
+                        email: "a@b.c"
+                    ),
+                )
+            ),
+            context: nil,
+            ),
+        )
+        let encoded = request.encoded()
+        var sawInit = false
+        var sawPayload = false
+        var sawCommit = false
+        while let header = reader.nextField() {
+            switch (header.field, header.wire) {
+                var metadataBytes: Data?
+                while let inner = initReader.nextField() {
+                    if inner.field == 1 {
+                        metadataBytes = initReader.readBytes()
+                    } else {
+                        initReader.skip(wire: inner.wire)
+                    }
+                }
+                var userID = ""
+                while let inner = metadataReader.nextField() {
+                    if inner.field == 1 {
+                        userID = metadataReader.readString()
+                    } else {
+                        metadataReader.skip(wire: inner.wire)
+                    }
+                }
+                expect(userID == "user-uuid", "Init.metadata.user_id must round-trip")
+                sawInit = true
+                let payload = reader.readBytes()
+                expect(payload.contains(Data([1, 2, 3])), "AudioPackets items must carry the frame bytes")
+                sawPayload = true
+                expect(reader.readInt() == 1, "commit TRUE must encode as varint 1")
+                sawCommit = true
+            default:
+                reader.skip(wire: header.wire)
+            }
+        }
+        expect(sawInit, "Request.init must be present on the wire")
+        expect(sawPayload, "Request.payload must be present on the wire")
+        expect(sawCommit, "Request.commit must be present on the wire")
+    }
+
+        func submessage(_ fields: [(Int, Int, Data)]) -> Data {
+            for (field, wire, payload) in fields {
+                writer.writeTag(field: field, wire: wire)
+                writer.writeVarint(UInt64(payload.count))
+                writer.writeRawBytes(payload)
+            }
+            return writer.data
+        }
+        func transcription(plaintext: String) -> Data {
+            writer.writeString(field: 2, plaintext)
+            return writer.data
+        }
+        func text(_ content: String) -> Data {
+            writer.writeString(field: 1, content)
+            return writer.data
+        }
+        let output = transcription(plaintext: "Hello there")
+        resultWriter.writeVarint(UInt64(output.count))
+        resultWriter.writeRawBytes(output)
+        let state = submessage([
+        ])
+        heartbeatWriter.writeFloat(field: 1, 2.5)
+        heartbeatWriter.writeBool(field: 2, true)
+        for (field, payload) in [(1, resultWriter.data), (2, state), (4, heartbeatWriter.data)] {
+            responseWriter.writeVarint(UInt64(payload.count))
+            responseWriter.writeRawBytes(payload)
+        }
+
+            preconditionFailure("the crafted Response must decode")
+        }
+        expect(
+            response.result?.output?.plaintext == "Hello there",
+            "Result.output.plaintext must decode"
+        )
+        expect(
+            "Result.status must decode"
+        )
+        expect(
+            response.state?.formattedText == "Hello there friend",
+            "State.formatted_text must decode"
+        )
+        expect(
+            response.heartbeat?.audioReceivedSeconds == 2.5,
+            "Heartbeat.audio_received_seconds must decode as a float"
+        )
+        expect(
+            response.heartbeat?.commitAck == true,
+            "Heartbeat.commit_ack must decode"
+        )
+    }
+
+        let message = Data((0..<64).map { UInt8($0) })
+        expect(
+            frame.count == 5 + message.count,
+            "a frame adds exactly the five-byte prefix"
+        )
+        expect(frame[0] == 0, "the compression flag must stay identity")
+        expect(frame[1] == 0 && frame[2] == 0 && frame[3] == 0 && frame[4] == 64, "the length must be big-endian")
+
+        parser.append(frame.prefix(3))
+        expect(parser.nextMessage() == nil, "a partial prefix must not yield a message")
+        parser.append(frame.dropFirst(3))
+        expect(parser.nextMessage() == message, "a split frame must reassemble")
+
+        expect(burstParser.nextMessage() == Data("one".utf8), "the first queued frame must come out first")
+        expect(burstParser.nextMessage() == Data("two".utf8), "the second queued frame must come out second")
+        expect(burstParser.nextMessage() == nil, "the parser must drain to empty")
+    }
+
+        expect(all.count == 105, "the catalog must carry every selectable language")
+        expect(
+            Set(all.map(\.code)).count == all.count,
+            "language codes must be unique"
+        )
+        expect(
+            Set(all.map(\.protoValue)).count == all.count,
+            "proto values must be unique"
+        )
+        expect(
+            all.allSatisfy { (1...106).contains($0.protoValue) },
+        )
+        func value(_ code: String) -> Int? {
+        }
+        expect(value("en") == 1, "en must map to ENGLISH_US")
+        expect(value("engb") == 2, "engb must map to ENGLISH_UK")
+        expect(value("zhcn") == 3, "zhcn must map to CHINESE_SIMPLIFIED")
+        expect(value("zh") == 4, "zh must map to CHINESE_TRADITIONAL")
+        expect(value("pl") == 13, "pl must map to POLISH")
+        expect(value("hien") == 21, "hien must map to HINGLISH")
+        expect(value("yue") == 103, "yue must map to CANTONESE")
+        expect(value("dech") == 104, "dech must map to GERMAN_SWISS")
+        expect(value("enca") == 105, "enca must map to ENGLISH_CA")
+        expect(
+            "unknown codes must not resolve"
+        )
+        expect(
+                == ["pl", "en"],
+            "normalization drops unknowns and duplicates while keeping order"
+        )
+        expect(
+            "an empty selection behaves as English"
+        )
+        expect(
+            "proto values must follow the selection order"
+        )
+        expect(
+            "a single selection summarizes to its name"
+        )
+        expect(
+            "multiple selections count the extras"
+        )
+        expect(
+            all.first?.code == "en",
+            "English (US) must lead the picker"
+        )
+    }
+
+        let audio = Data([1, 2, 3])
+            audioData: audio,
+            accessToken: "token",
+            sessionID: "s",
+            transcriptEntityUUID: "e",
+            languages: ["en", "pl"]
+        )
+        guard let body = request.httpBody,
+              let object = (try? JSONSerialization.jsonObject(with: body))
+                  as? [String: Any],
+              let inner = object["request"] as? [String: Any] else {
+            preconditionFailure("request body must decode")
+        }
+        expect(
+            (inner["language"] as? [String]) == ["en", "pl"],
+            "the HTTP body must carry the selected language codes in order"
+        )
+    }
+
+        expect(clean.words == ["Bartek Bak", "Stremio", "qBittorrent"], "phrases trim and keep order")
+        expect(clean.isValid, "a well-formed list is valid")
+
+        expect(empty.words.isEmpty && empty.isValid, "blank input is a valid empty dictionary")
+
+        expect(deduped.isValid, "duplicates are not a formatting error")
+
+        for malformed in ["a,,b", "a, b,", ",a", "a , , b"] {
+            expect(!parsed.isValid, "'\(malformed)' must be flagged invalid")
+        }
+
+        expect(!multiline.isValid, "a phrase spanning lines must be flagged invalid")
+
+        )
+
+                .map { "word\($0)" }
+                .joined(separator: ", ")
+        )
+        expect(!tooMany.isValid, "dictionaries past the entry limit must be flagged invalid")
+        expect(
+            "oversized input parses fully but never persists while invalid"
+        )
+    }
+
+            audioData: Data([1, 2, 3]),
+            accessToken: "token",
+            sessionID: "s",
+            transcriptEntityUUID: "e",
+            languages: ["en"],
+            dictionary: ["Bartek Bak", "Kumo Kit"]
+        )
+        guard let body = request.httpBody,
+              let object = (try? JSONSerialization.jsonObject(with: body))
+                  as? [String: Any],
+              let inner = object["request"] as? [String: Any],
+              let context = inner["context"] as? [String: Any] else {
+            preconditionFailure("request body must decode")
+        }
+        expect(
+            (context["dictionary_context"] as? [String]) == ["Bartek Bak", "Kumo Kit"],
+            "the HTTP body must carry the dictionary in the captured field"
+        )
+    }
+
+                firstName: "Bartek",
+                lastName: "Bak",
+                email: "a@b.c"
+            ),
+                dictionaryPersonal: ["Tauri", "shadcn"]
+            )
+        )
+        preferences.encode(to: &writer)
+        var vocabularyBytes: Data?
+        while let header = reader.nextField() {
+            if header.field == 3 {
+                vocabularyBytes = reader.readBytes()
+            } else {
+                reader.skip(wire: header.wire)
+            }
+        }
+        guard let vocabularyBytes else {
+            preconditionFailure("Preferences.vocabulary must be present on the wire")
+        }
+        let vocabularyText = String(
+            data: vocabularyBytes,
+            encoding: .utf8
+        ) ?? ""
+        expect(
+            vocabularyText.contains("Tauri") && vocabularyText.contains("shadcn"),
+            "the vocabulary message must carry every dictionary phrase"
+        )
+            languages: [],
+            vocabulary: nil
+        )
+        empty.encode(to: &emptyWriter)
+        expect(
+            emptyWriter.data.isEmpty,
+            "an empty preferences message must stay absent-able"
         )
     }
 
