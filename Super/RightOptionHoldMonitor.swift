@@ -228,6 +228,18 @@ final class RightOptionHoldMonitor {
               monitorsAreInstalled,
               state.isEnabled else { return }
 
+        // Escape discards the whole dictation — capture (held or
+        // latched/hands-free) or an in-flight transcription — unless
+        // Escape itself is the dictation shortcut.
+        if type == .keyDown,
+           keyCode == UInt16(kVK_Escape),
+           keyCode != shortcut.keyCode,
+           !isARepeat {
+            SuperLog.info("Dictate discarded; reason=escape")
+            cancelUntilRelease()
+            return
+        }
+
         if type == .flagsChanged {
             updateModifierTracking(keyCode: keyCode, flags: flags)
         }

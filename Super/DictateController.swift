@@ -671,6 +671,25 @@ final class DictateController {
             guard !transcript.trimmingCharacters(in: .whitespacesAndNewlines)
                 .isEmpty else {
             }
+            // Guard against server-side stream garbling (observed
+            // 2026-09-20: healthy streams returning fragments like
+            // "wait, wait, wait" for full sentences): slower than ~4
+            // characters per second of VAD-trimmed speech is implausible,
+            // so cross-check once via the HTTP path, which was clean
+            // throughout the incident. A false positive only costs one
+            // slow retry; a true positive saves a silently wrong paste.
+            let speechSeconds = preparedAudio.processedDuration
+            if speechSeconds > 4,
+               Double(transcript.count) < speechSeconds * 4 {
+                SuperLog.warning(
+                )
+                return try await DictateTranscriptionClient.transcribe(
+                    audioData: preparedAudio.data,
+                    format: preparedAudio.format,
+                    mimeType: preparedAudio.mimeType,
+                    configuration: configuration
+                )
+            }
             return transcript
         } catch is CancellationError {
             throw CancellationError()

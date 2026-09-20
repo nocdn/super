@@ -614,7 +614,7 @@ private struct DictateSettingsView: View {
                     set: { appState.setDictateEnabled($0) }
                 ),
                 title: "Enable Dictate",
-                subtitle: "Hold \(shortcutPreferences.shortcut.displayString) to record. Release and press it again immediately to keep recording, then press once more to transcribe and insert."
+                subtitle: "Hold \(shortcutPreferences.shortcut.displayString) to record. Release and press it again immediately to keep recording, then press once more to transcribe and insert. Press Escape to discard."
             )
             .disabled(!appState.featurePermissionsGranted && !appState.dictateEnabled)
 
