@@ -288,19 +288,10 @@ final class DictateController {
         }
         let disableFormatting = DictatePreferences.shared.currentModelID
         let languageProtoValues = DictatePreferences.shared
-        let focusedApp = NSWorkspace.shared.frontmostApplication
-            .flatMap { application -> (name: String, bundleID: String)? in
-                guard let name = application.localizedName,
-                      let bundleID = application.bundleIdentifier,
-                      !name.isEmpty, !bundleID.isEmpty else {
-                    return nil
-                }
-                return (name: name, bundleID: bundleID)
-            }
             session: session,
             disableFormatting: disableFormatting,
             languages: languageProtoValues,
-            focusedApp: focusedApp
+            )
         )
     }
 
@@ -381,7 +372,7 @@ final class DictateController {
         // of orphaning an upload the server would wait on until timeout.
         let liveUpload = assemblyAILiveUpload
         assemblyAILiveUpload = nil
-        guard shouldProcess, let configuration else {
+        guard shouldProcess, var configuration else {
             liveUpload?.cancel()
             audioCapture.stopAndDiscard()
             pillPresenter.dismiss()
@@ -437,6 +428,12 @@ final class DictateController {
             SuperLog.info(
             )
         } else {
+        }
+        // Snapshot the focused window/field while it still has focus; the
+        // HTTP fallback sends this as the formatter's context. Full text
+        // only when the user opted into "Share window context" — otherwise
+        // just the frontmost app identity, never any window text.
+            )
         }
         startTranscription(
             recording: recording,

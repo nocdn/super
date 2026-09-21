@@ -1771,6 +1771,149 @@ private enum DictateNetworkingTests {
         )
     }
 
+            value: "hello world",
+            selectedRange: CFRangeMake(6, 5)
+        )
+        expect(middle.contents == "hello world", "contents keeps the full value")
+        expect(middle.before == "hello ", "before covers the head")
+        expect(middle.selected == "world", "selected covers the range")
+        expect(middle.after == "", "after covers the tail")
+
+        expect(
+            none.before == "abc" && none.selected.isEmpty && none.after.isEmpty,
+            "a missing selection treats the value as leading text"
+        )
+
+            value: "abc",
+            selectedRange: CFRangeMake(1, 0)
+        )
+        expect(
+            emptySelection.before == "a" && emptySelection.after == "bc",
+            "a zero-length range splits at the cursor"
+        )
+
+            value: "hi",
+            selectedRange: CFRangeMake(50, 90)
+        )
+        expect(
+            stale.before == "hi" && stale.selected.isEmpty && stale.after.isEmpty,
+            "stale out-of-bounds ranges clamp instead of crashing"
+        )
+
+            value: "hi",
+            selectedRange: CFRangeMake(-4, 1)
+        )
+        expect(
+            negative.before.isEmpty && negative.selected == "h" && negative.after == "i",
+            "negative ranges clamp to the string bounds"
+        )
+    }
+
+            appName: "OpenCode",
+            appBundleID: "ai.opencode.desktop",
+            windowTitle: "Notes",
+            textboxContents: "Dear team, hello",
+            beforeText: "Dear team, ",
+            selectedText: "hello",
+            afterText: "",
+            contentText: "Meeting notes\nDear team, hello"
+        )
+            audioData: Data([1, 2, 3]),
+            accessToken: "token",
+            sessionID: "s",
+            transcriptEntityUUID: "e",
+            languages: ["en"],
+            dictionary: [],
+            context: context
+        )
+        guard let body = request.httpBody,
+              let object = (try? JSONSerialization.jsonObject(with: body))
+                  as? [String: Any],
+              let inner = object["request"] as? [String: Any],
+              let requestContext = inner["context"] as? [String: Any],
+              let app = requestContext["app"] as? [String: Any],
+              let textbox = requestContext["textbox_contents"] as? [String: Any] else {
+            preconditionFailure("request body must decode")
+        }
+        expect(
+            app["name"] as? String == "OpenCode"
+                && app["bundle_id"] as? String == "ai.opencode.desktop",
+            "the HTTP body must carry the focused app"
+        )
+        expect(
+            (requestContext["ax_context"] as? [String])?.contains("Notes") == true,
+            "the HTTP body must carry the window title as AX context"
+        )
+        expect(
+            textbox["contents"] as? String == "Dear team, hello"
+                && textbox["beforeText"] as? String == "Dear team, "
+                && textbox["selectedText"] as? String == "hello",
+            "the HTTP body must carry the textbox split"
+        )
+        expect(
+            requestContext["content_text"] as? String
+                == "Meeting notes\nDear team, hello",
+            "the HTTP body must carry the window text"
+        )
+
+            audioBase64: "QUJD",
+            accessToken: "secret-token-value",
+            sessionID: "s",
+            transcriptEntityUUID: "e",
+            languages: ["en"],
+            dictionary: [],
+            context: context
+        )
+        expect(
+            !description.contains("Meeting notes"),
+            "window text must not survive redaction"
+        )
+        expect(
+            !description.contains("Dear team"),
+            "textbox text must not survive redaction"
+        )
+        expect(
+            !description.contains("secret-token-value"),
+            "the access token must not survive redaction"
+        )
+        expect(
+            description.contains("<30 chars>"),
+            "redacted fields keep their lengths for wire-format diffing"
+        )
+    }
+
+    /// Pins the default-off behavior: with no context snapshot, the wire
+    /// body carries no window text — only placeholders.
+            audioData: Data([1, 2, 3]),
+            accessToken: "token",
+            sessionID: "s",
+            transcriptEntityUUID: "e",
+            languages: ["en"],
+            dictionary: []
+        )
+        guard let body = request.httpBody,
+              let object = (try? JSONSerialization.jsonObject(with: body))
+                  as? [String: Any],
+              let inner = object["request"] as? [String: Any],
+              let requestContext = inner["context"] as? [String: Any],
+              let textbox = requestContext["textbox_contents"] as? [String: Any] else {
+            preconditionFailure("request body must decode")
+        }
+        expect(
+            requestContext["content_text"] as? String == "",
+            "default requests must send no window text"
+        )
+        expect(
+            textbox["contents"] as? String == ""
+                && textbox["beforeText"] as? String == "",
+            "default requests must send no textbox text"
+        )
+        expect(
+            (requestContext["ax_context"] as? [Any])?.isEmpty == true,
+            "default requests must send no AX context"
+        )
+    }
+
     private static func assertHTTPError(
         statusCode: Int,
         code expectedCode: String,

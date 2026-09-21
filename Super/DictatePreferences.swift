@@ -387,6 +387,7 @@ nonisolated struct DictateProviderConfiguration: Sendable {
     let provider: DictateProvider
     let modelID: String
     let apiKey: String
+    /// user opted into "Share window context" at key-release time.
 
     init(provider: DictateProvider, modelID: String, apiKey: String) {
         self.provider = provider
@@ -444,6 +445,13 @@ final class DictatePreferences: ObservableObject {
             defaults.set(
                 parakeetOfflineFallback,
                 forKey: PreferenceKey.parakeetOfflineFallback
+            )
+        }
+    }
+    /// (the formatter's LLM context). Off by default; when off, only the
+    /// frontmost app identity goes out and no window text ever leaves.
+        didSet {
+            defaults.set(
             )
         }
     }
@@ -545,6 +553,7 @@ final class DictatePreferences: ObservableObject {
         parakeetOfflineFallback = defaults.object(
             forKey: PreferenceKey.parakeetOfflineFallback
         ) as? Bool ?? true
+        ) as? Bool ?? false
         let storedLastOnline = DictateProvider(
             rawValue: defaults.string(forKey: PreferenceKey.lastOnlineProvider) ?? ""
         )

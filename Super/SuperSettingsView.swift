@@ -773,6 +773,10 @@ private struct DictateSettingsView: View {
                         style: .plain,
                     )
                 }
+
+                SwitchSettingRow(
+                    title: "Share window context",
+                )
             }
             }
 

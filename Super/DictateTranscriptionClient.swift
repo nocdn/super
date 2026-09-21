@@ -381,7 +381,8 @@ nonisolated enum DictateTranscriptionClient {
                 }
                 }
                     audioData: audioData,
-                    modelID: modelID
+                    modelID: modelID,
+                    context: configuration.llmContext
                 )
             case .localParakeet:
                 guard modelID == DictateProviderCatalog.parakeetLocal.id else {
@@ -520,7 +521,7 @@ nonisolated enum DictateTranscriptionClient {
     /// token/audio redaction) so the wire format can be diffed against a
     /// capture of the real app.
         audioData: Data,
-        modelID: String
+        modelID: String,
     ) async throws -> String {
         let (languages, dictionary) = await MainActor.run {
             (
@@ -534,7 +535,8 @@ nonisolated enum DictateTranscriptionClient {
             sessionID: sessionID,
             transcriptEntityUUID: transcriptEntityUUID,
             languages: languages,
-            dictionary: dictionary
+            dictionary: dictionary,
+            context: context
         )
             firstRequest,
             audioData: audioData,
@@ -543,7 +545,8 @@ nonisolated enum DictateTranscriptionClient {
             sessionID: sessionID,
             transcriptEntityUUID: transcriptEntityUUID,
             languages: languages,
-            dictionary: dictionary
+            dictionary: dictionary,
+            context: context
         )
         do {
             let startedAt = Date()
@@ -564,7 +567,8 @@ nonisolated enum DictateTranscriptionClient {
                 sessionID: sessionID,
                 transcriptEntityUUID: transcriptEntityUUID,
                 languages: languages,
-                dictionary: dictionary
+                dictionary: dictionary,
+                context: context
             )
                 secondRequest,
                 audioData: audioData,
@@ -573,7 +577,8 @@ nonisolated enum DictateTranscriptionClient {
                 sessionID: sessionID,
                 transcriptEntityUUID: transcriptEntityUUID,
                 languages: languages,
-                dictionary: dictionary
+                dictionary: dictionary,
+                context: context
             )
             let startedAt = Date()
             let (data, http) = try await performWithDiagnostics(
