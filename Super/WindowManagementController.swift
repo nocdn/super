@@ -14,10 +14,20 @@ final class WindowManagementController {
     fileprivate static let floatingTopLeftOffsetX: CGFloat = 130
     fileprivate static let floatingTopLeftOffsetY: CGFloat = 100
 
+    private static let frameConvergencePolicy = WindowFrameConvergencePolicy(
+        tolerance: 1,
+        pollInterval: 0.012,
+        rewriteInterval: 0.1,
+        maximumDuration: 1
+    )
+    private static let enhancedUserInterfaceAttribute = "AXEnhancedUserInterface" as CFString
+
     private var eventHandler: EventHandlerRef?
     private var hotKeys: [WindowManagementAction: EventHotKeyRef] = [:]
     private var isEnabled = false
     private var isShortcutRecording = false
+    private var frameApplicationGeneration: UInt64 = 0
+    private var frameApplication: FrameApplication?
 
     init() {
         SuperLog.info("WindowManagementController initialized")
@@ -79,6 +89,8 @@ final class WindowManagementController {
     }
 
     private func stop() {
+        cancelFrameApplication()
+
         for hotKey in hotKeys.values {
             UnregisterEventHotKey(hotKey)
         }
@@ -142,7 +154,7 @@ final class WindowManagementController {
             return OSStatus(eventNotHandledErr) // eventNotHandledErr is Int in Swift Carbon headers
         }
 
-        DispatchQueue.main.async { [weak self] in
+        DispatchQueue.main.async { @MainActor [weak self] in
             self?.perform(action)
         }
 
@@ -176,10 +188,13 @@ final class WindowManagementController {
         eventHandler = installedHandler
     }
 
+    @MainActor
     private func perform(_ action: WindowManagementAction) {
         guard isEnabled else {
             return
         }
+
+        cancelFrameApplication()
 
         guard AXIsProcessTrusted() else {
             SuperLog.error("window management shortcut ignored because Accessibility permission is not granted; shortcut=\(action.shortcutDescription)")
@@ -213,9 +228,16 @@ final class WindowManagementController {
 
         SuperLog.info("window management shortcut handling; shortcut=\(action.shortcutDescription); app=\(target.appName); currentFrame=\(Self.describe(currentFrame)); targetFrame=\(Self.describe(targetFrame)); screenFrameIgnoringDock=\(Self.describe(screenFrame))")
 
-        _ = setFrame(targetFrame, for: target.window, reason: action.logName, appName: target.appName)
+        beginFrameApplication(
+            targetFrame,
+            currentFrame: currentFrame,
+            target: target,
+            reason: action.logName,
+            generation: frameApplicationGeneration
+        )
     }
 
+    @MainActor
     private func focusedWindowTarget() -> FocusedWindowTarget? {
         guard let app = NSWorkspace.shared.frontmostApplication else {
             return nil
@@ -232,11 +254,13 @@ final class WindowManagementController {
         }
 
         return FocusedWindowTarget(
+            application: appElement,
             window: window,
             appName: app.localizedName ?? "unknown"
         )
     }
 
+    @MainActor
     private func systemWideFocusedWindowTarget() -> FocusedWindowTarget? {
         let systemWideElement = AXUIElementCreateSystemWide()
         guard let appElement = copyElementAttribute(systemWideElement, kAXFocusedApplicationAttribute as CFString),
@@ -253,9 +277,10 @@ final class WindowManagementController {
         }
 
         let appName = NSRunningApplication(processIdentifier: pid)?.localizedName ?? "unknown"
-        return FocusedWindowTarget(window: window, appName: appName)
+        return FocusedWindowTarget(application: appElement, window: window, appName: appName)
     }
 
+    @MainActor
     private func copyElementAttribute(_ element: AXUIElement, _ attribute: CFString) -> AXUIElement? {
         var value: CFTypeRef?
         let error = AXUIElementCopyAttributeValue(element, attribute, &value)
@@ -272,6 +297,7 @@ final class WindowManagementController {
         return (value as! AXUIElement)
     }
 
+    @MainActor
     private func frame(of window: AXUIElement) -> CGRect? {
         guard let position = cgPointAttribute(window, kAXPositionAttribute as CFString),
               let size = cgSizeAttribute(window, kAXSizeAttribute as CFString)
@@ -282,6 +308,7 @@ final class WindowManagementController {
         return CGRect(origin: position, size: size)
     }
 
+    @MainActor
     private func cgPointAttribute(_ element: AXUIElement, _ attribute: CFString) -> CGPoint? {
         var value: CFTypeRef?
         let error = AXUIElementCopyAttributeValue(element, attribute, &value)
@@ -306,6 +333,7 @@ final class WindowManagementController {
         return point
     }
 
+    @MainActor
     private func cgSizeAttribute(_ element: AXUIElement, _ attribute: CFString) -> CGSize? {
         var value: CFTypeRef?
         let error = AXUIElementCopyAttributeValue(element, attribute, &value)
@@ -330,6 +358,7 @@ final class WindowManagementController {
         return size
     }
 
+    @MainActor
     private func isMinimized(_ window: AXUIElement) -> Bool {
         var value: CFTypeRef?
         let error = AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &value)
@@ -341,6 +370,7 @@ final class WindowManagementController {
         return (value as? Bool) ?? false
     }
 
+    @MainActor
     private func isAttributeSettable(_ element: AXUIElement, _ attribute: CFString) -> Bool {
         var settable = DarwinBoolean(false)
         let error = AXUIElementIsAttributeSettable(element, attribute, &settable)
@@ -353,7 +383,250 @@ final class WindowManagementController {
         return settable.boolValue
     }
 
-    private func setFrame(_ frame: CGRect, for window: AXUIElement, reason: String, appName: String) -> Bool {
+    @MainActor
+    private func beginFrameApplication(
+        _ frame: CGRect,
+        currentFrame: CGRect,
+        target: FocusedWindowTarget,
+        reason: String,
+        generation: UInt64
+    ) {
+        guard generation == frameApplicationGeneration else { return }
+
+        // Chromium animates AX geometry writes while this app-level mode is enabled,
+        // exposing intermediate frames that leave the window short or misplaced.
+        let originalEnhancedUserInterfaceValue = disableEnhancedUserInterfaceIfNeeded(for: target)
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        let writeSucceeded = writeInitialFrame(
+            frame,
+            to: target.window,
+            reason: reason,
+            appName: target.appName
+        )
+        frameApplication = FrameApplication(
+            target: target,
+            targetFrame: frame,
+            reason: reason,
+            generation: generation,
+            startedAt: startedAt,
+            originalEnhancedUserInterfaceValue: originalEnhancedUserInterfaceValue,
+            stage: .initial(currentFrame: currentFrame, writeSucceeded: writeSucceeded)
+        )
+
+        if let observedFrame = self.frame(of: target.window),
+           Self.frameConvergencePolicy.evaluateTarget(
+               observedFrame: observedFrame,
+               targetFrame: frame,
+               afterPreviousMatch: false
+           ) == .needsConfirmation {
+            beginStabilizing(observedFrame: observedFrame)
+            return
+        }
+
+        scheduleFrameApplicationPoll(generation: generation)
+    }
+
+    @MainActor
+    private func scheduleFrameApplicationPoll(generation: UInt64) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.frameConvergencePolicy.pollInterval) { @MainActor [weak self] in
+            self?.pollFrameApplication(generation: generation)
+        }
+    }
+
+    @MainActor
+    private func pollFrameApplication(generation: UInt64) {
+        guard isEnabled,
+              generation == frameApplicationGeneration,
+              var application = frameApplication,
+              application.generation == generation
+        else { return }
+
+        let observedFrame = frame(of: application.target.window)
+        let now = ProcessInfo.processInfo.systemUptime
+
+        switch application.stage {
+        case let .initial(currentFrame, writeSucceeded):
+            if let observedFrame,
+               Self.frameConvergencePolicy.evaluateTarget(
+                   observedFrame: observedFrame,
+                   targetFrame: application.targetFrame,
+                   afterPreviousMatch: false
+               ) == .needsConfirmation {
+                beginStabilizing(observedFrame: observedFrame)
+                return
+            }
+
+            let phases = WindowFrameFallbackPlan.phases(
+                from: observedFrame ?? currentFrame,
+                to: application.targetFrame,
+                tolerance: Self.frameConvergencePolicy.tolerance
+            )
+            SuperLog.info("window management initial frame write did not settle immediately; reason=\(application.reason); app=\(application.target.appName); requestedFrame=\(Self.describe(application.targetFrame)); resultingFrame=\(Self.describe(observedFrame)); initialWriteSucceeded=\(writeSucceeded); fallbackPhases=\(phases.count)")
+            application.stage = .fallback(
+                phases: phases,
+                phaseIndex: 0,
+                writtenAt: now,
+                writeCount: 0,
+                lastWriteSucceeded: true
+            )
+            frameApplication = application
+            advanceFallback(observedFrame: observedFrame)
+
+        case let .fallback(phases, phaseIndex, writtenAt, writeCount, lastWriteSucceeded):
+            let phase = phases[phaseIndex]
+            switch Self.frameConvergencePolicy.evaluate(
+                observedFrame: observedFrame,
+                phase: phase,
+                elapsed: now - application.startedAt,
+                elapsedSinceWrite: now - writtenAt
+            ) {
+            case .converged:
+                application.stage = .fallback(
+                    phases: phases,
+                    phaseIndex: phaseIndex + 1,
+                    writtenAt: writtenAt,
+                    writeCount: writeCount,
+                    lastWriteSucceeded: lastWriteSucceeded
+                )
+                frameApplication = application
+                advanceFallback(observedFrame: observedFrame)
+
+            case .poll:
+                scheduleFrameApplicationPoll(generation: generation)
+
+            case .rewrite:
+                let writeSucceeded = write(
+                    phase.mutation,
+                    to: application.target.window,
+                    reason: application.reason,
+                    appName: application.target.appName
+                )
+                SuperLog.info("window management fallback phase has not settled; reason=\(application.reason); app=\(application.target.appName); phase=\(phaseIndex + 1)/\(phases.count); resultingFrame=\(Self.describe(observedFrame)); writes=\(writeCount + 1); previousWriteSucceeded=\(lastWriteSucceeded); retrying=true")
+                application.stage = .fallback(
+                    phases: phases,
+                    phaseIndex: phaseIndex,
+                    writtenAt: now,
+                    writeCount: writeCount + 1,
+                    lastWriteSucceeded: writeSucceeded
+                )
+                frameApplication = application
+                scheduleFrameApplicationPoll(generation: generation)
+
+            case .exhausted:
+                exhaustFrameApplication(observedFrame: observedFrame)
+            }
+
+        case .stabilizing:
+            switch Self.frameConvergencePolicy.evaluateTarget(
+                observedFrame: observedFrame,
+                targetFrame: application.targetFrame,
+                afterPreviousMatch: true
+            ) {
+            case .stable:
+                guard let observedFrame else { return }
+                finishFrameApplication(observedFrame: observedFrame)
+
+            case .mismatch:
+                guard now - application.startedAt < Self.frameConvergencePolicy.maximumDuration else {
+                    exhaustFrameApplication(observedFrame: observedFrame)
+                    return
+                }
+
+                let phases = WindowFrameFallbackPlan.phases(
+                    from: observedFrame ?? application.targetFrame,
+                    to: application.targetFrame,
+                    tolerance: Self.frameConvergencePolicy.tolerance
+                )
+                SuperLog.info("window management target frame changed during stability confirmation; reason=\(application.reason); app=\(application.target.appName); resultingFrame=\(Self.describe(observedFrame)); restartingFallback=true")
+                application.stage = .fallback(
+                    phases: phases,
+                    phaseIndex: 0,
+                    writtenAt: now,
+                    writeCount: 0,
+                    lastWriteSucceeded: true
+                )
+                frameApplication = application
+                advanceFallback(observedFrame: observedFrame)
+
+            case .needsConfirmation:
+                scheduleFrameApplicationPoll(generation: generation)
+            }
+        }
+    }
+
+    @MainActor
+    private func advanceFallback(observedFrame: CGRect?) {
+        guard var application = frameApplication,
+              case .fallback(let phases, var phaseIndex, _, _, _) = application.stage
+        else { return }
+
+        let elapsed = ProcessInfo.processInfo.systemUptime - application.startedAt
+        if elapsed >= Self.frameConvergencePolicy.maximumDuration {
+            if let observedFrame,
+               Self.frameConvergencePolicy.framesMatch(observedFrame, application.targetFrame) {
+                beginStabilizing(observedFrame: observedFrame)
+            } else {
+                exhaustFrameApplication(observedFrame: observedFrame)
+            }
+            return
+        }
+
+        while phaseIndex < phases.count,
+              let frame = observedFrame,
+              phases[phaseIndex].isSatisfied(
+                  by: frame,
+                  tolerance: Self.frameConvergencePolicy.tolerance
+              ) {
+            phaseIndex += 1
+        }
+
+        guard phaseIndex < phases.count else {
+            if let observedFrame,
+               Self.frameConvergencePolicy.framesMatch(observedFrame, application.targetFrame) {
+                beginStabilizing(observedFrame: observedFrame)
+            } else {
+                exhaustFrameApplication(observedFrame: observedFrame)
+            }
+            return
+        }
+
+        let phase = phases[phaseIndex]
+        let writeSucceeded = write(
+            phase.mutation,
+            to: application.target.window,
+            reason: application.reason,
+            appName: application.target.appName
+        )
+        let writtenAt = ProcessInfo.processInfo.systemUptime
+        application.stage = .fallback(
+            phases: phases,
+            phaseIndex: phaseIndex,
+            writtenAt: writtenAt,
+            writeCount: 1,
+            lastWriteSucceeded: writeSucceeded
+        )
+        frameApplication = application
+        scheduleFrameApplicationPoll(generation: application.generation)
+    }
+
+    @MainActor
+    private func beginStabilizing(observedFrame: CGRect) {
+        guard var application = frameApplication,
+              Self.frameConvergencePolicy.framesMatch(observedFrame, application.targetFrame)
+        else { return }
+
+        application.stage = .stabilizing
+        frameApplication = application
+        scheduleFrameApplicationPoll(generation: application.generation)
+    }
+
+    @MainActor
+    private func writeInitialFrame(
+        _ frame: CGRect,
+        to window: AXUIElement,
+        reason: String,
+        appName: String
+    ) -> Bool {
         var size = frame.size
         var position = frame.origin
 
@@ -366,28 +639,164 @@ final class WindowManagementController {
 
         let initialSizeError = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue)
         let positionError = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, positionValue)
-        // macOS constrains a size write to the window's current screen position.
-        // Reapply it after moving so the complete target frame fits on the first action.
         let finalSizeError = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue)
 
         guard initialSizeError == .success,
               positionError == .success,
               finalSizeError == .success
         else {
-            SuperLog.error("window management could not set focused window frame; reason=\(reason); app=\(appName); targetFrame=\(Self.describe(frame)); initialSizeError=\(initialSizeError.rawValue); positionError=\(positionError.rawValue); finalSizeError=\(finalSizeError.rawValue)")
+            SuperLog.warning("window management frame write returned an error; reason=\(reason); app=\(appName); targetFrame=\(Self.describe(frame)); initialSizeError=\(initialSizeError.rawValue); positionError=\(positionError.rawValue); finalSizeError=\(finalSizeError.rawValue)")
             return false
         }
 
-        let resultingFrame = self.frame(of: window)
-        let resultingFrameDescription: String
-        if let resultingFrame {
-            resultingFrameDescription = Self.describe(resultingFrame)
-        } else {
-            resultingFrameDescription = "unreadable"
+        return true
+    }
+
+    @MainActor
+    private func write(
+        _ mutation: WindowFrameMutation,
+        to window: AXUIElement,
+        reason: String,
+        appName: String
+    ) -> Bool {
+        let attribute: CFString
+        let value: AXValue?
+
+        switch mutation {
+        case var .size(size):
+            attribute = kAXSizeAttribute as CFString
+            value = AXValueCreate(.cgSize, &size)
+
+        case var .position(position):
+            attribute = kAXPositionAttribute as CFString
+            value = AXValueCreate(.cgPoint, &position)
         }
 
-        SuperLog.info("window management applied frame; reason=\(reason); app=\(appName); requestedFrame=\(Self.describe(frame)); resultingFrame=\(resultingFrameDescription)")
+        guard let value else {
+            SuperLog.error("window management could not create AX fallback value; reason=\(reason); app=\(appName); mutation=\(String(describing: mutation))")
+            return false
+        }
+
+        let error = AXUIElementSetAttributeValue(window, attribute, value)
+        guard error == .success else {
+            SuperLog.warning("window management fallback write returned an error; reason=\(reason); app=\(appName); mutation=\(String(describing: mutation)); error=\(error.rawValue)")
+            return false
+        }
+
         return true
+    }
+
+    @MainActor
+    private func disableEnhancedUserInterfaceIfNeeded(
+        for target: FocusedWindowTarget
+    ) -> Bool? {
+        var value: CFTypeRef?
+        let readError = AXUIElementCopyAttributeValue(
+            target.application,
+            Self.enhancedUserInterfaceAttribute,
+            &value
+        )
+
+        if readError == .attributeUnsupported || readError == .noValue {
+            return nil
+        }
+        guard readError == .success else {
+            SuperLog.warning("window management could not read AXEnhancedUserInterface; app=\(target.appName); error=\(readError.rawValue)")
+            return nil
+        }
+        guard let originalValue = (value as? NSNumber)?.boolValue else {
+            SuperLog.warning("window management read an invalid AXEnhancedUserInterface value; app=\(target.appName)")
+            return nil
+        }
+        guard originalValue else {
+            return nil
+        }
+
+        let setError = AXUIElementSetAttributeValue(
+            target.application,
+            Self.enhancedUserInterfaceAttribute,
+            kCFBooleanFalse
+        )
+        guard setError == .success else {
+            SuperLog.warning("window management could not temporarily disable AXEnhancedUserInterface; app=\(target.appName); error=\(setError.rawValue)")
+            return nil
+        }
+
+        SuperLog.info("window management temporarily disabled AXEnhancedUserInterface; app=\(target.appName)")
+        return originalValue
+    }
+
+    @MainActor
+    private func finishFrameApplication(observedFrame: CGRect) {
+        guard let application = frameApplication,
+              application.generation == frameApplicationGeneration
+        else { return }
+
+        let elapsedMilliseconds = (ProcessInfo.processInfo.systemUptime - application.startedAt) * 1_000
+        SuperLog.info("window management applied frame; reason=\(application.reason); app=\(application.target.appName); requestedFrame=\(Self.describe(application.targetFrame)); resultingFrame=\(Self.describe(observedFrame)); elapsedMs=\(String(format: "%.1f", elapsedMilliseconds))")
+        endFrameApplication(application)
+    }
+
+    @MainActor
+    private func exhaustFrameApplication(observedFrame: CGRect?) {
+        guard let application = frameApplication,
+              application.generation == frameApplicationGeneration
+        else { return }
+
+        let elapsedMilliseconds = (ProcessInfo.processInfo.systemUptime - application.startedAt) * 1_000
+        SuperLog.error("window management frame did not converge; reason=\(application.reason); app=\(application.target.appName); requestedFrame=\(Self.describe(application.targetFrame)); resultingFrame=\(Self.describe(observedFrame)); elapsedMs=\(String(format: "%.1f", elapsedMilliseconds))")
+        endFrameApplication(application)
+    }
+
+    @MainActor
+    private func endFrameApplication(_ application: FrameApplication) {
+        frameApplication = nil
+        restoreEnhancedUserInterface(for: application)
+        frameApplicationGeneration &+= 1
+    }
+
+    @MainActor
+    private func cancelFrameApplication() {
+        if let application = frameApplication {
+            frameApplication = nil
+            restoreEnhancedUserInterface(for: application)
+        }
+        frameApplicationGeneration &+= 1
+    }
+
+    @MainActor
+    private func restoreEnhancedUserInterface(for application: FrameApplication) {
+        guard let originalValue = application.originalEnhancedUserInterfaceValue else { return }
+
+        var currentValue: CFTypeRef?
+        let readError = AXUIElementCopyAttributeValue(
+            application.target.application,
+            Self.enhancedUserInterfaceAttribute,
+            &currentValue
+        )
+        if readError == .success,
+           let currentValue = (currentValue as? NSNumber)?.boolValue,
+           currentValue == originalValue {
+            SuperLog.info("window management found AXEnhancedUserInterface already restored; app=\(application.target.appName)")
+            return
+        }
+        if readError != .success {
+            SuperLog.warning("window management could not verify AXEnhancedUserInterface before restoring; app=\(application.target.appName); error=\(readError.rawValue)")
+        } else if (currentValue as? NSNumber) == nil {
+            SuperLog.warning("window management read an invalid AXEnhancedUserInterface value before restoring; app=\(application.target.appName)")
+        }
+
+        let error = AXUIElementSetAttributeValue(
+            application.target.application,
+            Self.enhancedUserInterfaceAttribute,
+            originalValue ? kCFBooleanTrue : kCFBooleanFalse
+        )
+        guard error != .success else {
+            SuperLog.info("window management restored AXEnhancedUserInterface; app=\(application.target.appName)")
+            return
+        }
+
+        SuperLog.warning("window management could not restore AXEnhancedUserInterface; app=\(application.target.appName); generation=\(application.generation); error=\(error.rawValue)")
     }
 
     private func screenFrameIgnoringDock(containing frame: CGRect) -> CGRect {
@@ -447,6 +856,11 @@ final class WindowManagementController {
         )
     }
 
+    private static func describe(_ frame: CGRect?) -> String {
+        guard let frame else { return "unreadable" }
+        return describe(frame)
+    }
+
     fileprivate static func fourCharCode(_ value: String) -> OSType {
         value.utf8.reduce(0) { result, byte in
             (result << 8) + OSType(byte)
@@ -455,8 +869,31 @@ final class WindowManagementController {
 }
 
 private struct FocusedWindowTarget {
+    let application: AXUIElement
     let window: AXUIElement
     let appName: String
+}
+
+private struct FrameApplication {
+    enum Stage {
+        case initial(currentFrame: CGRect, writeSucceeded: Bool)
+        case stabilizing
+        case fallback(
+            phases: [WindowFrameFallbackPhase],
+            phaseIndex: Int,
+            writtenAt: TimeInterval,
+            writeCount: Int,
+            lastWriteSucceeded: Bool
+        )
+    }
+
+    let target: FocusedWindowTarget
+    let targetFrame: CGRect
+    let reason: String
+    let generation: UInt64
+    let startedAt: TimeInterval
+    let originalEnhancedUserInterfaceValue: Bool?
+    var stage: Stage
 }
 
 private struct ScreenLayout {
