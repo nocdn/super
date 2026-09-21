@@ -744,7 +744,7 @@ enum SystemScreenshotService {
         let config = makeStreamConfiguration(
             width: Int((screen.frame.width * scale).rounded()),
             height: Int((screen.frame.height * scale).rounded()),
-            showsCursor: pickerLease.showsSystemCursor
+            showsCursor: AppSettings.shared.pictureIncludesCursor && pickerLease.showsSystemCursor
         )
         return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
     }
@@ -919,7 +919,9 @@ enum SystemScreenshotService {
         showsCursor: Bool,
         pickerLease: ColorPickerCaptureLease? = nil
     ) async throws -> CGImage {
-        let effectiveShowsCursor = pickerLease?.showsSystemCursor ?? showsCursor
+        // A picker lease may suppress the pointer, but must never re-enable it
+        // when the screenshot request excludes it.
+        let effectiveShowsCursor = showsCursor && (pickerLease?.showsSystemCursor ?? true)
         let filter = SCContentFilter(desktopIndependentWindow: window)
         let scale = max(1, CGFloat(filter.pointPixelScale))
         let width = max(1, Int((CGFloat(window.frame.width) * scale).rounded()))
@@ -1235,7 +1237,8 @@ enum SystemScreenshotService {
 
     private static var showsSystemCursor: Bool {
         CapturePointerPolicy.showsSystemCursor(
-            colorPickerIsVisible: ColorPickerSession.shared.isMagnifierVisible
+            colorPickerIsVisible: ColorPickerSession.shared.isMagnifierVisible,
+            includeCursor: AppSettings.shared.pictureIncludesCursor
         )
     }
 

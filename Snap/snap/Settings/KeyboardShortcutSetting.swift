@@ -18,13 +18,19 @@ struct SnapKeyboardShortcutSettingRow: View {
             subtitle: action.subtitle,
             shortcut: settings.shortcut(for: action),
             onRecord: { shortcut in
-                if action == .alternateRecordingFormat,
+                if action == .renamePreview, let shortcut, shortcut.modifiers.isEmpty,
+                   [kVK_Space, kVK_UpArrow, kVK_DownArrow].contains(Int(shortcut.keyCode)) {
+                    return "Reserved for preview or measurement controls."
+                }
+                if action == .alternateRecordingFormat || action == .renamePreview,
                    let shortcut,
                    (shortcut.modifiers == .command
                         && [kVK_ANSI_C, kVK_ANSI_R, kVK_ANSI_S].contains(Int(shortcut.keyCode))
                     || shortcut.modifiers == [.command, .shift]
                         && shortcut.keyCode == UInt32(kVK_ANSI_S)) {
-                    return "Reserved while recording."
+                    return action == .renamePreview
+                        ? "Reserved for measurement controls."
+                        : "Reserved while recording."
                 }
                 if let shortcut, HotkeyManager.isReservedPasteShortcut(shortcut) {
                     return "Reserved for paste."
@@ -60,7 +66,8 @@ struct SnapKeyboardShortcutSettingRow: View {
             },
             onRecordingActiveChange: { isRecording in
                 HotkeyManager.shared.setShortcutRecordingActive(isRecording)
-            }
+            },
+            allowsUnmodifiedKeys: action == .renamePreview
         )
     }
 }

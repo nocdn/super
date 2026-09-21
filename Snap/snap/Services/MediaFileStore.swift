@@ -94,18 +94,21 @@ enum MediaFileStore {
         try copyRecording(sourceURL, to: directory(.downloadsDirectory))
     }
 
-    nonisolated static func copyRecording(_ sourceURL: URL, to folderURL: URL) throws -> URL {
+    nonisolated static func copyRecording(
+        _ sourceURL: URL, to folderURL: URL, fileName: String? = nil
+    ) throws -> URL {
         try withWriteLock {
             let source = sourceURL.standardizedFileURL
             guard FileManager.default.fileExists(atPath: source.path) else {
                 throw StoreError.sourceUnavailable
             }
             let folder = try validatedDirectory(folderURL)
+            let destinationName = fileName ?? source.lastPathComponent
             if source.deletingLastPathComponent().resolvingSymlinksInPath()
-                == folder.resolvingSymlinksInPath() {
+                == folder.resolvingSymlinksInPath(), destinationName == source.lastPathComponent {
                 return source
             }
-            let destination = availableURL(for: folder.appendingPathComponent(source.lastPathComponent))
+            let destination = availableURL(for: folder.appendingPathComponent(destinationName))
             let staging = folder.appendingPathComponent(
                 ".\(destination.lastPathComponent).\(UUID().uuidString).download"
             )
@@ -134,6 +137,81 @@ enum MediaFileStore {
                 )
                 .appendingPathExtension(pathExtension)
             return availableURL(for: preferred)
+        }
+    }
+
+    nonisolated struct PreviewOriginal: Sendable {
+        let url: URL
+        private let identity: Identity
+
+        init(url: URL) throws {
+            self.url = url.standardizedFileURL
+            identity = try Identity(url: url)
+        }
+
+        fileprivate func validate() throws {
+            guard try Identity(url: url) == identity else { throw StoreError.sourceChanged }
+        }
+
+        private struct Identity: Equatable, Sendable {
+            let fileNumber: UInt64
+            let size: UInt64
+            let modified: Date
+
+            init(url: URL) throws {
+                let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+                guard let fileNumber = attributes[.systemFileNumber] as? NSNumber,
+                      let size = attributes[.size] as? NSNumber,
+                      let modified = attributes[.modificationDate] as? Date else {
+                    throw StoreError.sourceUnavailable
+                }
+                self.fileNumber = fileNumber.uint64Value
+                self.size = size.uint64Value
+                self.modified = modified
+            }
+        }
+    }
+
+    /// Publish a completed rename/conversion without overwriting an unrelated
+    /// file. The original is removed only after the new file is safely in place.
+    nonisolated static func savePreviewFile(
+        _ output: URL,
+        original: PreviewOriginal?,
+        to folder: URL,
+        fileName: String,
+        keepOriginal: Bool
+    ) throws -> URL {
+        try withWriteLock {
+            try original?.validate()
+            let folder = try validatedDirectory(folder)
+            let preferred = folder.appendingPathComponent(fileName).standardizedFileURL
+            if let original, original.url == preferred,
+               output.standardizedFileURL == original.url {
+                return original.url
+            }
+            let destination = availableURL(for: preferred)
+            try Task.checkCancellation()
+            if let original, !keepOriginal, output.standardizedFileURL == original.url {
+                try FileManager.default.moveItem(at: original.url, to: destination)
+                return destination
+            }
+
+            let staging = folder.appendingPathComponent(".snap-save-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: staging) }
+            try FileManager.default.copyItem(at: output, to: staging)
+            try original?.validate()
+            try Task.checkCancellation()
+            try FileManager.default.moveItem(at: staging, to: destination)
+            if let original, !keepOriginal {
+                do {
+                    try original.validate()
+                    try FileManager.default.removeItem(at: original.url)
+                } catch {
+                    try? FileManager.default.removeItem(at: destination)
+                    throw error
+                }
+            }
+            return destination
         }
     }
 
@@ -214,12 +292,14 @@ enum MediaFileStore {
         case directoryUnavailable
         case imageEncodingFailed
         case sourceUnavailable
+        case sourceChanged
 
         var errorDescription: String? {
             switch self {
             case .directoryUnavailable: return "The destination directory is unavailable"
             case .imageEncodingFailed: return "Could not encode the image"
             case .sourceUnavailable: return "The recording is no longer available"
+            case .sourceChanged: return "The original capture changed while it was being saved"
             }
         }
     }

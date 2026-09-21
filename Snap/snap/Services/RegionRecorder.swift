@@ -1078,6 +1078,7 @@ private final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate, @
     private var acceptsSamples = true
     private var isAwaitingResumeAnchor = false
     private var frameDuration = CMTime(value: 1, timescale: 60)
+    private var frameTimeline = RecordingFrameTimeline(framesPerSecond: 60)
     private var accumulatedPauseDuration = CMTime.zero
     private var resumeSourceTime: CMTime?
     private var lastVideoSourceTime: CMTime?
@@ -1188,6 +1189,7 @@ private final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate, @
         self.acceptsSamples = true
         self.isAwaitingResumeAnchor = false
         self.frameDuration = CMTime(value: 1, timescale: CMTimeScale(framesPerSecond))
+        self.frameTimeline = RecordingFrameTimeline(framesPerSecond: framesPerSecond)
         self.accumulatedPauseDuration = .zero
         self.resumeSourceTime = nil
         self.lastVideoSourceTime = nil
@@ -1302,6 +1304,7 @@ private final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate, @
         acceptsSamples = true
         isAwaitingResumeAnchor = false
         frameDuration = CMTime(value: 1, timescale: 60)
+        frameTimeline = RecordingFrameTimeline(framesPerSecond: 60)
         accumulatedPauseDuration = .zero
         resumeSourceTime = nil
         lastVideoSourceTime = nil
@@ -1351,8 +1354,9 @@ private final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate, @
             isAwaitingResumeAnchor = false
             resumeSourceTime = sourcePTS
         }
-        guard let pts = adjustedPresentationTime(for: sourcePTS) else { return }
+        guard let adjustedPTS = adjustedPresentationTime(for: sourcePTS) else { return }
         lastVideoSourceTime = sourcePTS
+        guard let pts = frameTimeline.presentationTime(for: adjustedPTS) else { return }
         if !sessionStarted {
             writer.startSession(atSourceTime: pts)
             sessionStarted = true

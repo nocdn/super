@@ -65,6 +65,26 @@ private struct GeneralSettingsView: View {
                 subtitle: "Hides the latest preview when you paste the capture."
             )
 
+            SnapKeyboardShortcutSettingRow(action: .renamePreview)
+
+            SwitchSettingRow(
+                isOn: $settings.dismissPreviewAfterRename,
+                title: "Dismiss preview after rename",
+                subtitle: "Hides the preview after the renamed capture is saved."
+            )
+
+            SwitchSettingRow(
+                isOn: $settings.keepOriginalOnPreviewRename,
+                title: "Keep original when renaming",
+                subtitle: "Saves a separate copy when only the capture's filename changes."
+            )
+
+            SwitchSettingRow(
+                isOn: $settings.keepOriginalOnPreviewConversion,
+                title: "Keep original when converting",
+                subtitle: "Keeps both files when a preview is converted to another format."
+            )
+
             SwitchSettingRow(
                 isOn: $settings.restorePreviousApplicationFocus,
                 title: "Return focus to previous app",
@@ -212,6 +232,12 @@ private struct PicturesSettingsView: View {
             SnapKeyboardShortcutSettingRow(action: .screenshotWindow)
             SnapKeyboardShortcutSettingRow(action: .screenshotPage)
             SnapKeyboardShortcutSettingRow(action: .screenshotFullPage)
+
+            SwitchSettingRow(
+                isOn: $settings.pictureIncludesCursor,
+                title: "Show cursor in captures",
+                subtitle: "Includes the mouse pointer in screenshots."
+            )
 
             SwitchSettingRow(
                 isOn: $settings.freezeScreenWhileSelectingArea,

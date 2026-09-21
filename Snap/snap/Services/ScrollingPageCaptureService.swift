@@ -149,8 +149,8 @@ enum ScrollingPageCaptureService {
                 window: target.window,
                 windowAppKitFrame: target.appKitFrame,
                 contentAppKitFrame: bounds,
-                // A stitched page should contain one pointer, not one per strip.
-                showsCursor: frames.isEmpty
+                // When enabled, include the pointer only in the first strip.
+                showsCursor: AppSettings.shared.pictureIncludesCursor && frames.isEmpty
             ) else {
                 SnapLog.warning(.capture, "full page: strip capture failed at \(frameIndex)")
                 break

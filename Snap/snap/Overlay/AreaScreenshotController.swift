@@ -611,6 +611,7 @@ final class AreaScreenshotController: NSObject {
               cropRect.width >= 1,
               cropRect.height >= 1 else { return nil }
         guard let cropped = frozen.image.cropping(to: cropRect) else { return nil }
+        guard AppSettings.shared.pictureIncludesCursor else { return cropped }
         return compositingCurrentCursor(
             over: cropped,
             cursorAt: cursorPoint,

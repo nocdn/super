@@ -154,6 +154,7 @@ final class ScreenshotPreviewController {
 
     @discardableResult
     func quickLookInteractedPreview() -> Bool {
+        guard !isRenamingPreview else { return false }
         let activeIDs = manipulatingItemIDs.isEmpty
             ? hoveredItemIDs
             : manipulatingItemIDs
@@ -163,6 +164,33 @@ final class ScreenshotPreviewController {
         return item.controller.quickLookIfPresented()
     }
 
+    var isRenamingPreview: Bool { items.contains { $0.controller.isRenaming } }
+
+    @discardableResult
+    func renameInteractedPreview() -> Bool {
+        guard !isRenamingPreview,
+              let item = items.reversed().first(where: { hoveredItemIDs.contains($0.id) }) else {
+            return false
+        }
+        return item.controller.beginRename()
+    }
+
+    func renameStateDidChange() {
+        HotkeyManager.shared.setPreviewRenaming(isRenamingPreview)
+        refreshQuickLookHotKey()
+    }
+
+    func captureFileMoved(from source: URL, to destination: URL) {
+        // Update only a clipboard that still points at this exact capture.
+        let pasteboard = NSPasteboard.general
+        guard let urls = pasteboard.readObjects(forClasses: [NSURL.self]) as? [URL],
+              urls.count == 1, urls[0].standardizedFileURL == source.standardizedFileURL else { return }
+        let wasMarked = pasteDismissChangeCount == pasteboard.changeCount
+        if ClipboardService.copyFileURL(destination), wasMarked {
+            pasteDismissChangeCount = pasteboard.changeCount
+        }
+    }
+
     func present(
         _ image: CGImage,
         fileNameStem: String,
@@ -170,6 +198,7 @@ final class ScreenshotPreviewController {
         on preferredScreen: NSScreen? = nil,
         placement: PreviewPlacement = .defaultValue,
         showsSaveButton: Bool = true,
+        savedFileURL: URL? = nil,
         feedbackTrace: ScreenshotFeedbackTrace? = nil,
         dismissOnPaste: Bool = false
     ) {
@@ -194,6 +223,7 @@ final class ScreenshotPreviewController {
                 on: transition.screen,
                 destinationFrame: destinationFrame,
                 showsSaveButton: showsSaveButton,
+                savedFileURL: savedFileURL,
                 feedbackTrace: feedbackTrace
             )
         }
@@ -1179,6 +1209,11 @@ private final class ScreenshotPreviewItemController {
     private var fileDragImage: CGImage?
     private var cachedFileDragURL: URL?
     private var isFileDragVisualActive = false
+    private(set) var isRenaming = false
+    private var isSavingRename = false
+    private var renameSaveTask: Task<Void, Never>?
+    private let renameSaveProgress = PreviewSaveProgress()
+    private var savedFileURL: URL?
 
     init(
         onHoverChange: @escaping (Bool) -> Void,
@@ -1206,6 +1241,7 @@ private final class ScreenshotPreviewItemController {
 
     var fileDragDescriptor: PreviewFileDragDescriptor? {
         guard !isUserManipulating,
+              !isRenaming,
               !isFileDragVisualActive,
               previewAction != nil,
               let image = fileDragImage,
@@ -1297,6 +1333,10 @@ private final class ScreenshotPreviewItemController {
 
     @discardableResult
     func dismissIfPresented() -> Bool {
+        if isRenaming {
+            finishRename()
+            return true
+        }
         guard let window, window.isVisible else { return false }
         fadeOut(window, presentationID: presentationID)
         return true
@@ -1430,6 +1470,7 @@ private final class ScreenshotPreviewItemController {
         on preferredScreen: NSScreen? = nil,
         destinationFrame: CGRect? = nil,
         showsSaveButton: Bool = true,
+        savedFileURL: URL? = nil,
         feedbackTrace: ScreenshotFeedbackTrace? = nil
     ) {
         presentContent(
@@ -1441,6 +1482,7 @@ private final class ScreenshotPreviewItemController {
             on: preferredScreen,
             destinationFrame: destinationFrame,
             showsSaveButton: showsSaveButton,
+            savedFileURL: savedFileURL,
             feedbackTrace: feedbackTrace
         )
     }
@@ -1464,7 +1506,8 @@ private final class ScreenshotPreviewItemController {
             from: sourceFrame,
             on: preferredScreen,
             destinationFrame: destinationFrame,
-            showsSaveButton: showsSaveButton
+            showsSaveButton: showsSaveButton,
+            savedFileURL: showsSaveButton ? nil : videoURL
         )
     }
 
@@ -1495,6 +1538,7 @@ private final class ScreenshotPreviewItemController {
         guard isGIFConverting, let previewWindow = window else { return false }
         isGIFConverting = false
         previewAction = .video(finalURL)
+        savedFileURL = showsSaveButton ? nil : finalURL
         cachedFileDragURL = nil
         interactionWindow?.setDownloadEnabled(showsSaveButton)
         previewWindow.completeGIFConversion(showsSaveButton: showsSaveButton)
@@ -1532,6 +1576,7 @@ private final class ScreenshotPreviewItemController {
         on preferredScreen: NSScreen?,
         destinationFrame: CGRect?,
         showsSaveButton: Bool,
+        savedFileURL: URL? = nil,
         isGIFConverting: Bool = false,
         playbackFileLease: RecordingPreviewFileLease? = nil,
         feedbackTrace: ScreenshotFeedbackTrace? = nil
@@ -1556,6 +1601,7 @@ private final class ScreenshotPreviewItemController {
         isContextMenuOpen = false
         didNotifyDismissal = false
         previewAction = action
+        self.savedFileURL = savedFileURL
         self.isGIFConverting = isGIFConverting
         isPreviewFormatConverting = false
         self.playbackFileLease?.markPreviewDismissed()
@@ -1640,6 +1686,7 @@ private final class ScreenshotPreviewItemController {
     ) {
         dismissalTask?.cancel()
         guard !isPreviewPinned,
+              !isRenaming,
               !isContextMenuOpen,
               !isStackInteractionActive,
               !isPreviewManipulating,
@@ -1662,6 +1709,7 @@ private final class ScreenshotPreviewItemController {
             // Hover or playback can win a race against cancellation; stay up
             // until the pointer leaves or playback pauses/finishes.
             guard !self.isHoveringPreview,
+                  !self.isRenaming,
                   !self.isVideoPlaying,
                   !self.isPreviewPinned,
                   !self.isContextMenuOpen,
@@ -1686,7 +1734,7 @@ private final class ScreenshotPreviewItemController {
 
         isHoveringPreview = hovering
         onHoverChange(hovering)
-        previewWindow.setPreviewControlsVisible(hovering)
+        previewWindow.setPreviewControlsVisible(hovering || isRenaming)
         if hovering {
             dismissalTask?.cancel()
             dismissalTask = nil
@@ -2826,13 +2874,132 @@ private final class ScreenshotPreviewItemController {
         }
     }
 
+    @discardableResult
+    func beginRename() -> Bool {
+        guard !isRenaming, !isGIFConverting, !isPreviewFormatConverting,
+              !isPreviewManipulating, !isFileDragVisualActive,
+              let action = previewAction, let previewWindow = window,
+              let interactionWindow, interactionWindow.canShowRename else { return false }
+        isRenaming = true
+        dismissalTask?.cancel()
+        dismissalTask = nil
+        previewWindow.setPreviewControlsVisible(true)
+        onManipulationChange(true)
+        ScreenshotPreviewController.shared.renameStateDidChange()
+        interactionWindow.beginRename(
+            name: savedFileURL?.lastPathComponent ?? action.defaultFileName,
+            supportedExtensions: action.saveSource.supportedExtensions,
+            onSubmit: { [weak self] name in self?.submitRename(name) },
+            onCancel: { [weak self] in self?.finishRename() }
+        )
+        return true
+    }
+
+    private func finishRename(resumeDismissal: Bool = true) {
+        guard isRenaming else { return }
+        renameSaveTask?.cancel()
+        renameSaveTask = nil
+        renameSaveProgress.end()
+        isSavingRename = false
+        isRenaming = false
+        interactionWindow?.endRename()
+        window?.setPreviewControlsVisible(isHoveringPreview)
+        onManipulationChange(false)
+        ScreenshotPreviewController.shared.renameStateDidChange()
+        if resumeDismissal, let window {
+            scheduleHoldDismissal(of: window, presentationID: presentationID)
+        }
+    }
+
+    private func submitRename(_ name: String) {
+        guard isRenaming, !isSavingRename, let action = previewAction else { return }
+        let request: PreviewSaveRequest
+        do {
+            let defaultName = savedFileURL?.lastPathComponent ?? action.defaultFileName
+            request = try PreviewSaveRequest(
+                name: name,
+                defaultExtension: (defaultName as NSString).pathExtension,
+                supportedExtensions: action.saveSource.supportedExtensions
+            )
+        } catch {
+            interactionWindow?.showRenameError(
+                error.localizedDescription,
+                highlightExtension: (error as? PreviewSaveRequest.ValidationError) == .invalidExtension
+            )
+            return
+        }
+        guard let folder = savedFileURL?.deletingLastPathComponent()
+                ?? FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first else {
+            interactionWindow?.showRenameError("Downloads is unavailable", highlightExtension: false)
+            return
+        }
+        isSavingRename = true
+        interactionWindow?.setRenameSaving(true)
+        renameSaveProgress.begin { [weak self] visible in
+            self?.window?.setRenameSaveLoading(visible)
+        }
+        let source = action.saveSource
+        let fps = AppSettings.shared.recordingFrameRate.rawValue
+        let savedFileURL = self.savedFileURL
+        let previousURL = savedFileURL ?? action.fileURL
+        let keepOriginalOnRename = AppSettings.shared.keepOriginalOnPreviewRename
+        let keepOriginalOnConversion = AppSettings.shared.keepOriginalOnPreviewConversion
+        let currentPresentation = presentationID
+        renameSaveTask = Task { @MainActor [weak self] in
+            let work = Task.detached(priority: .userInitiated) {
+                try await PreviewSaveService.save(
+                    source, request: request, framesPerSecond: fps, to: folder,
+                    savedFileURL: savedFileURL,
+                    keepOriginalOnRename: keepOriginalOnRename,
+                    keepOriginalOnConversion: keepOriginalOnConversion
+                )
+            }
+            do {
+                let destination = try await withTaskCancellationHandler {
+                    try await work.value
+                } onCancel: {
+                    work.cancel()
+                }
+                guard !Task.isCancelled, let self,
+                      self.presentationID == currentPresentation, self.isRenaming else { return }
+                self.renameSaveTask = nil
+                self.savedFileURL = destination
+                self.cachedFileDragURL = destination
+                if let previousURL, !FileManager.default.fileExists(atPath: previousURL.path) {
+                    ScreenshotPreviewController.shared.captureFileMoved(from: previousURL, to: destination)
+                }
+                if case .video = self.previewAction { self.previewAction = .video(destination) }
+                let dismissAfterSave = AppSettings.shared.dismissPreviewAfterRename
+                self.finishRename(resumeDismissal: !dismissAfterSave)
+                self.interactionWindow?.setDownloadEnabled(false)
+                if dismissAfterSave, let window = self.window {
+                    // Match the existing idle-preview dismissal exactly.
+                    self.fadeOut(window, presentationID: currentPresentation)
+                } else {
+                    self.window?.fadeOutDownloadButton()
+                }
+                SnapLog.info(.capture, "preview saved as \(destination.lastPathComponent)")
+            } catch {
+                guard !Task.isCancelled, let self,
+                      self.presentationID == currentPresentation, self.isRenaming else { return }
+                self.renameSaveTask = nil
+                self.renameSaveProgress.end()
+                self.isSavingRename = false
+                self.interactionWindow?.setRenameSaving(false)
+                self.interactionWindow?.showRenameError("Couldn't save capture", highlightExtension: false)
+                SnapLog.error(.capture, "renaming preview failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
     private func saveToDownloads(
         _ action: PreviewAction,
         previewWindow: ScreenshotPreviewWindow,
         presentationID: Int
     ) {
         guard self.presentationID == presentationID,
-              window === previewWindow else { return }
+              window === previewWindow,
+              !isRenaming else { return }
 
         interactionWindow?.setDownloadEnabled(false)
         previewWindow.fadeOutDownloadButton()
@@ -2846,6 +3013,11 @@ private final class ScreenshotPreviewItemController {
                     .capture,
                     "preview saved to Downloads \(destination.lastPathComponent)"
                 )
+                guard let self, let previewWindow,
+                      self.presentationID == presentationID, self.window === previewWindow else { return }
+                self.savedFileURL = destination
+                self.cachedFileDragURL = destination
+                if case .video = self.previewAction { self.previewAction = .video(destination) }
             } catch {
                 SnapLog.error(
                     .capture,
@@ -2892,11 +3064,8 @@ private final class ScreenshotPreviewItemController {
 
         do {
             switch action {
-            case .image(let image, let fileNameStem):
-                let imageURL = try MediaFileStore.temporaryPNG(
-                    image,
-                    fileNameStem: fileNameStem
-                )
+            case .image:
+                let imageURL = try fileURL(for: action)
                 guard let previewURL = NSWorkspace.shared.urlForApplication(
                     withBundleIdentifier: "com.apple.Preview"
                 ) else {
@@ -2993,6 +3162,7 @@ private final class ScreenshotPreviewItemController {
     }
 
     private func fileURL(for action: PreviewAction) throws -> URL {
+        if let savedFileURL { return savedFileURL }
         switch action {
         case .image(let image, let fileNameStem):
             return try MediaFileStore.temporaryPNG(
@@ -3031,6 +3201,7 @@ private final class ScreenshotPreviewItemController {
         guard self.presentationID == presentationID,
               window === previewWindow else { return }
 
+        finishRename(resumeDismissal: false)
         dismissalTask?.cancel()
         dismissalTask = nil
         isHoveringPreview = false
@@ -3059,6 +3230,7 @@ private final class ScreenshotPreviewItemController {
         presentationID: Int
     ) {
         guard self.presentationID == presentationID else { return }
+        finishRename(resumeDismissal: false)
         dismissalTask?.cancel()
         dismissalTask = nil
         isHoveringPreview = false
@@ -3120,6 +3292,25 @@ private final class ScreenshotPreviewItemController {
     private enum PreviewAction {
         case image(CGImage, fileNameStem: String)
         case video(URL)
+
+        var fileURL: URL? {
+            guard case .video(let url) = self else { return nil }
+            return url
+        }
+
+        var defaultFileName: String {
+            switch self {
+            case .image(_, let stem): return stem + ".png"
+            case .video(let url): return url.lastPathComponent
+            }
+        }
+
+        var saveSource: PreviewSaveService.Source {
+            switch self {
+            case .image(let image, _): return .image(image)
+            case .video(let url): return .recording(url)
+            }
+        }
 
         var recordingFormat: RecordingFormat? {
             guard case .video(let url) = self else { return nil }
@@ -3195,6 +3386,13 @@ private enum PreviewDismissalEdge {
 
 @MainActor
 private final class ScreenshotThumbnailInteractionWindow: NSPanel {
+    private var renameView: PreviewRenameView?
+    private var renameLayout: CGRect?
+    private weak var previousKeyWindow: NSWindow?
+    private var onRenameCancel: (() -> Void)?
+
+    var canShowRename: Bool { renameLayout != nil }
+
     init(
         frame: CGRect,
         chromeLayout: PreviewChromeLayout,
@@ -3221,6 +3419,7 @@ private final class ScreenshotThumbnailInteractionWindow: NSPanel {
             defer: false
         )
 
+        renameLayout = chromeLayout.renameField
         contentView = ScreenshotThumbnailClickView(
             frame: CGRect(origin: .zero, size: frame.size),
             chromeLayout: chromeLayout,
@@ -3247,8 +3446,59 @@ private final class ScreenshotThumbnailInteractionWindow: NSPanel {
         WindowConfiguration.apply(policy, to: self)
     }
 
-    override var canBecomeKey: Bool { false }
+    override var canBecomeKey: Bool { renameView != nil }
     override var canBecomeMain: Bool { false }
+
+    func beginRename(
+        name: String,
+        supportedExtensions: Set<String>,
+        onSubmit: @escaping (String) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        guard let renameLayout, let contentView else { return }
+        let view = PreviewRenameView(
+            name: name, supportedExtensions: supportedExtensions,
+            onSubmit: onSubmit, onCancel: onCancel
+        )
+        view.position(in: renameLayout)
+        view.alphaValue = 0
+        renameView = view
+        onRenameCancel = onCancel
+        contentView.addSubview(view)
+        (contentView as? ScreenshotThumbnailClickView)?.isRenaming = true
+        previousKeyWindow = NSApp.keyWindow
+        makeKey()
+        view.focus()
+        view.setVisible(true)
+    }
+
+    func endRename() {
+        guard let view = renameView else { return }
+        view.clearError()
+        makeFirstResponder(nil)
+        renameView = nil
+        onRenameCancel = nil
+        (contentView as? ScreenshotThumbnailClickView)?.isRenaming = false
+        view.setVisible(false) { [weak view] in view?.removeFromSuperview() }
+        if isKeyWindow {
+            resignKey()
+            previousKeyWindow?.makeKey()
+        }
+        previousKeyWindow = nil
+    }
+
+    func showRenameError(_ message: String, highlightExtension: Bool) {
+        renameView?.showError(message, highlightExtension: highlightExtension)
+    }
+
+    func setRenameSaving(_ saving: Bool) { renameView?.setSaving(saving) }
+
+    override func cancelOperation(_ sender: Any?) { onRenameCancel?() }
+
+    override func resignKey() {
+        super.resignKey()
+        onRenameCancel?()
+    }
 
     func setDownloadEnabled(_ enabled: Bool) {
         (contentView as? ScreenshotThumbnailClickView)?.setDownloadEnabled(enabled)
@@ -3263,6 +3513,8 @@ private final class ScreenshotThumbnailInteractionWindow: NSPanel {
     }
 
     func updateChromeLayout(_ layout: PreviewChromeLayout) {
+        renameLayout = layout.renameField
+        if let renameLayout { renameView?.position(in: renameLayout) }
         (contentView as? ScreenshotThumbnailClickView)?.updateChromeLayout(layout)
     }
 
@@ -3291,6 +3543,7 @@ private final class ScreenshotThumbnailInteractionWindow: NSPanel {
 
 @MainActor
 private final class ScreenshotThumbnailClickView: NSView, NSMenuDelegate, NSDraggingSource {
+    var isRenaming = false
     private var downloadButtonFrame: CGRect?
     private var closeButtonFrame: CGRect?
     private var playbackButtonFrame: CGRect?
@@ -3423,6 +3676,7 @@ private final class ScreenshotThumbnailClickView: NSView, NSMenuDelegate, NSDrag
 
     func handleTrackpadScrollEvent(_ event: PreviewScrollEvent) {
         guard !isInteractionSuppressed,
+              !isRenaming,
               event.hasPreciseScrollingDeltas else { return }
 
         let phase = event.phase
@@ -3510,13 +3764,17 @@ private final class ScreenshotThumbnailClickView: NSView, NSMenuDelegate, NSDrag
         if let closeButtonFrame,
            closeButtonFrame.insetBy(dx: -4, dy: -4).contains(location) {
             onClose()
+        } else if playbackButtonFrame?.insetBy(dx: -4, dy: -4).contains(location) == true {
+            onTogglePlayback()
+        } else if isRenaming {
+            // The native field owns editing; clicking the image must not open
+            // it in another app or begin dragging a file underneath the editor.
+            return
         } else if isDownloadEnabled,
                   let downloadButtonFrame,
                   downloadButtonFrame.insetBy(dx: -4, dy: -4).contains(location) {
             isDownloadEnabled = false
             onDownload()
-        } else if playbackButtonFrame?.insetBy(dx: -4, dy: -4).contains(location) == true {
-            onTogglePlayback()
         } else {
             pendingBodyClick = true
             mouseDownLocation = location
@@ -3552,6 +3810,7 @@ private final class ScreenshotThumbnailClickView: NSView, NSMenuDelegate, NSDrag
 
     override func otherMouseDown(with event: NSEvent) {
         guard !isInteractionSuppressed,
+              !isRenaming,
               event.buttonNumber == 2 else {
             super.otherMouseDown(with: event)
             return
@@ -3630,7 +3889,7 @@ private final class ScreenshotThumbnailClickView: NSView, NSMenuDelegate, NSDrag
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        guard !isInteractionSuppressed else { return }
+        guard !isInteractionSuppressed, !isRenaming else { return }
         activateHover()
         let menu = NSMenu(title: "Preview")
         menu.delegate = self
@@ -4055,6 +4314,10 @@ private final class ScreenshotPreviewWindow: NSPanel {
         previewView.fadeInDownloadButton()
     }
 
+    func setRenameSaveLoading(_ loading: Bool) {
+        previewView.setRenameSaveLoading(loading)
+    }
+
     func togglePlayback() {
         previewView.togglePlayback()
     }
@@ -4175,7 +4438,8 @@ private final class ScreenshotPreviewView: NSView {
         closeButtonView = PreviewControlButtonView(
             systemSymbolName: "xmark",
             accessibilityDescription: "Close preview",
-            size: ScreenshotFeedbackStyle.previewControlSize
+            size: ScreenshotFeedbackStyle.previewControlSize,
+            supportsLoading: true
         )
         super.init(frame: frameRect)
 
@@ -4725,6 +4989,10 @@ private final class ScreenshotPreviewView: NSView {
         animateDownloadButton(to: 0)
     }
 
+    func setRenameSaveLoading(_ loading: Bool) {
+        closeButtonView.setLoading(loading)
+    }
+
     func fadeInDownloadButton() {
         downloadButtonAvailable = true
         guard hoverControlsFit else { return }
@@ -4933,6 +5201,7 @@ private struct VideoPlaybackIcon: View {
                 RoundedPlayIcon()
                     .padding(.horizontal, size * 0.16)
                     .padding(.vertical, size * 0.12)
+                    .offset(x: 1)
                     .transition(.previewPlaybackIcon)
             }
         }
@@ -5034,12 +5303,16 @@ private final class PreviewControlButtonView: NSView {
     private let symbolView: NSImageView
     private let symbolOffset: CGSize
     private let fixedSize: CGSize
+    private let loadingModel: PreviewSaveControlIconModel?
+    private let loadingHostingView: NSHostingView<PreviewSaveControlIcon>?
+    private let accessibilityDescription: String
 
     init(
         systemSymbolName: String,
         accessibilityDescription: String,
         size: CGFloat,
-        symbolOffset: CGSize = .zero
+        symbolOffset: CGSize = .zero,
+        supportsLoading: Bool = false
     ) {
         let image = NSImage(
             systemSymbolName: systemSymbolName,
@@ -5049,6 +5322,14 @@ private final class PreviewControlButtonView: NSView {
         symbolView = NSImageView(image: image)
         self.symbolOffset = symbolOffset
         self.fixedSize = fixedSize
+        self.accessibilityDescription = accessibilityDescription
+        let loadingModel = supportsLoading ? PreviewSaveControlIconModel() : nil
+        self.loadingModel = loadingModel
+        loadingHostingView = loadingModel.map {
+            NSHostingView(rootView: PreviewSaveControlIcon(
+                model: $0, symbol: systemSymbolName, size: size, symbolOffset: symbolOffset
+            ))
+        }
         super.init(
             frame: CGRect(
                 origin: .zero,
@@ -5067,7 +5348,15 @@ private final class PreviewControlButtonView: NSView {
             pointSize: size * 0.46,
             weight: .bold
         )
-        addSubview(symbolView)
+        if let loadingHostingView {
+            loadingHostingView.frame = bounds
+            loadingHostingView.autoresizingMask = [.width, .height]
+            loadingHostingView.sizingOptions = []
+            addSubview(loadingHostingView)
+        } else {
+            addSubview(symbolView)
+        }
+        setAccessibilityLabel(accessibilityDescription)
     }
 
     @available(*, unavailable)
@@ -5081,6 +5370,7 @@ private final class PreviewControlButtonView: NSView {
 
     override func layout() {
         super.layout()
+        loadingHostingView?.frame = bounds
         symbolView.frame = bounds.offsetBy(
             dx: symbolOffset.width,
             dy: symbolOffset.height
@@ -5090,6 +5380,59 @@ private final class PreviewControlButtonView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         PillChrome.drawPreviewChrome(in: bounds)
+    }
+
+    func setLoading(_ loading: Bool) {
+        loadingModel?.isLoading = loading
+        setAccessibilityLabel(loading ? "Saving capture" : accessibilityDescription)
+    }
+}
+
+@MainActor
+private final class PreviewSaveControlIconModel: ObservableObject {
+    @Published var isLoading = false
+}
+
+private struct PreviewSaveControlIcon: View {
+    @ObservedObject var model: PreviewSaveControlIconModel
+    let symbol: String
+    let size: CGFloat
+    let symbolOffset: CGSize
+
+    var body: some View {
+        ZStack {
+            if model.isLoading {
+                PreviewNativeSaveSpinner()
+                    .frame(width: 12, height: 12)
+                    .transition(.previewPlaybackIcon)
+            } else {
+                Image(systemName: symbol)
+                    .font(.system(size: size * 0.46, weight: .bold))
+                    .foregroundStyle(Color(nsColor: MeasurementPillLayout.labelColor))
+                    .offset(x: symbolOffset.width, y: -symbolOffset.height)
+                    .transition(.previewPlaybackIcon)
+            }
+        }
+        .frame(width: size, height: size)
+        .animation(.spring(duration: MotionSpec.videoPlaybackIcon, bounce: 0), value: model.isLoading)
+    }
+}
+
+private struct PreviewNativeSaveSpinner: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSProgressIndicator {
+        let spinner = NSProgressIndicator()
+        spinner.style = .spinning
+        spinner.controlSize = .mini
+        spinner.isIndeterminate = true
+        spinner.isDisplayedWhenStopped = false
+        spinner.startAnimation(nil)
+        return spinner
+    }
+
+    func updateNSView(_ spinner: NSProgressIndicator, context: Context) {}
+
+    static func dismantleNSView(_ spinner: NSProgressIndicator, coordinator: ()) {
+        spinner.stopAnimation(nil)
     }
 }
 

@@ -6,15 +6,18 @@ public struct ShortcutRecorderControl: NSViewRepresentable {
     public var shortcut: SharedShortcut?
     public var onRecord: (SharedShortcut?) -> Bool
     public var onRecordingActiveChange: ((Bool) -> Void)?
+    public var allowsUnmodifiedKeys: Bool
 
     public init(
         shortcut: SharedShortcut?,
         onRecord: @escaping (SharedShortcut?) -> Bool,
-        onRecordingActiveChange: ((Bool) -> Void)? = nil
+        onRecordingActiveChange: ((Bool) -> Void)? = nil,
+        allowsUnmodifiedKeys: Bool = false
     ) {
         self.shortcut = shortcut
         self.onRecord = onRecord
         self.onRecordingActiveChange = onRecordingActiveChange
+        self.allowsUnmodifiedKeys = allowsUnmodifiedKeys
     }
 
     public func makeNSView(context: Context) -> ShortcutRecorderButton {
@@ -22,6 +25,7 @@ public struct ShortcutRecorderControl: NSViewRepresentable {
         button.shortcut = shortcut
         button.onRecord = onRecord
         button.onRecordingActiveChange = onRecordingActiveChange
+        button.allowsUnmodifiedKeys = allowsUnmodifiedKeys
         return button
     }
 
@@ -29,6 +33,7 @@ public struct ShortcutRecorderControl: NSViewRepresentable {
         button.shortcut = shortcut
         button.onRecord = onRecord
         button.onRecordingActiveChange = onRecordingActiveChange
+        button.allowsUnmodifiedKeys = allowsUnmodifiedKeys
     }
 }
 
@@ -42,6 +47,7 @@ public final class ShortcutRecorderButton: NSButton {
     }
     public var onRecord: ((SharedShortcut?) -> Bool)?
     public var onRecordingActiveChange: ((Bool) -> Void)?
+    public var allowsUnmodifiedKeys = false
 
     private var isRecording = false
 
@@ -123,7 +129,7 @@ public final class ShortcutRecorderButton: NSButton {
             return
         }
 
-        guard let shortcut = SharedShortcut.from(event: event) else {
+        guard let shortcut = SharedShortcut.from(event: event, allowsUnmodifiedKeys: allowsUnmodifiedKeys) else {
             NSSound.beep()
             return
         }

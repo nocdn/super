@@ -12,6 +12,10 @@ import Foundation
 nonisolated enum SnapPreferenceKey {
     static let restorePreviewAfterDrop = "snap.general.restore-preview-after-drop"
     static let dismissPreviewAfterPaste = "snap.general.dismiss-preview-after-paste"
+    static let dismissPreviewAfterRename = "snap.general.dismiss-preview-after-rename"
+    static let keepOriginalOnPreviewRename = "snap.general.keep-original-on-preview-rename"
+    static let keepOriginalOnPreviewConversion = "snap.general.keep-original-on-preview-conversion"
+    static let renamePreviewShortcut = "snap.shortcuts.rename-preview"
     static let restorePreviousApplicationFocus = "snap.general.restore-previous-application-focus"
     static let lenientTolerance = "snap.measuring.tolerance.lenient"
     static let mediumTolerance = "snap.measuring.tolerance.medium"
@@ -27,6 +31,7 @@ nonisolated enum SnapPreferenceKey {
     static let picturePreviewPlacement = "snap.pictures.preview-placement"
     static let recordingPreviewPlacement = "snap.recording.preview-placement"
     static let freezeScreenWhileSelectingArea = "snap.pictures.freeze-screen-while-selecting-area"
+    static let pictureIncludesCursor = "snap.pictures.include-cursor"
     static let pictureFilenameTemplate = "snap.pictures.filename-template"
     static let recordingFilenameTemplate = "snap.recording.filename-template"
     static let pictureLowercaseAppName = "snap.pictures.lowercase-app-name"
@@ -224,6 +229,30 @@ final class AppSettings: ObservableObject {
         }
     }
 
+    @Published var dismissPreviewAfterRename: Bool {
+        didSet {
+            defaults.set(dismissPreviewAfterRename, forKey: SnapPreferenceKey.dismissPreviewAfterRename)
+        }
+    }
+
+    @Published var renamePreviewShortcut: AppShortcut? {
+        didSet {
+            shortcutDidChange(renamePreviewShortcut, key: SnapPreferenceKey.renamePreviewShortcut)
+        }
+    }
+
+    @Published var keepOriginalOnPreviewRename: Bool {
+        didSet {
+            defaults.set(keepOriginalOnPreviewRename, forKey: SnapPreferenceKey.keepOriginalOnPreviewRename)
+        }
+    }
+
+    @Published var keepOriginalOnPreviewConversion: Bool {
+        didSet {
+            defaults.set(keepOriginalOnPreviewConversion, forKey: SnapPreferenceKey.keepOriginalOnPreviewConversion)
+        }
+    }
+
     @Published var lenientTolerance: Int {
         didSet {
             let normalized = Self.normalizedTolerance(lenientTolerance)
@@ -359,6 +388,12 @@ final class AppSettings: ObservableObject {
                 freezeScreenWhileSelectingArea,
                 forKey: SnapPreferenceKey.freezeScreenWhileSelectingArea
             )
+        }
+    }
+
+    @Published var pictureIncludesCursor: Bool {
+        didSet {
+            defaults.set(pictureIncludesCursor, forKey: SnapPreferenceKey.pictureIncludesCursor)
         }
     }
 
@@ -622,6 +657,10 @@ final class AppSettings: ObservableObject {
         defaults.register(defaults: [
             SnapPreferenceKey.restorePreviewAfterDrop: false,
             SnapPreferenceKey.dismissPreviewAfterPaste: true,
+            SnapPreferenceKey.dismissPreviewAfterRename: true,
+            SnapPreferenceKey.keepOriginalOnPreviewRename: false,
+            SnapPreferenceKey.keepOriginalOnPreviewConversion: false,
+            SnapPreferenceKey.renamePreviewShortcut: Self.encodedShortcut(.defaultRenamePreview),
             SnapPreferenceKey.restorePreviousApplicationFocus: true,
             SnapPreferenceKey.lenientTolerance: 12,
             SnapPreferenceKey.mediumTolerance: 18,
@@ -637,6 +676,7 @@ final class AppSettings: ObservableObject {
             SnapPreferenceKey.picturePreviewPlacement: PreviewPlacement.defaultValue.rawValue,
             SnapPreferenceKey.recordingPreviewPlacement: PreviewPlacement.defaultValue.rawValue,
             SnapPreferenceKey.freezeScreenWhileSelectingArea: false,
+            SnapPreferenceKey.pictureIncludesCursor: false,
             SnapPreferenceKey.pictureFilenameTemplate: MediaFilenameTemplate.captureDefault,
             SnapPreferenceKey.recordingFilenameTemplate: MediaFilenameTemplate.recordingDefault,
             SnapPreferenceKey.pictureLowercaseAppName: false,
@@ -681,6 +721,12 @@ final class AppSettings: ObservableObject {
         )
         dismissPreviewAfterPaste = defaults.bool(
             forKey: SnapPreferenceKey.dismissPreviewAfterPaste
+        )
+        dismissPreviewAfterRename = defaults.bool(forKey: SnapPreferenceKey.dismissPreviewAfterRename)
+        keepOriginalOnPreviewRename = defaults.bool(forKey: SnapPreferenceKey.keepOriginalOnPreviewRename)
+        keepOriginalOnPreviewConversion = defaults.bool(forKey: SnapPreferenceKey.keepOriginalOnPreviewConversion)
+        renamePreviewShortcut = Self.decodedShortcut(
+            from: defaults, key: SnapPreferenceKey.renamePreviewShortcut, fallback: .defaultRenamePreview
         )
         restorePreviousApplicationFocus = defaults.bool(
             forKey: SnapPreferenceKey.restorePreviousApplicationFocus
@@ -727,6 +773,7 @@ final class AppSettings: ObservableObject {
         freezeScreenWhileSelectingArea = defaults.bool(
             forKey: SnapPreferenceKey.freezeScreenWhileSelectingArea
         )
+        pictureIncludesCursor = defaults.bool(forKey: SnapPreferenceKey.pictureIncludesCursor)
         let storedPictureFilenameTemplate = defaults.string(
             forKey: SnapPreferenceKey.pictureFilenameTemplate
         ) ?? MediaFilenameTemplate.captureDefault
@@ -880,6 +927,7 @@ final class AppSettings: ObservableObject {
         case .alternateRecordingFormat: return alternateRecordingFormatShortcut
         case .recognizeText: return recognizeTextShortcut
         case .pickColor: return pickColorShortcut
+        case .renamePreview: return renamePreviewShortcut
         }
     }
 
@@ -897,6 +945,7 @@ final class AppSettings: ObservableObject {
         case .alternateRecordingFormat: alternateRecordingFormatShortcut = shortcut
         case .recognizeText: recognizeTextShortcut = shortcut
         case .pickColor: pickColorShortcut = shortcut
+        case .renamePreview: renamePreviewShortcut = shortcut
         }
     }
 
@@ -989,6 +1038,7 @@ final class AppSettings: ObservableObject {
             SnapPreferenceKey.alternateRecordingFormatShortcut,
             SnapPreferenceKey.recognizeTextShortcut,
             SnapPreferenceKey.pickColorShortcut,
+            SnapPreferenceKey.renamePreviewShortcut,
         ]
         for key in keys {
             guard let data = defaults.data(forKey: key),

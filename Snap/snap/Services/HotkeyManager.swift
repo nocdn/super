@@ -24,6 +24,7 @@ final class HotkeyManager {
     private var configuredActionSuppressedForAlternate: AppShortcutAction?
     private var escapeHotKey: EventHotKeyRef?
     private var previewQuickLookHotKey: EventHotKeyRef?
+    private var previewRenameHotKey: EventHotKeyRef?
     private var toleranceUpHotKey: EventHotKeyRef?
     private var toleranceDownHotKey: EventHotKeyRef?
     private var postSelectionHotKeys: [UInt32: EventHotKeyRef] = [:]
@@ -33,6 +34,7 @@ final class HotkeyManager {
     private var measurementNeedsEscape = false
     private var previewNeedsEscape = false
     private var previewQuickLookEnabled = false
+    private var previewRenaming = false
     private var nativeFileDragActive = false
     private var nativeMenuActive = false
     private var toleranceAdjustmentEnabled = false
@@ -119,6 +121,7 @@ final class HotkeyManager {
         measurementNeedsEscape = false
         previewNeedsEscape = false
         previewQuickLookEnabled = false
+        previewRenaming = false
         nativeFileDragActive = false
         nativeMenuActive = false
         resetMeasurementRayKeys()
@@ -170,6 +173,15 @@ final class HotkeyManager {
         guard previewQuickLookEnabled != enabled else { return }
         previewQuickLookEnabled = enabled
         updatePreviewQuickLookRegistration()
+    }
+
+    func setPreviewRenaming(_ active: Bool) {
+        guard previewRenaming != active else { return }
+        previewRenaming = active
+        updatePreviewQuickLookRegistration()
+        updateEscapeRegistration()
+        updateToleranceRegistration()
+        updatePostSelectionShortcutRegistration()
     }
 
     /// A native selector owns Escape while active. Keep Snap's Carbon and event
@@ -229,10 +241,13 @@ final class HotkeyManager {
         guard isStarted else { return }
         unregisterAlternateRecordingFormatHotKey()
         unregisterConfiguredHotKeys()
+        if let previewRenameHotKey { UnregisterEventHotKey(previewRenameHotKey) }
+        previewRenameHotKey = nil
         if !isRecordingShortcut {
             registerConfiguredHotKeys()
         }
         updateAlternateRecordingFormatRegistration()
+        updatePreviewQuickLookRegistration()
     }
 
     func recordingStateDidChange() {
@@ -251,10 +266,11 @@ final class HotkeyManager {
             registerConfiguredHotKeys()
             updateAlternateRecordingFormatRegistration()
         }
+        updatePreviewQuickLookRegistration()
     }
 
     private func updateToleranceRegistration() {
-        if toleranceAdjustmentEnabled {
+        if toleranceAdjustmentEnabled && !previewRenaming {
             if toleranceUpHotKey == nil {
                 toleranceUpHotKey = registerCarbonHotKey(
                     keyCode: UInt32(kVK_UpArrow),
@@ -284,23 +300,31 @@ final class HotkeyManager {
     }
 
     private func updatePreviewQuickLookRegistration() {
-        if previewQuickLookEnabled {
-            guard previewQuickLookHotKey == nil else { return }
-            previewQuickLookHotKey = registerCarbonHotKey(
-                keyCode: UInt32(kVK_Space),
-                modifiers: 0,
-                id: Self.previewQuickLookHotKeyID,
-                label: "Space preview Quick Look"
-            )
-        } else if let previewQuickLookHotKey {
-            UnregisterEventHotKey(previewQuickLookHotKey)
-            self.previewQuickLookHotKey = nil
-            SnapLog.info(.hotkey, "Space preview Quick Look unregistered")
+        if isStarted && previewQuickLookEnabled && !previewRenaming && !isRecordingShortcut {
+            if previewQuickLookHotKey == nil {
+                previewQuickLookHotKey = registerCarbonHotKey(
+                    keyCode: UInt32(kVK_Space), modifiers: 0,
+                    id: Self.previewQuickLookHotKeyID, label: "Space preview Quick Look"
+                )
+            }
+            if previewRenameHotKey == nil,
+               let shortcut = AppSettings.shared.renamePreviewShortcut {
+                previewRenameHotKey = registerCarbonHotKey(
+                    keyCode: shortcut.keyCode, modifiers: shortcut.carbonModifiers,
+                    id: AppShortcutAction.renamePreview.hotKeyID,
+                    label: "\(shortcut.displayString) preview rename"
+                )
+            }
+        } else {
+            if let previewQuickLookHotKey { UnregisterEventHotKey(previewQuickLookHotKey) }
+            if let previewRenameHotKey { UnregisterEventHotKey(previewRenameHotKey) }
+            previewQuickLookHotKey = nil
+            previewRenameHotKey = nil
         }
     }
 
     private func updateEscapeRegistration() {
-        if EscapeHotKeyPolicy.shouldRegister(
+        if !previewRenaming && EscapeHotKeyPolicy.shouldRegister(
             nativeSystemSelectorDepth: nativeSystemSelectorDepth,
             nativeFileDragActive: nativeFileDragActive,
             nativeMenuActive: nativeMenuActive,
@@ -343,7 +367,7 @@ final class HotkeyManager {
 
     private func updatePostSelectionShortcutRegistration() {
         var shortcuts: [(UInt32, UInt32, UInt32, String)] = []
-        if postSelectionShortcutsEnabled {
+        if postSelectionShortcutsEnabled && !previewRenaming {
             shortcuts = [
                 (Self.postSelectionCopyHotKeyID, UInt32(kVK_ANSI_C), UInt32(cmdKey), "⌘C selection capture"),
                 (Self.postSelectionSaveHotKeyID, UInt32(kVK_ANSI_S), UInt32(cmdKey), "⌘S selection capture"),
@@ -408,6 +432,7 @@ final class HotkeyManager {
               eventHotKeyID.signature == Self.carbonSignature else {
             return status == noErr ? OSStatus(eventNotHandledErr) : status
         }
+        guard !previewRenaming else { return noErr }
         if let action = AppShortcutAction.allCases.first(where: { $0.hotKeyID == eventHotKeyID.id }) {
             if nativeSystemSelectorDepth > 0,
                !(ColorSamplerService.shared.isActive && action.canRunWhilePickingColor) {
@@ -522,7 +547,7 @@ final class HotkeyManager {
     private func registerConfiguredHotKeys() {
         guard configuredHotKeys.isEmpty, !isRecordingShortcut else { return }
         installCarbonEventHandler()
-        for action in AppShortcutAction.allCases where action != .alternateRecordingFormat {
+        for action in AppShortcutAction.allCases where action != .alternateRecordingFormat && action != .renamePreview {
             registerConfiguredHotKey(action)
         }
         registerAreaRecaptureHotKey()
@@ -530,6 +555,7 @@ final class HotkeyManager {
 
     private func registerConfiguredHotKey(_ action: AppShortcutAction) {
         guard action != .alternateRecordingFormat,
+              action != .renamePreview,
               configuredHotKeys[action] == nil,
               let shortcut = AppSettings.shared.shortcut(for: action) else { return }
         guard !Self.isReservedMeasurementHistoryShortcut(shortcut) else {
@@ -743,6 +769,8 @@ final class HotkeyManager {
             Task { await SystemScreenshotService.recognizeSelectionToClipboard() }
         case .pickColor:
             ColorSamplerService.shared.pickColor()
+        case .renamePreview:
+            _ = ScreenshotPreviewController.shared.renameInteractedPreview()
         }
     }
 
@@ -795,6 +823,9 @@ final class HotkeyManager {
 
     @discardableResult
     private func handle(_ event: NSEvent, isGlobal: Bool) -> Bool {
+        // Let the native filename editor receive letters, spaces, Escape,
+        // clipboard commands, undo, and selection/navigation keys unchanged.
+        guard !previewRenaming else { return false }
         if event.type == .flagsChanged {
             MeasurementSession.shared.handleHeldMeasurementOptionFlags(
                 event.modifierFlags,
@@ -978,7 +1009,7 @@ final class HotkeyManager {
     }
 
     var allowsHeldMeasurementEditing: Bool {
-        !isRecordingShortcut && nativeSystemSelectorDepth == 0 && !nativeMenuActive
+        !previewRenaming && !isRecordingShortcut && nativeSystemSelectorDepth == 0 && !nativeMenuActive
     }
 
     private func updateMeasurementRayKey(_ event: NSEvent, isHeld: Bool) -> Bool {
@@ -1010,7 +1041,7 @@ final class HotkeyManager {
     }
 
     private func handlePasteKey(isARepeat: Bool) {
-        guard !isARepeat, AppSettings.shared.dismissPreviewAfterPaste else { return }
+        guard !previewRenaming, !isARepeat, AppSettings.shared.dismissPreviewAfterPaste else { return }
         if ScreenshotPreviewController.shared.dismissPreviewAfterPaste() {
             SnapLog.info(.hotkey, "paste dismissed latest preview")
         }

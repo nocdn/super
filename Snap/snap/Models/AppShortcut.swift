@@ -26,6 +26,7 @@ nonisolated enum AppShortcutAction: String, CaseIterable, Identifiable, Sendable
     case alternateRecordingFormat
     case recognizeText
     case pickColor
+    case renamePreview
 
     var id: String { rawValue }
 
@@ -56,6 +57,7 @@ nonisolated enum AppShortcutAction: String, CaseIterable, Identifiable, Sendable
         case .alternateRecordingFormat: return "Alternate recording format"
         case .recognizeText: return "Recognize text selection"
         case .pickColor: return "Pick color"
+        case .renamePreview: return "Rename preview"
         }
     }
 
@@ -85,6 +87,8 @@ nonisolated enum AppShortcutAction: String, CaseIterable, Identifiable, Sendable
             return "Keyboard shortcut to select an area and copy its recognized text."
         case .pickColor:
             return "Keyboard shortcut to sample an onscreen color and copy it."
+        case .renamePreview:
+            return "Edits the capture filename while the pointer is over its preview."
         }
     }
 
@@ -102,11 +106,16 @@ nonisolated enum AppShortcutAction: String, CaseIterable, Identifiable, Sendable
         case .screenshotFullPage: return 16
         case .selectionRecording: return 19
         case .pickColor: return 20
+        case .renamePreview: return 23
         }
     }
 }
 
 extension AppShortcut {
+    static let defaultRenamePreview = AppShortcut(
+        keyCode: UInt32(kVK_ANSI_R), modifiers: [], keyLabel: "R"
+    )
+
     var isMeasurementHistoryShortcut: Bool {
         modifiers == .command
             && (keyCode == UInt32(kVK_ANSI_Z) || keyCode == UInt32(kVK_ANSI_Y))

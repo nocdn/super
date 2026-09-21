@@ -7,6 +7,7 @@ public struct KeyboardShortcutSettingRow: View {
     /// Return `nil` to accept, or an error string to reject and beep.
     let onRecord: (SharedShortcut?) -> String?
     var onRecordingActiveChange: ((Bool) -> Void)?
+    let allowsUnmodifiedKeys: Bool
 
     @State private var errorMessage: String?
 
@@ -15,13 +16,15 @@ public struct KeyboardShortcutSettingRow: View {
         subtitle: String,
         shortcut: SharedShortcut?,
         onRecord: @escaping (SharedShortcut?) -> String?,
-        onRecordingActiveChange: ((Bool) -> Void)? = nil
+        onRecordingActiveChange: ((Bool) -> Void)? = nil,
+        allowsUnmodifiedKeys: Bool = false
     ) {
         self.title = title
         self.subtitle = subtitle
         self.shortcut = shortcut
         self.onRecord = onRecord
         self.onRecordingActiveChange = onRecordingActiveChange
+        self.allowsUnmodifiedKeys = allowsUnmodifiedKeys
     }
 
     public var body: some View {
@@ -39,7 +42,8 @@ public struct KeyboardShortcutSettingRow: View {
                         errorMessage = nil
                         return true
                     },
-                    onRecordingActiveChange: onRecordingActiveChange
+                    onRecordingActiveChange: onRecordingActiveChange,
+                    allowsUnmodifiedKeys: allowsUnmodifiedKeys
                 )
                 .frame(width: 104, height: 26)
             }

@@ -98,6 +98,12 @@ private enum SampledColorTests {
             CapturePointerPolicy.showsSystemCursor(colorPickerIsVisible: true),
             equals: false
         )
+        expect(
+            CapturePointerPolicy.showsSystemCursor(
+                colorPickerIsVisible: false, includeCursor: false
+            ),
+            equals: false
+        )
 
         guard let pixelSample = ColorPickerPixelSample(
             pixelWidth: 3,

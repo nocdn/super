@@ -82,11 +82,11 @@ public struct SharedShortcut: Codable, Equatable, Sendable {
         return result
     }
 
-    public static func from(event: NSEvent) -> SharedShortcut? {
+    public static func from(event: NSEvent, allowsUnmodifiedKeys: Bool = false) -> SharedShortcut? {
         let modifiers = event.modifierFlags
             .intersection(.deviceIndependentFlagsMask)
             .intersection([.control, .option, .shift, .command])
-        guard !modifiers.isEmpty || allowsUnmodifiedKey(event.keyCode) else {
+        guard allowsUnmodifiedKeys || !modifiers.isEmpty || allowsUnmodifiedKey(event.keyCode) else {
             return nil
         }
         guard let label = label(for: event) else { return nil }

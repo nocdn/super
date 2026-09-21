@@ -13,6 +13,15 @@ struct PreviewChromeLayout {
     /// False when the settled thumbnail is too narrow or short for any chrome.
     let showsHoverControls: Bool
 
+    var renameField: CGRect? {
+        guard let downloadButton, let closeButton else { return nil }
+        let gap: CGFloat = 6
+        let width = closeButton.minX - downloadButton.maxX - gap * 2
+        guard width >= 60 else { return nil }
+        return CGRect(x: downloadButton.maxX + gap, y: downloadButton.minY,
+                      width: width, height: downloadButton.height)
+    }
+
     func offsetBy(dx: CGFloat, dy: CGFloat) -> PreviewChromeLayout {
         PreviewChromeLayout(
             durationPill: durationPill?.offsetBy(dx: dx, dy: dy),

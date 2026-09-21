@@ -24,6 +24,7 @@ enum ScreenshotDeliveryService {
         let settings = AppSettings.shared
         let shouldCopy = forceCopyToClipboard || settings.pictureAutomaticallyCopies
         var didSave = false
+        var savedFileURL: URL?
         var didCopy = false
         var deliveryError: DeliveryError?
         if shouldCopy {
@@ -58,6 +59,7 @@ enum ScreenshotDeliveryService {
                 }.value
                 try Task.checkCancellation()
                 didSave = true
+                savedFileURL = destination
                 SnapLog.info(.capture, "automatically saved \(destination.lastPathComponent)")
             } catch {
                 deliveryError = deliveryError ?? .saveFailed(error)
@@ -74,6 +76,7 @@ enum ScreenshotDeliveryService {
                 on: preferredScreen,
                 placement: previewPlacement,
                 showsSaveButton: !didSave,
+                savedFileURL: savedFileURL,
                 feedbackTrace: feedbackTrace,
                 dismissOnPaste: didCopy
             )
