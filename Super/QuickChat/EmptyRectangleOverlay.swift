@@ -4974,15 +4974,22 @@ final class OverlayPanelController {
     func show() {
         let showStartedAt = Date()
         HotkeyLogger.log("OverlayPanelController.show()")
-        if let capturedContext = QuickChatPromptContextCapture.capture() {
-            lastForeignPromptContext = capturedContext
-        }
+        let foregroundApplication = NSWorkspace.shared.frontmostApplication
         let panel = makePanelIfNeeded()
         positionCentered(panel)
         // This is a nonactivating panel, so the user's current app and any
         // background Super Settings window keep their existing ordering.
         panel.orderFrontRegardless()
+        let orderMilliseconds = HotkeyLogger.ms(since: showStartedAt)
+        if let capturedContext = QuickChatPromptContextCapture.capture(
+            application: foregroundApplication
+        ) {
+            lastForeignPromptContext = capturedContext
+        }
         panel.makeKeyAndOrderFront(nil)
+        if let webView = webController?.webView {
+            panel.makeFirstResponder(webView)
+        }
         composerFocus.requestFocus(promptContext: lastForeignPromptContext)
         webController?.presented(
             context: lastForeignPromptContext,
@@ -4991,7 +4998,7 @@ final class OverlayPanelController {
         )
         lastInactivityGeneration = composerFocus.inactivityNewChatGeneration
         HotkeyLogger.log(
-            "Panel ordered front. isVisible=\(panel.isVisible) frame=\(NSStringFromRect(panel.frame)) level=\(panel.level.rawValue) focusGen=\(composerFocus.generation) ms=\(HotkeyLogger.ms(since: showStartedAt))"
+            "Panel ordered front. isVisible=\(panel.isVisible) frame=\(NSStringFromRect(panel.frame)) level=\(panel.level.rawValue) focusGen=\(composerFocus.generation) orderMs=\(orderMilliseconds) ms=\(HotkeyLogger.ms(since: showStartedAt))"
         )
     }
 
@@ -5051,6 +5058,7 @@ final class OverlayPanelController {
         panel.titlebarAppearsTransparent = true
         panel.isReleasedWhenClosed = false
         panel.worksWhenModal = true
+        panel.animationBehavior = .none
         panelDidBecomeKeyObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.didBecomeKeyNotification,
             object: panel,
@@ -5169,8 +5177,10 @@ final class OverlayPanelController {
 
 @MainActor
 private enum QuickChatPromptContextCapture {
-    static func capture() -> QuickChatCapturedPromptContext? {
-        guard let application = NSWorkspace.shared.frontmostApplication,
+    static func capture(
+        application: NSRunningApplication?
+    ) -> QuickChatCapturedPromptContext? {
+        guard let application,
               application.processIdentifier != ProcessInfo.processInfo.processIdentifier
         else { return nil }
 

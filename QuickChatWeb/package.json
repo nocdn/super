@@ -12,7 +12,9 @@
     "node": ">=22"
   },
   "dependencies": {
+    "@cloudflare/kumo": "2.13.2",
     "@lisse/core": "0.7.2",
+    "@phosphor-icons/react": "2.1.10",
     "@radix-ui/react-collapsible": "^1.1.20",
     "@scritto/react": "0.1.0",
     "@streamdown/math": "1.0.2",

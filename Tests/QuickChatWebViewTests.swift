@@ -35,6 +35,7 @@ enum QuickChatWebViewTests {
         waitJS(web, "document.querySelectorAll('.asset-icon img').length === 6", label: "original message SVG images")
         check(bool(web, "!document.querySelector('.user-stack').classList.contains('entering') && !document.querySelector('.user-stack').getAnimations().length"), "restored user messages do not replay their entrance")
         check(bool(web, "(() => { const text = document.querySelector('.activity-text'); return text.value === 'Answered in 0s' && text.shadowRoot && !text.getAnimations().length && !text.shadowRoot.getAnimations().length; })()"), "restored activity text renders immediately without replaying a roll")
+        check(bool(web, "(() => { const text=document.querySelector('.activity-text').getBoundingClientRect(); const disclosure=document.querySelector('.disclosure').getBoundingClientRect(); const gap=disclosure.left-text.right; return gap>=0 && gap<=9; })()"), "activity disclosure sits beside its status text")
         click(web, ".activity-header")
         waitJS(web, "document.querySelector('.reasoning-content')?.textContent === 'Exploring token bucket recommendations'", label: "reasoning Markdown stripped for display")
         check(bool(web, "(() => { const content=document.querySelector('.activity-content'); const step=document.querySelector('.activity-step'); return !!document.querySelector('.activity-header-icon .symbol-brain') && content?.dataset.state==='open' && parseFloat(getComputedStyle(content).getPropertyValue('--radix-collapsible-content-height'))>0 && getComputedStyle(content).animationName==='chain-of-thought-open' && getComputedStyle(step).animationName==='chain-of-thought-step'; })()"), "Vercel-style CoT structure and measured-height opening animation")
@@ -68,6 +69,12 @@ enum QuickChatWebViewTests {
                 Math.abs(new DOMMatrix(getComputedStyle(buttons[1].querySelector('img')).transform).b - .97 * .55) < .001;
             })()
             """), "Swift action sizes, spacing and branch rotation")
+        click(web, ".model-button")
+        waitJS(web, "document.querySelector('.kumo-popover-popup[data-open]')?.textContent.includes('Chat model settings')", label: "Kumo model popover")
+        check(bool(web, "(() => { const popup=document.querySelector('.kumo-popover-popup[data-open]'); const style=getComputedStyle(popup); return popup.classList.contains('rounded-lg') && popup.classList.contains('bg-kumo-base') && popup.querySelectorAll('select').length===3 && parseFloat(style.borderRadius)>0 && parseFloat(style.paddingLeft)>0 && style.backgroundColor!=='rgba(0, 0, 0, 0)'; })()"), "model settings use the default Kumo popover surface")
+        click(web, ".assistant-actions .action[data-icon='info']")
+        waitJS(web, "document.querySelector('.kumo-popover-popup[data-open]')?.textContent.includes('Message info')", label: "Kumo message info popover")
+        check(bool(web, "document.querySelectorAll('.kumo-popover-popup[data-open]').length===1 && document.querySelector('.kumo-popover-popup[data-open]')?.textContent.includes('Timestamp')"), "message info switches into one active Kumo popover")
         waitJS(web, "document.querySelector('.code-block-heading span')?.textContent === 'app/page.tsx'", label: "filename header")
         check(bool(web, "[...document.querySelectorAll('.code-block-heading span')].at(-1).textContent === 'Swift'"), "language fallback header")
         check(bool(web, "document.querySelector('.code-block-header').offsetHeight === 39 && getComputedStyle(document.querySelector('.code-block')).borderTopWidth === '1px'"), "reference header and border")
@@ -215,6 +222,7 @@ enum QuickChatWebViewTests {
               let webController = window.contentViewController as? QuickChatWebController else {
             fail("missing prewarmed Quick Chat panel")
         }
+        check(window.animationBehavior == .none, "Quick Chat disables window ordering animations")
         window.alphaValue = 0
         window.ignoresMouseEvents = true
         window.orderBack(nil)

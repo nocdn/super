@@ -1,10 +1,11 @@
-import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState,
-  type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
-import { createPortal } from "react-dom";
+import { Popover as KumoPopover } from "@cloudflare/kumo/components/popover";
+import { Tooltip, TooltipProvider } from "@cloudflare/kumo/components/tooltip";
+import { createContext, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState,
+  type CSSProperties, type Dispatch, type KeyboardEvent, type MouseEvent, type SetStateAction } from "react";
 import Scritto from "@scritto/react";
 import type { Attachment, Controls, Message, Option } from "./protocol";
 import { safeLink } from "./protocol";
-import { conversationReceivedAt, currentState, request, send, useChat } from "./store";
+import { conversationReceivedAt, request, send, useChat } from "./store";
 import { CopyFeedbackIcon, Icon, Spinner } from "./icons";
 import { Markdown } from "./Markdown";
 import { plainReasoning } from "./reasoning-text";
@@ -12,8 +13,25 @@ import { updateFade, useTranscriptScroll } from "./scroll";
 import { ChainOfThought, ChainOfThoughtContent, ChainOfThoughtHeader, ChainOfThoughtStep } from "./ChainOfThought";
 
 type PopoverKind = { kind: "model" | "search" } | { kind: "info" | "sources"; id: string };
-type PopoverState = PopoverKind & { anchor: HTMLElement };
-const Popovers = createContext<(kind: PopoverKind, anchor: HTMLElement) => void>(() => {});
+type PopoverController = {
+  active: PopoverKind | null;
+  setActive: Dispatch<SetStateAction<PopoverKind | null>>;
+};
+const Popovers = createContext<PopoverController>({ active: null, setActive: () => {} });
+
+function samePopover(left: PopoverKind | null, right: PopoverKind): boolean {
+  return left?.kind === right.kind && (!("id" in right) || "id" in left && left.id === right.id);
+}
+
+function useQuickChatPopover(kind: PopoverKind) {
+  const { active, setActive } = useContext(Popovers);
+  const close = () => setActive(current => samePopover(current, kind) ? null : current);
+  return {
+    open: samePopover(active, kind),
+    setOpen: (open: boolean) => { if (open) setActive(kind); else close(); },
+    close,
+  };
+}
 
 function usePresence(visible: boolean, duration = 180) {
   const [present, setPresent] = useState(visible);
@@ -28,10 +46,8 @@ function usePresence(visible: boolean, duration = 180) {
 export function App() {
   const controls = useChat(state => state.controls);
   const conversationID = useChat(state => state.conversationID);
-  const [popover, setPopover] = useState<PopoverState | null>(null);
-  const openPopover = useCallback((kind: PopoverKind, anchor: HTMLElement) => {
-    setPopover(old => old?.anchor === anchor && old.kind === kind.kind ? null : { ...kind, anchor });
-  }, []);
+  const [popover, setPopover] = useState<PopoverKind | null>(null);
+  const popoverController = useMemo(() => ({ active: popover, setActive: setPopover }), [popover]);
   useEffect(() => { send({ type: "ready" }); }, []);
   useEffect(() => { setPopover(null); }, [controls?.dismissalGeneration, controls?.isShowingHistory, conversationID]);
   useEffect(() => { if (!controls?.searchVisible) setPopover(old => old?.kind === "search" ? null : old); }, [controls?.searchVisible]);
@@ -59,18 +75,19 @@ export function App() {
   }, [popover, controls?.isShowingHistory, controls?.canUndoDelete]);
   const historyPresent = usePresence(controls?.isShowingHistory ?? false, 80);
   if (!controls) return <main className="quick-chat" aria-label="Quick Chat" />;
-  return <Popovers.Provider value={openPopover}>
-    <main className="quick-chat" aria-label="Quick Chat">
-      <div className={`chat-surface ${controls.isShowingHistory ? "covered" : ""}`} inert={controls.isShowingHistory} aria-hidden={controls.isShowingHistory}>
-        <Transcript conversationID={conversationID} bottomGeneration={controls.bottomGeneration} focusGeneration={controls.focusGeneration}
-          hidden={controls.isShowingHistory} generating={controls.generating}
-          autoCollapse={controls.autoCollapse} alwaysCollapse={controls.alwaysCollapse} />
-        <Composer controls={controls} />
-      </div>
-      {historyPresent && <History controls={controls} />}
-      {popover && <Popover state={popover} controls={controls} close={() => setPopover(null)} />}
-    </main>
-  </Popovers.Provider>;
+  return <TooltipProvider>
+    <Popovers.Provider value={popoverController}>
+      <main className="quick-chat" aria-label="Quick Chat">
+        <div className={`chat-surface ${controls.isShowingHistory ? "covered" : ""}`} inert={controls.isShowingHistory} aria-hidden={controls.isShowingHistory}>
+          <Transcript conversationID={conversationID} bottomGeneration={controls.bottomGeneration} focusGeneration={controls.focusGeneration}
+            hidden={controls.isShowingHistory} generating={controls.generating}
+            autoCollapse={controls.autoCollapse} alwaysCollapse={controls.alwaysCollapse} />
+          <Composer controls={controls} />
+        </div>
+        {historyPresent && <History controls={controls} />}
+      </main>
+    </Popovers.Provider>
+  </TooltipProvider>;
 }
 
 const Transcript = memo(function Transcript({ conversationID, bottomGeneration, focusGeneration, hidden, generating, autoCollapse, alwaysCollapse }: {
@@ -217,7 +234,6 @@ function CopyAction({ id, label, copiedLabel }: { id: string; label: string; cop
 }
 
 function AssistantActions({ message }: { message: Message }) {
-  const open = useContext(Popovers);
   const [entering, setEntering] = useState(!message.restored);
   useEffect(() => {
     if (!entering || message.restored) return;
@@ -233,10 +249,39 @@ function AssistantActions({ message }: { message: Message }) {
     }}>
     <CopyAction id={message.id} label="Copy" copiedLabel="Copied" />
     <Action name="branch" label="Branch" onClick={() => send({ type: "branch", id: message.id })} />
-    {searched && <Action name="sources" label="Search" onClick={event => open({ kind: "sources", id: message.id }, event.currentTarget)} />}
+    {searched && <MessagePopoverAction kind="sources" name="sources" label="Search" message={message} />}
     <Action name="regenerate" label="Regenerate" onClick={() => send({ type: "regenerate", id: message.id })} />
-    <Action name="info" label="Message info" onClick={event => open({ kind: "info", id: message.id }, event.currentTarget)} />
+    <MessagePopoverAction kind="info" name="info" label="Message info" message={message} />
   </div>;
+}
+
+function MessagePopoverAction({ kind, name, label, message }: {
+  kind: "info" | "sources"; name: string; label: string; message: Message;
+}) {
+  const popover = useQuickChatPopover({ kind, id: message.id });
+  return <KumoPopover open={popover.open} onOpenChange={popover.setOpen}>
+    <KumoPopover.Trigger render={<button type="button" className="action" data-icon={name} title={label} aria-label={label} />}>
+      <Icon name={name} />
+    </KumoPopover.Trigger>
+    <KumoPopover.Content side="top">
+      {kind === "sources" ? <>
+        <KumoPopover.Title>Sources</KumoPopover.Title>
+        {message.sources.length ? <div className="sources-list">{message.sources.map(source =>
+          <button key={source.url} title={source.url} onClick={event => {
+            popover.close();
+            send({ type: "openLink", value: source.url, command: event.metaKey });
+          }}>{source.title}</button>
+        )}</div> : <KumoPopover.Description>No web sources were used for this response.</KumoPopover.Description>}
+      </> : <>
+        <KumoPopover.Title>Message info</KumoPopover.Title>
+        <div className="popover-details">
+          <div className="detail-row"><span>Timestamp</span><span>{new Date(message.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false })}</span></div>
+          {message.metrics && <><div className="detail-row"><span>Tokens</span><span>{message.metrics.outputTokenCount}</span></div>
+            <div className="detail-row"><span>Tok/s</span><span>{message.metrics.generationDuration ? Math.round(message.metrics.outputTokenCount / message.metrics.generationDuration) : "—"}</span></div></>}
+        </div>
+      </>}
+    </KumoPopover.Content>
+  </KumoPopover>;
 }
 
 function ActivityPanel({ message, autoCollapse, alwaysCollapse }: { message: Message; autoCollapse: boolean; alwaysCollapse: boolean }) {
@@ -338,7 +383,6 @@ function Composer({ controls }: { controls: Controls }) {
   const inputRevision = useRef(controls.draftAcknowledgement);
   const appliedDraftRevision = useRef(controls.draftRevision);
   const attachmentsPresent = usePresence(controls.attachments.length > 0, 300);
-  const open = useContext(Popovers);
   useLayoutEffect(() => {
     // A delayed clear/recall acknowledgement must not erase text typed after
     // Enter. Wait for the native model to acknowledge those newer input events.
@@ -393,14 +437,8 @@ function Composer({ controls }: { controls: Controls }) {
           onChange={event => { setText(event.target.value); send({ type: "draft", text: event.target.value, revision: ++inputRevision.current }); }} onKeyDown={onKey} />
         <div className="composer-trailing">
           <div className="model-control">
-            <button className={`search-indicator ${controls.searchVisible ? "visible" : ""}`} aria-label="Search tool enabled"
-              aria-hidden={!controls.searchVisible} tabIndex={controls.searchVisible ? 0 : -1}
-              onMouseEnter={event => { if (controls.searchVisible) open({ kind: "search" }, event.currentTarget); }}
-              onClick={event => open({ kind: "search" }, event.currentTarget)}><Icon name="globe" /></button>
-            <button className="model-button" title="Provider, model, and reasoning effort" aria-label="Chat model settings"
-              onClick={event => open({ kind: "model" }, event.currentTarget)}>
-              <span key={controls.effort} className="phase-label">{controls.efforts.find(option => option.id === controls.effort)?.title ?? controls.effort}</span>
-            </button>
+            <SearchTooltip visible={controls.searchVisible} />
+            <ModelPopover controls={controls} />
           </div>
           <button className={`send-button ${!hasContent && mode === "send" || controls.converting.length ? "soft" : ""}`} disabled={!enabled}
             aria-label={help} title={help} onClick={() => submit()}>
@@ -412,6 +450,33 @@ function Composer({ controls }: { controls: Controls }) {
       </div>
     </div>
   </div>;
+}
+
+function SearchTooltip({ visible }: { visible: boolean }) {
+  const tooltip = useQuickChatPopover({ kind: "search" });
+  return <Tooltip open={tooltip.open && visible} onOpenChange={tooltip.setOpen} content="Search tool enabled" side="top" render={
+    <button type="button" className={`search-indicator ${visible ? "visible" : ""}`} aria-label="Search tool enabled"
+      aria-hidden={!visible} tabIndex={visible ? 0 : -1}><Icon name="globe" /></button>
+  } />;
+}
+
+function ModelPopover({ controls }: { controls: Controls }) {
+  const popover = useQuickChatPopover({ kind: "model" });
+  return <KumoPopover open={popover.open} onOpenChange={popover.setOpen}>
+    <KumoPopover.Trigger render={
+      <button type="button" className="model-button" title="Provider, model, and reasoning effort" aria-label="Chat model settings" />
+    }>
+      <span key={controls.effort} className="phase-label">{controls.efforts.find(option => option.id === controls.effort)?.title ?? controls.effort}</span>
+    </KumoPopover.Trigger>
+    <KumoPopover.Content side="top">
+      <KumoPopover.Title>Chat model settings</KumoPopover.Title>
+      <div className="popover-settings">
+        <SelectRow label="Provider" options={controls.providers} value={controls.provider} action="provider" />
+        <SelectRow label="Model" options={controls.models} value={controls.model} action="model" />
+        <SelectRow label="Effort" options={controls.efforts} value={controls.effort} action="effort" />
+      </div>
+    </KumoPopover.Content>
+  </KumoPopover>;
 }
 
 function History({ controls }: { controls: Controls }) {
@@ -457,53 +522,6 @@ function History({ controls }: { controls: Controls }) {
           }}><div className="history-title">{item.title}</div><div className="history-subtitle">{item.subtitle}</div></div>)}
     </div>
   </section>;
-}
-
-function Popover({ state, controls, close }: { state: PopoverState; controls: Controls; close: () => void }) {
-  const element = useRef<HTMLDivElement>(null);
-  const [position, setPosition] = useState<CSSProperties>({ visibility: "hidden" });
-  const [above, setAbove] = useState(true);
-  useLayoutEffect(() => {
-    const rect = state.anchor.getBoundingClientRect();
-    const height = element.current?.offsetHeight ?? 80;
-    const width = element.current?.offsetWidth ?? 190;
-    const above = rect.top >= height + 12;
-    const left = Math.max(10, Math.min(window.innerWidth - width - 10, rect.left + rect.width / 2 - width / 2));
-    setAbove(above);
-    setPosition({ left, "--arrow-x": `${Math.max(16, Math.min(width - 16, rect.left + rect.width / 2 - left))}px`,
-      top: Math.max(10, Math.min(window.innerHeight - height - 10, above ? rect.top - height - 8 : rect.bottom + 8)) } as CSSProperties);
-  }, [state, controls.model, controls.provider]);
-  useEffect(() => {
-    const outside = (event: globalThis.MouseEvent) => {
-      if (!element.current?.contains(event.target as Node) && !state.anchor.contains(event.target as Node)) close();
-    };
-    const scroll = (event: Event) => { if (!element.current?.contains(event.target as Node)) close(); };
-    const leaveTooltip = (event: globalThis.MouseEvent) => {
-      if (state.kind === "search" && !state.anchor.contains(event.target as Node) && !element.current?.contains(event.target as Node)) close();
-    };
-    document.addEventListener("mousedown", outside);
-    document.addEventListener("scroll", scroll, true);
-    document.addEventListener("mousemove", leaveTooltip);
-    return () => { document.removeEventListener("mousedown", outside); document.removeEventListener("scroll", scroll, true); document.removeEventListener("mousemove", leaveTooltip); };
-  }, [state, close]);
-  let content: ReactNode;
-  const message = "id" in state ? currentState().messages.get(state.id) : undefined;
-  if (state.kind === "search") content = "Search tool enabled";
-  else if (state.kind === "model") content = <>
-    <SelectRow label="Provider" options={controls.providers} value={controls.provider} action="provider" />
-    <SelectRow label="Model" options={controls.models} value={controls.model} action="model" />
-    <SelectRow label="Effort" options={controls.efforts} value={controls.effort} action="effort" />
-  </>;
-  else if (state.kind === "sources") content = <><h3>Sources</h3>{message?.sources.length ? <div className="sources-list">{message.sources.map(source =>
-    <button key={source.url} title={source.url} onClick={event => { close(); send({ type: "openLink", value: source.url, command: event.metaKey }); }}>{source.title}</button>
-  )}</div> : <p>No web sources were used for this response.</p>}</>;
-  else content = <>
-    <div className="detail-row"><span>Timestamp</span><span>{message ? new Date(message.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false }) : "—"}</span></div>
-    {message?.metrics && <><div className="detail-row"><span>Tokens</span><span>{message.metrics.outputTokenCount}</span></div>
-      <div className="detail-row"><span>Tok/s</span><span>{message.metrics.generationDuration ? Math.round(message.metrics.outputTokenCount / message.metrics.generationDuration) : "—"}</span></div></>}
-  </>;
-  return createPortal(<div ref={element} className={`popover popover-${state.kind} ${above ? "above" : "below"}`} role={state.kind === "search" ? "tooltip" : "dialog"}
-    aria-label={state.kind === "model" ? "Chat model settings" : state.kind === "info" ? "Message info" : state.kind === "sources" ? "Sources" : "Search tool enabled"} style={position}>{content}</div>, document.body);
 }
 
 function SelectRow({ label, options, value, action }: { label: string; options: Option[]; value: string; action: string }) {
