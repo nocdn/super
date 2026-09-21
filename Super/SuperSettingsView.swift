@@ -828,6 +828,18 @@ private struct DictateSettingsView: View {
                 }
             )
 
+            DictateShortcutRecorderRow(
+                title: "Hands-free switch",
+                subtitle: "While holding the dictation shortcut, press this to latch hands-free recording — you can then let go. Press the dictation shortcut once more to transcribe and insert.",
+                shortcut: shortcutPreferences.handsFreeShortcut,
+                onRecord: saveHandsFreeShortcut,
+                onRecordingActiveChange: { isRecording in
+                    SuperGlobalHotKeyController.shared.setShortcutRecordingActive(isRecording)
+                },
+                resetShortcut: .defaultRightCommand,
+                resetAccessibilityLabel: "Reset hands-free switch to Right Command"
+            )
+
             SwitchSettingRow(
                 isOn: $preferences.copyTranscriptToClipboard,
                 title: "Copy transcript to clipboard",
@@ -885,6 +897,26 @@ private struct DictateSettingsView: View {
         }
 
         return shortcutPreferences.setShortcut(candidate)
+    }
+
+    private func saveHandsFreeShortcut(_ candidate: DictateShortcut) -> String? {
+        if let sharedShortcut = candidate.sharedShortcut {
+            let settings = SuperSettings.shared
+            if let action = SuperShortcutAction.allCases.first(where: {
+                settings.isShortcutActive(for: $0)
+                    && ($0 != .pastePlainText || appState.purePasteEnabled)
+                    && settings.shortcut(for: $0) == sharedShortcut
+            }) {
+                return "Already used by \(action.title)."
+            }
+            if let reserved = WindowManagementController.reservedShortcutDescription(
+                for: sharedShortcut
+            ) {
+                return "\(reserved) is reserved for Window Management."
+            }
+        }
+
+        return shortcutPreferences.setHandsFreeShortcut(candidate)
     }
 
     private func refreshOpenRouterModelsIfNeeded() {

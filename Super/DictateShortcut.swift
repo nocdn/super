@@ -103,6 +103,7 @@ nonisolated struct DictateShortcut: Codable, Equatable, Sendable {
     let keyLabel: String
 
     static let defaultRightOption = DictateShortcut(modifierOnly: .rightOption)
+    static let defaultRightCommand = DictateShortcut(modifierOnly: .rightCommand)
 
     init(modifierOnly modifier: DictatePhysicalModifier) {
         kind = .modifierOnly

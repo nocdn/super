@@ -184,6 +184,15 @@ final class SuperAppState: ObservableObject {
                 self?.dictateController.setShortcut(shortcut)
             }
             .store(in: &settingsCancellables)
+        self.dictateController.setHandsFreeShortcut(
+            dictateShortcutPreferences.handsFreeShortcut
+        )
+        dictateShortcutPreferences.$handsFreeShortcut
+            .dropFirst()
+            .sink { [weak self] shortcut in
+                self?.dictateController.setHandsFreeShortcut(shortcut)
+            }
+            .store(in: &settingsCancellables)
         self.miniBrowserController.onCloseShortcut = { [weak self] in
             self?.disableMiniBrowserFromWindow()
         }

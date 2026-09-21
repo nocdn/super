@@ -93,6 +93,10 @@ final class DictateController {
         holdMonitor.setShortcut(shortcut)
     }
 
+    func setHandsFreeShortcut(_ shortcut: DictateShortcut) {
+        holdMonitor.setHandsFreeShortcut(shortcut)
+    }
+
     func setShortcutRecordingActive(_ active: Bool) {
         guard isShortcutRecording != active else { return }
         isShortcutRecording = active
@@ -1325,6 +1329,19 @@ private final class DictateAudioLevelSource: @unchecked Sendable {
 
 @MainActor
 private final class TemporaryMicrophoneCaptureController {
+
+    private static func defaultAudioInputName() -> String? {
+        AVCaptureDevice.default(for: .audio)?.localizedName
+    }
+
+    private static func availableAudioInputNames() -> [String] {
+        AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.builtInMicrophone, .external],
+            mediaType: .audio,
+            position: .unspecified
+        ).devices.map(\.localizedName)
+    }
+
     struct CaptureSession {
         let levelSource: DictateAudioLevelSource
         let format: AVAudioFormat
@@ -1365,11 +1382,15 @@ private final class TemporaryMicrophoneCaptureController {
             sampleRate: format.sampleRate,
             preparesIncrementally: true
         )
+        SuperLog.info(
+            "Dictate microphone capture starting; defaultInput=\(Self.defaultAudioInputName() ?? "none"); format=\(format)"
+        )
         self.engine = engine
         self.inputNode = inputNode
         self.levelSource = levelSource
         self.accumulator = accumulator
         let engineID = ObjectIdentifier(engine)
+        let startedFormat = format
         configurationObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: engine,
@@ -1378,6 +1399,9 @@ private final class TemporaryMicrophoneCaptureController {
             MainActor.assumeIsolated {
                 guard let self,
                       self.engine.map(ObjectIdentifier.init) == engineID else { return }
+                SuperLog.warning(
+                    "Dictate microphone capture was invalidated; defaultInput=\(Self.defaultAudioInputName() ?? "none"); availableInputs=\(Self.availableAudioInputNames().joined(separator: ", ")); previousFormat=\(startedFormat)"
+                )
                 self.onCaptureInvalidated?()
             }
         }

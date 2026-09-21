@@ -34,6 +34,7 @@ final class RightOptionHoldMonitor {
 
     private var state = RightOptionHoldState()
     private var shortcut = DictateShortcut.defaultRightOption
+    private var handsFreeShortcut = DictateShortcut.defaultRightCommand
     private var localMonitor: Any?
     private var globalMonitor: Any?
     private var globalSystemMonitor: Any?
@@ -69,6 +70,12 @@ final class RightOptionHoldMonitor {
                 return
             }
         }
+    }
+
+    func setHandsFreeShortcut(_ shortcut: DictateShortcut) {
+        guard handsFreeShortcut != shortcut else { return }
+        handsFreeShortcut = shortcut
+        SuperLog.info("Dictate hands-free switch shortcut changed")
     }
 
     func setEnabled(_ enabled: Bool) {
@@ -240,6 +247,18 @@ final class RightOptionHoldMonitor {
             return
         }
 
+        // The hands-free switch: pressing it mid-hold latches the
+        // recording so the trigger can be released. Ignored (and left to
+        // normal processing) unless a hold is actually active.
+        if isHandsFreeSwitchEvent(type: type, keyCode: keyCode, flags: flags) {
+            let actions = state.latchHeldTrigger()
+            if !actions.isEmpty {
+                SuperLog.info("Dictate hands-free switch pressed; latching held recording")
+                handle(actions)
+                return
+            }
+        }
+
         if type == .flagsChanged {
             updateModifierTracking(keyCode: keyCode, flags: flags)
         }
@@ -389,6 +408,27 @@ final class RightOptionHoldMonitor {
             && trackedModifierKeyCodes.count == 1
             && trackedModifierKeyCodes.contains(shortcut.keyCode)
             && uncertainModifierFlags.isEmpty
+    }
+
+    /// The configured hands-free switch key going down. Modifier-only
+    /// switches surface as flagsChanged on their key; regular keys match
+    /// on keyDown with exact modifiers. Never matches the dictation
+    /// shortcut itself.
+    private func isHandsFreeSwitchEvent(
+        type: NSEvent.EventType,
+        keyCode: UInt16,
+        flags: NSEvent.ModifierFlags
+    ) -> Bool {
+        guard handsFreeShortcut != shortcut else { return false }
+        if handsFreeShortcut.isModifierOnly {
+            return type == .flagsChanged && keyCode == handsFreeShortcut.keyCode
+        }
+        return type == .keyDown
+            && keyCode == handsFreeShortcut.keyCode
+            && DictateShortcutPolicy.modifiersMatchExactly(
+                handsFreeShortcut,
+                eventFlags: flags
+            )
     }
 
     private func handle(_ actions: [RightOptionHoldState.Action]) {

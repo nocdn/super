@@ -5,6 +5,8 @@ private enum RightOptionHoldStateTests {
     static func main() {
         normalReleaseWaitsForToggleGrace()
         secondPressLatchesUntilThirdPress()
+        handsFreeSwitchLatchesMidHold()
+        handsFreeSwitchIgnoresOtherPhases()
         nonExclusiveSecondPressCancels()
         otherInputSuppressesUntilRelease()
         otherInputEndsActiveHold()
@@ -68,6 +70,53 @@ private enum RightOptionHoldStateTests {
         expect(
             state.rightOptionChanged(isDown: true, isExclusiveModifier: true),
             equals: [.begin]
+        )
+    }
+
+    private static func handsFreeSwitchLatchesMidHold() {
+        var state = RightOptionHoldState()
+        _ = state.setEnabled(true)
+        expect(
+            state.rightOptionChanged(isDown: true, isExclusiveModifier: true),
+            equals: [.begin]
+        )
+        expect(state.latchHeldTrigger(), equals: [.latch])
+        expect(state.isActive, equals: true)
+        // The still-held trigger's release is consumed: no schedule, no end.
+        expect(
+            state.rightOptionChanged(isDown: false, isExclusiveModifier: false),
+            equals: []
+        )
+        expect(state.isActive, equals: true)
+        // A later deliberate press ends the latched session as usual.
+        expect(
+            state.rightOptionChanged(isDown: true, isExclusiveModifier: true),
+            equals: [.end(.released)]
+        )
+        expect(state.isActive, equals: false)
+    }
+
+    private static func handsFreeSwitchIgnoresOtherPhases() {
+        var idle = RightOptionHoldState()
+        _ = idle.setEnabled(true)
+        expect(idle.latchHeldTrigger(), equals: [])
+
+        var latched = RightOptionHoldState()
+        _ = latched.setEnabled(true)
+        _ = latched.rightOptionChanged(isDown: true, isExclusiveModifier: true)
+        _ = latched.rightOptionChanged(isDown: false, isExclusiveModifier: false)
+        _ = latched.rightOptionChanged(isDown: true, isExclusiveModifier: true)
+        expect(latched.latchHeldTrigger(), equals: [])
+        expect(latched.isActive, equals: true)
+
+        var pendingEnd = RightOptionHoldState()
+        _ = pendingEnd.setEnabled(true)
+        _ = pendingEnd.rightOptionChanged(isDown: true, isExclusiveModifier: true)
+        _ = pendingEnd.rightOptionChanged(isDown: false, isExclusiveModifier: false)
+        expect(pendingEnd.latchHeldTrigger(), equals: [])
+        expect(
+            pendingEnd.completionDelayElapsed(),
+            equals: [.end(.released)]
         )
     }
 

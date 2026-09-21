@@ -175,6 +175,38 @@ private enum DictateShortcutTests {
             DictateShortcutStorage.load(from: defaults, key: key),
             equals: .defaultRightOption
         )
+
+        let handsFreeKey = "hands-free"
+        expect(
+            DictateShortcutStorage.load(from: defaults, key: handsFreeKey),
+            equals: .defaultRightOption
+        )
+        let handsFreePreferences = DictateShortcutPreferences(
+            defaults: defaults,
+            key: key,
+            handsFreeKey: handsFreeKey
+        )
+        expect(handsFreePreferences.handsFreeShortcut, equals: .defaultRightCommand)
+        expect(
+            handsFreePreferences.setHandsFreeShortcut(.defaultRightCommand),
+            equals: nil
+        )
+        expect(
+            handsFreePreferences.setHandsFreeShortcut(.defaultRightOption),
+            equals: "The hands-free switch must differ from the Dictate shortcut."
+        )
+        expect(handsFreePreferences.handsFreeShortcut, equals: .defaultRightCommand)
+        handsFreePreferences.setShortcut(.defaultRightCommand)
+        expect(
+            handsFreePreferences.handsFreeShortcut,
+            equals: .defaultRightCommand
+        )
+        expect(
+            DictateShortcutStorage.load(from: defaults, key: handsFreeKey),
+            equals: .defaultRightCommand
+        )
+        handsFreePreferences.resetHandsFreeShortcut()
+        expect(handsFreePreferences.handsFreeShortcut, equals: .defaultRightCommand)
     }
 
     private static func requireShortcut(

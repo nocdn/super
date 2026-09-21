@@ -255,6 +255,8 @@ struct DictateShortcutRecorderRow: View {
     let shortcut: DictateShortcut
     let onRecord: (DictateShortcut) -> String?
     var onRecordingActiveChange: ((Bool) -> Void)?
+    var resetShortcut: DictateShortcut = .defaultRightOption
+    var resetAccessibilityLabel: String = "Reset Dictate shortcut to Right Option"
 
     @State private var errorMessage: String?
     @State private var warningMessage: String?
@@ -264,13 +266,17 @@ struct DictateShortcutRecorderRow: View {
         subtitle: String = "Hold to dictate, then release to finish.",
         shortcut: DictateShortcut,
         onRecord: @escaping (DictateShortcut) -> String?,
-        onRecordingActiveChange: ((Bool) -> Void)? = nil
+        onRecordingActiveChange: ((Bool) -> Void)? = nil,
+        resetShortcut: DictateShortcut = .defaultRightOption,
+        resetAccessibilityLabel: String = "Reset Dictate shortcut to Right Option"
     ) {
         self.title = title
         self.subtitle = subtitle
         self.shortcut = shortcut
         self.onRecord = onRecord
         self.onRecordingActiveChange = onRecordingActiveChange
+        self.resetShortcut = resetShortcut
+        self.resetAccessibilityLabel = resetAccessibilityLabel
         _warningMessage = State(
             initialValue: DictateShortcutPolicy.disruptionWarning(for: shortcut)
         )
@@ -282,10 +288,10 @@ struct DictateShortcutRecorderRow: View {
                 SettingLabel(title: title, subtitle: subtitle)
                 Spacer()
                 Button("Reset") {
-                    _ = accept(.defaultRightOption)
+                    _ = accept(resetShortcut)
                 }
-                .disabled(shortcut == .defaultRightOption)
-                .accessibilityLabel("Reset Dictate shortcut to Right Option")
+                .disabled(shortcut == resetShortcut)
+                .accessibilityLabel(resetAccessibilityLabel)
                 DictateShortcutRecorder(
                     shortcut: shortcut,
                     onRecord: accept,

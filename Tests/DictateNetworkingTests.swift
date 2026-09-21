@@ -1745,6 +1745,32 @@ private enum DictateNetworkingTests {
         )
     }
 
+        expect(
+                secondsRemaining: 60,
+                appIsRunning: false
+            ) == .refresh,
+            "with the app closed, near-expiry tokens refresh immediately"
+        )
+        expect(
+                secondsRemaining: 60,
+                appIsRunning: true
+            ) == .deferToApp,
+            "a running app owns near-expiry refreshes"
+        )
+        expect(
+                secondsRemaining: 0,
+                appIsRunning: true
+            ) == .refresh,
+            "a fully expired token refreshes even with the app running — an idle app has already failed to keep it fresh"
+        )
+        expect(
+                secondsRemaining: -3600,
+                appIsRunning: true
+            ) == .refresh,
+            "long-expired tokens refresh even with the app running"
+        )
+    }
+
     private static func assertHTTPError(
         statusCode: Int,
         code expectedCode: String,
