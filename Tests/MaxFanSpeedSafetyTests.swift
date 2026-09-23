@@ -7,6 +7,8 @@ private enum MaxFanSpeedSafetyTests {
         firmwareFailuresCannotBecomeSuccessfulReads()
         malformedSMCValuesAreRejected()
         try maximumUsesEachFansLimitAndMeasuredRPM()
+        try lowerSpeedUsesEachFansSafeRange()
+        lowerSpeedRejectsThermalPressureAndStoppedFans()
         invalidPreflightDoesNotWriteToAnyFan()
         try partialFailureRestoresBothFans()
         directModeRejectionNeverEnablesDiagnosticOverride()
@@ -16,7 +18,7 @@ private enum MaxFanSpeedSafetyTests {
         failedRollbackIsReported()
         writesRequirePrivilege()
         leasesExpireIndependentlyAndCannotRearmAfterRelease()
-        print("12 fan safety tests passed (fake hardware only)")
+        print("14 fan safety tests passed (fake hardware only)")
     }
 
     private static func firmwareFailuresCannotBecomeSuccessfulReads() {
@@ -76,6 +78,65 @@ private enum MaxFanSpeedSafetyTests {
             expect(!smc.writes.contains { $0.key.hasSuffix("Dc") || $0.key.hasSuffix("Mn") || $0.key.hasSuffix("Mx") },
                    "duty and firmware limits must never be written")
         }
+    }
+
+    private static func lowerSpeedUsesEachFansSafeRange() throws {
+        let smc = TestFanSMC()
+        let hardware = smc.hardware()
+        try hardware.applySafeLowerSpeed()
+        let firstExpected = Float(1350) + Float(5349 - 1350) * SMCFanProfile.lowerRangeFraction
+        let secondExpected = Float(1458) + Float(5777 - 1458) * SMCFanProfile.lowerRangeFraction
+        expect(abs((smc.readFloat("F0Tg") ?? 0) - firstExpected) < 1,
+               "lower mode must use fan 0's validated range")
+        expect(abs((smc.readFloat("F1Tg") ?? 0) - secondExpected) < 1,
+               "lower mode must use fan 1's validated range")
+        try expect(try hardware.status().isAtSafeTarget(.lower),
+                   "both fans must physically reach the lower target")
+        expect(!smc.writes.contains { $0.key.hasSuffix("Dc") || $0.key.hasSuffix("Mn") || $0.key.hasSuffix("Mx") },
+               "lower mode must only write manual mode and target RPM")
+        try hardware.restoreAutomatic()
+
+        let alreadyHot = TestFanSMC()
+        alreadyHot.setFloat("F0Ac", 4500)
+        alreadyHot.setFloat("F0Tg", 4400)
+        alreadyHot.setFloat("F1Ac", 4700)
+        alreadyHot.setFloat("F1Tg", 4600)
+        expectFailure { try alreadyHot.hardware().applySafeLowerSpeed() }
+        expect(alreadyHot.writes.isEmpty,
+               "lower mode must refuse before writing when automatic cooling demand is higher")
+
+        let thermalChange = TestFanSMC()
+        thermalChange.onPause = { smc in
+            if smc.uptime >= 0.1 { smc.lowerModeMayContinue = false }
+        }
+        expectFailure {
+            try thermalChange.hardware().applySafeLowerSpeed {
+                thermalChange.lowerModeMayContinue
+            }
+        }
+        expect((try? thermalChange.hardware().isAutomatic()) == true,
+               "thermal-state changes during spin-up must restore automatic control")
+    }
+
+    private static func lowerSpeedRejectsThermalPressureAndStoppedFans() {
+        expect(LowerFanThermalSafetyPolicy.allowsManualLowerSpeed(.nominal),
+               "nominal thermal state may use lower manual fans")
+        expect(!LowerFanThermalSafetyPolicy.allowsManualLowerSpeed(.fair),
+               "fair thermal pressure must return control to macOS")
+        expect(!LowerFanThermalSafetyPolicy.allowsManualLowerSpeed(.serious),
+               "serious thermal pressure must return control to macOS")
+        expect(!LowerFanThermalSafetyPolicy.allowsManualLowerSpeed(.critical),
+               "critical thermal pressure must return control to macOS")
+
+        let stopped = TestFanSMC()
+        stopped.followsTarget = false
+        stopped.setFloat("F0Mn", 0)
+        stopped.setFloat("F0Mx", 100)
+        stopped.setFloat("F1Mn", 0)
+        stopped.setFloat("F1Mx", 100)
+        expectFailure { try stopped.hardware().applySafeLowerSpeed() }
+        expect((try? stopped.hardware().isAutomatic()) == true,
+               "a stopped lower-speed fan must be released to automatic control")
     }
 
     private static func invalidPreflightDoesNotWriteToAnyFan() {
@@ -264,6 +325,7 @@ private final class TestFanSMC: SMCKeyAccess, @unchecked Sendable {
     var uptime: TimeInterval = 0
     let spinUpDelay: TimeInterval = 0.3
     var onPause: ((TestFanSMC) -> Void)?
+    var lowerModeMayContinue = true
     let modeSuffix: String
 
     init(modeSuffix: String = "Md") {

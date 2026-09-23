@@ -11,8 +11,12 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
     private static let trustedAppRequirementEnvironment = "SUPER_TRUSTED_APP_REQUIREMENT_BASE64"
 
     private let workQueue = DispatchQueue(label: "bartoszbak.org.Super.PrivilegedHelper.work")
+    private let fanSafetyQueue = DispatchQueue(label: "bartoszbak.org.Super.PrivilegedHelper.fan-safety")
     private let stateLock = NSLock()
+    private let fanHardwareLock = NSLock()
     private var fanLease = PrivilegedHoldLease()
+    private var fanProfile: SMCFanProfile?
+    private var fanProfileGeneration: UInt64 = 0
     private var sleepLease = PrivilegedHoldLease()
     private var isSleeping = false
     private var powerGeneration: UInt64 = 0
@@ -20,6 +24,7 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
     private var notifyPort: IONotificationPortRef?
     private var notifier: io_object_t = 0
     private var heartbeatWatchdog: DispatchSourceTimer?
+    private var fanSafetyWatchdog: DispatchSourceTimer?
     private var signalSources: [DispatchSourceSignal] = []
     private let runningArtifactIdentifier: String
 
@@ -176,6 +181,17 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
     }
 
     func applyMaxFans(withReply reply: @escaping (NSError?) -> Void) {
+        applyFans(profile: .maximum, withReply: reply)
+    }
+
+    func applyLowerFans(withReply reply: @escaping (NSError?) -> Void) {
+        applyFans(profile: .lower, withReply: reply)
+    }
+
+    private func applyFans(
+        profile: SMCFanProfile,
+        withReply reply: @escaping (NSError?) -> Void
+    ) {
         workQueue.async {
             do {
                 self.stateLock.lock()
@@ -187,20 +203,62 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
                 guard self.rootPort != 0, self.notifyPort != nil else {
                     throw SuperPrivilegedXPCError.make("Fan control is unavailable because system sleep monitoring could not be started.")
                 }
-                try SMCFanHardware().applySafeMaximum()
-                self.stateLock.lock()
-                self.fanLease.acquire(at: ProcessInfo.processInfo.systemUptime)
-                self.stateLock.unlock()
-                NSLog("SuperPrivilegedHelper applyMaxFans ok")
+                if profile == .lower {
+                    guard LowerFanThermalSafetyPolicy.allowsManualLowerSpeed(
+                        ProcessInfo.processInfo.thermalState
+                    ) else {
+                        throw MaxFanSpeedError.stateMismatch(
+                            expected: "nominal thermal state",
+                            actual: "thermalState=\(ProcessInfo.processInfo.thermalState.rawValue)"
+                        )
+                    }
+                }
+                try self.withFanHardwareLock {
+                    let hardware = try SMCFanHardware()
+                    switch profile {
+                    case .lower:
+                        try hardware.applySafeLowerSpeed {
+                            self.fanApplicationMayContinue(profile: .lower)
+                        }
+                    case .maximum:
+                        try hardware.applySafeMaximum {
+                            self.fanApplicationMayContinue(profile: .maximum)
+                        }
+                    }
+                    if profile == .lower,
+                       !LowerFanThermalSafetyPolicy.allowsManualLowerSpeed(
+                           ProcessInfo.processInfo.thermalState
+                       ) {
+                        throw MaxFanSpeedError.stateMismatch(
+                            expected: "nominal thermal state after fan ramp",
+                            actual: "thermalState=\(ProcessInfo.processInfo.thermalState.rawValue)"
+                        )
+                    }
+                    self.stateLock.lock()
+                    let sleepingAfterRamp = self.isSleeping
+                    if !sleepingAfterRamp {
+                        self.setFanProfileLocked(profile)
+                        self.fanLease.acquire(at: ProcessInfo.processInfo.systemUptime)
+                    }
+                    self.stateLock.unlock()
+                    if sleepingAfterRamp {
+                        try hardware.restoreAutomatic()
+                        throw MaxFanSpeedError.busy
+                    }
+                }
+                NSLog("SuperPrivilegedHelper applyFans profile=%d ok", profile.rawValue)
                 reply(nil)
             } catch {
+                self.stateLock.lock()
+                self.setFanProfileLocked(nil)
+                self.stateLock.unlock()
                 self.markFansForRestore()
                 do {
                     try self.restoreFansToAutomatic()
                 } catch {
                     NSLog("SuperPrivilegedHelper fan rollback will be retried: %@", error.localizedDescription)
                 }
-                NSLog("SuperPrivilegedHelper applyMaxFans failed: %@", error.localizedDescription)
+                NSLog("SuperPrivilegedHelper applyFans profile=%d failed: %@", profile.rawValue, error.localizedDescription)
                 reply(SuperPrivilegedXPCError.wrap(error))
             }
         }
@@ -208,6 +266,9 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
 
     func restoreFans(withReply reply: @escaping (NSError?) -> Void) {
         workQueue.async {
+            self.stateLock.lock()
+            self.setFanProfileLocked(nil)
+            self.stateLock.unlock()
             self.markFansForRestore()
             do {
                 try self.restoreFansToAutomatic()
@@ -221,38 +282,136 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
     }
 
     func heartbeat(
-        holdMaxFans: Bool,
+        fanProfile rawFanProfile: Int,
         holdSleepDisabled: Bool,
         withReply reply: @escaping (NSError?) -> Void
     ) {
         workQueue.async {
             self.stateLock.lock()
             let uptime = ProcessInfo.processInfo.systemUptime
-            self.fanLease.heartbeat(requested: holdMaxFans, at: uptime)
+            let requestedFanProfile = SMCFanProfile(rawValue: rawFanProfile)
+            self.setFanProfileLocked(requestedFanProfile)
+            self.fanLease.heartbeat(requested: requestedFanProfile != nil, at: uptime)
             self.sleepLease.heartbeat(requested: holdSleepDisabled, at: uptime)
-            let shouldReapplyFans = self.fanLease.isHeld && !self.isSleeping
+            let fanLeaseIsHeld = self.fanLease.isHeld
+            let shouldReapplyFans = fanLeaseIsHeld && !self.isSleeping
+            let fanProfile = self.fanProfile
+            let fanProfileGeneration = self.fanProfileGeneration
             self.stateLock.unlock()
-            reply(nil)
-
+            if requestedFanProfile == .lower,
+               !LowerFanThermalSafetyPolicy.allowsManualLowerSpeed(
+                   ProcessInfo.processInfo.thermalState
+               ) {
+                self.stateLock.lock()
+                self.setFanProfileLocked(nil)
+                self.fanLease.requestRestore()
+                self.stateLock.unlock()
+                try? self.restoreFansToAutomatic()
+                reply(SuperPrivilegedXPCError.make(
+                    "Lower fan speed was released because macOS reported thermal pressure."
+                ))
+                return
+            }
             self.restoreIfClientGone(reason: "client released a hold")
-            guard shouldReapplyFans else { return }
+            if requestedFanProfile != nil, !fanLeaseIsHeld {
+                self.stateLock.lock()
+                self.setFanProfileLocked(nil)
+                self.stateLock.unlock()
+                reply(SuperPrivilegedXPCError.make(
+                    "The manual fan lease is no longer active; automatic control was restored."
+                ))
+                return
+            }
+            guard shouldReapplyFans, let fanProfile else {
+                reply(nil)
+                return
+            }
             do {
-                let hardware = try SMCFanHardware()
-                guard try !hardware.status().isAtSafeMaximum else { return }
-                try hardware.applySafeMaximum()
-                NSLog("SuperPrivilegedHelper heartbeat re-applied max fans")
+                if fanProfile == .lower {
+                    guard LowerFanThermalSafetyPolicy.allowsManualLowerSpeed(
+                        ProcessInfo.processInfo.thermalState
+                    ) else {
+                        throw MaxFanSpeedError.stateMismatch(
+                            expected: "nominal thermal state",
+                            actual: "thermalState=\(ProcessInfo.processInfo.thermalState.rawValue)"
+                        )
+                    }
+                }
+                try self.withFanHardwareLock {
+                    try self.requireActiveFanProfile(
+                        fanProfile,
+                        generation: fanProfileGeneration
+                    )
+                    let hardware = try SMCFanHardware()
+                    if try !hardware.status().isAtSafeTarget(fanProfile) {
+                        switch fanProfile {
+                        case .lower:
+                            try hardware.applySafeLowerSpeed {
+                                self.fanApplicationMayContinue(profile: .lower)
+                            }
+                        case .maximum:
+                            try hardware.applySafeMaximum {
+                                self.fanApplicationMayContinue(profile: .maximum)
+                            }
+                        }
+                        NSLog("SuperPrivilegedHelper heartbeat re-applied fan profile=%d", fanProfile.rawValue)
+                    }
+                    try self.requireActiveFanProfile(
+                        fanProfile,
+                        generation: fanProfileGeneration
+                    )
+                }
+                reply(nil)
             } catch {
                 // Failed reads and failed re-applies both end the manual hold.
                 // Retain the restore request until hardware confirms recovery.
+                self.stateLock.lock()
+                self.setFanProfileLocked(nil)
+                self.stateLock.unlock()
                 self.markFansForRestore()
                 try? self.restoreFansToAutomatic()
                 NSLog("SuperPrivilegedHelper heartbeat fan re-apply failed: %@", error.localizedDescription)
+                reply(SuperPrivilegedXPCError.wrap(error))
             }
         }
     }
 
     func artifactIdentifier(withReply reply: @escaping (String?, NSError?) -> Void) {
         reply(runningArtifactIdentifier, nil)
+    }
+
+    /// Caller must hold stateLock.
+    private func setFanProfileLocked(_ profile: SMCFanProfile?) {
+        guard fanProfile != profile else { return }
+        fanProfile = profile
+        fanProfileGeneration &+= 1
+    }
+
+    private func requireActiveFanProfile(
+        _ profile: SMCFanProfile,
+        generation: UInt64
+    ) throws {
+        stateLock.lock()
+        let isCurrent = fanProfile == profile
+            && fanProfileGeneration == generation
+            && fanLease.isHeld
+            && !isSleeping
+        stateLock.unlock()
+        guard isCurrent else {
+            throw SuperPrivilegedXPCError.make(
+                "The manual fan profile was revoked while hardware was changing."
+            )
+        }
+    }
+
+    private func fanApplicationMayContinue(profile: SMCFanProfile) -> Bool {
+        stateLock.lock()
+        let sleeping = isSleeping
+        stateLock.unlock()
+        guard !sleeping else { return false }
+        return profile != .lower || LowerFanThermalSafetyPolicy.allowsManualLowerSpeed(
+            ProcessInfo.processInfo.thermalState
+        )
     }
 
     private func markFansForRestore() {
@@ -262,7 +421,9 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
     }
 
     private func restoreFansToAutomatic() throws {
-        try SMCFanHardware().restoreAutomatic()
+        try withFanHardwareLock {
+            try SMCFanHardware().restoreAutomatic()
+        }
         stateLock.lock()
         fanLease.didRestore()
         stateLock.unlock()
@@ -290,8 +451,13 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
         let stderrPipe = Pipe()
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
+        let completion = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in completion.signal() }
         try process.run()
-        process.waitUntilExit()
+        guard completion.wait(timeout: .now() + 10) == .success else {
+            stopAndReap(process, completion: completion)
+            throw SuperPrivilegedXPCError.make("pmset timed out.")
+        }
 
         guard process.terminationStatus == 0 else {
             let stderr = String(data: stderrPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
@@ -303,7 +469,7 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
         }
     }
 
-    private func isSleepDisabled() -> Bool {
+    private func isSleepDisabled() -> Bool? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: Self.pmsetPath)
         process.arguments = ["-g"]
@@ -312,10 +478,15 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
         process.standardOutput = stdoutPipe
         process.standardError = FileHandle.nullDevice
         do {
+            let completion = DispatchSemaphore(value: 0)
+            process.terminationHandler = { _ in completion.signal() }
             try process.run()
-            process.waitUntilExit()
+            guard completion.wait(timeout: .now() + 5) == .success else {
+                stopAndReap(process, completion: completion)
+                return nil
+            }
         } catch {
-            return false
+            return nil
         }
         let output = String(data: stdoutPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
         for line in output.split(whereSeparator: \.isNewline) {
@@ -324,28 +495,75 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
                 return parts[1] == "1"
             }
         }
-        return false
+        return nil
+    }
+
+    private func stopAndReap(
+        _ process: Process,
+        completion: DispatchSemaphore
+    ) {
+        if process.isRunning { process.terminate() }
+        if completion.wait(timeout: .now() + 2) == .success { return }
+        if process.isRunning {
+            kill(process.processIdentifier, SIGKILL)
+            _ = completion.wait(timeout: .now() + 2)
+        }
     }
 
     private func adoptLeftoverHardwareState() {
-        if (try? SMCFanHardware().isAutomatic()) != true {
+        if (try? withFanHardwareLock({ try SMCFanHardware().isAutomatic() })) != true {
             fanLease.requestRestore()
             NSLog("SuperPrivilegedHelper queued automatic fan restore for unconfirmed startup state")
         }
-        if isSleepDisabled() {
+        if isSleepDisabled() != false {
             sleepLease.requestRestore()
-            NSLog("SuperPrivilegedHelper found leftover SleepDisabled; queued restore")
+            NSLog("SuperPrivilegedHelper found leftover or unknown SleepDisabled; queued restore")
         }
+    }
+
+    private func withFanHardwareLock<T>(_ operation: () throws -> T) rethrows -> T {
+        fanHardwareLock.lock()
+        defer { fanHardwareLock.unlock() }
+        return try operation()
     }
 
     private func startHeartbeatWatchdog() {
         let timer = DispatchSource.makeTimerSource(queue: workQueue)
-        timer.schedule(deadline: .now() + 5, repeating: 5)
+        timer.schedule(deadline: .now() + 1, repeating: 1)
         timer.setEventHandler { [weak self] in
             self?.restoreIfClientGone(reason: "heartbeat timeout")
         }
         timer.resume()
         heartbeatWatchdog = timer
+
+        let fanSafetyTimer = DispatchSource.makeTimerSource(queue: fanSafetyQueue)
+        fanSafetyTimer.schedule(deadline: .now() + 1, repeating: 1)
+        fanSafetyTimer.setEventHandler { [weak self] in
+            self?.restoreLowerFansForThermalPressureIfNeeded()
+        }
+        fanSafetyTimer.resume()
+        fanSafetyWatchdog = fanSafetyTimer
+    }
+
+    private func restoreLowerFansForThermalPressureIfNeeded() {
+        guard !LowerFanThermalSafetyPolicy.allowsManualLowerSpeed(
+            ProcessInfo.processInfo.thermalState
+        ) else { return }
+        stateLock.lock()
+        guard fanProfile == .lower, !isSleeping else {
+            stateLock.unlock()
+            return
+        }
+        setFanProfileLocked(nil)
+        fanLease.requestRestore()
+        stateLock.unlock()
+
+        do {
+            try restoreFansToAutomatic()
+            NSLog("SuperPrivilegedHelper restored lower fans for thermal pressure")
+        } catch {
+            NSLog("SuperPrivilegedHelper thermal-pressure fan restore failed: %@", error.localizedDescription)
+        }
     }
 
     private func restoreIfClientGone(reason: String) {
@@ -355,16 +573,28 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
             return
         }
         let uptime = ProcessInfo.processInfo.systemUptime
+        let lowerThermalPressure = fanProfile == .lower
+            && !LowerFanThermalSafetyPolicy.allowsManualLowerSpeed(
+                ProcessInfo.processInfo.thermalState
+            )
+        if lowerThermalPressure {
+            setFanProfileLocked(nil)
+            fanLease.requestRestore()
+        }
         fanLease.expire(at: uptime, timeout: Self.heartbeatTimeout)
         sleepLease.expire(at: uptime, timeout: Self.heartbeatTimeout)
         let restoreFans = fanLease.needsRestore
+        if restoreFans { setFanProfileLocked(nil) }
         let restoreSleep = sleepLease.needsRestore
         stateLock.unlock()
 
         if restoreFans {
             do {
                 try restoreFansToAutomatic()
-                NSLog("SuperPrivilegedHelper restored fans (%@)", reason)
+                NSLog(
+                    "SuperPrivilegedHelper restored fans (%@)",
+                    lowerThermalPressure ? "thermal pressure" : reason
+                )
             } catch {
                 NSLog("SuperPrivilegedHelper retry fan restore failed: %@", error.localizedDescription)
             }
@@ -385,6 +615,7 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
         let restoreFans = fanLease.needsRestore
         let holdSleep = sleepLease.isHeld
         let restoreSleep = sleepLease.needsRestore
+        setFanProfileLocked(nil)
         stateLock.unlock()
 
         if holdFans || restoreFans {
@@ -461,7 +692,7 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
         powerGeneration &+= 1
         stateLock.unlock()
 
-        workQueue.sync {
+        fanSafetyQueue.sync {
             self.stateLock.lock()
             let holdFans = self.fanLease.isHeld
             let restoreFans = self.fanLease.needsRestore

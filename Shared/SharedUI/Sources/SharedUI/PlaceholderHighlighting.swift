@@ -13,13 +13,14 @@ public enum PlaceholderHighlightStyle: Sendable {
 public enum PlaceholderHighlighting {
     public static func apply(
         to storage: NSMutableAttributedString,
-        style: PlaceholderHighlightStyle
+        style: PlaceholderHighlightStyle,
+        font: NSFont = .systemFont(ofSize: NSFont.systemFontSize)
     ) {
         let fullRange = NSRange(location: 0, length: storage.length)
         storage.setAttributes(
             [
                 .foregroundColor: NSColor.labelColor,
-                .font: NSFont.systemFont(ofSize: NSFont.systemFontSize),
+                .font: font,
             ],
             range: fullRange
         )

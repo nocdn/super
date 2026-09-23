@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import SuperPrivilegedShared
 
 /// Temporary menu-bar icons shown while safety-sensitive features are enabled.
 /// Mirrors Snap's RecordingStopStatusItem: a separate NSStatusItem appears next
@@ -34,11 +35,10 @@ final class FeatureStatusItems {
                 self?.setExtraBrightnessItemVisible(enabled)
             }
             .store(in: &cancellables)
-        state.$maxFanSpeedEnabled
-            .removeDuplicates()
+        state.$fanSpeedProfile
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] enabled in
-                self?.setMaxFanItemVisible(enabled)
+            .sink { [weak self] profile in
+                self?.setMaxFanItemVisible(profile != nil, lowerSpeed: profile == .lower)
             }
             .store(in: &cancellables)
         state.$noSleepLidCloseEnabled
@@ -89,13 +89,20 @@ final class FeatureStatusItems {
         }
     }
 
-    private func setMaxFanItemVisible(_ visible: Bool) {
+    private func setMaxFanItemVisible(_ visible: Bool, lowerSpeed: Bool = false) {
+        let toolTip = lowerSpeed
+            ? "Lower fan speed is enabled — click to disable"
+            : "Max fan speed is enabled — click to disable"
         if visible {
-            guard maxFanStatusItem == nil else { return }
+            if let button = maxFanStatusItem?.button {
+                button.toolTip = toolTip
+                button.setAccessibilityLabel(toolTip)
+                return
+            }
             maxFanStatusItem = makeStatusItem(
                 symbolName: "fan",
                 pointSize: 13,
-                toolTip: "Max fan speed is enabled — click to disable",
+                toolTip: toolTip,
                 action: #selector(maxFanItemClicked(_:))
             )
             if maxFanStatusItem != nil {
@@ -166,8 +173,8 @@ final class FeatureStatusItems {
     }
 
     @objc private func maxFanItemClicked(_ sender: Any?) {
-        SuperLog.info("max fan status item clicked; disabling max fan speed")
-        SuperAppState.shared.setMaxFanSpeedEnabled(false)
+        SuperLog.info("fan status item clicked; restoring automatic fan control")
+        SuperAppState.shared.restoreAutomaticFanControl()
     }
 
     @objc private func extraBrightnessItemClicked(_ sender: Any?) {

@@ -24,6 +24,7 @@ enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
     case noSleepLidClose
     case maxFanSpeed
     case clipboardJS
+    case transformMenu
     case purePaste
     case folderMonitor
     case contextMenu
@@ -45,6 +46,7 @@ enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
         case .noSleepLidClose: return "No Sleep"
         case .maxFanSpeed: return "Max Fan Speed"
         case .clipboardJS: return "Clipboard JS"
+        case .transformMenu: return "Transform Menu"
         case .purePaste: return "Pure Paste"
         case .folderMonitor: return "Folder Monitor"
         case .contextMenu: return "Context Menu"
@@ -157,6 +159,8 @@ struct SuperSettingsView: View {
             MaxFanSpeedSettingsView()
         case .clipboardJS:
             ClipboardJSSettingsView()
+        case .transformMenu:
+            TransformMenuSettingsView()
         case .purePaste:
             PurePasteSettingsView()
         case .folderMonitor:
@@ -1046,11 +1050,12 @@ private struct MaxFanSpeedSettingsView: View {
         SettingsPage {
             ReminderDelaySettingRow(
                 title: "Reminder",
-                subtitle: "Reminds you after max fan speed has stayed enabled.",
+                subtitle: "Reminds you after either manual fan speed has stayed enabled.",
                 selection: $settings.maxFanSpeedReminderDelay
             )
 
             SuperKeyboardShortcutSettingRow(action: .toggleMaxFanSpeed)
+            SuperKeyboardShortcutSettingRow(action: .toggleLowerFanSpeed)
         }
     }
 }
@@ -1079,8 +1084,13 @@ private struct ClipboardJSSettingsView: View {
                     subtitle: "Use `input` or `$.text`, then return a value or end with an expression."
                 )
 
-                TextEditor(text: $settings.clipboardJSScript)
-                    .font(.system(.body, design: .monospaced))
+                SettingsPlaceholderTextEditor(
+                    text: $settings.clipboardJSScript,
+                    accessibilityLabel: "Clipboard JavaScript",
+                    style: .plain,
+                    font: .monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular),
+                    disablesAutomaticTextSubstitutions: true
+                )
                     .settingsTextArea(accessibilityLabel: "Clipboard JavaScript")
                     .settingsResignsFocusOnCommit()
             }
@@ -1140,6 +1150,19 @@ private struct ClipboardJSSettingsView: View {
             case .failure(let error):
                 testOutput = "Error: \(error.localizedDescription)"
             }
+        }
+    }
+}
+
+private struct TransformMenuSettingsView: View {
+    var body: some View {
+        SettingsPage {
+            SettingLabel(
+                title: "Transform selected text",
+                subtitle: "Captures the current selection, lets you choose a transform, then replaces it. Currency conversion uses Frankfurter’s daily rates; selected text stays on your Mac."
+            )
+
+            SuperKeyboardShortcutSettingRow(action: .showTransformMenu)
         }
     }
 }

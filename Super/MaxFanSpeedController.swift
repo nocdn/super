@@ -27,13 +27,19 @@ final class MaxFanSpeedController: @unchecked Sendable {
     }
 
     nonisolated func applySafeMaximum() throws {
-        try performExclusive(command: "apply") {
+        try performExclusive(command: "maximum", expectedProfile: .maximum) {
             try SuperPrivilegedHelperClient.shared.applyMaxFans()
         }
     }
 
+    nonisolated func applySafeLowerSpeed() throws {
+        try performExclusive(command: "lower", expectedProfile: .lower) {
+            try SuperPrivilegedHelperClient.shared.applyLowerFans()
+        }
+    }
+
     nonisolated func restoreAutomatic() throws {
-        try performExclusive(command: "restore") {
+        try performExclusive(command: "restore", expectedProfile: nil) {
             try SuperPrivilegedHelperClient.shared.restoreFans()
         }
     }
@@ -48,7 +54,11 @@ final class MaxFanSpeedController: @unchecked Sendable {
         return restored
     }
 
-    nonisolated private func performExclusive(command: String, _ work: () throws -> Void) throws {
+    nonisolated private func performExclusive(
+        command: String,
+        expectedProfile: SMCFanProfile?,
+        _ work: () throws -> Void
+    ) throws {
         exclusiveLock.lock()
         if inFlight {
             exclusiveLock.unlock()
@@ -71,13 +81,13 @@ final class MaxFanSpeedController: @unchecked Sendable {
             SuperLog.info("max fan speed restore succeeded; automatic control confirmed")
             return
         }
-        guard let status = readStatus() else {
+        guard let expectedProfile, let status = readStatus() else {
             _ = SuperPrivilegedHelperClient.shared.tryRestoreFansWithoutInstall()
             throw MaxFanSpeedError.readFailed("status")
         }
-        guard status.isAtSafeMaximum else {
+        guard status.isAtSafeTarget(expectedProfile) else {
             _ = SuperPrivilegedHelperClient.shared.tryRestoreFansWithoutInstall()
-            throw MaxFanSpeedError.stateMismatch(expected: "safe-maximum", actual: status.logDescription)
+            throw MaxFanSpeedError.stateMismatch(expected: "safe-\(expectedProfile)", actual: status.logDescription)
         }
         SuperLog.info("max fan speed \(command) succeeded; \(status.logDescription)")
     }

@@ -30,7 +30,7 @@ final class MaxFanSpeedReminderController: NSObject {
 
         let disableAction = UNNotificationAction(
             identifier: Self.disableActionIdentifier,
-            title: "Turn off max fans",
+            title: "Restore automatic fans",
             options: [.foreground, .destructive]
         )
         let snoozeAction = UNNotificationAction(
@@ -129,8 +129,8 @@ final class MaxFanSpeedReminderController: NSObject {
         let currentStateGeneration = stateGeneration
         let currentScheduleGeneration = scheduleGeneration
         let content = UNMutableNotificationContent()
-        content.title = "Max fan speed is still enabled"
-        content.body = "It's been on for a while. Do you want to turn it off?"
+        content.title = "Manual fan speed is still enabled"
+        content.body = "It's been on for a while. Do you want to restore automatic control?"
         content.sound = .default
         content.categoryIdentifier = Self.categoryIdentifier
 

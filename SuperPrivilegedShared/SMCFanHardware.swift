@@ -1,6 +1,19 @@
 import Darwin
 import Foundation
 
+public enum SMCFanProfile: Int, Equatable, Sendable {
+    case lower = 1
+    case maximum = 2
+
+    public static let lowerRangeFraction: Float = 0.40
+}
+
+public enum LowerFanThermalSafetyPolicy {
+    public static func allowsManualLowerSpeed(_ thermalState: ProcessInfo.ThermalState) -> Bool {
+        thermalState == .nominal
+    }
+}
+
 public struct SMCFanSnapshot: Sendable {
     public let index: Int
     public let actualRPM: Float
@@ -25,6 +38,48 @@ public struct SMCFanSnapshot: Sendable {
         hasMaximumTarget && actualRPM.isFinite
             && abs(actualRPM - maxRPM) <= maxRPM * 0.05
     }
+
+    func targetRPM(for profile: SMCFanProfile) -> Float {
+        switch profile {
+        case .lower:
+            return minRPM + (maxRPM - minRPM) * SMCFanProfile.lowerRangeFraction
+        case .maximum:
+            return maxRPM
+        }
+    }
+
+    func hasTarget(for profile: SMCFanProfile) -> Bool {
+        guard hasValidLimits, mode == 1, targetRPM.isFinite else { return false }
+        let expected = targetRPM(for: profile)
+        switch profile {
+        case .lower:
+            // Lower mode is a floor, never a cap: retain any higher demand that
+            // existed before Super took manual control.
+            return targetRPM >= expected - 5 && targetRPM <= maxRPM
+        case .maximum:
+            return targetRPM >= minRPM && targetRPM <= maxRPM
+                && abs(targetRPM - expected) < 5
+        }
+    }
+
+    func isAtSafeTarget(_ profile: SMCFanProfile) -> Bool {
+        if profile == .maximum { return isAtSafeMaximum }
+        let expected = targetRPM
+        let tolerance = min(max(25, expected * 0.08), expected * 0.5)
+        return hasTarget(for: profile) && actualRPM.isFinite
+            && actualRPM > 0
+            && abs(actualRPM - expected) <= tolerance
+    }
+
+    func isAtSafeTarget(_ expected: Float, profile: SMCFanProfile) -> Bool {
+        guard hasValidLimits, mode == 1, expected >= minRPM, expected <= maxRPM,
+              targetRPM.isFinite, abs(targetRPM - expected) < 5,
+              actualRPM.isFinite, actualRPM > 0 else { return false }
+        let tolerance = profile == .maximum
+            ? maxRPM * 0.05
+            : min(max(25, expected * 0.08), expected * 0.5)
+        return abs(actualRPM - expected) <= tolerance
+    }
 }
 
 public struct SMCFanStatus: Sendable {
@@ -46,6 +101,11 @@ public struct SMCFanStatus: Sendable {
     public var isAtSafeMaximum: Bool {
         !fans.isEmpty && (forceTest == nil || forceTest == 0)
             && fans.allSatisfy(\.isAtSafeMaximum)
+    }
+
+    public func isAtSafeTarget(_ profile: SMCFanProfile) -> Bool {
+        !fans.isEmpty && (forceTest == nil || forceTest == 0)
+            && fans.allSatisfy { $0.isAtSafeTarget(profile) }
     }
 
     public var logDescription: String {
@@ -115,7 +175,22 @@ public struct SMCFanHardware: Sendable {
         return true
     }
 
-    public func applySafeMaximum() throws {
+    public func applySafeMaximum(
+        shouldContinue: @escaping @Sendable () -> Bool = { true }
+    ) throws {
+        try applySafeTarget(.maximum, shouldContinue: shouldContinue)
+    }
+
+    public func applySafeLowerSpeed(
+        shouldContinue: @escaping @Sendable () -> Bool = { true }
+    ) throws {
+        try applySafeTarget(.lower, shouldContinue: shouldContinue)
+    }
+
+    private func applySafeTarget(
+        _ profile: SMCFanProfile,
+        shouldContinue: @escaping @Sendable () -> Bool = { true }
+    ) throws {
         guard isPrivileged() else {
             throw MaxFanSpeedError.notRoot
         }
@@ -129,16 +204,46 @@ public struct SMCFanHardware: Sendable {
             )
         }
         let modeKeys = try before.fans.map { try modeKey(for: $0.index) }
+        let requestedTargets = try before.fans.map { fan -> Float in
+            let requested = fan.targetRPM(for: profile)
+            if profile == .lower {
+                guard shouldContinue() else {
+                    throw MaxFanSpeedError.stateMismatch(
+                        expected: "nominal thermal state",
+                        actual: "thermal safety check rejected lower fan speed"
+                    )
+                }
+                guard fan.actualRPM <= requested + 5,
+                      fan.targetRPM <= requested + 5,
+                      fan.actualRPM <= fan.maxRPM,
+                      fan.targetRPM <= fan.maxRPM else {
+                    throw MaxFanSpeedError.stateMismatch(
+                        expected: "automatic fan demand at or below lower-speed floor",
+                        actual: before.logDescription
+                    )
+                }
+            }
+            return requested
+        }
 
         do {
-            for (fan, modeKey) in zip(before.fans, modeKeys) {
+            for ((fan, modeKey), requestedTarget) in zip(
+                zip(before.fans, modeKeys),
+                requestedTargets
+            ) {
+                guard shouldContinue() else {
+                    throw MaxFanSpeedError.stateMismatch(
+                        expected: "continued safe manual fan control",
+                        actual: "safety check requested automatic control"
+                    )
+                }
                 // Set the target immediately after manual mode, with no delay
                 // waiting for other fans. Hardware requiring Ftst=1 is refused.
                 guard smc.writeUInt8(modeKey, 1) else {
                     throw MaxFanSpeedError.writeFailed(modeKey)
                 }
                 let targetKey = "F\(fan.index)Tg"
-                guard smc.writeFloat(targetKey, fan.maxRPM) else {
+                guard smc.writeFloat(targetKey, requestedTarget) else {
                     throw MaxFanSpeedError.writeFailed(targetKey)
                 }
             }
@@ -147,21 +252,31 @@ public struct SMCFanHardware: Sendable {
             let targetDeadline = now() + Self.targetConfirmationTimeout
             var after = try status()
             while true {
+                guard shouldContinue() else {
+                    throw MaxFanSpeedError.stateMismatch(
+                        expected: "continued safe manual fan control",
+                        actual: "safety check requested automatic control"
+                    )
+                }
                 guard after.fans.count == before.fans.count,
                       after.forceTest == nil || after.forceTest == 0 else {
                     throw MaxFanSpeedError.stateMismatch(expected: "unchanged fan configuration", actual: after.logDescription)
                 }
-                if after.isAtSafeMaximum { return }
+                if zip(after.fans, requestedTargets).allSatisfy({ fan, target in
+                    fan.isAtSafeTarget(target, profile: profile)
+                }) { return }
                 // AppleSMC can acknowledge writes while returning the old modes
                 // and targets briefly. Allow bounded propagation before failing.
-                if !after.fans.allSatisfy(\.hasMaximumTarget), now() >= targetDeadline {
-                    throw MaxFanSpeedError.stateMismatch(expected: "maximum RPM target", actual: after.logDescription)
+                if !zip(after.fans, requestedTargets).allSatisfy({ fan, target in
+                    fan.mode == 1 && fan.targetRPM.isFinite && abs(fan.targetRPM - target) < 5
+                }), now() >= targetDeadline {
+                    throw MaxFanSpeedError.stateMismatch(expected: "\(profile) RPM target", actual: after.logDescription)
                 }
                 guard now() < deadline else { break }
                 pause(0.1)
                 after = try status()
             }
-            throw MaxFanSpeedError.stateMismatch(expected: "maximum fan RPM", actual: after.logDescription)
+            throw MaxFanSpeedError.stateMismatch(expected: "\(profile) fan RPM", actual: after.logDescription)
         } catch {
             do {
                 try restoreAutomatic()

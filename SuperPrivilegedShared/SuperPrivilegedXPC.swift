@@ -30,9 +30,10 @@ public enum SuperPrivilegedXPC: Sendable {
 public protocol SuperPrivilegedHelping {
     func setSleepDisabled(_ disabled: Bool, withReply reply: @escaping (NSError?) -> Void)
     func applyMaxFans(withReply reply: @escaping (NSError?) -> Void)
+    func applyLowerFans(withReply reply: @escaping (NSError?) -> Void)
     func restoreFans(withReply reply: @escaping (NSError?) -> Void)
     func heartbeat(
-        holdMaxFans: Bool,
+        fanProfile: Int,
         holdSleepDisabled: Bool,
         withReply reply: @escaping (NSError?) -> Void
     )

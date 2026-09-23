@@ -3,6 +3,7 @@ import ApplicationServices
 import Combine
 import IOKit.hidsystem
 import ServiceManagement
+import SuperPrivilegedShared
 
 final class SuperAppState: ObservableObject {
     static let shared = SuperAppState()
@@ -19,7 +20,7 @@ final class SuperAppState: ObservableObject {
     /// Reflects the live kernel flag after launch has restored normal lid-close sleep.
     @Published private(set) var noSleepLidCloseEnabled: Bool
     @Published private(set) var noSleepLidCloseIsBusy: Bool
-    @Published private(set) var maxFanSpeedEnabled: Bool
+    @Published private(set) var fanSpeedProfile: SMCFanProfile?
     @Published private(set) var maxFanSpeedIsBusy: Bool
     @Published private(set) var clipboardJSEnabled: Bool
     @Published private(set) var purePasteEnabled: Bool
@@ -29,6 +30,9 @@ final class SuperAppState: ObservableObject {
     @Published private(set) var featurePermissionStatusText: String
     @Published private(set) var privilegedHelperStatusText: String
     @Published private(set) var privilegedHelperActionTitle: String?
+
+    var maxFanSpeedEnabled: Bool { fanSpeedProfile == .maximum }
+    var lowerFanSpeedEnabled: Bool { fanSpeedProfile == .lower }
 
     private let miniBrowserController: MiniBrowserController
     private let quickChatController: QuickChatController
@@ -45,11 +49,13 @@ final class SuperAppState: ObservableObject {
     private let maxFanSpeedReminderController: MaxFanSpeedReminderController
     private let clipboardJSController: ClipboardJSController
     private let purePasteController: PurePasteController
+    private let transformMenuController: TransformMenuController
     private let folderCopyMonitorController: FolderCopyMonitorController
     private var permissionState: RequiredPermissionState
     private var permissionRefreshTimer: Timer?
     private var noSleepLidCloseRefreshTimer: Timer?
     private var noSleepLidCloseRefreshInFlight = false
+    private var fanSpeedTask: Task<Void, Never>?
     private var settingsCancellables = Set<AnyCancellable>()
     private var noSleepLidCloseEnabledBySuper = false
     private var noSleepLidCloseLaunchRestorePending = true
@@ -95,6 +101,7 @@ final class SuperAppState: ObservableObject {
         maxFanSpeedReminderController: MaxFanSpeedReminderController = MaxFanSpeedReminderController(),
         clipboardJSController: ClipboardJSController = ClipboardJSController(),
         purePasteController: PurePasteController = PurePasteController(),
+        transformMenuController: TransformMenuController? = nil,
         folderCopyMonitorController: FolderCopyMonitorController = FolderCopyMonitorController()
     ) {
         let initialPermissionState = Self.currentRequiredPermissionState()
@@ -115,6 +122,7 @@ final class SuperAppState: ObservableObject {
         self.maxFanSpeedReminderController = maxFanSpeedReminderController
         self.clipboardJSController = clipboardJSController
         self.purePasteController = purePasteController
+        self.transformMenuController = transformMenuController ?? TransformMenuController()
         self.folderCopyMonitorController = folderCopyMonitorController
         self.permissionState = initialPermissionState
         self.featurePermissionsGranted = initialPermissionState.allGranted
@@ -160,13 +168,19 @@ final class SuperAppState: ObservableObject {
         // keeps the control locked until normal lid-close sleep is confirmed.
         self.noSleepLidCloseEnabled = false
         self.noSleepLidCloseIsBusy = true
-        self.maxFanSpeedEnabled = false
+        self.fanSpeedProfile = nil
         self.maxFanSpeedIsBusy = false
 
         self.clipboardJSEnabled = UserDefaults.standard.bool(forKey: clipboardJSDefaultsKey)
 
         self.monitorCopyFolderEnabled = UserDefaults.standard.bool(forKey: monitorCopyFolderDefaultsKey)
         self.monitorCopyFolderPath = UserDefaults.standard.string(forKey: monitorCopyFolderPathDefaultsKey)
+
+        SuperPrivilegedHelperClient.shared.setFanProfileInvalidationHandler { [weak self] in
+            DispatchQueue.main.async {
+                self?.fanProfileWasInvalidated()
+            }
+        }
 
         self.globalHotKeyController.delegate = self
         self.globalHotKeyController.onShortcutRecordingChanged = { [weak self] isRecording in
@@ -209,7 +223,7 @@ final class SuperAppState: ObservableObject {
             self?.snoozeNoSleepLidCloseReminder()
         }
         self.maxFanSpeedReminderController.onDisableRequested = { [weak self] in
-            self?.setMaxFanSpeedEnabled(false)
+            self?.restoreAutomaticFanControl()
         }
         self.maxFanSpeedReminderController.onSnoozeRequested = { [weak self] in
             self?.snoozeMaxFanSpeedReminder()
@@ -226,6 +240,7 @@ final class SuperAppState: ObservableObject {
         self.maxFanSpeedReminderController.setInitialReminderDelay(
             settings.maxFanSpeedReminderDelay.timeInterval
         )
+        self.maxFanSpeedReminderController.setMaxFanSpeedEnabled(false)
         self.clipboardJSController.setScript(settings.clipboardJSScript)
         self.purePasteController.setStripLeadingTrailingNewlines(settings.purePasteStripNewlines)
         self.purePasteController.setStripLeadingTrailingSpaces(settings.purePasteStripSpaces)
@@ -446,31 +461,67 @@ final class SuperAppState: ObservableObject {
     }
 
     func setMaxFanSpeedEnabled(_ isEnabled: Bool) {
+        if isEnabled {
+            setFanSpeedProfile(.maximum)
+        } else if maxFanSpeedEnabled {
+            setFanSpeedProfile(nil)
+        }
+    }
+
+    func setLowerFanSpeedEnabled(_ isEnabled: Bool) {
+        if isEnabled {
+            setFanSpeedProfile(.lower)
+        } else if lowerFanSpeedEnabled {
+            setFanSpeedProfile(nil)
+        }
+    }
+
+    func restoreAutomaticFanControl() {
+        guard maxFanSpeedEnabled || lowerFanSpeedEnabled else { return }
+        setFanSpeedProfile(nil)
+    }
+
+    private func setFanSpeedProfile(_ profile: SMCFanProfile?) {
         guard !maxFanSpeedIsBusy else {
-            SuperLog.info("max fan speed toggle ignored because a change is already in progress")
+            SuperLog.info("fan speed toggle ignored because a change is already in progress")
             return
         }
-        guard maxFanSpeedEnabled != isEnabled else {
+        let currentProfile = fanSpeedProfile
+        if currentProfile == .maximum, profile == .lower {
+            // Never reinterpret an existing maximum target as "lower". Return
+            // control to macOS first; a later lower request gets a fresh preflight.
+            setFanSpeedProfile(nil)
+            return
+        }
+        guard currentProfile != profile else {
             return
         }
 
-        SuperLog.info("max fan speed toggle requested; isEnabled=\(isEnabled)")
+        SuperLog.info("fan speed profile requested; profile=\(profile.map { String($0.rawValue) } ?? "automatic")")
         maxFanSpeedIsBusy = true
 
         // Show feedback immediately; the privileged round trip (and the fan
         // ramp that follows it) takes seconds the user should not wait on.
-        MenuBarConfirmationPopover.shared.show(feature: "Max fan speed", isEnabled: isEnabled)
+        let displayedProfile = profile ?? currentProfile
+        let featureName = displayedProfile == .lower ? "Lower fan speed" : "Max fan speed"
+        MenuBarConfirmationPopover.shared.show(
+            feature: featureName,
+            isEnabled: profile != nil
+        )
 
-        Task.detached(priority: .userInitiated) { [weak self] in
+        fanSpeedTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             var failure: Error?
             do {
-                if isEnabled {
+                switch profile {
+                case .lower:
+                    try self.maxFanSpeedController.applySafeLowerSpeed()
+                case .maximum:
                     try self.maxFanSpeedController.applySafeMaximum()
-                } else {
+                case nil:
                     try self.maxFanSpeedController.restoreAutomatic()
                 }
-                SuperLog.info("max fan speed privileged change succeeded; requested=\(isEnabled)")
+                SuperLog.info("fan speed privileged change succeeded; profile=\(profile.map { String($0.rawValue) } ?? "automatic")")
             } catch {
                 failure = error
                 SuperLog.error("max fan speed privileged change failed", error: error)
@@ -478,9 +529,13 @@ final class SuperAppState: ObservableObject {
 
             await MainActor.run {
                 // Off ends the requested hold even if recovery needs more retries.
-                if failure == nil || !isEnabled {
-                    self.maxFanSpeedEnabled = isEnabled
-                    self.maxFanSpeedReminderController.setMaxFanSpeedEnabled(isEnabled)
+                if failure == nil || profile == nil {
+                    self.fanSpeedProfile = profile
+                    self.maxFanSpeedReminderController.setMaxFanSpeedEnabled(profile != nil)
+                } else {
+                    // Failed manual-mode changes roll back to automatic in the helper.
+                    self.fanSpeedProfile = nil
+                    self.maxFanSpeedReminderController.setMaxFanSpeedEnabled(false)
                 }
                 if let failure {
                     // The popover already claimed success; don't leave it up beside the error alert.
@@ -491,6 +546,7 @@ final class SuperAppState: ObservableObject {
                     self.presentMaxFanSpeedError(failure)
                 }
                 self.maxFanSpeedIsBusy = false
+                self.fanSpeedTask = nil
                 self.refreshPrivilegedHelperStatus()
             }
         }
@@ -505,6 +561,17 @@ final class SuperAppState: ObservableObject {
         alert.informativeText = error.localizedDescription
         alert.addButton(withTitle: "OK")
         alert.runModal()
+    }
+
+    private func fanProfileWasInvalidated() {
+        guard maxFanSpeedEnabled || lowerFanSpeedEnabled || maxFanSpeedIsBusy else { return }
+        SuperLog.warning("manual fan profile was invalidated; reflecting automatic control")
+        fanSpeedProfile = nil
+        maxFanSpeedReminderController.setMaxFanSpeedEnabled(false)
+        MenuBarConfirmationPopover.shared.dismiss()
+        if fanSpeedTask == nil {
+            maxFanSpeedIsBusy = false
+        }
     }
 
     private func presentNoSleepLidCloseError(_ error: Error) {
@@ -744,14 +811,18 @@ final class SuperAppState: ObservableObject {
         dictateController.beginPreparingForTermination()
         stableMouseController.prepareForTermination()
         brightScreenController.prepareForTermination()
+        if let fanSpeedTask {
+            await fanSpeedTask.value
+            self.fanSpeedTask = nil
+        }
         // Restore via the already-installed helper. Do not register here — a
         // Touch ID sheet would hang app termination. The daemon also restores
         // fans if Super is killed before this runs.
-        if maxFanSpeedEnabled {
+        if maxFanSpeedEnabled || lowerFanSpeedEnabled {
             SuperLog.info("restoring automatic fan control on termination")
             let restored = maxFanSpeedController.tryRestoreWithoutPrompt()
             if restored {
-                maxFanSpeedEnabled = false
+                fanSpeedProfile = nil
                 maxFanSpeedReminderController.setMaxFanSpeedEnabled(false)
             } else {
                 SuperLog.warning("fans may still be at maximum after Super quit; the privileged helper will restore them if it is running")
@@ -772,12 +843,14 @@ final class SuperAppState: ObservableObject {
         }
 
         let purePasteIsSafe = await purePasteController.prepareForTermination()
+        let transformMenuIsSafe = await transformMenuController.prepareForTermination()
         let dictateIsSafe = await dictateController.prepareForTermination()
-        guard purePasteIsSafe, dictateIsSafe else {
+        guard purePasteIsSafe, transformMenuIsSafe, dictateIsSafe else {
             SuperLog.warning(
                 "app termination cancelled because a preserved clipboard could not yet be restored"
             )
             FeatureStatusItems.shared.start()
+            transformMenuController.resumeAfterTerminationCancellation()
             applyFeatureActivation(reason: "termination cancelled for clipboard recovery")
             return false
         }
@@ -1140,7 +1213,7 @@ final class SuperAppState: ObservableObject {
     }
 
     private func snoozeMaxFanSpeedReminder() {
-        guard maxFanSpeedEnabled else {
+        guard maxFanSpeedEnabled || lowerFanSpeedEnabled else {
             maxFanSpeedReminderController.setMaxFanSpeedEnabled(false)
             return
         }
@@ -1339,6 +1412,11 @@ extension SuperAppState: SuperGlobalHotKeyControllerDelegate {
         setMaxFanSpeedEnabled(!maxFanSpeedEnabled)
     }
 
+    func toggleLowerFanSpeedFromShortcut() {
+        SuperLog.info("lower fan speed shortcut requested toggle; currentlyEnabled=\(lowerFanSpeedEnabled)")
+        setLowerFanSpeedEnabled(!lowerFanSpeedEnabled)
+    }
+
     func pastePlainTextFromShortcut() {
         guard featurePermissionsGranted else {
             SuperLog.info(
@@ -1360,6 +1438,19 @@ extension SuperAppState: SuperGlobalHotKeyControllerDelegate {
 
         SuperLog.info("pure paste shortcut requested")
         purePasteController.performPlainTextPaste()
+    }
+
+    func showTransformMenuFromShortcut() {
+        guard featurePermissionsGranted else {
+            SuperLog.info(
+                "transform menu shortcut ignored until required permissions are granted; permissions=\(permissionState.logDescription)"
+            )
+            requestRequiredPermissionsIfNeeded()
+            return
+        }
+
+        SuperLog.info("transform menu shortcut requested")
+        transformMenuController.show()
     }
 }
 

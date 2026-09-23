@@ -68,6 +68,8 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
     private let stateLock = NSLock()
     nonisolated(unsafe) private var connection: NSXPCConnection?
     nonisolated(unsafe) private var activeHolds: Set<Hold> = []
+    nonisolated(unsafe) private var activeFanProfile: SMCFanProfile?
+    nonisolated(unsafe) private var fanProfileInvalidationHandler: (@Sendable () -> Void)?
     nonisolated(unsafe) private var heartbeatTimer: DispatchSourceTimer?
 
     nonisolated private static let helperFingerprintDefaultsKey = "super.privileged-helper.signing-identity"
@@ -166,17 +168,43 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
     }
 
     nonisolated func applyMaxFans() throws {
-        try invoke(installIfNeeded: true, onSuccess: {
-            self.updateHold(.fans, isActive: true)
-        }) { helper, reply in
-            helper.applyMaxFans(withReply: reply)
+        do {
+            try invoke(installIfNeeded: true, onSuccess: {
+                self.updateFanProfile(.maximum)
+            }) { helper, reply in
+                helper.applyMaxFans(withReply: reply)
+            }
+        } catch {
+            recoverFailedFanProfileChange()
+            throw error
         }
+    }
+
+    nonisolated func applyLowerFans() throws {
+        do {
+            try invoke(installIfNeeded: true, onSuccess: {
+                self.updateFanProfile(.lower)
+            }) { helper, reply in
+                helper.applyLowerFans(withReply: reply)
+            }
+        } catch {
+            recoverFailedFanProfileChange()
+            throw error
+        }
+    }
+
+    nonisolated func setFanProfileInvalidationHandler(
+        _ handler: (@Sendable () -> Void)?
+    ) {
+        stateLock.lock()
+        fanProfileInvalidationHandler = handler
+        stateLock.unlock()
     }
 
     nonisolated func restoreFans() throws {
         // An off request is final even when hardware confirmation fails. This also
         // prevents a heartbeat retained for another feature from reasserting fans.
-        updateHold(.fans, isActive: false)
+        updateFanProfile(nil)
         try invoke(installIfNeeded: true) { helper, reply in
             helper.restoreFans(withReply: reply)
         }
@@ -184,7 +212,7 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
 
     @discardableResult
     nonisolated func tryRestoreFansWithoutInstall() -> Bool {
-        updateHold(.fans, isActive: false)
+        updateFanProfile(nil)
         do {
             try invoke(installIfNeeded: false) { helper, reply in
                 helper.restoreFans(withReply: reply)
@@ -261,7 +289,7 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
             func apply() throws {
                 needsCleanup = true
                 try shared.invoke(installIfNeeded: false, onSuccess: {
-                    shared.updateHold(.fans, isActive: true)
+                    shared.updateFanProfile(.maximum)
                 }) { helper, reply in
                     helper.applyMaxFans(withReply: reply)
                 }
@@ -290,7 +318,7 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
             report("Heartbeats stopped; waiting for automatic recovery...")
             while ProcessInfo.processInfo.systemUptime - started < 40 {
                 if (try? hardware.isAutomatic()) == true {
-                    shared.updateHold(.fans, isActive: false)
+                    shared.updateFanProfile(nil)
                     needsCleanup = false
                     report("Watchdog restored automatic control after \(String(format: "%.1f", ProcessInfo.processInfo.systemUptime - started))s: \(try hardware.status().logDescription)")
                     report("PASS: measured maximum, explicit off, and lost-heartbeat recovery")
@@ -727,10 +755,11 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
     nonisolated private func ping(timeout: TimeInterval = startupTimeout) throws {
         stateLock.lock()
         let holds = activeHolds
+        let fanProfile = activeFanProfile
         stateLock.unlock()
         try perform(timeout: timeout) { helper, reply in
             helper.heartbeat(
-                holdMaxFans: holds.contains(.fans),
+                fanProfile: fanProfile?.rawValue ?? 0,
                 holdSleepDisabled: holds.contains(.sleep),
                 withReply: reply
             )
@@ -876,14 +905,56 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
         }
     }
 
+    nonisolated private func updateFanProfile(_ profile: SMCFanProfile?) {
+        stateLock.lock()
+        activeFanProfile = profile
+        if profile == nil {
+            activeHolds.remove(.fans)
+        } else {
+            activeHolds.insert(.fans)
+        }
+        stateLock.unlock()
+
+        clientQueue.async {
+            self.stateLock.lock()
+            let shouldHeartbeat = !self.activeHolds.isEmpty
+            self.stateLock.unlock()
+            self.setHeartbeatTimerEnabled(shouldHeartbeat)
+        }
+    }
+
+    nonisolated private func recoverFailedFanProfileChange() {
+        updateFanProfile(nil)
+        try? invoke(installIfNeeded: false) { helper, reply in
+            helper.restoreFans(withReply: reply)
+        }
+    }
+
+    nonisolated private func invalidateActiveFanProfile() {
+        stateLock.lock()
+        let handler = fanProfileInvalidationHandler
+        stateLock.unlock()
+        updateFanProfile(nil)
+        handler?()
+    }
+
     nonisolated private func reapplyActiveHolds() throws {
         stateLock.lock()
         let holds = activeHolds
+        let fanProfile = activeFanProfile
         stateLock.unlock()
 
-        if holds.contains(.fans) {
-            try perform { helper, reply in
-                helper.applyMaxFans(withReply: reply)
+        if holds.contains(.fans), let fanProfile {
+            do {
+                try perform { helper, reply in
+                    switch fanProfile {
+                    case .lower: helper.applyLowerFans(withReply: reply)
+                    case .maximum: helper.applyMaxFans(withReply: reply)
+                    }
+                }
+            } catch {
+                invalidateActiveFanProfile()
+                throw error
             }
         }
         if holds.contains(.sleep) {
@@ -907,8 +978,12 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
         timer.schedule(deadline: .now(), repeating: 5)
         timer.setEventHandler { [weak self] in
             do {
-                try self?.ping()
+                try self?.ping(timeout: Self.xpcTimeout)
             } catch {
+                self?.invalidateActiveFanProfile()
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    _ = self?.tryRestoreFansWithoutInstall()
+                }
                 SuperLog.warning("privileged helper heartbeat failed; \(error.localizedDescription)")
             }
         }
