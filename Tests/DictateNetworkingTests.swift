@@ -275,7 +275,9 @@ private enum DictateNetworkingTests {
             (.openRouter, "https://openrouter.ai/api/v1/models?limit=1"),
         ]
         for (provider, endpoint) in endpoints {
-            let request = DictateTranscriptionClient.warmupRequest(provider: provider)
+            let request = DictateTranscriptionClient.warmupRequest(
+                provider: provider,
+            )
             expect(request.url?.absoluteString == endpoint, "Warmup endpoint changed")
             expect(request.httpMethod == "GET", "Warmup must not invoke inference")
             expect(request.httpBody == nil, "Warmup must not send audio")
@@ -283,6 +285,9 @@ private enum DictateNetworkingTests {
             expect(request.timeoutInterval == 5, "Warmup must have a short timeout")
             expect(request.cachePolicy == .reloadIgnoringLocalCacheData, "Warmup must contact the origin")
         }
+        )
+        expect(
+        )
     }
 
     private static func deepgramCatalogContainsOnlyCurrentBatchModels() {
@@ -1032,7 +1037,11 @@ private enum DictateNetworkingTests {
         let audio = Data([0x52, 0x49, 0x46, 0x46, 0x00, 0x01, 0x57, 0x41])
             audioData: audio,
             sessionID: "session-uuid",
-            transcriptEntityUUID: "entity-uuid"
+            transcriptEntityUUID: "entity-uuid",
+                firstName: "Bartek",
+                lastName: "Bak",
+                userID: "user-uuid"
+            )
         )
         expect(
         )
@@ -1095,6 +1104,11 @@ private enum DictateNetworkingTests {
         }
         expect(
             (textbox["isEditable"] as? Bool) == true,
+        )
+        expect(
+            context["user_first_name"] as? String == "Bartek"
+                && context["user_last_name"] as? String == "Bak"
+                && (inner["user"] as? [String: Any])?["uuid"] as? String == "user-uuid",
         )
 
             audioData: audio,
@@ -1437,12 +1451,16 @@ private enum DictateNetworkingTests {
             "the app's embedded inference key must ride along"
         )
         expect(
-            request.value(forHTTPHeaderField: "baseten-model-id")
-            "the model deployment id must match the app's"
+            request.value(forHTTPHeaderField: "baseten-model-id") == "model-",
+            "the app leaves the model id blank against the inference host"
         )
         expect(
-            request.value(forHTTPHeaderField: "x-baseten-environment") == "production",
-            "the model environment must match the app's"
+            request.value(forHTTPHeaderField: "x-baseten-environment") ?? "" == "",
+            "the app leaves the model environment blank against the inference host"
+        )
+        expect(
+            request.value(forHTTPHeaderField: "accept-encoding") == "identity"
+            "the stream must not accept compressed responses Super cannot decode"
         )
         expect(
             request.value(forHTTPHeaderField: "flow-debug") == "false",
@@ -1526,6 +1544,69 @@ private enum DictateNetworkingTests {
         expect(sawInit, "Request.init must be present on the wire")
         expect(sawPayload, "Request.payload must be present on the wire")
         expect(sawCommit, "Request.commit must be present on the wire")
+    }
+
+            .init(phrase: "btw", replacement: "by the way", isSnippet: false),
+            .init(phrase: "PDF", replacement: "pdf", isSnippet: false),
+            .init(phrase: "my email address", replacement: "me@example.com", isSnippet: true),
+        ])
+        expect(
+            replacements.apply(to: "BTW the PDF is ready, btw.") == "by the way the pdf is ready, by the way.",
+            "replacements must match whole words case-insensitively"
+        )
+        expect(
+            replacements.apply(to: "abtw and btwx stay") == "abtw and btwx stay",
+            "replacements must not match inside other words"
+        )
+        expect(
+            replacements.apply(to: "My email address.") == "me@example.com",
+            "a dictation that is only a snippet trigger becomes the expansion"
+        )
+        expect(
+            replacements.apply(to: "send my email address to Sam") == "send me@example.com to Sam",
+            "snippet triggers inside a sentence expand in place"
+        )
+
+                replacementsPersonal: replacements.personalReplacements,
+                snippetsPersonal: replacements.personalSnippets
+            )
+        ).encoded()
+        var replacementsBytes = Data()
+        while let header = reader.nextField() {
+            if header.field == 4 {
+                replacementsBytes = reader.readBytes()
+            } else {
+                reader.skip(wire: header.wire)
+            }
+        }
+        var decoded: [Int: [String: String]] = [:]
+        while let header = mapReader.nextField() {
+            var key = ""
+            var value = ""
+            while let entry = entryReader.nextField() {
+                if entry.field == 1 { key = entryReader.readString() }
+                else if entry.field == 2 { value = entryReader.readString() }
+                else { entryReader.skip(wire: entry.wire) }
+            }
+            decoded[header.field, default: [:]][key] = value
+        }
+        expect(
+            decoded[1] == ["btw": "by the way", "pdf": "pdf"]
+                && decoded[3] == ["my email address": "me@example.com"],
+            "Preferences.replacements must encode lowercased maps like the app"
+        )
+    }
+
+        expect(
+            components.major == 1 && components.minor == 6 && components.patch == 937,
+            "the app version must split into proto Version parts"
+        )
+        expect(
+                appVersion: "1.6.937",
+                chromeVersion: "148.0.7778.280",
+                electronVersion: "42.11.2"
+            "the HTTP user agent must match the captured app's"
+        )
     }
 
         func submessage(_ fields: [(Int, Int, Data)]) -> Data {

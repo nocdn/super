@@ -49,7 +49,6 @@ final class SuperAppState: ObservableObject {
     private let maxFanSpeedReminderController: MaxFanSpeedReminderController
     private let clipboardJSController: ClipboardJSController
     private let purePasteController: PurePasteController
-    private let transformMenuController: TransformMenuController
     private let folderCopyMonitorController: FolderCopyMonitorController
     private var permissionState: RequiredPermissionState
     private var permissionRefreshTimer: Timer?
@@ -101,7 +100,6 @@ final class SuperAppState: ObservableObject {
         maxFanSpeedReminderController: MaxFanSpeedReminderController = MaxFanSpeedReminderController(),
         clipboardJSController: ClipboardJSController = ClipboardJSController(),
         purePasteController: PurePasteController = PurePasteController(),
-        transformMenuController: TransformMenuController? = nil,
         folderCopyMonitorController: FolderCopyMonitorController = FolderCopyMonitorController()
     ) {
         let initialPermissionState = Self.currentRequiredPermissionState()
@@ -122,7 +120,6 @@ final class SuperAppState: ObservableObject {
         self.maxFanSpeedReminderController = maxFanSpeedReminderController
         self.clipboardJSController = clipboardJSController
         self.purePasteController = purePasteController
-        self.transformMenuController = transformMenuController ?? TransformMenuController()
         self.folderCopyMonitorController = folderCopyMonitorController
         self.permissionState = initialPermissionState
         self.featurePermissionsGranted = initialPermissionState.allGranted
@@ -843,14 +840,12 @@ final class SuperAppState: ObservableObject {
         }
 
         let purePasteIsSafe = await purePasteController.prepareForTermination()
-        let transformMenuIsSafe = await transformMenuController.prepareForTermination()
         let dictateIsSafe = await dictateController.prepareForTermination()
-        guard purePasteIsSafe, transformMenuIsSafe, dictateIsSafe else {
+        guard purePasteIsSafe, dictateIsSafe else {
             SuperLog.warning(
                 "app termination cancelled because a preserved clipboard could not yet be restored"
             )
             FeatureStatusItems.shared.start()
-            transformMenuController.resumeAfterTerminationCancellation()
             applyFeatureActivation(reason: "termination cancelled for clipboard recovery")
             return false
         }
@@ -1440,18 +1435,6 @@ extension SuperAppState: SuperGlobalHotKeyControllerDelegate {
         purePasteController.performPlainTextPaste()
     }
 
-    func showTransformMenuFromShortcut() {
-        guard featurePermissionsGranted else {
-            SuperLog.info(
-                "transform menu shortcut ignored until required permissions are granted; permissions=\(permissionState.logDescription)"
-            )
-            requestRequiredPermissionsIfNeeded()
-            return
-        }
-
-        SuperLog.info("transform menu shortcut requested")
-        transformMenuController.show()
-    }
 }
 
 private struct RequiredPermissionState: Equatable {

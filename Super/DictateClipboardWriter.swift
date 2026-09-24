@@ -289,9 +289,7 @@ final class DictateTextInserter {
     func insert(
         _ text: String,
         keepInClipboard: Bool,
-        restoreClipboardOnFailure: Bool = false,
         commit: @MainActor () -> Bool = { true },
-        beforePaste: @MainActor () -> Bool = { true },
         onPasteDispatched: @MainActor () -> Void = {}
     ) async throws -> DictateTextInsertionOutcome {
         do {
@@ -437,25 +435,8 @@ final class DictateTextInserter {
         holdsInsertionLease = false
 
         guard pasteTargetIsViable else {
-            handlePasteFailure(
-                restoreClipboard: restoreClipboardOnFailure,
-                restorationGeneration: restorationGeneration
-            )
+            retainTranscriptAsClipboardFallback()
             return .copiedToClipboard(.noEditableTarget)
-        }
-        guard beforePaste() else {
-            handlePasteFailure(
-                restoreClipboard: restoreClipboardOnFailure,
-                restorationGeneration: restorationGeneration
-            )
-            throw CancellationError()
-        }
-        guard pasteboard.changeCount == transcriptChangeCount else {
-            handlePasteFailure(
-                restoreClipboard: restoreClipboardOnFailure,
-                restorationGeneration: restorationGeneration
-            )
-            throw DictateTextInserterError.clipboardChangedDuringCapture
         }
 
         let postingError: Error?
@@ -468,10 +449,7 @@ final class DictateTextInserter {
         }
 
         if let postingError {
-            handlePasteFailure(
-                restoreClipboard: restoreClipboardOnFailure,
-                restorationGeneration: restorationGeneration
-            )
+            retainTranscriptAsClipboardFallback()
             if postingError is CancellationError {
                 throw CancellationError()
             }
@@ -482,8 +460,6 @@ final class DictateTextInserter {
         do {
             acceptance = try await pollForPasteAcceptance(of: text)
         } catch is CancellationError {
-            // Once Command-V has been posted, keep the intended text available:
-            // a stalled target may consume the event after this task is cancelled.
             retainTranscriptAsClipboardFallback()
             throw CancellationError()
         } catch {
@@ -884,20 +860,6 @@ final class DictateTextInserter {
         restorationTask = nil
         restorationTaskID = nil
         restorationState.abandonSeries()
-    }
-
-    private func handlePasteFailure(
-        restoreClipboard: Bool,
-        restorationGeneration: UInt64?
-    ) {
-        if restoreClipboard, let restorationGeneration {
-            scheduleRestoration(
-                generation: restorationGeneration,
-                initialDelay: .zero
-            )
-        } else {
-            retainTranscriptAsClipboardFallback()
-        }
     }
 
     private func clearRestorationTask(id: UUID) {

@@ -19,7 +19,6 @@ nonisolated enum SuperPreferenceKey {
     static let purePasteShortcut = "super.shortcuts.pure-paste"
     static let maxFanSpeedShortcut = "super.shortcuts.max-fan-speed"
     static let lowerFanSpeedShortcut = "super.shortcuts.lower-fan-speed"
-    static let transformMenuShortcut = "super.shortcuts.transform-menu"
 }
 
 nonisolated enum ReminderDelay: Int, CaseIterable, Identifiable, Sendable {
@@ -191,20 +190,11 @@ final class SuperSettings: ObservableObject {
         }
     }
 
-    @Published var transformMenuShortcut: SuperShortcut? {
-        didSet {
-            shortcutDidChange(transformMenuShortcut, key: SuperPreferenceKey.transformMenuShortcut)
-        }
-    }
-
     private let defaults: UserDefaults
 
     private init(defaults: UserDefaults = .standard) {
         let lowerFanSpeedShortcutWasStored = defaults.object(
             forKey: SuperPreferenceKey.lowerFanSpeedShortcut
-        ) != nil
-        let transformMenuShortcutWasStored = defaults.object(
-            forKey: SuperPreferenceKey.transformMenuShortcut
         ) != nil
         self.defaults = defaults
         defaults.register(defaults: [
@@ -224,7 +214,6 @@ final class SuperSettings: ObservableObject {
             SuperPreferenceKey.purePasteShortcut: Self.encodedShortcut(.defaultPurePaste),
             SuperPreferenceKey.maxFanSpeedShortcut: Self.encodedShortcut(.defaultMaxFanSpeed),
             SuperPreferenceKey.lowerFanSpeedShortcut: Self.encodedShortcut(.defaultLowerFanSpeed),
-            SuperPreferenceKey.transformMenuShortcut: Self.encodedShortcut(.defaultTransformMenu),
         ])
 
         brightScreenReminderDelay = ReminderDelay(
@@ -308,32 +297,6 @@ final class SuperSettings: ObservableObject {
                 forKey: SuperPreferenceKey.lowerFanSpeedShortcut
             )
         }
-        let proposedTransformMenuShortcut = Self.decodedShortcut(
-            from: defaults,
-            key: SuperPreferenceKey.transformMenuShortcut,
-            fallback: .defaultTransformMenu
-        )
-        transformMenuShortcut = proposedTransformMenuShortcut
-        let transformMenuDefaultConflicts = proposedTransformMenuShortcut.map { shortcut in
-            [
-                miniBrowserShortcut,
-                brightScreenShortcut,
-                noSleepLidCloseShortcut,
-                purePasteShortcut,
-                maxFanSpeedShortcut,
-                lowerFanSpeedShortcut,
-                DictateShortcutPreferences.shared.shortcut.sharedShortcut,
-                DictateShortcutPreferences.shared.handsFreeShortcut.sharedShortcut,
-            ].compactMap { $0 }.contains(shortcut)
-                || WindowManagementController.reservedShortcutDescription(for: shortcut) != nil
-        } ?? false
-        if !transformMenuShortcutWasStored, transformMenuDefaultConflicts {
-            transformMenuShortcut = nil
-            defaults.set(
-                Self.encodedShortcut(nil),
-                forKey: SuperPreferenceKey.transformMenuShortcut
-            )
-        }
     }
 
     func shortcut(for action: SuperShortcutAction) -> SuperShortcut? {
@@ -344,7 +307,6 @@ final class SuperSettings: ObservableObject {
         case .toggleMaxFanSpeed: return maxFanSpeedShortcut
         case .toggleLowerFanSpeed: return lowerFanSpeedShortcut
         case .pastePlainText: return purePasteShortcut
-        case .showTransformMenu: return transformMenuShortcut
         }
     }
 
@@ -356,7 +318,6 @@ final class SuperSettings: ObservableObject {
         case .toggleMaxFanSpeed: maxFanSpeedShortcut = shortcut
         case .toggleLowerFanSpeed: lowerFanSpeedShortcut = shortcut
         case .pastePlainText: purePasteShortcut = shortcut
-        case .showTransformMenu: transformMenuShortcut = shortcut
         }
     }
 
@@ -389,8 +350,7 @@ final class SuperSettings: ObservableObject {
         case .pastePlainText:
             return !purePasteAutomaticallyPurify
         case .toggleMiniBrowser, .toggleBrightScreen, .toggleNoSleepLidClose, .toggleMaxFanSpeed,
-             .toggleLowerFanSpeed,
-             .showTransformMenu:
+             .toggleLowerFanSpeed:
             return true
         }
     }

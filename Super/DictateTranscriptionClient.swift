@@ -185,7 +185,10 @@ nonisolated enum DictateTranscriptionClient {
     static let maximumAssemblyAISyncAudioBytes =
         120 * 16_000 * 2 + 8_192
 
-    static func warmupRequest(provider: DictateProvider) -> URLRequest {
+    static func warmupRequest(
+        provider: DictateProvider,
+            .shared.currentSession()?.accessToken
+    ) -> URLRequest {
         let url: URL
         switch provider {
         case .smallestAI:
@@ -200,8 +203,8 @@ nonisolated enum DictateTranscriptionClient {
             // Same no-op on the Sync host. Pre-warming is per host, so the
             // dictation warmup is no use to Sync requests.
             url = DictateAssemblyAISync.warmEndpoint
-            // Unauthenticated same-origin ping: /warmup demands a token,
-            // /geo answers 200 anonymously and still pools the connection.
+            // The app's authenticated /warmup when a session exists; the
+            // anonymous /geo still pools the connection without one.
         case .localParakeet:
             // The sidecar itself is the warmup: baseURL is nil until ready.
             url = DictateParakeetServer.healthURL
@@ -214,6 +217,13 @@ nonisolated enum DictateTranscriptionClient {
             timeoutInterval: 5
         )
         request.httpMethod = "GET"
+            // Raw JWT like the dictation POST, plus the app's headers.
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue(
+                "no-cache, no-store, must-revalidate",
+                forHTTPHeaderField: "Cache-Control"
+            )
+        }
         if provider == .assemblyAISync {
             // The warmed path must match the transcription request's.
             request.setValue(
@@ -224,7 +234,7 @@ nonisolated enum DictateTranscriptionClient {
         return request
     }
 
-    /// Credential-free transport warmup, using the same connection pool as POST.
+    /// Flow sends a credential, because its app warms with one.
     /// Neither failure nor its five-second deadline delays transcription.
     static func warmConnection(provider: DictateProvider) async -> Bool {
         guard !Task.isCancelled else { return false }
@@ -527,7 +537,6 @@ nonisolated enum DictateTranscriptionClient {
             (
             )
         }
-        let sessionID = UUID().uuidString
         let transcriptEntityUUID = UUID().uuidString
             audioData: audioData,
             modelID: modelID,
@@ -536,7 +545,8 @@ nonisolated enum DictateTranscriptionClient {
             transcriptEntityUUID: transcriptEntityUUID,
             languages: languages,
             dictionary: dictionary,
-            context: context
+            context: context,
+            )
         )
             firstRequest,
             audioData: audioData,
@@ -546,7 +556,8 @@ nonisolated enum DictateTranscriptionClient {
             transcriptEntityUUID: transcriptEntityUUID,
             languages: languages,
             dictionary: dictionary,
-            context: context
+            context: context,
+            )
         )
         do {
             let startedAt = Date()
@@ -568,7 +579,8 @@ nonisolated enum DictateTranscriptionClient {
                 transcriptEntityUUID: transcriptEntityUUID,
                 languages: languages,
                 dictionary: dictionary,
-                context: context
+                context: context,
+                )
             )
                 secondRequest,
                 audioData: audioData,
@@ -578,7 +590,8 @@ nonisolated enum DictateTranscriptionClient {
                 transcriptEntityUUID: transcriptEntityUUID,
                 languages: languages,
                 dictionary: dictionary,
-                context: context
+                context: context,
+                )
             )
             let startedAt = Date()
             let (data, http) = try await performWithDiagnostics(

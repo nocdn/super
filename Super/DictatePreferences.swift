@@ -222,6 +222,23 @@ nonisolated enum DictateAssemblyAIMode: String, CaseIterable, Identifiable, Send
     }
 }
 
+/// Where the dictation pill appears while recording and processing.
+nonisolated enum DictatePillPosition: String, CaseIterable, Identifiable, Sendable {
+    case bottom
+    case followCursor = "follow-cursor"
+
+    static let defaultPosition: Self = .bottom
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .bottom: return "Bottom"
+        case .followCursor: return "Follow cursor"
+        }
+    }
+}
+
 nonisolated struct DictateModel: Identifiable, Equatable, Sendable {
     let id: String
     let displayName: String
@@ -432,6 +449,11 @@ final class DictatePreferences: ObservableObject {
             )
         }
     }
+    @Published var pillPosition: DictatePillPosition {
+        didSet {
+            defaults.set(pillPosition.rawValue, forKey: PreferenceKey.pillPosition)
+        }
+    }
     @Published var localRewriteEnabled: Bool {
         didSet {
             defaults.set(
@@ -547,6 +569,9 @@ final class DictatePreferences: ObservableObject {
         copyTranscriptToClipboard = defaults.bool(
             forKey: PreferenceKey.copyTranscriptToClipboard
         )
+        pillPosition = DictatePillPosition(
+            rawValue: defaults.string(forKey: PreferenceKey.pillPosition) ?? ""
+        ) ?? .defaultPosition
         localRewriteEnabled = defaults.object(
             forKey: PreferenceKey.localRewriteEnabled
         ) as? Bool ?? false
@@ -1090,6 +1115,7 @@ final class DictatePreferences: ObservableObject {
         static let parakeetModel = "super.dictate.parakeet.model"
         static let parakeetOfflineFallback = "super.dictate.parakeet.offline-fallback"
         static let copyTranscriptToClipboard = "super.dictate.copy-to-clipboard"
+        static let pillPosition = "super.dictate.pill-position"
     }
 }
 

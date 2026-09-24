@@ -24,7 +24,6 @@ enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
     case noSleepLidClose
     case maxFanSpeed
     case clipboardJS
-    case transformMenu
     case purePaste
     case folderMonitor
     case contextMenu
@@ -46,7 +45,6 @@ enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
         case .noSleepLidClose: return "No Sleep"
         case .maxFanSpeed: return "Max Fan Speed"
         case .clipboardJS: return "Clipboard JS"
-        case .transformMenu: return "Transform Menu"
         case .purePaste: return "Pure Paste"
         case .folderMonitor: return "Folder Monitor"
         case .contextMenu: return "Context Menu"
@@ -159,8 +157,6 @@ struct SuperSettingsView: View {
             MaxFanSpeedSettingsView()
         case .clipboardJS:
             ClipboardJSSettingsView()
-        case .transformMenu:
-            TransformMenuSettingsView()
         case .purePaste:
             PurePasteSettingsView()
         case .folderMonitor:
@@ -692,7 +688,7 @@ private struct DictateSettingsView: View {
                     SettingLabel(
                     )
                     Spacer()
-                    HStack(spacing: 0) {
+                    HStack(spacing: 3) {
                         case .ready:
                             Text("Ready")
                                 .foregroundStyle(
@@ -847,6 +843,17 @@ private struct DictateSettingsView: View {
                 resetShortcut: .defaultRightCommand,
                 resetAccessibilityLabel: "Reset hands-free switch to Right Command"
             )
+
+            SettingsMenuRow(
+                title: "Pill position",
+                subtitle: "Where the dictation pill appears while recording and processing.",
+                selection: $preferences.pillPosition,
+                menuWidth: 160
+            ) {
+                ForEach(DictatePillPosition.allCases) { position in
+                    Text(position.displayName).tag(position)
+                }
+            }
 
             SwitchSettingRow(
                 isOn: $preferences.copyTranscriptToClipboard,
@@ -1150,19 +1157,6 @@ private struct ClipboardJSSettingsView: View {
             case .failure(let error):
                 testOutput = "Error: \(error.localizedDescription)"
             }
-        }
-    }
-}
-
-private struct TransformMenuSettingsView: View {
-    var body: some View {
-        SettingsPage {
-            SettingLabel(
-                title: "Transform selected text",
-                subtitle: "Captures the current selection, lets you choose a transform, then replaces it. Currency conversion uses Frankfurter’s daily rates; selected text stays on your Mac."
-            )
-
-            SuperKeyboardShortcutSettingRow(action: .showTransformMenu)
         }
     }
 }

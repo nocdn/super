@@ -107,8 +107,6 @@ final class SuperGlobalHotKeyController {
                 self.delegate?.toggleLowerFanSpeedFromShortcut()
             case .pastePlainText:
                 self.delegate?.pastePlainTextFromShortcut()
-            case .showTransformMenu:
-                self.delegate?.showTransformMenuFromShortcut()
             }
         }
 
@@ -213,7 +211,6 @@ protocol SuperGlobalHotKeyControllerDelegate: AnyObject {
     func toggleMaxFanSpeedFromShortcut()
     func toggleLowerFanSpeedFromShortcut()
     func pastePlainTextFromShortcut()
-    func showTransformMenuFromShortcut()
 }
 
 private let superGlobalHotKeyEventHandler: EventHandlerUPP = { _, event, userData in

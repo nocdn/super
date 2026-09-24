@@ -20,7 +20,16 @@ public enum CursorFollowingPanelAnimationCurve: Equatable, Sendable {
     }
 }
 
+public enum CursorFollowingPanelPlacement: Equatable, Sendable {
+    /// Tracks the mouse cursor every frame.
+    case followCursor
+    /// Stays centered horizontally on the presenting screen, with the
+    /// content's bottom edge `bottomOffset` points above the screen bottom.
+    case screenBottomCenter(bottomOffset: CGFloat)
+}
+
 public struct CursorFollowingPanelConfiguration: Sendable {
+    public var placement: CursorFollowingPanelPlacement
     public var cursorOffset: CGVector
     public var screenInset: CGFloat
     public var contentMargin: CGFloat
@@ -33,6 +42,7 @@ public struct CursorFollowingPanelConfiguration: Sendable {
     public var followsDuringFadeOut: Bool
 
     public init(
+        placement: CursorFollowingPanelPlacement = .followCursor,
         cursorOffset: CGVector = CGVector(dx: 14, dy: -12),
         screenInset: CGFloat = 12,
         contentMargin: CGFloat = 8,
@@ -44,6 +54,7 @@ public struct CursorFollowingPanelConfiguration: Sendable {
         blurRadius: CGFloat = 0.15,
         followsDuringFadeOut: Bool = true
     ) {
+        self.placement = placement
         self.cursorOffset = cursorOffset
         self.screenInset = screenInset
         self.contentMargin = contentMargin
@@ -83,6 +94,19 @@ public enum CursorAttachmentLayout {
         if frame.minY < insetFrame.minY { frame.origin.y = insetFrame.minY }
         if frame.maxY > insetFrame.maxY { frame.origin.y = insetFrame.maxY - frame.height }
         return frame
+    }
+
+    public static func bottomCenterFrame(
+        size: CGSize,
+        screenFrame: CGRect,
+        bottomOffset: CGFloat
+    ) -> CGRect {
+        CGRect(
+            x: (screenFrame.midX - size.width / 2).rounded(.down),
+            y: (screenFrame.minY + bottomOffset).rounded(),
+            width: size.width,
+            height: size.height
+        )
     }
 }
 
@@ -237,12 +261,12 @@ open class CursorFollowingPanel: NSPanel {
         lastCursor = cursor
         currentScreenFrame = screenFrame
 
-        let contentFrame = CursorAttachmentLayout.frame(
+        let contentFrame = Self.contentFrame(
             size: contentSize,
             cursor: cursor,
             screenFrame: screenFrame,
-            cursorOffset: configuration.cursorOffset,
-            screenInset: configuration.screenInset
+            configuration: configuration,
+            leadingEdgeOffset: nil
         )
         let windowFrame = contentFrame.insetBy(
             dx: -configuration.contentMargin,
@@ -387,8 +411,35 @@ open class CursorFollowingPanel: NSPanel {
         hostedView.layer?.filters = [blur]
     }
 
+    private static func contentFrame(
+        size: CGSize,
+        cursor: CGPoint,
+        screenFrame: CGRect,
+        configuration: CursorFollowingPanelConfiguration,
+        leadingEdgeOffset: CGFloat?
+    ) -> CGRect {
+        switch configuration.placement {
+        case .followCursor:
+            return CursorAttachmentLayout.frame(
+                size: size,
+                cursor: cursor,
+                screenFrame: screenFrame,
+                cursorOffset: configuration.cursorOffset,
+                screenInset: configuration.screenInset,
+                leadingEdgeOffset: leadingEdgeOffset
+            )
+        case .screenBottomCenter(let bottomOffset):
+            return CursorAttachmentLayout.bottomCenterFrame(
+                size: size,
+                screenFrame: screenFrame,
+                bottomOffset: bottomOffset
+            )
+        }
+    }
+
     private func startFollowing() {
         stopFollowing()
+        guard configuration.placement == .followCursor else { return }
         let follower = CursorFollower(
             displayView: hostedView,
             cursor: lastCursor,
@@ -405,12 +456,11 @@ open class CursorFollowingPanel: NSPanel {
     }
 
     private func updateFrame() {
-        let contentFrame = CursorAttachmentLayout.frame(
+        let contentFrame = Self.contentFrame(
             size: hostedSize,
             cursor: lastCursor,
             screenFrame: currentScreenFrame,
-            cursorOffset: configuration.cursorOffset,
-            screenInset: configuration.screenInset,
+            configuration: configuration,
             leadingEdgeOffset: leadingEdgeOffset
         )
         let windowFrame = contentFrame.insetBy(

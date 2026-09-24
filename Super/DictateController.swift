@@ -656,6 +656,17 @@ final class DictateController {
         preparedAudio: DictatePreparedAudio,
         configuration: DictateProviderConfiguration,
     ) async throws -> String {
+            preparedAudio: preparedAudio,
+            configuration: configuration,
+            liveStream: liveStream
+        )
+        // The app also applies replacements and snippets on the client
+        // after every dictation, whichever path produced the text.
+    }
+
+        preparedAudio: DictatePreparedAudio,
+        configuration: DictateProviderConfiguration,
+    ) async throws -> String {
         guard let liveStream else {
             return try await DictateTranscriptionClient.transcribe(
                 audioData: preparedAudio.data,
@@ -1279,11 +1290,28 @@ private nonisolated struct DictateOperationFailure: LocalizedError, Sendable {
     var errorDescription: String? { message }
 }
 
-private final class DictateAudioLevelSource: @unchecked Sendable {
+final class DictateAudioLevelSource: @unchecked Sendable {
+    /// Enough mono history for the bottom pill's spectrum FFT at 48 kHz.
+    static let recentSampleCapacity = 4_096
+
     private let lock = NSLock()
     private var storedLevel: Float = 0
     private var hasReceivedAudio = false
     private var isCaptureActive = true
+    // Preallocated so the realtime tap never allocates.
+    private let recentSamples: UnsafeMutablePointer<Float>
+    private var recentWriteIndex = 0
+    private var recentSampleCount = 0
+    private var storedSampleRate: Double = 0
+
+    init() {
+        recentSamples = .allocate(capacity: Self.recentSampleCapacity)
+        recentSamples.initialize(repeating: 0, count: Self.recentSampleCapacity)
+    }
+
+    deinit {
+        recentSamples.deallocate()
+    }
 
     var sample: (level: Float, hasAudio: Bool, isActive: Bool) {
         lock.lock()
@@ -1291,11 +1319,52 @@ private final class DictateAudioLevelSource: @unchecked Sendable {
         return (storedLevel, hasReceivedAudio, isCaptureActive)
     }
 
+    var sampleRate: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedSampleRate
+    }
+
+    /// Copies the newest mono samples into `destination`, oldest first,
+    /// zero-padding the front when less history is available.
+    func copyRecentSamples(
+        into destination: UnsafeMutableBufferPointer<Float>
+    ) -> (hasAudio: Bool, isActive: Bool) {
+        guard let base = destination.baseAddress else {
+            let current = sample
+            return (current.hasAudio, current.isActive)
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        let capacity = Self.recentSampleCapacity
+        let copyCount = min(destination.count, recentSampleCount, capacity)
+        let padding = destination.count - copyCount
+        if padding > 0 {
+            base.update(repeating: 0, count: padding)
+        }
+        var readIndex = (recentWriteIndex - copyCount + capacity) % capacity
+        var written = padding
+        while written < destination.count {
+            let run = min(destination.count - written, capacity - readIndex)
+            (base + written).update(from: recentSamples + readIndex, count: run)
+            written += run
+            readIndex = (readIndex + run) % capacity
+        }
+        return (hasReceivedAudio, isCaptureActive)
+    }
+
     func update(from buffer: AVAudioPCMBuffer) {
         guard let channels = buffer.floatChannelData,
               buffer.frameLength > 0 else { return }
         let channelCount = max(1, Int(buffer.format.channelCount))
         let stride = vDSP_Stride(buffer.stride)
+        storeRecentSamples(
+            channels: channels,
+            channelCount: channelCount,
+            stride: Int(stride),
+            frameCount: Int(buffer.frameLength),
+            sampleRate: buffer.format.sampleRate
+        )
         var summedSquares: Float = 0
         for channelIndex in 0..<channelCount {
             var channelRMS: Float = 0
@@ -1321,6 +1390,31 @@ private final class DictateAudioLevelSource: @unchecked Sendable {
         storedLevel = 0
         isCaptureActive = false
         lock.unlock()
+    }
+
+    private func storeRecentSamples(
+        channels: UnsafePointer<UnsafeMutablePointer<Float>>,
+        channelCount: Int,
+        stride: Int,
+        frameCount: Int,
+        sampleRate: Double
+    ) {
+        let capacity = Self.recentSampleCapacity
+        // Only the newest `capacity` frames can survive the ring anyway.
+        let firstFrame = max(0, frameCount - capacity)
+        let channelScale = 1 / Float(channelCount)
+        lock.lock()
+        defer { lock.unlock() }
+        storedSampleRate = sampleRate
+        for frame in firstFrame..<frameCount {
+            var mono: Float = 0
+            for channelIndex in 0..<channelCount {
+                mono += channels[channelIndex][frame * stride]
+            }
+            recentSamples[recentWriteIndex] = mono * channelScale
+            recentWriteIndex = (recentWriteIndex + 1) % capacity
+        }
+        recentSampleCount = min(capacity, recentSampleCount + frameCount - firstFrame)
     }
 }
 
@@ -1504,7 +1598,7 @@ private enum DictateAudioCaptureError: LocalizedError {
 @MainActor
 private final class DictatePillPresenter {
     private var panel: CursorFollowingPanel?
-    private var waveformView: DictateWaveformView?
+    private var waveformView: (any DictatePillContentView)?
     private var isProcessing = false
     private var isDismissing = false
     private var generation = 0
@@ -1520,14 +1614,35 @@ private final class DictatePillPresenter {
                 ?? NSScreen.main else { return false }
 
         generation &+= 1
-        let waveformView = DictateWaveformView()
+        let waveformView: any DictatePillContentView
+        let contentSize: CGSize
+        let placement: CursorFollowingPanelPlacement
+        let contentMargin: CGFloat
+        switch DictatePreferences.shared.pillPosition {
+        case .bottom:
+            waveformView = DictateBottomPillView()
+            contentSize = DictateBottomPillView.preferredSize
+            placement = .screenBottomCenter(
+                bottomOffset: DictateBottomPillView.screenBottomOffset
+                    - DictateBottomPillView.shadowMargin
+            )
+            // The view already reserves room for its own shadow.
+            contentMargin = 0
+        case .followCursor:
+            waveformView = DictateWaveformView()
+            contentSize = DictateWaveformView.preferredSize
+            placement = .followCursor
+            contentMargin = CursorFollowingPanelConfiguration.standard.contentMargin
+        }
         let panel = CursorFollowingPanel(
             hostedView: waveformView,
-            contentSize: DictateWaveformView.preferredSize,
+            contentSize: contentSize,
             cursor: cursor,
             screenFrame: screen.frame,
             configuration: CursorFollowingPanelConfiguration(
+                placement: placement,
                 cursorOffset: CGVector(dx: 15, dy: -15),
+                contentMargin: contentMargin,
                 fadeInDuration: 0.10,
                 fadeOutDuration: 0.13,
                 fadeInCurve: .easeInOut,
@@ -1629,7 +1744,7 @@ private final class DictatePillPresenter {
 }
 
 @MainActor
-private final class DictateWaveformView: NSView {
+private final class DictateWaveformView: NSView, DictatePillContentView {
     static let preferredSize = CGSize(width: 66, height: 29)
 
     private static let processingSize = CGSize(

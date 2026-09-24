@@ -6,6 +6,7 @@ private enum CursorAttachmentLayoutTests {
     static func main() {
         defaultConfigurationIsStable()
         panelRetainsOverlayLevelWithoutTakingFocus()
+        bottomPlacementCentersOnScreenIgnoringCursor()
         let screen = CGRect(x: 0, y: 0, width: 500, height: 400)
         let size = CGSize(width: 100, height: 40)
 
@@ -84,6 +85,21 @@ private enum CursorAttachmentLayoutTests {
         precondition(panel.ignoresMouseEvents && !panel.hidesOnDeactivate)
         expect(panel.frame.minX + panel.hostedView.frame.minX, equals: 114)
         expect(panel.frame.minY + panel.hostedView.frame.maxY, equals: 88)
+    }
+
+    @MainActor
+    private static func bottomPlacementCentersOnScreenIgnoringCursor() {
+        let panel = CursorFollowingPanel(
+            hostedView: NSView(),
+            contentSize: CGSize(width: 120, height: 36),
+            cursor: CGPoint(x: 1_450, y: 700),
+            screenFrame: CGRect(x: 1_000, y: 0, width: 500, height: 400),
+            configuration: CursorFollowingPanelConfiguration(
+                placement: .screenBottomCenter(bottomOffset: 150),
+                contentMargin: 0
+            )
+        )
+        expect(panel.frame, equals: CGRect(x: 1_190, y: 150, width: 120, height: 36))
     }
 
     private static func expect(

@@ -14,7 +14,6 @@ nonisolated enum SuperShortcutAction: String, CaseIterable, Identifiable, Sendab
     case toggleMaxFanSpeed
     case toggleLowerFanSpeed
     case pastePlainText
-    case showTransformMenu
 
     var id: String { rawValue }
 
@@ -32,8 +31,6 @@ nonisolated enum SuperShortcutAction: String, CaseIterable, Identifiable, Sendab
             return "Lower fan speed"
         case .pastePlainText:
             return "Paste as plain text"
-        case .showTransformMenu:
-            return "Transform menu"
         }
     }
 
@@ -51,8 +48,6 @@ nonisolated enum SuperShortcutAction: String, CaseIterable, Identifiable, Sendab
             return "Keyboard shortcut to run fans at a quieter fixed speed or restore automatic control."
         case .pastePlainText:
             return "Keyboard shortcut to paste the clipboard as plain text."
-        case .showTransformMenu:
-            return "Keyboard shortcut to transform the currently selected text."
         }
     }
 
@@ -63,7 +58,6 @@ nonisolated enum SuperShortcutAction: String, CaseIterable, Identifiable, Sendab
         case .toggleNoSleepLidClose: return 3
         case .pastePlainText: return 4
         case .toggleMaxFanSpeed: return 5
-        case .showTransformMenu: return 6
         case .toggleLowerFanSpeed: return 7
         }
     }
@@ -94,11 +88,6 @@ extension SuperShortcut {
         keyCode: UInt32(kVK_ANSI_F),
         modifiers: [.command, .option],
         keyLabel: "F"
-    )
-    static let defaultTransformMenu = SuperShortcut(
-        keyCode: UInt32(kVK_ANSI_T),
-        modifiers: [.control, .option, .command],
-        keyLabel: "T"
     )
     static let defaultLowerFanSpeed = SuperShortcut(
         keyCode: UInt32(kVK_ANSI_F),
