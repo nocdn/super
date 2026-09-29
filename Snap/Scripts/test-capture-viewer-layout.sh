@@ -9,6 +9,7 @@ xcrun swiftc \
   "${ROOT}/snap/Overlay/CaptureViewerLayout.swift" \
   "${ROOT}/snap/Overlay/CaptureViewerZoom.swift" \
   "${ROOT}/snap/Overlay/CaptureViewerInfo.swift" \
+  "${ROOT}/snap/Overlay/CaptureViewerAnnotation.swift" \
   "${ROOT}/Tests/CaptureViewerLayoutTests.swift" \
   -o "${OUTPUT}/tests"
 "${OUTPUT}/tests"

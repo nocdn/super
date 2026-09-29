@@ -33,6 +33,9 @@ final class HotkeyManager {
 #endif
     private var measurementNeedsEscape = false
     private var previewNeedsEscape = false
+    /// A focused capture viewer handles Escape itself (tool, then window),
+    /// so corner previews stop claiming it globally while one is key.
+    private var captureViewerIsKey = false
     private var previewQuickLookEnabled = false
     private var previewRenaming = false
     private var nativeFileDragActive = false
@@ -164,6 +167,14 @@ final class HotkeyManager {
         updateEscapeRegistration()
     }
 
+    func setCaptureViewerKey(_ isKey: Bool) {
+        guard captureViewerIsKey != isKey else { return }
+        captureViewerIsKey = isKey
+        updateEscapeRegistration()
+    }
+
+    private var previewClaimsEscape: Bool { previewNeedsEscape && !captureViewerIsKey }
+
     func setPreviewEscapeEnabled(_ enabled: Bool) {
         previewNeedsEscape = enabled
         updateEscapeRegistration()
@@ -216,7 +227,7 @@ final class HotkeyManager {
             nativeFileDragActive: nativeFileDragActive,
             nativeMenuActive: nativeMenuActive,
             measurementNeedsEscape: measurementNeedsEscape,
-            previewNeedsEscape: previewNeedsEscape
+            previewNeedsEscape: previewClaimsEscape
         ) || escapeHotKey != nil
     }
 
@@ -329,7 +340,7 @@ final class HotkeyManager {
             nativeFileDragActive: nativeFileDragActive,
             nativeMenuActive: nativeMenuActive,
             measurementNeedsEscape: measurementNeedsEscape,
-            previewNeedsEscape: previewNeedsEscape
+            previewNeedsEscape: previewClaimsEscape
         ) {
             guard escapeHotKey == nil else { return }
             installCarbonEventHandler()

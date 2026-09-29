@@ -161,6 +161,10 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
         window.onToolShortcut = { [weak viewerView] event in
             viewerView?.handleToolShortcut(event) ?? false
         }
+        window.onEscape = { [weak viewerView, weak window] in
+            guard viewerView?.clearToolSelection() != true else { return }
+            window?.performClose(nil)
+        }
         window.contentView = viewerView
         window.initialFirstResponder = viewerView.preferredFirstResponder
         if let zoomButton = window.standardWindowButton(.zoomButton) {
@@ -489,7 +493,16 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
         return CGRect(origin: origin, size: size).integral
     }
 
+    func windowDidBecomeKey(_ notification: Notification) {
+        HotkeyManager.shared.setCaptureViewerKey(true)
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        HotkeyManager.shared.setCaptureViewerKey(false)
+    }
+
     func windowWillClose(_ notification: Notification) {
+        HotkeyManager.shared.setCaptureViewerKey(false)
         runPendingHideSource()
         removeActivationObserver()
         handoffLink?.invalidate()
@@ -533,18 +546,35 @@ private final class CaptureViewerWindow: NSWindow {
     /// Tool shortcuts are plain letters, so they are caught here before any
     /// view (such as the video player) can claim them.
     var onToolShortcut: ((NSEvent) -> Bool)?
+    /// Escape clears the chosen tool first, then closes the window.
+    var onEscape: (() -> Void)?
 
     override func sendEvent(_ event: NSEvent) {
-        if event.type == .keyDown,
-           !(firstResponder is NSTextView),
-           onToolShortcut?(event) == true {
-            return
+        if event.type == .keyDown, !(firstResponder is NSTextView) {
+            let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            if event.keyCode == 53, modifiers.isEmpty, let onEscape {
+                if !event.isARepeat { onEscape() }
+                return
+            }
+            if onToolShortcut?(event) == true { return }
         }
         super.sendEvent(event)
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        // Snap has no Edit menu, so undo and redo for markup live here.
+        if event.charactersIgnoringModifiers?.lowercased() == "z",
+           let undoManager,
+           modifiers.subtracting([.capsLock, .numericPad, .function]) == .command
+            || modifiers.subtracting([.capsLock, .numericPad, .function]) == [.command, .shift] {
+            if modifiers.contains(.shift) {
+                if undoManager.canRedo { undoManager.redo() }
+            } else if undoManager.canUndo {
+                undoManager.undo()
+            }
+            return true
+        }
         if modifiers == .command {
             switch event.charactersIgnoringModifiers?.lowercased() {
             case "w":
@@ -569,6 +599,8 @@ private final class CaptureViewerContentView: NSView {
     private let mediaView: NSView
     private let toolbarView: CaptureViewerToolbarView
     private let titlebarDragView = CaptureViewerTitlebarDragView()
+    private let annotationView: CaptureViewerAnnotationView
+    private lazy var arrowOptions = CaptureViewerArrowOptionsController()
     private let player: AVPlayer?
     private let playerCoverView: NSImageView?
     private var playerStatusObservation: NSKeyValueObservation?
@@ -578,6 +610,7 @@ private final class CaptureViewerContentView: NSView {
     init(media: CaptureViewerMedia, layout: CaptureViewerLayout, scale: CGFloat) {
         self.viewerLayout = layout
         toolbarView = CaptureViewerToolbarView(layout: layout, scale: scale)
+        annotationView = CaptureViewerAnnotationView(naturalMediaSize: layout.naturalMediaSize)
         switch media {
         case .image(let image, _, _):
             mediaView = CaptureViewerImageView(image: image)
@@ -621,10 +654,34 @@ private final class CaptureViewerContentView: NSView {
         mediaView.layer?.masksToBounds = true
         mediaView.layer?.borderWidth = 1
         addSubview(mediaView)
+        addSubview(annotationView)
         addSubview(toolbarView)
         addSubview(titlebarDragView)
         updateMediaBorderColor()
         observePlayback()
+
+        annotationView.gestureTarget = mediaView
+        annotationView.contentFrameProvider = { [weak mediaView] in
+            guard let mediaView else { return .zero }
+            return (mediaView as? CaptureViewerImageView)?.imageFrame ?? mediaView.bounds
+        }
+        (mediaView as? CaptureViewerImageView)?.onImageFrameChange = { [weak annotationView] in
+            annotationView?.contentFrameDidChange()
+        }
+        annotationView.activeTool = toolbarView.selectedTool
+        toolbarView.toolsWithOptions = [.arrow]
+        toolbarView.onSelectionChange = { [weak self] tool in
+            self?.toolSelectionDidChange(tool)
+        }
+    }
+
+    private func toolSelectionDidChange(_ tool: CaptureViewerTool?) {
+        annotationView.activeTool = tool
+        if tool == .arrow {
+            toolbarView.showOptions(arrowOptions, for: .arrow)
+        } else {
+            toolbarView.closeOptions()
+        }
     }
 
     @available(*, unavailable)
@@ -640,6 +697,10 @@ private final class CaptureViewerContentView: NSView {
 
     func handleToolShortcut(_ event: NSEvent) -> Bool {
         toolbarView.handleToolShortcut(event)
+    }
+
+    func clearToolSelection() -> Bool {
+        toolbarView.clearSelection()
     }
 
     func setInfo(title: String, details: String) {
@@ -659,6 +720,8 @@ private final class CaptureViewerContentView: NSView {
         let frame = viewerLayout.mediaFrame(inWindowOfSize: bounds.size)
         mediaView.frame = frame
         mediaView.layer?.cornerRadius = viewerLayout.mediaCornerRadius(forMediaSize: frame.size)
+        annotationView.frame = frame
+        annotationView.layer?.cornerRadius = viewerLayout.mediaCornerRadius(forMediaSize: frame.size)
         let scale = window?.backingScaleFactor ?? 2
         mediaView.layer?.borderWidth = 1 / max(1, scale)
         toolbarView.frame = CGRect(
@@ -743,6 +806,10 @@ private final class CaptureViewerImageView: NSView {
     private var lastZoomTimestamp: CFTimeInterval?
     private var dragLocation: CGPoint?
     private var showsPanCursor = false
+
+    /// Where the image is drawn at the current zoom, in this view's space.
+    var imageFrame: CGRect { zoom.imageFrame(in: bounds) }
+    var onImageFrameChange: (() -> Void)?
 
     init(image: CGImage) {
         self.image = image
@@ -925,6 +992,7 @@ private final class CaptureViewerImageView: NSView {
             ? .nearest
             : .linear
         CATransaction.commit()
+        onImageFrameChange?()
         if showsPanCursor != zoom.isZoomed {
             showsPanCursor = zoom.isZoomed
             window?.invalidateCursorRects(for: self)

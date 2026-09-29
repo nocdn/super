@@ -463,7 +463,8 @@ final class CaptureViewerToolKeyLayer: CALayer {
     }
 }
 
-private struct CaptureViewerToolKeyPalette {
+/// Shared by the toolbar keys and the tool option tiles.
+struct CaptureViewerToolKeyPalette {
     let neutral: NSColor
     let accent: NSColor
     let restAlpha: CGFloat
@@ -546,10 +547,27 @@ func captureViewerRoundedPath(
 /// Hosts the tool strip in the real window and turns the pointer into
 /// hover, hold and selection changes.
 @MainActor
-final class CaptureViewerToolbarView: NSView {
+final class CaptureViewerToolbarView: NSView, NSPopoverDelegate {
     private let stripLayer: CaptureViewerToolbarLayer
     private var trackedKeyIndex: Int?
     private let toolPopover = CaptureViewerToolTip()
+    private var optionsPopover: NSPopover?
+    private var optionsTool: CaptureViewerTool?
+    /// When the options popover last started closing, so the click that
+    /// dismissed it (a transient popover closes on mouse down) is not also
+    /// read as a request to reopen it.
+    private var lastOptionsClose: (tool: CaptureViewerTool, time: CFTimeInterval)?
+
+    /// Called whenever the user picks or clears a tool, and again when a tool
+    /// with options is picked while already selected, to reopen them.
+    var onSelectionChange: ((CaptureViewerTool?) -> Void)?
+    /// Tools with an options popover: choosing them again reopens it rather
+    /// than clearing the selection. Escape clears instead.
+    var toolsWithOptions: Set<CaptureViewerTool> = []
+
+    var selectedTool: CaptureViewerTool? {
+        stripLayer.selectedIndex.map { CaptureViewerTool.allCases[$0] }
+    }
     /// A clicked key keeps its tooltip hidden until the pointer moves on.
     private var toolTipSuppressedIndex: Int?
 
@@ -599,6 +617,7 @@ final class CaptureViewerToolbarView: NSView {
         super.viewWillMove(toWindow: newWindow)
         if newWindow == nil {
             toolPopover.dismiss()
+            closeOptions()
         }
     }
 
@@ -667,7 +686,7 @@ final class CaptureViewerToolbarView: NSView {
         stripLayer.setHeldIndex(nil)
         let point = convert(event.locationInWindow, from: nil)
         if stripLayer.keyContains(index, point: point) {
-            stripLayer.select(index == stripLayer.selectedIndex ? nil : index, animated: true)
+            choose(index)
             NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
         }
         updateHover(with: event)
@@ -681,13 +700,76 @@ final class CaptureViewerToolbarView: NSView {
         if index != toolTipSuppressedIndex {
             toolTipSuppressedIndex = nil
         }
-        let toolTipIndex = index == toolTipSuppressedIndex ? nil : index
+        // Shortcut hints stay quiet while a tool's options are open.
+        let optionsShown = optionsPopover?.isShown == true
+        let toolTipIndex = index == toolTipSuppressedIndex || optionsShown ? nil : index
         toolPopover.hover(
             over: toolTipIndex.flatMap { index in
                 stripLayer.keyFrame(at: index).map { (CaptureViewerTool.allCases[index], $0) }
             },
             of: self
         )
+    }
+
+    /// Shows a tool's options in a native popover hanging below its key,
+    /// the mirror of the hover popover above it.
+    func showOptions(_ controller: NSViewController, for tool: CaptureViewerTool) {
+        closeOptions()
+        guard let index = CaptureViewerTool.allCases.firstIndex(of: tool),
+              let frame = stripLayer.keyFrame(at: index),
+              window != nil else { return }
+        toolPopover.dismiss()
+        let popover = NSPopover()
+        popover.contentViewController = controller
+        popover.behavior = .transient
+        popover.animates = true
+        popover.delegate = self
+        popover.show(relativeTo: frame, of: self, preferredEdge: .minY)
+        optionsPopover = popover
+        optionsTool = tool
+    }
+
+    func closeOptions() {
+        optionsPopover?.close()
+        optionsPopover = nil
+    }
+
+    /// Escape: clears the chosen tool. Returns false when none was chosen.
+    func clearSelection() -> Bool {
+        guard stripLayer.selectedIndex != nil else { return false }
+        stripLayer.select(nil, animated: true)
+        onSelectionChange?(nil)
+        return true
+    }
+
+    func popoverWillClose(_ notification: Notification) {
+        guard let popover = notification.object as? NSPopover,
+              popover === optionsPopover,
+              let optionsTool else { return }
+        lastOptionsClose = (optionsTool, CACurrentMediaTime())
+    }
+
+    /// Clicking or pressing a tool's key. A plain tool toggles; a tool with
+    /// options stays chosen and reopens its popover instead, unless that
+    /// same press just dismissed it.
+    private func choose(_ index: Int) {
+        let tool = CaptureViewerTool.allCases[index]
+        guard index == stripLayer.selectedIndex else {
+            stripLayer.select(index, animated: true)
+            onSelectionChange?(tool)
+            return
+        }
+        guard toolsWithOptions.contains(tool) else {
+            stripLayer.select(nil, animated: true)
+            onSelectionChange?(nil)
+            return
+        }
+        if optionsPopover?.isShown == true, optionsTool == tool { return }
+        if let lastOptionsClose, lastOptionsClose.tool == tool,
+           CACurrentMediaTime() - lastOptionsClose.time < 0.4 {
+            return
+        }
+        onSelectionChange?(tool)
     }
 
     /// Picks the tool for a plain letter key, the same as clicking its key:
@@ -701,7 +783,7 @@ final class CaptureViewerToolbarView: NSView {
         guard !event.isARepeat else { return true }
         toolPopover.dismiss()
         stripLayer.setHeldIndex(index)
-        stripLayer.select(index == stripLayer.selectedIndex ? nil : index, animated: true)
+        choose(index)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
             guard let self, self.trackedKeyIndex == nil else { return }
             self.stripLayer.setHeldIndex(nil)

@@ -113,6 +113,16 @@ private enum CaptureViewerLayoutTests {
         precondition(CaptureViewerInfo.details(pixelSize: CGSize(width: 600, height: 400), duration: nil, format: nil, byteCount: nil) == "600 × 400")
         precondition(CaptureViewerInfo.durationText(0.3) == "0:01" && CaptureViewerInfo.durationText(3723) == "1:02:03")
 
+        // Shift-drag snaps to 45° steps, and an arrow's head lands on its end.
+        let snappedFlat = CaptureViewerAnnotationGeometry.snapped(CGPoint(x: 10, y: 1), from: .zero)
+        precondition(abs(snappedFlat.y) < 0.0001 && snappedFlat.x > 10)
+        let snappedDiagonal = CaptureViewerAnnotationGeometry.snapped(CGPoint(x: 10, y: 9), from: .zero)
+        precondition(abs(snappedDiagonal.x - snappedDiagonal.y) < 0.0001)
+        let arrowBounds = CaptureViewerAnnotationGeometry.path(
+            for: .arrow, from: CGPoint(x: 0, y: 0), to: CGPoint(x: 100, y: 0), lineWidth: 4
+        ).boundingBoxOfPath
+        precondition(abs(arrowBounds.maxX + 2 - 100) < 0.001 && arrowBounds.minX == 0 && arrowBounds.height > 4)
+
         print("Capture viewer layout tests passed")
     }
 }
