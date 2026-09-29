@@ -12,16 +12,18 @@
 import AppKit
 import AVFoundation
 import AVKit
+import ImageIO
 import QuartzCore
 
 enum CaptureViewerMedia {
-    case image(CGImage, title: String)
+    /// `fileURL` is set once the capture has been saved to disk.
+    case image(CGImage, title: String, fileURL: URL?)
     case video(URL, firstFrame: CGImage)
     case animatedImage(URL, firstFrame: CGImage)
 
     var posterImage: CGImage {
         switch self {
-        case .image(let image, _): return image
+        case .image(let image, _, _): return image
         case .video(_, let firstFrame): return firstFrame
         case .animatedImage(_, let firstFrame): return firstFrame
         }
@@ -29,9 +31,44 @@ enum CaptureViewerMedia {
 
     var title: String {
         switch self {
-        case .image(_, let title): return title
+        case .image(_, let title, _): return title
         case .video(let url, _), .animatedImage(let url, _):
             return url.deletingPathExtension().lastPathComponent
+        }
+    }
+
+    var fileURL: URL? {
+        switch self {
+        case .image(_, _, let url): return url
+        case .video(let url, _), .animatedImage(let url, _): return url
+        }
+    }
+
+    var pixelSize: CGSize {
+        CGSize(width: posterImage.width, height: posterImage.height)
+    }
+
+    var byteCount: Int64? {
+        guard let fileURL,
+              let size = try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize else {
+            return nil
+        }
+        return Int64(size)
+    }
+
+    /// GIF length from its frame delays; videos load theirs asynchronously.
+    var animatedImageDuration: TimeInterval? {
+        guard case .animatedImage(let url, _) = self,
+              let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        return (0..<CGImageSourceGetCount(source)).reduce(0.0) { total, index in
+            guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil)
+                    as? [CFString: Any],
+                  let gif = properties[kCGImagePropertyGIFDictionary] as? [CFString: Any] else {
+                return total
+            }
+            let delay = (gif[kCGImagePropertyGIFUnclampedDelayTime] as? NSNumber)
+                ?? (gif[kCGImagePropertyGIFDelayTime] as? NSNumber)
+            return total + (delay?.doubleValue ?? 0)
         }
     }
 }
@@ -126,6 +163,18 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
         }
         window.contentView = viewerView
         window.initialFirstResponder = viewerView.preferredFirstResponder
+        if let zoomButton = window.standardWindowButton(.zoomButton) {
+            viewerView.setTitlebarLeadingInset(
+                zoomButton.convert(zoomButton.bounds, to: nil).maxX
+            )
+        }
+        showInfo(duration: media.animatedImageDuration)
+        if case .video(let url, _) = media {
+            Task { @MainActor [weak self] in
+                guard let duration = try? await AVURLAsset(url: url).load(.duration) else { return }
+                self?.showInfo(duration: CMTimeGetSeconds(duration))
+            }
+        }
 
         let visibleFrame = screen.visibleFrame
         let size = layout.initialWindowSize(fitting: visibleFrame.size)
@@ -312,6 +361,19 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
         viewerView.didPresent()
     }
 
+    private func showInfo(duration: TimeInterval?) {
+        viewerView.setInfo(
+            title: media.title,
+            details: CaptureViewerInfo.details(
+                pixelSize: media.pixelSize,
+                duration: duration,
+                format: media.fileURL?.pathExtension,
+                byteCount: media.byteCount
+            )
+        )
+        refreshTransitionTrafficLights()
+    }
+
     private func runPendingHideSource() {
         let hideSource = pendingHideSource
         pendingHideSource = nil
@@ -330,7 +392,7 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
     private func refreshTransitionTrafficLights() {
         guard let transitionWindow else { return }
         let windowHeight = window.frame.height
-        let lights: [CaptureViewerTrafficLight] = [
+        var lights: [CaptureViewerTrafficLight] = [
             NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton,
         ].compactMap { type in
             guard let button = window.standardWindowButton(type),
@@ -350,7 +412,32 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
                 )
             )
         }
-        transitionWindow.setTrafficLights(lights)
+        viewerView.layoutSubtreeIfNeeded()
+        let info = viewerView.titlebarSnapshots()
+        lights += info.leading.map { item in
+            CaptureViewerTrafficLight(
+                image: item.image,
+                frameFromTopLeft: CGRect(
+                    x: item.frame.minX,
+                    y: windowHeight - item.frame.maxY,
+                    width: item.frame.width,
+                    height: item.frame.height
+                )
+            )
+        }
+        let windowWidth = window.frame.width
+        let trailing = info.trailing.map { item in
+            CaptureViewerTrafficLight(
+                image: item.image,
+                frameFromTopLeft: CGRect(
+                    x: item.frame.minX - windowWidth,
+                    y: windowHeight - item.frame.maxY,
+                    width: item.frame.width,
+                    height: item.frame.height
+                )
+            )
+        }
+        transitionWindow.setTopBarItems(leading: lights, trailing: trailing)
     }
 
     /// Time at which every edge of the flight is within half a point of its
@@ -492,7 +579,7 @@ private final class CaptureViewerContentView: NSView {
         self.viewerLayout = layout
         toolbarView = CaptureViewerToolbarView(layout: layout, scale: scale)
         switch media {
-        case .image(let image, _):
+        case .image(let image, _, _):
             mediaView = CaptureViewerImageView(image: image)
             player = nil
             playerCoverView = nil
@@ -553,6 +640,18 @@ private final class CaptureViewerContentView: NSView {
 
     func handleToolShortcut(_ event: NSEvent) -> Bool {
         toolbarView.handleToolShortcut(event)
+    }
+
+    func setInfo(title: String, details: String) {
+        titlebarDragView.setInfo(title: title, details: details)
+    }
+
+    func setTitlebarLeadingInset(_ inset: CGFloat) {
+        titlebarDragView.leadingInset = inset + CaptureViewerTitlebarDragView.gapAfterTrafficLights
+    }
+
+    func titlebarSnapshots() -> (leading: [CaptureViewerSnapshot], trailing: [CaptureViewerSnapshot]) {
+        titlebarDragView.snapshots()
     }
 
     override func layout() {
@@ -836,9 +935,105 @@ private final class CaptureViewerImageView: NSView {
 /// The top bar is the only place that moves the window. The content view
 /// fills the titlebar area, so this strip starts the system window drag
 /// itself, and a double-click does what System Settings asks for.
+private struct CaptureViewerSnapshot {
+    let image: CGImage
+    /// Frame in window coordinates (origin bottom-left).
+    let frame: CGRect
+}
+
 @MainActor
 private final class CaptureViewerTitlebarDragView: NSView {
+    static let gapAfterTrafficLights: CGFloat = 14
+    /// Mirrors the traffic lights' inset from the left edge.
+    private static let trailingInset: CGFloat = 19
+    private static let titleDetailsGap: CGFloat = 16
+    private static let minimumTitleWidth: CGFloat = 60
+
+    var leadingInset: CGFloat = 92 { didSet { needsLayout = true } }
+    private let titleLabel = CaptureViewerTitlebarDragView.makeLabel(
+        color: .labelColor,
+        truncation: .byTruncatingMiddle
+    )
+    private let detailsLabel = CaptureViewerTitlebarDragView.makeLabel(
+        color: .secondaryLabelColor,
+        truncation: .byTruncatingTail
+    )
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        addSubview(titleLabel)
+        addSubview(detailsLabel)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
     override var mouseDownCanMoveWindow: Bool { true }
+
+    /// The labels are part of the bar: clicks on them drag the window too.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        frame.contains(point) ? self : nil
+    }
+
+    func setInfo(title: String, details: String) {
+        titleLabel.stringValue = title
+        titleLabel.toolTip = title
+        detailsLabel.stringValue = details
+        needsLayout = true
+    }
+
+    /// Title and details share one font, like the tool popovers; the
+    /// details are only quieter in colour. The details stay whole and the
+    /// title truncates in the middle, and when even that runs out of room
+    /// the details step aside for the title.
+    override func layout() {
+        super.layout()
+        let right = bounds.maxX - Self.trailingInset
+        // Fitting size includes the cell's own padding; the bare intrinsic
+        // width makes truncating labels clip their last few points.
+        let details = detailsLabel.stringValue.isEmpty ? .zero : detailsLabel.fittingSize
+        let title = titleLabel.fittingSize
+        func centered(_ x: CGFloat, _ width: CGFloat, _ height: CGFloat) -> CGRect {
+            CGRect(x: x, y: ((bounds.height - height) / 2).rounded(), width: width, height: height)
+        }
+        let detailsX = right - details.width
+        let fitsDetails = details.width > 0
+            && detailsX - Self.titleDetailsGap - leadingInset >= Self.minimumTitleWidth
+        detailsLabel.isHidden = !fitsDetails
+        if fitsDetails {
+            detailsLabel.frame = centered(detailsX, details.width, details.height)
+        }
+        let titleLimit = (fitsDetails ? detailsX - Self.titleDetailsGap : right) - leadingInset
+        titleLabel.isHidden = titleLimit < 24
+        titleLabel.frame = centered(leadingInset, max(0, min(title.width, titleLimit)), title.height)
+    }
+
+    func snapshots() -> (leading: [CaptureViewerSnapshot], trailing: [CaptureViewerSnapshot]) {
+        func snapshot(_ label: NSTextField) -> [CaptureViewerSnapshot] {
+            guard !label.isHidden,
+                  label.bounds.width > 0,
+                  let rep = label.bitmapImageRepForCachingDisplay(in: label.bounds) else { return [] }
+            label.cacheDisplay(in: label.bounds, to: rep)
+            guard let image = rep.cgImage else { return [] }
+            return [CaptureViewerSnapshot(image: image, frame: label.convert(label.bounds, to: nil))]
+        }
+        return (snapshot(titleLabel), snapshot(detailsLabel))
+    }
+
+    private static func makeLabel(
+        color: NSColor,
+        truncation: NSLineBreakMode
+    ) -> NSTextField {
+        let label = NSTextField(labelWithString: "")
+        label.font = .systemFont(ofSize: NSFont.systemFontSize)
+        label.textColor = color
+        label.lineBreakMode = truncation
+        label.maximumNumberOfLines = 1
+        label.cell?.truncatesLastVisibleLine = true
+        return label
+    }
 
     override func mouseDown(with event: NSEvent) {
         guard let window else { return }
@@ -980,8 +1175,11 @@ private final class CaptureViewerTransitionWindow: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
-    func setTrafficLights(_ lights: [CaptureViewerTrafficLight]) {
-        transitionView.setTrafficLights(lights)
+    func setTopBarItems(
+        leading: [CaptureViewerTrafficLight],
+        trailing: [CaptureViewerTrafficLight]
+    ) {
+        transitionView.setTopBarItems(leading: leading, trailing: trailing)
     }
 
     func animate(
@@ -1013,6 +1211,8 @@ private final class CaptureViewerTransitionView: NSView {
     private let backdropLayer = CALayer()
     private let outlineLayer = CALayer()
     private let trafficLightsLayer = CALayer()
+    /// Pinned to the window's top-right corner, for the details line.
+    private let trailingTopBarLayer = CALayer()
     private let toolbarLayer: CaptureViewerToolbarLayer
     private let mediaLayer = CALayer()
     private let tintLayer = CALayer()
@@ -1053,6 +1253,8 @@ private final class CaptureViewerTransitionView: NSView {
         // Below the media, so the lights are uncovered as the top bar opens.
         trafficLightsLayer.anchorPoint = CGPoint(x: 0, y: 1)
         layer?.addSublayer(trafficLightsLayer)
+        trailingTopBarLayer.anchorPoint = CGPoint(x: 1, y: 1)
+        layer?.addSublayer(trailingTopBarLayer)
         // Same for the tool keys, pinned to the window's bottom-left corner.
         toolbarLayer.anchorPoint = .zero
         layer?.addSublayer(toolbarLayer)
@@ -1077,13 +1279,28 @@ private final class CaptureViewerTransitionView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func setTrafficLights(_ lights: [CaptureViewerTrafficLight]) {
+    /// `leading` frames are measured from the window's top-left corner and
+    /// `trailing` ones from its top-right (so their x is negative).
+    func setTopBarItems(
+        leading: [CaptureViewerTrafficLight],
+        trailing: [CaptureViewerTrafficLight]
+    ) {
+        fill(trafficLightsLayer, with: leading, anchoredRight: false)
+        fill(trailingTopBarLayer, with: trailing, anchoredRight: true)
+    }
+
+    private func fill(
+        _ container: CALayer,
+        with lights: [CaptureViewerTrafficLight],
+        anchoredRight: Bool
+    ) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         let height = lights.map(\.frameFromTopLeft.maxY).max() ?? 0
-        let width = lights.map(\.frameFromTopLeft.maxX).max() ?? 0
-        trafficLightsLayer.bounds = CGRect(x: 0, y: 0, width: width, height: height)
-        trafficLightsLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
+        let minX = anchoredRight ? (lights.map(\.frameFromTopLeft.minX).min() ?? 0) : 0
+        let maxX = anchoredRight ? 0 : (lights.map(\.frameFromTopLeft.maxX).max() ?? 0)
+        container.bounds = CGRect(x: minX, y: 0, width: maxX - minX, height: height)
+        container.sublayers?.forEach { $0.removeFromSuperlayer() }
         for light in lights {
             let lightLayer = CALayer()
             lightLayer.contents = light.image
@@ -1095,7 +1312,7 @@ private final class CaptureViewerTransitionView: NSView {
                 width: light.frameFromTopLeft.width,
                 height: light.frameFromTopLeft.height
             )
-            trafficLightsLayer.addSublayer(lightLayer)
+            container.addSublayer(lightLayer)
         }
         CATransaction.commit()
     }
@@ -1111,6 +1328,8 @@ private final class CaptureViewerTransitionView: NSView {
         outlineLayer.opacity = geometry.backdropOpacity
         trafficLightsLayer.position = topLeft(of: geometry.backdropFrame)
         trafficLightsLayer.opacity = geometry.backdropOpacity
+        trailingTopBarLayer.position = topRight(of: geometry.backdropFrame)
+        trailingTopBarLayer.opacity = geometry.backdropOpacity
         toolbarLayer.position = geometry.backdropFrame.origin
         toolbarLayer.opacity = geometry.backdropOpacity
         toolbarLayer.layoutKeys(
@@ -1178,6 +1397,14 @@ private final class CaptureViewerTransitionView: NSView {
         lights.duration = duration
         lights.timingFunction = timing
         trafficLightsLayer.add(lights, forKey: "viewer-traffic-lights")
+        let trailingPosition = CABasicAnimation(keyPath: #keyPath(CALayer.position))
+        trailingPosition.fromValue = NSValue(point: topRight(of: start.backdropFrame))
+        trailingPosition.toValue = NSValue(point: topRight(of: end.backdropFrame))
+        let trailing = CAAnimationGroup()
+        trailing.animations = [trailingPosition, lightsOpacity]
+        trailing.duration = duration
+        trailing.timingFunction = timing
+        trailingTopBarLayer.add(trailing, forKey: "viewer-top-bar-trailing")
 
         let toolbarPosition = CABasicAnimation(keyPath: #keyPath(CALayer.position))
         toolbarPosition.fromValue = NSValue(point: start.backdropFrame.origin)
@@ -1271,6 +1498,10 @@ private final class CaptureViewerTransitionView: NSView {
 
     private func topLeft(of rect: CGRect) -> CGPoint {
         CGPoint(x: rect.minX, y: rect.maxY)
+    }
+
+    private func topRight(of rect: CGRect) -> CGPoint {
+        CGPoint(x: rect.maxX, y: rect.maxY)
     }
 
     private static func frameAnimation(

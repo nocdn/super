@@ -107,6 +107,12 @@ private enum CaptureViewerLayoutTests {
         zoom.zoom(to: 0.2, around: anchor, in: bounds)
         precondition(zoom.scale == 1 && zoom.imageFrame(in: bounds) == bounds)
 
+        // The top bar details list what is known, in order, and skip the rest.
+        precondition(CaptureViewerInfo.details(pixelSize: CGSize(width: 1920, height: 1080), duration: 72.4, format: "mov", byteCount: nil)
+            == "1920 × 1080  ·  1:12  ·  MOV")
+        precondition(CaptureViewerInfo.details(pixelSize: CGSize(width: 600, height: 400), duration: nil, format: nil, byteCount: nil) == "600 × 400")
+        precondition(CaptureViewerInfo.durationText(0.3) == "0:01" && CaptureViewerInfo.durationText(3723) == "1:02:03")
+
         print("Capture viewer layout tests passed")
     }
 }

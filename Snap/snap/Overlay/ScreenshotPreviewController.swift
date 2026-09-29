@@ -3066,7 +3066,7 @@ private final class ScreenshotPreviewItemController {
         let media: CaptureViewerMedia
         switch action {
         case .image(let image, let fileNameStem):
-            media = .image(image, title: fileNameStem)
+            media = .image(image, title: fileNameStem, fileURL: savedFileURL)
         case .video(let videoURL):
             guard let firstFrame = fileDragImage else { return }
             media = videoURL.pathExtension.lowercased() == RecordingFormat.gif.rawValue
