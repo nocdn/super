@@ -113,7 +113,9 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
 
         window.title = media.title
         window.titlebarSeparatorStyle = .none
-        window.isMovableByWindowBackground = true
+        // Only the top bar moves the window; the media and bottom bar keep
+        // their clicks and drags for zooming, panning and the tools.
+        window.isMovableByWindowBackground = false
         window.tabbingMode = .disallowed
         window.isReleasedWhenClosed = false
         window.collectionBehavior.insert(.fullScreenPrimary)
@@ -479,6 +481,7 @@ private final class CaptureViewerContentView: NSView {
     private let viewerLayout: CaptureViewerLayout
     private let mediaView: NSView
     private let toolbarView: CaptureViewerToolbarView
+    private let titlebarDragView = CaptureViewerTitlebarDragView()
     private let player: AVPlayer?
     private let playerCoverView: NSImageView?
     private var playerStatusObservation: NSKeyValueObservation?
@@ -532,6 +535,7 @@ private final class CaptureViewerContentView: NSView {
         mediaView.layer?.borderWidth = 1
         addSubview(mediaView)
         addSubview(toolbarView)
+        addSubview(titlebarDragView)
         updateMediaBorderColor()
         observePlayback()
     }
@@ -545,7 +549,7 @@ private final class CaptureViewerContentView: NSView {
         playerStatusObservation?.invalidate()
     }
 
-    override var mouseDownCanMoveWindow: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
 
     func handleToolShortcut(_ event: NSEvent) -> Bool {
         toolbarView.handleToolShortcut(event)
@@ -563,6 +567,12 @@ private final class CaptureViewerContentView: NSView {
             y: 0,
             width: bounds.width,
             height: viewerLayout.bottomBarHeight
+        )
+        titlebarDragView.frame = CGRect(
+            x: 0,
+            y: bounds.height - viewerLayout.titlebarHeight,
+            width: bounds.width,
+            height: viewerLayout.titlebarHeight
         )
     }
 
@@ -611,25 +621,39 @@ private final class CaptureViewerContentView: NSView {
     }
 }
 
+/// Static image with zoom and pan. A mouse wheel zooms around the pointer,
+/// eased so each notch glides rather than jumps; pinching zooms directly;
+/// two-finger scrolling pans, following the system scroll direction. While
+/// zoomed, dragging with the mouse pans too and double-clicking zooms back
+/// out. The view itself clips the image to its rounded corners.
 @MainActor
 private final class CaptureViewerImageView: NSView {
+    /// Zoom per wheel notch, as a fraction of the current scale.
+    private static let wheelZoomPerLine: CGFloat = 0.1
+    private static let wheelZoomResponseTime: CFTimeInterval = 0.07
+    private static let smartZoomScale: CGFloat = 2.5
+    /// Past this many screen pixels per image pixel, draw pixels crisply.
+    private static let pixelatedMagnification: CGFloat = 3
+
     private let image: CGImage
+    private let imageLayer = CALayer()
+    private var zoom = CaptureViewerZoom()
+    private var targetScale: CGFloat = 1
+    private var zoomAnchor = CGPoint.zero
+    private var zoomLink: CADisplayLink?
+    private var lastZoomTimestamp: CFTimeInterval?
+    private var dragLocation: CGPoint?
+    private var showsPanCursor = false
 
     init(image: CGImage) {
         self.image = image
         super.init(frame: .zero)
         wantsLayer = true
-        layerContentsRedrawPolicy = .onSetNeedsDisplay
-    }
-
-    override var wantsUpdateLayer: Bool { true }
-
-    override func updateLayer() {
-        guard let layer else { return }
-        layer.contents = image
-        layer.contentsGravity = .resize
-        layer.minificationFilter = .trilinear
-        layer.magnificationFilter = .linear
+        imageLayer.contents = image
+        imageLayer.contentsGravity = .resize
+        imageLayer.minificationFilter = .trilinear
+        imageLayer.magnificationFilter = .linear
+        layer?.addSublayer(imageLayer)
     }
 
     @available(*, unavailable)
@@ -637,13 +661,205 @@ private final class CaptureViewerImageView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override var mouseDownCanMoveWindow: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
     override var acceptsFirstResponder: Bool { true }
+
+    override func layout() {
+        super.layout()
+        applyZoom()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            stopZoomAnimation()
+        }
+        applyZoom()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        applyZoom()
+    }
+
+    override func resetCursorRects() {
+        if zoom.isZoomed {
+            addCursorRect(bounds, cursor: dragLocation == nil ? .openHand : .closedHand)
+        }
+    }
+
+    // MARK: Input
+
+    override func scrollWheel(with event: NSEvent) {
+        if event.hasPreciseScrollingDeltas {
+            // Trackpad (or Magic Mouse): pan like any scroll view would.
+            settleZoomAnimation()
+            pan(by: CGVector(dx: event.scrollingDeltaX, dy: -event.scrollingDeltaY))
+            return
+        }
+        // A wheel notch away from you zooms in, whatever the scroll setting.
+        var lines = event.scrollingDeltaY
+        if event.isDirectionInvertedFromDevice { lines = -lines }
+        guard lines != 0 else { return }
+        lines = min(max(lines, -5), 5)
+        if zoomLink == nil {
+            targetScale = zoom.scale
+        }
+        let scale = targetScale * exp(lines * Self.wheelZoomPerLine)
+        animateZoom(to: scale, around: convert(event.locationInWindow, from: nil))
+    }
+
+    override func magnify(with event: NSEvent) {
+        settleZoomAnimation()
+        setZoom(
+            zoom.scale * (1 + event.magnification),
+            around: convert(event.locationInWindow, from: nil)
+        )
+    }
+
+    /// Two-finger double-tap toggles between fitted and zoomed in.
+    override func smartMagnify(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        animateZoom(to: zoom.isZoomed ? 1 : Self.smartZoomScale, around: point)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard zoom.isZoomed else {
+            super.mouseDown(with: event)
+            return
+        }
+        if event.clickCount == 2 {
+            animateZoom(to: 1, around: CGPoint(x: bounds.midX, y: bounds.midY))
+            return
+        }
+        settleZoomAnimation()
+        dragLocation = convert(event.locationInWindow, from: nil)
+        window?.invalidateCursorRects(for: self)
+        NSCursor.closedHand.set()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let dragLocation else {
+            super.mouseDragged(with: event)
+            return
+        }
+        let point = convert(event.locationInWindow, from: nil)
+        pan(by: CGVector(dx: point.x - dragLocation.x, dy: point.y - dragLocation.y))
+        self.dragLocation = point
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard dragLocation != nil else {
+            super.mouseUp(with: event)
+            return
+        }
+        dragLocation = nil
+        window?.invalidateCursorRects(for: self)
+    }
+
+    // MARK: Zoom
+
+    private func pan(by delta: CGVector) {
+        guard zoom.isZoomed else { return }
+        zoom.pan(by: delta, in: bounds)
+        applyZoom()
+    }
+
+    private func setZoom(_ scale: CGFloat, around anchor: CGPoint) {
+        zoom.zoom(to: scale, around: anchor, in: bounds)
+        targetScale = zoom.scale
+        applyZoom()
+    }
+
+    /// Eases toward `scale` over a few frames, anchored at `anchor`.
+    private func animateZoom(to scale: CGFloat, around anchor: CGPoint) {
+        targetScale = min(max(scale, 1), CaptureViewerZoom.maximumScale)
+        zoomAnchor = anchor
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            setZoom(targetScale, around: anchor)
+            return
+        }
+        guard zoomLink == nil else { return }
+        lastZoomTimestamp = nil
+        let link = displayLink(target: self, selector: #selector(zoomLinkDidFire(_:)))
+        DisplayLinkSetup.install(link)
+        zoomLink = link
+    }
+
+    @objc private func zoomLinkDidFire(_ link: CADisplayLink) {
+        let elapsed = lastZoomTimestamp.map { min(1.0 / 30.0, link.timestamp - $0) } ?? (1.0 / 120.0)
+        lastZoomTimestamp = link.timestamp
+        let response = CGFloat(1 - exp(-elapsed / Self.wheelZoomResponseTime))
+        // Ease in log space so zooming in and out feel equally even.
+        let current = log(zoom.scale)
+        let target = log(targetScale)
+        let next = abs(target - current) < 0.002 ? target : current + (target - current) * response
+        zoom.zoom(to: exp(next), around: zoomAnchor, in: bounds)
+        applyZoom()
+        if next == target {
+            stopZoomAnimation()
+        }
+    }
+
+    /// Jumps to the wheel's target so direct gestures start from it.
+    private func settleZoomAnimation() {
+        guard zoomLink != nil else { return }
+        stopZoomAnimation()
+        setZoom(targetScale, around: zoomAnchor)
+    }
+
+    private func stopZoomAnimation() {
+        zoomLink?.invalidate()
+        zoomLink = nil
+        lastZoomTimestamp = nil
+    }
+
+    private func applyZoom() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let frame = zoom.imageFrame(in: bounds)
+        imageLayer.frame = frame
+        let backingScale = window?.backingScaleFactor ?? 2
+        imageLayer.contentsScale = backingScale
+        let screenPixelsPerImagePixel = frame.width * backingScale / CGFloat(max(1, image.width))
+        imageLayer.magnificationFilter = screenPixelsPerImagePixel >= Self.pixelatedMagnification
+            ? .nearest
+            : .linear
+        CATransaction.commit()
+        if showsPanCursor != zoom.isZoomed {
+            showsPanCursor = zoom.isZoomed
+            window?.invalidateCursorRects(for: self)
+        }
+    }
+}
+
+/// The top bar is the only place that moves the window. The content view
+/// fills the titlebar area, so this strip starts the system window drag
+/// itself, and a double-click does what System Settings asks for.
+@MainActor
+private final class CaptureViewerTitlebarDragView: NSView {
+    override var mouseDownCanMoveWindow: Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let window else { return }
+        if event.clickCount == 2 {
+            switch UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick") {
+            case "Minimize":
+                window.performMiniaturize(nil)
+            case "None":
+                break
+            default:
+                window.performZoom(nil)
+            }
+            return
+        }
+        window.performDrag(with: event)
+    }
 }
 
 @MainActor
 private final class CaptureViewerAnimatedImageView: NSImageView {
-    override var mouseDownCanMoveWindow: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
     override var acceptsFirstResponder: Bool { true }
 }
 

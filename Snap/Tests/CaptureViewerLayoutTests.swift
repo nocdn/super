@@ -91,6 +91,22 @@ private enum CaptureViewerLayoutTests {
         precondition(narrowest.allSatisfy { $0.width >= CaptureViewerLayout.minimumToolButtonWidth })
         precondition(layout.minimumWindowSize.width >= narrowest.last!.maxX + layout.padding)
 
+        // Zooming keeps the image point under the pointer still, panning never
+        // uncovers the view, and zooming back out re-centres the image.
+        let bounds = CGRect(x: 0, y: 0, width: 600, height: 400)
+        var zoom = CaptureViewerZoom()
+        let anchor = CGPoint(x: 450, y: 100)
+        let before = zoom.imageFrame(in: bounds)
+        zoom.zoom(to: 3, around: anchor, in: bounds)
+        let after = zoom.imageFrame(in: bounds)
+        precondition(abs((anchor.x - before.minX) / before.width - (anchor.x - after.minX) / after.width) < 0.0001)
+        precondition(abs((anchor.y - before.minY) / before.height - (anchor.y - after.minY) / after.height) < 0.0001)
+        zoom.pan(by: CGVector(dx: -10_000, dy: 10_000), in: bounds)
+        let panned = zoom.imageFrame(in: bounds)
+        precondition(panned.contains(bounds) && abs(panned.maxX - bounds.maxX) < 0.001 && abs(panned.minY) < 0.001)
+        zoom.zoom(to: 0.2, around: anchor, in: bounds)
+        precondition(zoom.scale == 1 && zoom.imageFrame(in: bounds) == bounds)
+
         print("Capture viewer layout tests passed")
     }
 }

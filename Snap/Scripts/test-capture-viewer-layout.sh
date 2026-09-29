@@ -7,6 +7,7 @@ trap 'rm -rf "${OUTPUT}"' EXIT
 
 xcrun swiftc \
   "${ROOT}/snap/Overlay/CaptureViewerLayout.swift" \
+  "${ROOT}/snap/Overlay/CaptureViewerZoom.swift" \
   "${ROOT}/Tests/CaptureViewerLayoutTests.swift" \
   -o "${OUTPUT}/tests"
 "${OUTPUT}/tests"
