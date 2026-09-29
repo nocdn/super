@@ -37,16 +37,29 @@ enum CaptureViewerTool: CaseIterable {
     }
 
     /// Name/shortcut pairs for the hover popover. The Arrow key covers both
-    /// of its styles.
+    /// of its styles, and the Shape key the shapes that have a letter.
     var hints: [(title: String, shortcut: String)] {
-        guard self == .arrow else { return [(title, shortcut)] }
-        return CaptureViewerLineStyle.allCases.map { ($0.title, $0.shortcut) }
+        switch self {
+        case .arrow: return CaptureViewerLineStyle.allCases.map { ($0.title, $0.shortcut) }
+        case .shape:
+            return CaptureViewerShapeKind.allCases.compactMap { kind in
+                kind.shortcut.map { (kind.title, $0) }
+            }
+        default: return [(title, shortcut)]
+        }
     }
 
-    /// The tool a plain letter picks, and for Arrow the style it switches to.
-    static func forShortcut(_ key: String) -> (tool: CaptureViewerTool, style: CaptureViewerLineStyle?)? {
+    /// The tool a plain letter picks, and the variant it switches to: A/L
+    /// pick Arrow as an arrow or a line, R/O pick Shape as a rectangle or an
+    /// oval. While the tool is chosen, its letters switch between variants.
+    @MainActor
+    static func forShortcut(_ key: String) -> (tool: CaptureViewerTool, applyVariant: (() -> Void)?)? {
+        let settings = CaptureViewerMarkupSettingsStore.shared
         if let style = CaptureViewerLineStyle.allCases.first(where: { $0.shortcut == key }) {
-            return (.arrow, style)
+            return (.arrow, { settings.arrow.style = style })
+        }
+        if let kind = CaptureViewerShapeKind.allCases.first(where: { $0.shortcut == key }) {
+            return (.shape, { settings.shape.kind = kind })
         }
         return allCases.first { $0.shortcut == key }.map { ($0, nil) }
     }
@@ -113,12 +126,15 @@ final class CaptureViewerToolbarLayer: CALayer {
             keyFrames.append(frame)
         }
         select(Self.defaultTool.flatMap { tools.firstIndex(of: $0) }, animated: false)
-        // Both the window's strip and the flight copy start on the saved style.
-        setSymbolName(
-            CaptureViewerArrowSettingsStore.shared.settings.style.symbolName,
-            for: .arrow,
-            animated: false
-        )
+        // Both the window's strip and the flight copy start on the saved variants.
+        updateVariantSymbols(animated: false)
+    }
+
+    /// Arrow and Shape keys show their current variant.
+    func updateVariantSymbols(animated: Bool) {
+        let settings = CaptureViewerMarkupSettingsStore.shared
+        setSymbolName(settings.arrow.style.symbolName, for: .arrow, animated: animated)
+        setSymbolName(settings.shape.kind.symbolName, for: .shape, animated: animated)
     }
 
     override init(layer: Any) {
@@ -594,16 +610,12 @@ func captureViewerRoundedPath(
 /// Hosts the tool strip in the real window and turns the pointer into
 /// hover, hold and selection changes.
 @MainActor
-final class CaptureViewerToolbarView: NSView, NSPopoverDelegate {
+final class CaptureViewerToolbarView: NSView {
     private let stripLayer: CaptureViewerToolbarLayer
     private var trackedKeyIndex: Int?
     private let toolPopover = CaptureViewerToolTip()
     private var optionsPopover: NSPopover?
     private var optionsTool: CaptureViewerTool?
-    /// When the options popover last started closing, so the click that
-    /// dismissed it (a transient popover closes on mouse down) is not also
-    /// read as a request to reopen it.
-    private var lastOptionsClose: (tool: CaptureViewerTool, time: CFTimeInterval)?
 
     /// Called whenever the user picks or clears a tool, and again when a tool
     /// with options is picked while already selected, to reopen them.
@@ -640,8 +652,14 @@ final class CaptureViewerToolbarView: NSView, NSPopoverDelegate {
         )
         NotificationCenter.default.addObserver(
             self,
-            selector: #selector(arrowSettingsDidChange(_:)),
-            name: CaptureViewerArrowSettingsStore.didChangeNotification,
+            selector: #selector(applicationDidResignActive(_:)),
+            name: NSApplication.didResignActiveNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(markupSettingsDidChange(_:)),
+            name: CaptureViewerMarkupSettingsStore.didChangeNotification,
             object: nil
         )
     }
@@ -668,6 +686,15 @@ final class CaptureViewerToolbarView: NSView, NSPopoverDelegate {
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
+        if let newWindow {
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(windowDidResignKey(_:)),
+                name: NSWindow.didResignKeyNotification,
+                object: newWindow
+            )
+        }
         if newWindow == nil {
             toolPopover.dismiss()
             closeOptions()
@@ -679,12 +706,24 @@ final class CaptureViewerToolbarView: NSView, NSPopoverDelegate {
         stripLayer.updateAppearance(effectiveAppearance)
     }
 
-    @objc private func arrowSettingsDidChange(_ notification: Notification) {
-        stripLayer.setSymbolName(
-            CaptureViewerArrowSettingsStore.shared.settings.style.symbolName,
-            for: .arrow,
-            animated: true
-        )
+    @objc private func applicationDidResignActive(_ notification: Notification) {
+        closeOptions()
+    }
+
+    /// Focus moving into the popover itself is fine; anywhere else closes it.
+    @objc private func windowDidResignKey(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let popover = self.optionsPopover, popover.isShown else { return }
+            let keyWindow = NSApp.keyWindow
+            if keyWindow !== self.window,
+               keyWindow !== popover.contentViewController?.view.window {
+                self.closeOptions()
+            }
+        }
+    }
+
+    @objc private func markupSettingsDidChange(_ notification: Notification) {
+        stripLayer.updateVariantSymbols(animated: true)
     }
 
     /// Follows accent colour changes in System Settings.
@@ -782,9 +821,10 @@ final class CaptureViewerToolbarView: NSView, NSPopoverDelegate {
         toolPopover.dismiss()
         let popover = NSPopover()
         popover.contentViewController = controller
-        popover.behavior = .transient
+        // Stays open while drawing and restyling on the canvas; closes when
+        // the tool changes, on Escape, or when Snap leaves the foreground.
+        popover.behavior = .applicationDefined
         popover.animates = true
-        popover.delegate = self
         popover.show(relativeTo: frame, of: self, preferredEdge: .minY)
         optionsPopover = popover
         optionsTool = tool
@@ -793,6 +833,10 @@ final class CaptureViewerToolbarView: NSView, NSPopoverDelegate {
     func closeOptions() {
         optionsPopover?.close()
         optionsPopover = nil
+    }
+
+    func isShowingOptions(for tool: CaptureViewerTool) -> Bool {
+        optionsPopover?.isShown == true && optionsTool == tool
     }
 
     /// Picks `tool` as if its key had been pressed, without toggling it off.
@@ -811,17 +855,12 @@ final class CaptureViewerToolbarView: NSView, NSPopoverDelegate {
         return true
     }
 
-    func popoverWillClose(_ notification: Notification) {
-        guard let popover = notification.object as? NSPopover,
-              popover === optionsPopover,
-              let optionsTool else { return }
-        lastOptionsClose = (optionsTool, CACurrentMediaTime())
-    }
-
     /// Clicking or pressing a tool's key. A plain tool toggles; a tool with
-    /// options stays chosen and reopens its popover instead, unless that
-    /// same press just dismissed it.
-    private func choose(_ index: Int) {
+    /// options stays chosen and reopens its popover instead (say, after
+    /// deleting what it had selected closed it). Clicking an open tool's key
+    /// closes its popover; its shortcut leaves the popover open, so A/L and
+    /// R/O can switch variants while it shows.
+    private func choose(_ index: Int, viaShortcut: Bool = false) {
         let tool = CaptureViewerTool.allCases[index]
         guard index == stripLayer.selectedIndex else {
             stripLayer.select(index, animated: true)
@@ -833,9 +872,8 @@ final class CaptureViewerToolbarView: NSView, NSPopoverDelegate {
             onSelectionChange?(nil)
             return
         }
-        if optionsPopover?.isShown == true, optionsTool == tool { return }
-        if let lastOptionsClose, lastOptionsClose.tool == tool,
-           CACurrentMediaTime() - lastOptionsClose.time < 0.4 {
+        if optionsPopover?.isShown == true, optionsTool == tool {
+            if !viaShortcut { closeOptions() }
             return
         }
         onSelectionChange?(tool)
@@ -853,12 +891,8 @@ final class CaptureViewerToolbarView: NSView, NSPopoverDelegate {
         guard !event.isARepeat else { return true }
         toolPopover.dismiss()
         stripLayer.setHeldIndex(index)
-        // A and L both pick the Arrow tool; each also sets its own style, so
-        // while Arrow is chosen they switch between arrow and line.
-        if let style = match.style {
-            CaptureViewerArrowSettingsStore.shared.settings.style = style
-        }
-        choose(index)
+        match.applyVariant?()
+        choose(index, viaShortcut: true)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
             guard let self, self.trackedKeyIndex == nil else { return }
             self.stripLayer.setHeldIndex(nil)

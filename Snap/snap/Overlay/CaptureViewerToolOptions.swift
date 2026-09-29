@@ -1,0 +1,864 @@
+//
+//  CaptureViewerToolOptions.swift
+//  snap
+//
+//  Options popovers for the markup tools (Arrow, Shape, Text). Each one is a
+//  stack of rows built from the same quiet tiles as the bottom toolbar, with
+//  the accent tint marking every current choice, and a row of colour dots.
+//  Rows that don't apply (thickness for a filled shape) fade out but keep
+//  their place. Choices persist between windows and launches.
+//
+
+import AppKit
+import QuartzCore
+
+// MARK: - Settings
+
+struct CaptureViewerArrowSettings: Equatable {
+    static let thicknessOptions: [CGFloat] = [2, 4, 6, 10]
+
+    var style: CaptureViewerLineStyle = .arrow
+    var color: CaptureViewerAnnotationColor = .red
+    var thickness: CGFloat = 4
+}
+
+struct CaptureViewerShapeSettings: Equatable {
+    static let thicknessOptions: [CGFloat] = [2, 4, 6, 10]
+
+    var kind: CaptureViewerShapeKind = .rectangle
+    var color: CaptureViewerAnnotationColor = .red
+    var thickness: CGFloat = 4
+    var isFilled = false
+}
+
+struct CaptureViewerTextSettings: Equatable {
+    static let sizeOptions: [CGFloat] = [14, 20, 28, 40]
+
+    var color: CaptureViewerAnnotationColor = .red
+    var fontSize: CGFloat = 20
+    var isBold = false
+    /// `nil` is plain text; a colour puts it in a rounded rectangle.
+    var background: CaptureViewerAnnotationColor? = nil
+}
+
+/// One option the user changed, so selected markup can follow just that
+/// option and keep the rest of its look.
+enum CaptureViewerMarkupChange {
+    case arrowStyle(CaptureViewerLineStyle)
+    case arrowColor(CaptureViewerAnnotationColor)
+    case arrowThickness(CGFloat)
+    case shapeKind(CaptureViewerShapeKind)
+    case shapeColor(CaptureViewerAnnotationColor)
+    case shapeThickness(CGFloat)
+    case shapeFilled(Bool)
+    case textColor(CaptureViewerAnnotationColor)
+    case textSize(CGFloat)
+    case textBold(Bool)
+    case textBackground(CaptureViewerAnnotationColor?)
+}
+
+@MainActor
+final class CaptureViewerMarkupSettingsStore {
+    static let shared = CaptureViewerMarkupSettingsStore()
+    static let didChangeNotification = Notification.Name("CaptureViewerMarkupSettingsDidChange")
+    /// `userInfo` key holding the `[CaptureViewerMarkupChange]` just made.
+    static let changesKey = "changes"
+    /// `userInfo` key set when the change came from `adopt`, so it should
+    /// only update what the popovers show, not restyle anything.
+    static let adoptedKey = "adopted"
+
+    private let defaults: UserDefaults
+    private var isAdopting = false
+
+    var arrow: CaptureViewerArrowSettings {
+        didSet {
+            var changes: [CaptureViewerMarkupChange] = []
+            if arrow.style != oldValue.style { changes.append(.arrowStyle(arrow.style)) }
+            if arrow.color != oldValue.color { changes.append(.arrowColor(arrow.color)) }
+            if arrow.thickness != oldValue.thickness { changes.append(.arrowThickness(arrow.thickness)) }
+            settingsDidChange(changes)
+        }
+    }
+    var shape: CaptureViewerShapeSettings {
+        didSet {
+            var changes: [CaptureViewerMarkupChange] = []
+            if shape.kind != oldValue.kind { changes.append(.shapeKind(shape.kind)) }
+            if shape.color != oldValue.color { changes.append(.shapeColor(shape.color)) }
+            if shape.thickness != oldValue.thickness { changes.append(.shapeThickness(shape.thickness)) }
+            if shape.isFilled != oldValue.isFilled { changes.append(.shapeFilled(shape.isFilled)) }
+            settingsDidChange(changes)
+        }
+    }
+    var text: CaptureViewerTextSettings {
+        didSet {
+            var changes: [CaptureViewerMarkupChange] = []
+            if text.color != oldValue.color { changes.append(.textColor(text.color)) }
+            if text.fontSize != oldValue.fontSize { changes.append(.textSize(text.fontSize)) }
+            if text.isBold != oldValue.isBold { changes.append(.textBold(text.isBold)) }
+            if text.background != oldValue.background { changes.append(.textBackground(text.background)) }
+            settingsDidChange(changes)
+        }
+    }
+
+    private init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        var arrow = CaptureViewerArrowSettings()
+        if let style = defaults.string(forKey: Keys.arrowStyle).flatMap(CaptureViewerLineStyle.init) {
+            arrow.style = style
+        }
+        if let color = Self.color(defaults, Keys.arrowColor) { arrow.color = color }
+        if let thickness = Self.option(defaults, Keys.arrowThickness, CaptureViewerArrowSettings.thicknessOptions) {
+            arrow.thickness = thickness
+        }
+        var shape = CaptureViewerShapeSettings()
+        if let kind = defaults.string(forKey: Keys.shapeKind).flatMap(CaptureViewerShapeKind.init) {
+            shape.kind = kind
+        }
+        if let color = Self.color(defaults, Keys.shapeColor) { shape.color = color }
+        if let thickness = Self.option(defaults, Keys.shapeThickness, CaptureViewerShapeSettings.thicknessOptions) {
+            shape.thickness = thickness
+        }
+        shape.isFilled = defaults.bool(forKey: Keys.shapeFilled)
+        var text = CaptureViewerTextSettings()
+        if let color = Self.color(defaults, Keys.textColor) { text.color = color }
+        if let size = Self.option(defaults, Keys.textSize, CaptureViewerTextSettings.sizeOptions) {
+            text.fontSize = size
+        }
+        if defaults.object(forKey: Keys.textBold) != nil {
+            text.isBold = defaults.bool(forKey: Keys.textBold)
+        }
+        text.background = Self.color(defaults, Keys.textBackground)
+        self.arrow = arrow
+        self.shape = shape
+        self.text = text
+    }
+
+    private enum Keys {
+        static let arrowStyle = "snap.viewer.arrow.style"
+        static let arrowColor = "snap.viewer.arrow.color"
+        static let arrowThickness = "snap.viewer.arrow.thickness"
+        static let shapeKind = "snap.viewer.shape.kind"
+        static let shapeColor = "snap.viewer.shape.color"
+        static let shapeThickness = "snap.viewer.shape.thickness"
+        static let shapeFilled = "snap.viewer.shape.filled"
+        static let textColor = "snap.viewer.text.color"
+        static let textSize = "snap.viewer.text.size"
+        /// Versioned: the weight used to default to bold and was saved with
+        /// every other change, so a fresh key lets the regular default apply.
+        static let textBold = "snap.viewer.text.bold.2"
+        static let textBackground = "snap.viewer.text.background"
+    }
+
+    /// Takes on the look of picked-up markup, so its tool's popover shows
+    /// (and next draws with) that look without restyling anything.
+    func adopt(_ update: (CaptureViewerMarkupSettingsStore) -> Void) {
+        isAdopting = true
+        defer { isAdopting = false }
+        update(self)
+    }
+
+    private static func color(_ defaults: UserDefaults, _ key: String) -> CaptureViewerAnnotationColor? {
+        defaults.string(forKey: key).flatMap(CaptureViewerAnnotationColor.init)
+    }
+
+    private static func option(_ defaults: UserDefaults, _ key: String, _ options: [CGFloat]) -> CGFloat? {
+        let value = CGFloat(defaults.double(forKey: key))
+        return options.contains(value) ? value : nil
+    }
+
+    private func settingsDidChange(_ changes: [CaptureViewerMarkupChange]) {
+        defaults.set(arrow.style.rawValue, forKey: Keys.arrowStyle)
+        defaults.set(arrow.color.rawValue, forKey: Keys.arrowColor)
+        defaults.set(Double(arrow.thickness), forKey: Keys.arrowThickness)
+        defaults.set(shape.kind.rawValue, forKey: Keys.shapeKind)
+        defaults.set(shape.color.rawValue, forKey: Keys.shapeColor)
+        defaults.set(Double(shape.thickness), forKey: Keys.shapeThickness)
+        defaults.set(shape.isFilled, forKey: Keys.shapeFilled)
+        defaults.set(text.color.rawValue, forKey: Keys.textColor)
+        defaults.set(Double(text.fontSize), forKey: Keys.textSize)
+        defaults.set(text.isBold, forKey: Keys.textBold)
+        defaults.set(text.background?.rawValue, forKey: Keys.textBackground)
+        guard !changes.isEmpty else { return }
+        NotificationCenter.default.post(
+            name: Self.didChangeNotification,
+            object: self,
+            userInfo: [Self.changesKey: changes, Self.adoptedKey: isAdopting]
+        )
+    }
+}
+
+extension CaptureViewerAnnotationColor {
+    var nsColor: NSColor {
+        let rgb = components
+        return NSColor(srgbRed: rgb.red, green: rgb.green, blue: rgb.blue, alpha: 1)
+    }
+}
+
+// MARK: - Popover content
+
+/// One option in a tile row.
+struct CaptureViewerOptionItem {
+    let label: String
+    let glyph: (NSColor, CGFloat) -> CGImage?
+    let isSelected: () -> Bool
+    let select: () -> Void
+}
+
+enum CaptureViewerOptionRow {
+    /// `isEnabled` fades the row out when its option doesn't apply.
+    case tiles([CaptureViewerOptionItem], isEnabled: (() -> Bool)? = nil)
+    case colors(current: () -> CaptureViewerAnnotationColor, select: (CaptureViewerAnnotationColor) -> Void)
+    /// Colours led by a "none" swatch.
+    case optionalColors(current: () -> CaptureViewerAnnotationColor?, select: (CaptureViewerAnnotationColor?) -> Void)
+
+    var swatchCount: Int {
+        switch self {
+        case .tiles: return 0
+        case .colors: return CaptureViewerAnnotationColor.allCases.count
+        case .optionalColors: return CaptureViewerAnnotationColor.allCases.count + 1
+        }
+    }
+}
+
+@MainActor
+final class CaptureViewerOptionsController: NSViewController {
+    private static let padding: CGFloat = 12
+    private static let rowGap: CGFloat = 10
+    private static let tileGap: CGFloat = 6
+    private static let tileHeight: CGFloat = 32
+    private static let swatchSize: CGFloat = 26
+    private static let swatchGap: CGFloat = 4
+
+    private let rows: [CaptureViewerOptionRow]
+    private var refreshers: [(Bool) -> Void] = []
+
+    init(rows: [CaptureViewerOptionRow]) {
+        self.rows = rows
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func loadView() {
+        // As wide as the longest row of colour dots.
+        let swatchCount = CGFloat(max(CaptureViewerAnnotationColor.allCases.count, rows.map(\.swatchCount).max() ?? 0))
+        let rowWidth = swatchCount * Self.swatchSize + (swatchCount - 1) * Self.swatchGap
+        let rowHeights = rows.map { row -> CGFloat in
+            if case .tiles = row { return Self.tileHeight }
+            return Self.swatchSize
+        }
+        let height = Self.padding * 2 + rowHeights.reduce(0, +)
+            + Self.rowGap * CGFloat(max(0, rows.count - 1))
+        let view = NSView(frame: CGRect(x: 0, y: 0, width: rowWidth + Self.padding * 2, height: height))
+
+        var top = height - Self.padding
+        for (row, rowHeight) in zip(rows, rowHeights) {
+            let y = top - rowHeight
+            switch row {
+            case .tiles(let items, let isEnabled):
+                let count = CGFloat(items.count)
+                let width = (rowWidth - Self.tileGap * (count - 1)) / count
+                for (index, item) in items.enumerated() {
+                    let tile = CaptureViewerOptionTile(accessibilityLabel: item.label, makeGlyph: item.glyph)
+                    tile.toolTip = item.label
+                    tile.frame = CGRect(
+                        x: Self.padding + CGFloat(index) * (width + Self.tileGap),
+                        y: y,
+                        width: width,
+                        height: rowHeight
+                    )
+                    tile.onPress = item.select
+                    view.addSubview(tile)
+                    refreshers.append { animated in
+                        tile.setSelected(item.isSelected(), animated: animated)
+                        tile.setEnabled(isEnabled?() ?? true, animated: animated)
+                    }
+                }
+            case .colors(let current, let select):
+                addSwatches(
+                    CaptureViewerAnnotationColor.allCases,
+                    y: y,
+                    width: rowWidth,
+                    to: view,
+                    current: { current() },
+                    select: { $0.map(select) }
+                )
+            case .optionalColors(let current, let select):
+                addSwatches(
+                    [nil] + CaptureViewerAnnotationColor.allCases,
+                    y: y,
+                    width: rowWidth,
+                    to: view,
+                    current: current,
+                    select: select
+                )
+            }
+            top = y - Self.rowGap
+        }
+
+        self.view = view
+        preferredContentSize = view.frame.size
+        refreshers.forEach { $0(false) }
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(settingsDidChange(_:)),
+            name: CaptureViewerMarkupSettingsStore.didChangeNotification,
+            object: nil
+        )
+    }
+
+    /// Dots spread across the row's full width, so rows of different
+    /// lengths still line up with the tiles' edges.
+    private func addSwatches(
+        _ colors: [CaptureViewerAnnotationColor?],
+        y: CGFloat,
+        width: CGFloat,
+        to view: NSView,
+        current: @escaping () -> CaptureViewerAnnotationColor?,
+        select: @escaping (CaptureViewerAnnotationColor?) -> Void
+    ) {
+        let count = CGFloat(colors.count)
+        let gap = count > 1 ? (width - count * Self.swatchSize) / (count - 1) : 0
+        for (index, color) in colors.enumerated() {
+            let swatch = CaptureViewerSwatchView(color: color)
+            swatch.frame = CGRect(
+                x: Self.padding + CGFloat(index) * (Self.swatchSize + gap),
+                y: y,
+                width: Self.swatchSize,
+                height: Self.swatchSize
+            )
+            swatch.onPress = { select(color) }
+            view.addSubview(swatch)
+            refreshers.append { animated in swatch.setSelected(current() == color, animated: animated) }
+        }
+    }
+
+    /// Keeps the tiles in step with shortcuts that change a setting while
+    /// the popover is open.
+    @objc private func settingsDidChange(_ notification: Notification) {
+        refreshers.forEach { $0(true) }
+    }
+}
+
+// MARK: - Tool popovers
+
+@MainActor
+extension CaptureViewerOptionsController {
+    private static var store: CaptureViewerMarkupSettingsStore { .shared }
+
+    private static func strokeTiles(
+        _ options: [CGFloat],
+        current: @escaping () -> CGFloat,
+        select: @escaping (CGFloat) -> Void,
+        isEnabled: (() -> Bool)? = nil
+    ) -> CaptureViewerOptionRow {
+        .tiles(options.map { thickness in
+            CaptureViewerOptionItem(
+                label: "\(Int(thickness)) point thickness",
+                glyph: { CaptureViewerOptionGlyphs.stroke(thickness: thickness, color: $0, scale: $1) },
+                isSelected: { current() == thickness },
+                select: { select(thickness) }
+            )
+        }, isEnabled: isEnabled)
+    }
+
+    /// Style (arrow or line), colour, thickness.
+    static func arrow() -> CaptureViewerOptionsController {
+        CaptureViewerOptionsController(rows: [
+            .tiles(CaptureViewerLineStyle.allCases.map { style in
+                CaptureViewerOptionItem(
+                    label: style.title,
+                    glyph: { CaptureViewerOptionGlyphs.label(style.title, symbol: style.symbolName, color: $0, scale: $1) },
+                    isSelected: { store.arrow.style == style },
+                    select: { store.arrow.style = style }
+                )
+            }),
+            .colors(current: { store.arrow.color }, select: { store.arrow.color = $0 }),
+            strokeTiles(
+                CaptureViewerArrowSettings.thicknessOptions,
+                current: { store.arrow.thickness },
+                select: { store.arrow.thickness = $0 }
+            ),
+        ])
+    }
+
+    /// Kind (the shape itself, unlabelled), colour, outline thickness (faded
+    /// out for filled shapes, which have none), outline or fill.
+    static func shape() -> CaptureViewerOptionsController {
+        CaptureViewerOptionsController(rows: [
+            .tiles(CaptureViewerShapeKind.allCases.map { kind in
+                CaptureViewerOptionItem(
+                    label: kind.title,
+                    glyph: { CaptureViewerOptionGlyphs.shape(kind, color: $0, scale: $1) },
+                    isSelected: { store.shape.kind == kind },
+                    select: { store.shape.kind = kind }
+                )
+            }),
+            .colors(current: { store.shape.color }, select: { store.shape.color = $0 }),
+            strokeTiles(
+                CaptureViewerShapeSettings.thicknessOptions,
+                current: { store.shape.thickness },
+                select: { store.shape.thickness = $0 },
+                isEnabled: { !store.shape.isFilled }
+            ),
+            .tiles([false, true].map { filled in
+                let title = filled ? "Filled" : "Outline"
+                let symbol = filled ? "square.fill" : "square"
+                return CaptureViewerOptionItem(
+                    label: title,
+                    glyph: { CaptureViewerOptionGlyphs.label(title, symbol: symbol, color: $0, scale: $1) },
+                    isSelected: { store.shape.isFilled == filled },
+                    select: { store.shape.isFilled = filled }
+                )
+            }),
+        ])
+    }
+
+    /// Weight (regular or bold), colour, size, background.
+    static func text() -> CaptureViewerOptionsController {
+        CaptureViewerOptionsController(rows: [
+            .tiles([false, true].map { bold in
+                let title = bold ? "Bold" : "Regular"
+                return CaptureViewerOptionItem(
+                    label: title,
+                    glyph: { CaptureViewerOptionGlyphs.text(title, pointSize: 13, bold: bold, color: $0, scale: $1) },
+                    isSelected: { store.text.isBold == bold },
+                    select: { store.text.isBold = bold }
+                )
+            }),
+            .colors(current: { store.text.color }, select: { store.text.color = $0 }),
+            .tiles(CaptureViewerTextSettings.sizeOptions.enumerated().map { index, size in
+                CaptureViewerOptionItem(
+                    label: "\(Int(size)) point text",
+                    glyph: {
+                        CaptureViewerOptionGlyphs.text(
+                            "Aa",
+                            pointSize: [11, 14, 17, 21][min(index, 3)],
+                            bold: store.text.isBold,
+                            color: $0,
+                            scale: $1
+                        )
+                    },
+                    isSelected: { store.text.fontSize == size },
+                    select: { store.text.fontSize = size }
+                )
+            }),
+            .optionalColors(current: { store.text.background }, select: { store.text.background = $0 }),
+        ])
+    }
+}
+
+// MARK: - Tile
+
+/// A rounded option tile styled like the toolbar keys: a faint fill that
+/// darkens on hover, presses in while held, and takes the accent tint when
+/// it is the current choice.
+@MainActor
+final class CaptureViewerOptionTile: NSView {
+    private static let cornerRadius: CGFloat = 8
+    private static let heldScale: CGFloat = 0.94
+
+    var onPress: (() -> Void)?
+    private let makeGlyph: (NSColor, CGFloat) -> CGImage?
+    /// Holds the fill and glyph so the press-in scales about the centre
+    /// without touching the view's own backing layer.
+    private let contentLayer = CALayer()
+    private let fillLayer = CAShapeLayer()
+    private let glyphLayer = CALayer()
+    private var palette: CaptureViewerToolKeyPalette?
+    private var glyph: CGImage?
+    private var selectedGlyph: CGImage?
+    private var isSelected = false
+    private var isHovered = false
+    private var isHeld = false
+    private var isEnabled = true
+
+    init(accessibilityLabel: String, makeGlyph: @escaping (NSColor, CGFloat) -> CGImage?) {
+        self.makeGlyph = makeGlyph
+        super.init(frame: .zero)
+        wantsLayer = true
+        contentLayer.addSublayer(fillLayer)
+        glyphLayer.contentsGravity = .center
+        contentLayer.addSublayer(glyphLayer)
+        layer?.addSublayer(contentLayer)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.radioButton)
+        setAccessibilityLabel(accessibilityLabel)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        contentLayer.bounds = bounds
+        contentLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        fillLayer.frame = bounds
+        fillLayer.path = CGPath(
+            roundedRect: bounds,
+            cornerWidth: Self.cornerRadius,
+            cornerHeight: Self.cornerRadius,
+            transform: nil
+        )
+        glyphLayer.frame = bounds
+        CATransaction.commit()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        refreshAppearance()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshAppearance()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(
+            rect: bounds,
+            options: [.activeAlways, .mouseEnteredAndExited, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        ))
+    }
+
+    override func mouseEntered(with event: NSEvent) { setHovered(true) }
+    override func mouseExited(with event: NSEvent) { setHovered(false) }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        setHeld(true)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isEnabled else { return }
+        setHeld(bounds.contains(convert(event.locationInWindow, from: nil)))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard isEnabled else { return }
+        let inside = bounds.contains(convert(event.locationInWindow, from: nil))
+        setHeld(false)
+        if inside { onPress?() }
+    }
+
+    func setSelected(_ selected: Bool, animated: Bool) {
+        isSelected = selected
+        setAccessibilityValue(selected)
+        applyState(duration: animated ? 0.16 : nil)
+    }
+
+    /// A disabled tile fades back and ignores the mouse, keeping its place.
+    func setEnabled(_ enabled: Bool, animated: Bool) {
+        guard isEnabled != enabled else { return }
+        isEnabled = enabled
+        setAccessibilityEnabled(enabled)
+        if !enabled {
+            isHovered = false
+            isHeld = false
+        }
+        applyState(duration: animated ? 0.2 : nil)
+    }
+
+    private func setHovered(_ hovered: Bool) {
+        guard isHovered != hovered, isEnabled || !hovered else { return }
+        isHovered = hovered
+        applyState(duration: 0.12)
+    }
+
+    private func setHeld(_ held: Bool) {
+        guard isHeld != held else { return }
+        isHeld = held
+        applyState(duration: held ? 0.06 : 0.18)
+    }
+
+    private func refreshAppearance() {
+        let palette = CaptureViewerToolKeyPalette(appearance: effectiveAppearance)
+        self.palette = palette
+        let scale = window?.backingScaleFactor ?? 2
+        glyphLayer.contentsScale = scale
+        glyph = makeGlyph(palette.glyph, scale)
+        selectedGlyph = makeGlyph(palette.selectedGlyph, scale)
+        applyState(duration: nil)
+    }
+
+    private func applyState(duration: CFTimeInterval?) {
+        guard let palette else { return }
+        CATransaction.begin()
+        if let duration {
+            CATransaction.setAnimationDuration(duration)
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+        } else {
+            CATransaction.setDisableActions(true)
+        }
+        fillLayer.fillColor = palette.fill(selected: isSelected, hovered: isHovered, held: isHeld)
+        glyphLayer.contents = isSelected ? selectedGlyph : glyph
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let scale = isHeld && !reduceMotion ? Self.heldScale : 1
+        contentLayer.transform = CATransform3DMakeScale(scale, scale, 1)
+        contentLayer.opacity = isEnabled ? 1 : 0.3
+        CATransaction.commit()
+    }
+}
+
+// MARK: - Swatch
+
+/// A colour dot. The current colour gets an accent ring around it, the same
+/// accent that marks selection everywhere else in the viewer. With no colour
+/// it is the "none" choice: an empty dot struck through.
+@MainActor
+final class CaptureViewerSwatchView: NSView {
+    private static let ringWidth: CGFloat = 2
+    private static let dotInset: CGFloat = 4
+
+    var onPress: (() -> Void)?
+    private let color: CaptureViewerAnnotationColor?
+    private let ringLayer = CAShapeLayer()
+    private let dotLayer = CAShapeLayer()
+    private let slashLayer = CAShapeLayer()
+    private var isSelected = false
+    private var isHovered = false
+    private var isHeld = false
+
+    init(color: CaptureViewerAnnotationColor?) {
+        self.color = color
+        super.init(frame: .zero)
+        wantsLayer = true
+        ringLayer.fillColor = nil
+        ringLayer.lineWidth = Self.ringWidth
+        layer?.addSublayer(ringLayer)
+        dotLayer.fillColor = color?.nsColor.cgColor
+        layer?.addSublayer(dotLayer)
+        slashLayer.lineWidth = 1.5
+        slashLayer.lineCap = .round
+        slashLayer.isHidden = color != nil
+        dotLayer.addSublayer(slashLayer)
+        let title = color?.title ?? "No Background"
+        toolTip = title
+        setAccessibilityElement(true)
+        setAccessibilityRole(.radioButton)
+        setAccessibilityLabel(title)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        ringLayer.frame = bounds
+        ringLayer.path = CGPath(
+            ellipseIn: bounds.insetBy(dx: Self.ringWidth / 2, dy: Self.ringWidth / 2),
+            transform: nil
+        )
+        let dotBounds = CGRect(origin: .zero, size: bounds.insetBy(dx: Self.dotInset, dy: Self.dotInset).size)
+        dotLayer.bounds = dotBounds
+        dotLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        dotLayer.path = CGPath(ellipseIn: dotBounds, transform: nil)
+        slashLayer.frame = dotBounds
+        let slash = CGMutablePath()
+        let inset = dotBounds.width * 0.2
+        slash.move(to: CGPoint(x: dotBounds.minX + inset, y: dotBounds.minY + inset))
+        slash.addLine(to: CGPoint(x: dotBounds.maxX - inset, y: dotBounds.maxY - inset))
+        slashLayer.path = slash
+        CATransaction.commit()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        applyState(duration: nil)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyState(duration: nil)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(
+            rect: bounds,
+            options: [.activeAlways, .mouseEnteredAndExited, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        ))
+    }
+
+    override func mouseEntered(with event: NSEvent) { isHovered = true; applyState(duration: 0.12) }
+    override func mouseExited(with event: NSEvent) { isHovered = false; applyState(duration: 0.12) }
+
+    override func mouseDown(with event: NSEvent) { isHeld = true; applyState(duration: 0.06) }
+
+    override func mouseUp(with event: NSEvent) {
+        let inside = bounds.contains(convert(event.locationInWindow, from: nil))
+        isHeld = false
+        applyState(duration: 0.18)
+        if inside { onPress?() }
+    }
+
+    func setSelected(_ selected: Bool, animated: Bool) {
+        isSelected = selected
+        setAccessibilityValue(selected)
+        applyState(duration: animated ? 0.16 : nil)
+    }
+
+    private func applyState(duration: CFTimeInterval?) {
+        let palette = CaptureViewerToolKeyPalette(appearance: effectiveAppearance)
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        CATransaction.begin()
+        if let duration {
+            CATransaction.setAnimationDuration(duration)
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+        } else {
+            CATransaction.setDisableActions(true)
+        }
+        // Hover previews the ring faintly; the chosen colour gets the accent.
+        ringLayer.strokeColor = isSelected
+            ? palette.accent.cgColor
+            : palette.neutral.withAlphaComponent(isHovered ? 0.18 : 0).cgColor
+        // A hairline keeps white (and black, in dark mode) dots visible; the
+        // empty "none" dot gets a firmer one so it reads as a dot at all.
+        let hairline = (isDark ? NSColor.white : NSColor.black)
+        if color == nil {
+            dotLayer.strokeColor = hairline.withAlphaComponent(0.3).cgColor
+            dotLayer.lineWidth = 1
+            slashLayer.strokeColor = hairline.withAlphaComponent(0.45).cgColor
+        } else {
+            dotLayer.strokeColor = hairline.withAlphaComponent(0.14).cgColor
+            dotLayer.lineWidth = 1 / max(1, window?.backingScaleFactor ?? 2)
+        }
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let scale: CGFloat = isHeld && !reduceMotion ? 0.86 : 1
+        dotLayer.transform = CATransform3DMakeScale(scale, scale, 1)
+        CATransaction.commit()
+    }
+}
+
+// MARK: - Glyphs
+
+@MainActor
+enum CaptureViewerOptionGlyphs {
+    /// Symbol and title side by side, in the same font as the tool popovers.
+    static func label(_ title: String, symbol: String, color: NSColor, scale: CGFloat) -> CGImage? {
+        let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        let text = NSAttributedString(string: title, attributes: [.font: font, .foregroundColor: color])
+        let configuration = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [color]))
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?
+            .withSymbolConfiguration(configuration)
+        let symbolSize = image?.size ?? .zero
+        let textSize = text.size()
+        let gap: CGFloat = image == nil ? 0 : 6
+        let size = CGSize(
+            width: ceil(symbolSize.width + gap + textSize.width),
+            height: ceil(max(symbolSize.height, textSize.height))
+        )
+        return render(size: size, scale: scale) {
+            image?.draw(in: CGRect(
+                x: 0,
+                y: (size.height - symbolSize.height) / 2,
+                width: symbolSize.width,
+                height: symbolSize.height
+            ))
+            text.draw(at: CGPoint(x: symbolSize.width + gap, y: (size.height - textSize.height) / 2))
+        }
+    }
+
+    /// A word set in the system font, for weight and size choices.
+    static func text(_ string: String, pointSize: CGFloat, bold: Bool, color: NSColor, scale: CGFloat) -> CGImage? {
+        let text = NSAttributedString(string: string, attributes: [
+            .font: NSFont.systemFont(ofSize: pointSize, weight: bold ? .bold : .regular),
+            .foregroundColor: color,
+        ])
+        let size = text.size()
+        let canvas = CGSize(width: ceil(size.width), height: ceil(size.height))
+        return render(size: canvas, scale: scale) { text.draw(at: .zero) }
+    }
+
+    /// The shape's outline on its own, as the shape tiles' only label.
+    static func shape(_ kind: CaptureViewerShapeKind, color: NSColor, scale: CGFloat) -> CGImage? {
+        let lineWidth: CGFloat = 1.6
+        let box: CGRect
+        switch kind {
+        case .oval: box = CGRect(x: 0, y: 0, width: 19, height: 15)
+        case .triangle: box = CGRect(x: 0, y: 0, width: 18, height: 15)
+        default: box = CGRect(x: 0, y: 0, width: 20, height: 15)
+        }
+        let size = CGSize(width: box.width + lineWidth, height: box.height + lineWidth)
+        return render(size: size, scale: scale) {
+            guard let context = NSGraphicsContext.current?.cgContext else { return }
+            var path = CaptureViewerAnnotationGeometry.shapePath(
+                CaptureViewerAnnotationKind(kind),
+                in: box.offsetBy(dx: lineWidth / 2, dy: lineWidth / 2)
+            )
+            if kind == .roundedRectangle {
+                // The markup's 20% radius reads as square at glyph size.
+                path = CGPath(
+                    roundedRect: box.offsetBy(dx: lineWidth / 2, dy: lineWidth / 2),
+                    cornerWidth: 4.5,
+                    cornerHeight: 4.5,
+                    transform: nil
+                )
+            }
+            context.addPath(path)
+            context.setStrokeColor(color.cgColor)
+            context.setLineWidth(lineWidth)
+            context.setLineJoin(.round)
+            context.strokePath()
+        }
+    }
+
+    /// A short rounded stroke at the given weight.
+    static func stroke(thickness: CGFloat, color: NSColor, scale: CGFloat) -> CGImage? {
+        let height = min(thickness, 10)
+        let size = CGSize(width: 26, height: 12)
+        return render(size: size, scale: scale) {
+            color.setFill()
+            NSBezierPath(
+                roundedRect: CGRect(x: 0, y: (size.height - height) / 2, width: size.width, height: height),
+                xRadius: height / 2,
+                yRadius: height / 2
+            ).fill()
+        }
+    }
+
+    private static func render(size: CGSize, scale: CGFloat, draw: () -> Void) -> CGImage? {
+        guard size.width > 0, size.height > 0,
+              let rep = NSBitmapImageRep(
+                  bitmapDataPlanes: nil,
+                  pixelsWide: Int((size.width * scale).rounded(.up)),
+                  pixelsHigh: Int((size.height * scale).rounded(.up)),
+                  bitsPerSample: 8,
+                  samplesPerPixel: 4,
+                  hasAlpha: true,
+                  isPlanar: false,
+                  colorSpaceName: .deviceRGB,
+                  bytesPerRow: 0,
+                  bitsPerPixel: 0
+              ) else { return nil }
+        rep.size = size
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        draw()
+        NSGraphicsContext.restoreGraphicsState()
+        return rep.cgImage
+    }
+}

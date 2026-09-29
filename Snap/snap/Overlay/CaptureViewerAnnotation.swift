@@ -2,10 +2,11 @@
 //  CaptureViewerAnnotation.swift
 //  snap
 //
-//  Markup drawn over a capture in the viewer. Points are stored in unit
-//  coordinates of the media (0...1, origin bottom-left) and thickness in the
-//  media's own points, so annotations stay attached to the same part of the
-//  image, at the same relative weight, while the viewer zooms and resizes.
+//  Markup drawn over a capture in the viewer: arrows, lines, rectangles,
+//  ovals and text. Points are stored in unit coordinates of the media
+//  (0...1, origin bottom-left) and sizes in the media's own points, so
+//  markup stays attached to the same part of the image, at the same
+//  relative weight, while the viewer zooms and resizes.
 //
 
 import CoreGraphics
@@ -38,6 +39,80 @@ nonisolated enum CaptureViewerLineStyle: String, CaseIterable, Sendable {
     }
 }
 
+nonisolated enum CaptureViewerShapeKind: String, CaseIterable, Sendable {
+    case rectangle
+    case roundedRectangle
+    case oval
+    case triangle
+
+    init?(_ kind: CaptureViewerAnnotationKind) {
+        switch kind {
+        case .rectangle: self = .rectangle
+        case .roundedRectangle: self = .roundedRectangle
+        case .oval: self = .oval
+        case .triangle: self = .triangle
+        default: return nil
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .rectangle: return "Rectangle"
+        case .roundedRectangle: return "Rounded Rectangle"
+        case .oval: return "Oval"
+        case .triangle: return "Triangle"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .rectangle: return "rectangle"
+        case .roundedRectangle: return "app"
+        case .oval: return "circle"
+        case .triangle: return "triangle"
+        }
+    }
+
+    /// Picks the Shape tool in this kind. Only the two most common have one.
+    var shortcut: String? {
+        switch self {
+        case .rectangle: return "R"
+        case .oval: return "O"
+        case .roundedRectangle, .triangle: return nil
+        }
+    }
+}
+
+nonisolated enum CaptureViewerAnnotationKind: String, Sendable {
+    case arrow, line, rectangle, roundedRectangle, oval, triangle, text
+
+    init(_ style: CaptureViewerLineStyle) {
+        self = style == .arrow ? .arrow : .line
+    }
+
+    init(_ shape: CaptureViewerShapeKind) {
+        switch shape {
+        case .rectangle: self = .rectangle
+        case .roundedRectangle: self = .roundedRectangle
+        case .oval: self = .oval
+        case .triangle: self = .triangle
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .arrow: return "Arrow"
+        case .line: return "Line"
+        case .text: return "Text"
+        default: return CaptureViewerShapeKind(self)?.title ?? "Shape"
+        }
+    }
+
+    var isStroke: Bool { self == .arrow || self == .line }
+    var isShape: Bool { CaptureViewerShapeKind(self) != nil }
+    var lineStyle: CaptureViewerLineStyle { self == .arrow ? .arrow : .line }
+}
+
 nonisolated enum CaptureViewerAnnotationColor: String, CaseIterable, Sendable {
     case red, orange, yellow, green, blue, purple, black, white
 
@@ -58,16 +133,29 @@ nonisolated enum CaptureViewerAnnotationColor: String, CaseIterable, Sendable {
     }
 }
 
+/// One piece of markup. Strokes run from `start` to `end`; shapes fill the
+/// box with those two opposite corners; text hangs from `start` as its
+/// top-left corner.
 nonisolated struct CaptureViewerAnnotation: Equatable, Sendable {
-    var style: CaptureViewerLineStyle
+    var kind: CaptureViewerAnnotationKind
     var color: CaptureViewerAnnotationColor
-    /// Stroke width in media points.
+    /// Stroke width in media points (strokes and shape outlines).
     var thickness: CGFloat
     var start: CGPoint
     var end: CGPoint
     /// Arrow head size in media points; `nil` follows the thickness.
     var headLength: CGFloat? = nil
     var headHalfWidth: CGFloat? = nil
+    /// Shapes only.
+    var isFilled = false
+    /// Text only; `fontSize` is in media points.
+    var text = ""
+    var fontSize: CGFloat = 20
+    var isBold = false
+    /// Text only: when set, the text sits in a rounded rectangle of this colour.
+    var textBackground: CaptureViewerAnnotationColor? = nil
+    /// Shapes and text turn about their centre; radians, anticlockwise.
+    var rotation: CGFloat = 0
 
     var resolvedHead: (length: CGFloat, halfWidth: CGFloat) {
         let standard = CaptureViewerAnnotationGeometry.defaultHead(forThickness: thickness)
@@ -197,6 +285,92 @@ nonisolated enum CaptureViewerAnnotationGeometry {
         }
         let path = CGMutablePath()
         path.addLines(between: corners)
+        path.closeSubpath()
+        return path.contains(CGPoint(x: rect.midX, y: rect.midY))
+    }
+
+    /// Box with `start` and `end` as opposite corners.
+    static func box(from start: CGPoint, to end: CGPoint) -> CGRect {
+        CGRect(
+            x: min(start.x, end.x),
+            y: min(start.y, end.y),
+            width: abs(end.x - start.x),
+            height: abs(end.y - start.y)
+        )
+    }
+
+    /// Outline of a shape filling `box`. The triangle points up.
+    static func shapePath(_ kind: CaptureViewerAnnotationKind, in box: CGRect) -> CGPath {
+        switch kind {
+        case .oval:
+            return CGPath(ellipseIn: box, transform: nil)
+        case .roundedRectangle:
+            let radius = min(box.width, box.height) * 0.2
+            return CGPath(roundedRect: box, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        case .triangle:
+            let path = CGMutablePath()
+            path.addLines(between: [
+                CGPoint(x: box.minX, y: box.minY),
+                CGPoint(x: box.maxX, y: box.minY),
+                CGPoint(x: box.midX, y: box.maxY),
+            ])
+            path.closeSubpath()
+            return path
+        default:
+            return CGPath(rect: box, transform: nil)
+        }
+    }
+
+    /// Rotation lands on the nearest 45° when within `threshold` of it, so
+    /// straight and diagonal angles are easy to hit; `step` forces a grid.
+    static func snappedRotation(_ angle: CGFloat, step: CGFloat? = nil, threshold: CGFloat = .pi / 45) -> CGFloat {
+        if let step {
+            return (angle / step).rounded() * step
+        }
+        let quarter = CGFloat.pi / 4
+        let nearest = (angle / quarter).rounded() * quarter
+        return abs(angle - nearest) <= threshold ? nearest : angle
+    }
+
+    /// Shift-drag for shapes: the corner that makes a square box, keeping the
+    /// drag's direction and its longer side.
+    static func squared(_ end: CGPoint, from start: CGPoint) -> CGPoint {
+        let dx = end.x - start.x
+        let dy = end.y - start.y
+        let side = max(abs(dx), abs(dy))
+        return CGPoint(x: start.x + (dx < 0 ? -side : side), y: start.y + (dy < 0 ? -side : side))
+    }
+
+    static func rotate(_ point: CGPoint, around center: CGPoint, by angle: CGFloat) -> CGPoint {
+        let dx = point.x - center.x
+        let dy = point.y - center.y
+        return CGPoint(
+            x: center.x + dx * cos(angle) - dy * sin(angle),
+            y: center.y + dx * sin(angle) + dy * cos(angle)
+        )
+    }
+
+    /// Corners of `box` turned about its centre, anticlockwise from bottom-left.
+    static func rotatedCorners(of box: CGRect, by angle: CGFloat) -> [CGPoint] {
+        let center = CGPoint(x: box.midX, y: box.midY)
+        return [
+            CGPoint(x: box.minX, y: box.minY), CGPoint(x: box.maxX, y: box.minY),
+            CGPoint(x: box.maxX, y: box.maxY), CGPoint(x: box.minX, y: box.maxY),
+        ].map { rotate($0, around: center, by: angle) }
+    }
+
+    /// Whether a closed polygon's outline or inside touches `rect`.
+    static func polygon(_ points: [CGPoint], intersects rect: CGRect) -> Bool {
+        guard points.count > 1 else { return false }
+        for index in points.indices where segment(
+            from: points[index],
+            to: points[(index + 1) % points.count],
+            intersects: rect
+        ) {
+            return true
+        }
+        let path = CGMutablePath()
+        path.addLines(between: points)
         path.closeSubpath()
         return path.contains(CGPoint(x: rect.midX, y: rect.midY))
     }

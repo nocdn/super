@@ -135,6 +135,23 @@ private enum CaptureViewerLayoutTests {
         precondition(!CaptureViewerAnnotationGeometry.segment(from: CGPoint(x: 0, y: 70), to: CGPoint(x: 100, y: 70), intersects: box))
         precondition(CaptureViewerAnnotationGeometry.triangle([CGPoint(x: 0, y: 0), CGPoint(x: 200, y: 0), CGPoint(x: 100, y: 200)], intersects: box))
 
+        // Shift-drawn shapes are square, whichever way the drag goes.
+        precondition(CaptureViewerAnnotationGeometry.squared(CGPoint(x: -30, y: 10), from: .zero) == CGPoint(x: -30, y: 30))
+        precondition(CaptureViewerAnnotationGeometry.box(from: CGPoint(x: 5, y: 9), to: CGPoint(x: 1, y: 2)) == CGRect(x: 1, y: 2, width: 4, height: 7))
+
+        // Rotated boxes turn about their centre, and still touch what they overlap.
+        let turned = CaptureViewerAnnotationGeometry.rotatedCorners(of: CGRect(x: 0, y: 0, width: 20, height: 10), by: .pi / 2)
+        precondition(abs(turned[0].x - 15) < 0.0001 && abs(turned[0].y + 5) < 0.0001)
+        precondition(CaptureViewerAnnotationGeometry.polygon(turned, intersects: CGRect(x: 9, y: -4, width: 2, height: 2)))
+        precondition(!CaptureViewerAnnotationGeometry.polygon(turned, intersects: CGRect(x: 0, y: 8, width: 2, height: 2)))
+
+        // Rotation clicks onto 45° steps when close, and is free otherwise.
+        let degree = CGFloat.pi / 180
+        precondition(CaptureViewerAnnotationGeometry.snappedRotation(88 * degree) == 90 * degree)
+        precondition(CaptureViewerAnnotationGeometry.snappedRotation(-137 * degree) == -135 * degree)
+        precondition(CaptureViewerAnnotationGeometry.snappedRotation(70 * degree) == 70 * degree)
+        precondition(CaptureViewerAnnotationGeometry.shapePath(.triangle, in: CGRect(x: 0, y: 0, width: 10, height: 8)).boundingBoxOfPath == CGRect(x: 0, y: 0, width: 10, height: 8))
+
         print("Capture viewer layout tests passed")
     }
 }

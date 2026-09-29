@@ -575,6 +575,12 @@ private final class CaptureViewerWindow: NSWindow {
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        // While typing, the text editor handles its own editing shortcuts.
+        if let editor = firstResponder as? NSTextView,
+           ["x", "c", "v", "a", "z"].contains(event.charactersIgnoringModifiers?.lowercased() ?? ""),
+           editor.performKeyEquivalent(with: event) {
+            return true
+        }
         // Snap has no Edit menu, so undo and redo for markup live here.
         if event.charactersIgnoringModifiers?.lowercased() == "z",
            let undoManager,
@@ -612,7 +618,11 @@ private final class CaptureViewerContentView: NSView {
     private let toolbarView: CaptureViewerToolbarView
     private let titlebarDragView = CaptureViewerTitlebarDragView()
     private let annotationView: CaptureViewerAnnotationView
-    private lazy var arrowOptions = CaptureViewerArrowOptionsController()
+    private lazy var toolOptions: [CaptureViewerTool: CaptureViewerOptionsController] = [
+        .arrow: .arrow(),
+        .shape: .shape(),
+        .text: .text(),
+    ]
     private let player: AVPlayer?
     private let playerCoverView: NSImageView?
     private var playerStatusObservation: NSKeyValueObservation?
@@ -684,16 +694,31 @@ private final class CaptureViewerContentView: NSView {
         annotationView.onRequestSelectTool = { [weak toolbarView] in
             toolbarView?.selectTool(.select)
         }
-        toolbarView.toolsWithOptions = [.arrow]
+        annotationView.onRequestOptions = { [weak self] in
+            self?.showOptionsForSelectedTool()
+        }
+        annotationView.onDismissOptions = { [weak toolbarView] in
+            toolbarView?.closeOptions()
+        }
+        toolbarView.toolsWithOptions = [.arrow, .shape, .text]
         toolbarView.onSelectionChange = { [weak self] tool in
             self?.toolSelectionDidChange(tool)
         }
     }
 
+    /// Picking markup up with its own tool brings back that tool's options,
+    /// if they were closed, so the pick can be restyled straight away.
+    private func showOptionsForSelectedTool() {
+        guard let tool = toolbarView.selectedTool,
+              let options = toolOptions[tool],
+              !toolbarView.isShowingOptions(for: tool) else { return }
+        toolbarView.showOptions(options, for: tool)
+    }
+
     private func toolSelectionDidChange(_ tool: CaptureViewerTool?) {
         annotationView.activeTool = tool
-        if tool == .arrow {
-            toolbarView.showOptions(arrowOptions, for: .arrow)
+        if let tool, let options = toolOptions[tool] {
+            toolbarView.showOptions(options, for: tool)
         } else {
             toolbarView.closeOptions()
         }
