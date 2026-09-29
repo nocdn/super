@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+OUTPUT="$(mktemp -d "${TMPDIR:-/tmp}/snap-capture-viewer-layout.XXXXXX")"
+trap 'rm -rf "${OUTPUT}"' EXIT
+
+xcrun swiftc \
+  "${ROOT}/snap/Overlay/CaptureViewerLayout.swift" \
+  "${ROOT}/Tests/CaptureViewerLayoutTests.swift" \
+  -o "${OUTPUT}/tests"
+"${OUTPUT}/tests"

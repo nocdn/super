@@ -1,0 +1,1071 @@
+//
+//  CaptureViewerWindowController.swift
+//  snap
+//
+//  Opens a clicked corner preview in a regular macOS window. The thumbnail
+//  flies to the middle of the screen while the window grows around it, using
+//  the same curve and duration as the capture-to-corner transition. Once the
+//  motion has settled below half a point, the real window takes over and the
+//  transition overlay fades away on top of it.
+//
+
+import AppKit
+import AVFoundation
+import AVKit
+import QuartzCore
+
+enum CaptureViewerMedia {
+    case image(CGImage, title: String)
+    case video(URL, firstFrame: CGImage)
+    case animatedImage(URL, firstFrame: CGImage)
+
+    var posterImage: CGImage {
+        switch self {
+        case .image(let image, _): return image
+        case .video(_, let firstFrame): return firstFrame
+        case .animatedImage(_, let firstFrame): return firstFrame
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .image(_, let title): return title
+        case .video(let url, _), .animatedImage(let url, _):
+            return url.deletingPathExtension().lastPathComponent
+        }
+    }
+}
+
+@MainActor
+final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
+    private static var openControllers: [CaptureViewerWindowController] = []
+
+    /// Presents `media` in a new viewer window, animating it out of the
+    /// thumbnail at `sourceFrame` (global coordinates). `hideSource` runs once
+    /// the transition overlay covers the thumbnail.
+    static func open(
+        _ media: CaptureViewerMedia,
+        from sourceFrame: CGRect,
+        sourceCornerRadius: CGFloat,
+        sourceTintOpacity: Float,
+        on screen: NSScreen,
+        hideSource: @escaping () -> Void
+    ) {
+        let controller = CaptureViewerWindowController(media: media, screen: screen)
+        openControllers.append(controller)
+        controller.present(
+            from: sourceFrame,
+            sourceCornerRadius: sourceCornerRadius,
+            sourceTintOpacity: sourceTintOpacity,
+            hideSource: hideSource
+        )
+    }
+
+    private let media: CaptureViewerMedia
+    private let screen: NSScreen
+    private let window: CaptureViewerWindow
+    private let viewerView: CaptureViewerContentView
+    private let layout: CaptureViewerLayout
+    private var transitionWindow: CaptureViewerTransitionWindow?
+    private var pendingHideSource: (() -> Void)?
+    private var focusRestoration: ApplicationFocusRestoration?
+    private var activationObserver: NSObjectProtocol?
+    private var handoffLink: CADisplayLink?
+    private var handoffStart: CFTimeInterval = 0
+    private var handoffDuration: CFTimeInterval = 0
+
+    private init(media: CaptureViewerMedia, screen: NSScreen) {
+        self.media = media
+        self.screen = screen
+
+        let window = CaptureViewerWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 400, height: 300),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        // An empty unified toolbar gives the native tall top bar, with the
+        // traffic lights centred vertically and inset like other macOS apps.
+        // Icon-only keeps AppKit from reserving a label row, so the bar
+        // height is final before the window is first shown.
+        let toolbar = NSToolbar(identifier: "CaptureViewerToolbar")
+        toolbar.displayMode = .iconOnly
+        toolbar.allowsUserCustomization = false
+        toolbar.allowsDisplayModeCustomization = false
+        window.toolbar = toolbar
+        window.toolbarStyle = .unified
+        let scale = max(1, screen.backingScaleFactor)
+        let poster = media.posterImage
+        let layout = CaptureViewerLayout(
+            windowCornerRadius: window.systemCornerRadius,
+            titlebarHeight: max(0, window.frame.height - window.contentLayoutRect.height),
+            naturalMediaSize: CGSize(
+                width: CGFloat(poster.width) / scale,
+                height: CGFloat(poster.height) / scale
+            )
+        )
+        self.window = window
+        self.layout = layout
+        viewerView = CaptureViewerContentView(media: media, layout: layout, scale: scale)
+        super.init()
+
+        window.title = media.title
+        window.titlebarSeparatorStyle = .none
+        window.isMovableByWindowBackground = true
+        window.tabbingMode = .disallowed
+        window.isReleasedWhenClosed = false
+        window.collectionBehavior.insert(.fullScreenPrimary)
+        window.minSize = layout.minimumWindowSize
+        window.delegate = self
+        window.contentView = viewerView
+        window.initialFirstResponder = viewerView.preferredFirstResponder
+
+        let visibleFrame = screen.visibleFrame
+        let size = layout.initialWindowSize(fitting: visibleFrame.size)
+        window.setFrame(
+            CGRect(
+                x: (visibleFrame.midX - size.width / 2).rounded(),
+                y: (visibleFrame.midY - size.height / 2).rounded(),
+                width: size.width,
+                height: size.height
+            ),
+            display: false
+        )
+    }
+
+    // MARK: - Presentation
+
+    private func present(
+        from sourceFrame: CGRect,
+        sourceCornerRadius: CGFloat,
+        sourceTintOpacity: Float,
+        hideSource: @escaping () -> Void
+    ) {
+        pendingHideSource = hideSource
+        focusRestoration = ApplicationFocusRestoration.capture()
+
+        // The real window is ordered in up front, fully rendered but
+        // invisible. The flight overlay sits directly beneath it, so landing
+        // is a plain crossfade of the real window over an identical copy.
+        window.animationBehavior = .none
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+        viewerView.layoutSubtreeIfNeeded()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+
+        let windowFrame = window.frame
+        let mediaFrame = layout.mediaFrame(inWindowOfSize: windowFrame.size)
+            .offsetBy(dx: windowFrame.minX, dy: windowFrame.minY)
+
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            runPendingHideSource()
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = ScreenshotFeedbackStyle.fadeDuration
+                window.animator().alphaValue = 1
+            }
+            finishPresentation()
+            return
+        }
+
+        let appearance = window.effectiveAppearance
+        let windowShadow = CaptureViewerStyle.windowShadow(for: appearance)
+        let start = CaptureViewerTransitionGeometry(
+            backdropFrame: sourceFrame,
+            backdropCornerRadius: sourceCornerRadius,
+            mediaFrame: sourceFrame,
+            mediaCornerRadius: sourceCornerRadius,
+            backdropOpacity: 0,
+            tintOpacity: sourceTintOpacity,
+            shadow: MotionSettings.shared.hidesPreviewShadows
+                ? CaptureViewerShadow(opacity: 0, radius: 0, offset: .zero)
+                : CaptureViewerShadow(
+                    opacity: ScreenshotFeedbackStyle.shadowOpacity,
+                    radius: ScreenshotFeedbackStyle.shadowRadius,
+                    offset: ScreenshotFeedbackStyle.shadowOffset
+                )
+        )
+        let end = CaptureViewerTransitionGeometry(
+            backdropFrame: windowFrame,
+            backdropCornerRadius: layout.windowCornerRadius,
+            mediaFrame: mediaFrame,
+            mediaCornerRadius: layout.mediaCornerRadius(forMediaSize: mediaFrame.size),
+            backdropOpacity: 1,
+            tintOpacity: 0,
+            shadow: windowShadow
+        )
+        let transitionWindow = CaptureViewerTransitionWindow(
+            screen: screen,
+            image: media.posterImage,
+            layout: layout,
+            appearance: appearance,
+            geometry: start
+        )
+        self.transitionWindow = transitionWindow
+        refreshTransitionTrafficLights()
+        transitionWindow.order(.below, relativeTo: window.windowNumber)
+        CATransaction.flush()
+
+        // Snap may still be activating; redraw the copied traffic lights once
+        // the window shows them in their active colours.
+        activationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshTransitionTrafficLights() }
+        }
+
+        // Let the window server show the overlay before the thumbnail goes,
+        // so there is never a frame with neither on screen.
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + ScreenshotFeedbackStyle.flashLeadInDuration
+        ) { [weak self, weak transitionWindow] in
+            guard let self,
+                  let transitionWindow,
+                  self.transitionWindow === transitionWindow else { return }
+            self.runPendingHideSource()
+            self.refreshTransitionTrafficLights()
+            let duration = ScreenshotFeedbackStyle.animationDuration
+            transitionWindow.animate(
+                from: start,
+                to: end,
+                duration: duration,
+                timing: ScreenshotFeedbackStyle.animationTimingFunction()
+            )
+            let handoffDelay = Self.handoffDelay(from: start, to: end, duration: duration)
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + handoffDelay
+            ) { [weak self, weak transitionWindow] in
+                guard let self,
+                      let transitionWindow,
+                      self.transitionWindow === transitionWindow else { return }
+                self.handOff(from: transitionWindow)
+            }
+        }
+    }
+
+    /// Crossfades the real window in over the overlay. Only the shadows need
+    /// care: the overlay's fades out as the window's own fades in, driven by
+    /// one display-link clock so the two never stack into a darker shadow.
+    private func handOff(from transitionWindow: CaptureViewerTransitionWindow) {
+        removeActivationObserver()
+        finishPresentation()
+        handoffStart = CACurrentMediaTime()
+        handoffDuration = ScreenshotFeedbackStyle.fadeDuration
+        guard handoffDuration > 0, let view = transitionWindow.contentView else {
+            completeHandoff()
+            return
+        }
+        let link = view.displayLink(target: self, selector: #selector(handoffDisplayLinkDidFire(_:)))
+        DisplayLinkSetup.install(link)
+        handoffLink = link
+    }
+
+    @objc private func handoffDisplayLinkDidFire(_ link: CADisplayLink) {
+        let progress = min(1, max(0, (link.targetTimestamp - handoffStart) / handoffDuration))
+        let windowAlpha = CGFloat(progress)
+        window.alphaValue = windowAlpha
+        transitionWindow?.setShadowWeight(
+            Self.overlayShadowWeight(
+                forWindowAlpha: windowAlpha,
+                peakDarkness: CaptureViewerStyle.windowShadowPeakDarkness(
+                    for: window.effectiveAppearance
+                )
+            )
+        )
+        if progress >= 1 {
+            completeHandoff()
+        }
+    }
+
+    private func completeHandoff() {
+        handoffLink?.invalidate()
+        handoffLink = nil
+        window.alphaValue = 1
+        transitionWindow?.orderOut(nil)
+        transitionWindow = nil
+    }
+
+    /// Shadows darken multiplicatively, so fading one out linearly while the
+    /// other fades in would dip in the middle. Solve for the overlay weight
+    /// that keeps the combined darkness at the shadow's peak constant.
+    private static func overlayShadowWeight(
+        forWindowAlpha alpha: CGFloat,
+        peakDarkness darkness: CGFloat
+    ) -> Float {
+        guard darkness > 0 else { return Float(1 - alpha) }
+        let weight = (1 - (1 - darkness) / (1 - alpha * darkness)) / darkness
+        return Float(min(1, max(0, weight)))
+    }
+
+    private func finishPresentation() {
+        window.ignoresMouseEvents = false
+        window.animationBehavior = .default
+        viewerView.didPresent()
+    }
+
+    private func runPendingHideSource() {
+        let hideSource = pendingHideSource
+        pendingHideSource = nil
+        hideSource?()
+    }
+
+    private func removeActivationObserver() {
+        if let activationObserver {
+            NotificationCenter.default.removeObserver(activationObserver)
+        }
+        activationObserver = nil
+    }
+
+    /// Copies the real traffic lights, as currently drawn, into the overlay
+    /// so they can fly in with the window's top-left corner.
+    private func refreshTransitionTrafficLights() {
+        guard let transitionWindow else { return }
+        let windowHeight = window.frame.height
+        let lights: [CaptureViewerTrafficLight] = [
+            NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton,
+        ].compactMap { type in
+            guard let button = window.standardWindowButton(type),
+                  let rep = button.bitmapImageRepForCachingDisplay(in: button.bounds) else {
+                return nil
+            }
+            button.cacheDisplay(in: button.bounds, to: rep)
+            guard let image = rep.cgImage else { return nil }
+            let frame = button.convert(button.bounds, to: nil)
+            return CaptureViewerTrafficLight(
+                image: image,
+                frameFromTopLeft: CGRect(
+                    x: frame.minX,
+                    y: windowHeight - frame.maxY,
+                    width: frame.width,
+                    height: frame.height
+                )
+            )
+        }
+        transitionWindow.setTrafficLights(lights)
+    }
+
+    /// Time at which every edge of the flight is within half a point of its
+    /// destination, so swapping in the real window is invisible.
+    private static func handoffDelay(
+        from start: CaptureViewerTransitionGeometry,
+        to end: CaptureViewerTransitionGeometry,
+        duration: CFTimeInterval
+    ) -> CFTimeInterval {
+        func edgeDistance(_ a: CGRect, _ b: CGRect) -> CGFloat {
+            max(
+                abs(a.minX - b.minX),
+                abs(a.maxX - b.maxX),
+                abs(a.minY - b.minY),
+                abs(a.maxY - b.maxY)
+            )
+        }
+        let distance = max(
+            edgeDistance(start.backdropFrame, end.backdropFrame),
+            edgeDistance(start.mediaFrame, end.mediaFrame)
+        )
+        let tolerance: CGFloat = 0.5
+        guard distance > tolerance else { return 0 }
+        let curve = ScreenshotFeedbackStyle.animationCurve
+        let steps = 240
+        for step in 1...steps {
+            let progress = CGFloat(step) / CGFloat(steps)
+            if (1 - curve.transform(progress)) * distance <= tolerance {
+                return duration * CFTimeInterval(progress)
+            }
+        }
+        return duration
+    }
+
+    // MARK: - NSWindowDelegate
+
+    func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+        guard !sender.styleMask.contains(.fullScreen) else { return frameSize }
+        return layout.constrainedWindowSize(from: sender.frame.size, proposed: frameSize)
+    }
+
+    func windowWillUseStandardFrame(_ window: NSWindow, defaultFrame newFrame: NSRect) -> NSRect {
+        let size = layout.initialWindowSize(fitting: newFrame.size)
+        let current = window.frame
+        let origin = CGPoint(
+            x: min(max(current.midX - size.width / 2, newFrame.minX), newFrame.maxX - size.width),
+            y: min(max(current.midY - size.height / 2, newFrame.minY), newFrame.maxY - size.height)
+        )
+        return CGRect(origin: origin, size: size).integral
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        runPendingHideSource()
+        removeActivationObserver()
+        handoffLink?.invalidate()
+        handoffLink = nil
+        transitionWindow?.orderOut(nil)
+        transitionWindow = nil
+        viewerView.stopPlayback()
+        window.delegate = nil
+
+        // Release after AppKit finishes closing, then hand focus back to the
+        // previously active app once the last viewer is gone.
+        let focusRestoration = focusRestoration
+        self.focusRestoration = nil
+        DispatchQueue.main.async { [self] in
+            Self.openControllers.removeAll { $0 === self }
+            guard Self.openControllers.isEmpty else { return }
+            focusRestoration?.restore()
+        }
+    }
+}
+
+// MARK: - Window
+
+@MainActor
+private final class CaptureViewerWindow: NSWindow {
+    /// The system's own corner radius for this window style, so the media's
+    /// inner radius can be derived from what macOS actually draws.
+    var systemCornerRadius: CGFloat {
+        let key = "_cornerRadius"
+        if responds(to: NSSelectorFromString(key)),
+           let value = value(forKey: key) as? NSNumber,
+           value.doubleValue > 0 {
+            return CGFloat(value.doubleValue)
+        }
+        return 16
+    }
+
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if modifiers == .command {
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "w":
+                performClose(nil)
+                return true
+            case "m":
+                performMiniaturize(nil)
+                return true
+            default:
+                break
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
+// MARK: - Content
+
+@MainActor
+private final class CaptureViewerContentView: NSView {
+    private let viewerLayout: CaptureViewerLayout
+    private let mediaView: NSView
+    private let toolbarView: CaptureViewerToolbarView
+    private let player: AVPlayer?
+    private let playerCoverView: NSImageView?
+    private var playerStatusObservation: NSKeyValueObservation?
+
+    var preferredFirstResponder: NSView { mediaView }
+
+    init(media: CaptureViewerMedia, layout: CaptureViewerLayout, scale: CGFloat) {
+        self.viewerLayout = layout
+        toolbarView = CaptureViewerToolbarView(layout: layout, scale: scale)
+        switch media {
+        case .image(let image, _):
+            mediaView = CaptureViewerImageView(image: image)
+            player = nil
+            playerCoverView = nil
+
+        case .animatedImage(let url, let firstFrame):
+            let imageView = CaptureViewerAnimatedImageView()
+            imageView.image = NSImage(contentsOf: url)
+                ?? NSImage(cgImage: firstFrame, size: .zero)
+            imageView.imageScaling = .scaleAxesIndependently
+            imageView.animates = true
+            imageView.isEditable = false
+            mediaView = imageView
+            player = nil
+            playerCoverView = nil
+
+        case .video(let url, let firstFrame):
+            let player = AVPlayer(url: url)
+            let playerView = AVPlayerView()
+            playerView.player = player
+            playerView.controlsStyle = .floating
+            playerView.showsFullScreenToggleButton = false
+            playerView.videoGravity = .resize
+            // The first frame covers the player until it is actually playing,
+            // so the handoff never flashes the player's empty black surface.
+            let coverView = NSImageView(image: NSImage(cgImage: firstFrame, size: .zero))
+            coverView.imageScaling = .scaleAxesIndependently
+            coverView.autoresizingMask = [.width, .height]
+            if let overlay = playerView.contentOverlayView {
+                coverView.frame = overlay.bounds
+                overlay.addSubview(coverView)
+            }
+            mediaView = playerView
+            self.player = player
+            playerCoverView = coverView
+        }
+        super.init(frame: .zero)
+
+        mediaView.wantsLayer = true
+        mediaView.layer?.masksToBounds = true
+        mediaView.layer?.borderWidth = 1
+        addSubview(mediaView)
+        addSubview(toolbarView)
+        updateMediaBorderColor()
+        observePlayback()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        playerStatusObservation?.invalidate()
+    }
+
+    override var mouseDownCanMoveWindow: Bool { true }
+
+    override func layout() {
+        super.layout()
+        let frame = viewerLayout.mediaFrame(inWindowOfSize: bounds.size)
+        mediaView.frame = frame
+        mediaView.layer?.cornerRadius = viewerLayout.mediaCornerRadius(forMediaSize: frame.size)
+        let scale = window?.backingScaleFactor ?? 2
+        mediaView.layer?.borderWidth = 1 / max(1, scale)
+        toolbarView.setFrameOrigin(.zero)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateMediaBorderColor()
+    }
+
+    func didPresent() {
+        player?.play()
+    }
+
+    func stopPlayback() {
+        playerStatusObservation?.invalidate()
+        playerStatusObservation = nil
+        player?.pause()
+        player?.replaceCurrentItem(with: nil)
+    }
+
+    private func observePlayback() {
+        guard let player else { return }
+        playerStatusObservation = player.observe(
+            \.timeControlStatus,
+            options: [.new]
+        ) { [weak self] player, _ in
+            let isPlaying = player.timeControlStatus == .playing
+            Task { @MainActor [weak self] in
+                guard isPlaying else { return }
+                self?.revealPlayer()
+            }
+        }
+    }
+
+    private func revealPlayer() {
+        guard let playerCoverView, !playerCoverView.isHidden else { return }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = MotionSpec.videoReveal
+            playerCoverView.animator().alphaValue = 0
+        } completionHandler: {
+            playerCoverView.isHidden = true
+        }
+    }
+
+    private func updateMediaBorderColor() {
+        mediaView.layer?.borderColor = CaptureViewerStyle.mediaBorderColor(for: effectiveAppearance)
+    }
+}
+
+@MainActor
+private final class CaptureViewerImageView: NSView {
+    private let image: CGImage
+
+    init(image: CGImage) {
+        self.image = image
+        super.init(frame: .zero)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
+    }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        guard let layer else { return }
+        layer.contents = image
+        layer.contentsGravity = .resize
+        layer.minificationFilter = .trilinear
+        layer.magnificationFilter = .linear
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var mouseDownCanMoveWindow: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+}
+
+@MainActor
+private final class CaptureViewerAnimatedImageView: NSImageView {
+    override var mouseDownCanMoveWindow: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+}
+
+private struct CaptureViewerShadow {
+    var opacity: Float
+    var radius: CGFloat
+    var offset: CGSize
+}
+
+private struct CaptureViewerTrafficLight {
+    let image: CGImage
+    /// Button frame measured from the window's top-left corner.
+    let frameFromTopLeft: CGRect
+}
+
+@MainActor
+private enum CaptureViewerStyle {
+    static func isDark(_ appearance: NSAppearance) -> Bool {
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    }
+
+    static func mediaBorderColor(for appearance: NSAppearance) -> CGColor {
+        isDark(appearance)
+            ? NSColor.white.withAlphaComponent(0.1).cgColor
+            : NSColor.black.withAlphaComponent(0.08).cgColor
+    }
+
+    /// Fitted to screenshots of an active macOS 26 window with a unified
+    /// toolbar, so the overlay's shadow lands on the system's own.
+    static func windowShadow(for appearance: NSAppearance) -> CaptureViewerShadow {
+        CaptureViewerShadow(
+            opacity: isDark(appearance) ? 0.71 : 0.395,
+            radius: 20,
+            offset: CGSize(width: 0, height: -18)
+        )
+    }
+
+    /// Darkness measured right under the window's bottom edge.
+    static func windowShadowPeakDarkness(for appearance: NSAppearance) -> CGFloat {
+        isDark(appearance) ? 0.46 : 0.26
+    }
+
+    /// The system's one-pixel line just outside the window edge.
+    static func windowOuterOutlineColor(for appearance: NSAppearance) -> CGColor {
+        NSColor.black.withAlphaComponent(isDark(appearance) ? 0.9 : 0.19).cgColor
+    }
+
+    /// Dark windows also draw a faint light edge just inside the frame.
+    static func windowInnerHighlightColor(for appearance: NSAppearance) -> CGColor {
+        isDark(appearance)
+            ? NSColor.white.withAlphaComponent(0.25).cgColor
+            : NSColor.clear.cgColor
+    }
+
+    static func windowBackgroundColor(for appearance: NSAppearance) -> CGColor {
+        var color = NSColor.windowBackgroundColor.cgColor
+        appearance.performAsCurrentDrawingAppearance {
+            color = NSColor.windowBackgroundColor.cgColor
+        }
+        return color
+    }
+}
+
+// MARK: - Transition overlay
+
+private struct CaptureViewerTransitionGeometry {
+    var backdropFrame: CGRect
+    var backdropCornerRadius: CGFloat
+    var mediaFrame: CGRect
+    var mediaCornerRadius: CGFloat
+    var backdropOpacity: Float
+    var tintOpacity: Float
+    /// Starts as the thumbnail's shadow and becomes the window's.
+    var shadow: CaptureViewerShadow
+
+    func offsetBy(dx: CGFloat, dy: CGFloat) -> CaptureViewerTransitionGeometry {
+        var geometry = self
+        geometry.backdropFrame = backdropFrame.offsetBy(dx: dx, dy: dy)
+        geometry.mediaFrame = mediaFrame.offsetBy(dx: dx, dy: dy)
+        return geometry
+    }
+}
+
+@MainActor
+private final class CaptureViewerTransitionWindow: NSPanel {
+    private let transitionView: CaptureViewerTransitionView
+
+    init(
+        screen: NSScreen,
+        image: CGImage,
+        layout: CaptureViewerLayout,
+        appearance: NSAppearance,
+        geometry: CaptureViewerTransitionGeometry
+    ) {
+        transitionView = CaptureViewerTransitionView(
+            frame: CGRect(origin: .zero, size: screen.frame.size),
+            image: image,
+            layout: layout,
+            scale: screen.backingScaleFactor,
+            appearance: appearance
+        )
+        super.init(
+            contentRect: screen.frame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        setFrame(screen.frame, display: false)
+        contentView = transitionView
+        WindowConfiguration.apply(.passive, to: self, captureRole: .previewVisual)
+        // A normal-level window ordered right below the real viewer window,
+        // so the viewer can simply fade in on top of it.
+        isFloatingPanel = false
+        level = .normal
+        transitionView.apply(local(geometry))
+    }
+
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    func setTrafficLights(_ lights: [CaptureViewerTrafficLight]) {
+        transitionView.setTrafficLights(lights)
+    }
+
+    func animate(
+        from start: CaptureViewerTransitionGeometry,
+        to end: CaptureViewerTransitionGeometry,
+        duration: CFTimeInterval,
+        timing: CAMediaTimingFunction
+    ) {
+        transitionView.animate(
+            from: local(start),
+            to: local(end),
+            duration: duration,
+            timing: timing
+        )
+    }
+
+    func setShadowWeight(_ weight: Float) {
+        transitionView.setShadowWeight(weight)
+    }
+
+    private func local(_ geometry: CaptureViewerTransitionGeometry) -> CaptureViewerTransitionGeometry {
+        geometry.offsetBy(dx: -frame.minX, dy: -frame.minY)
+    }
+}
+
+@MainActor
+private final class CaptureViewerTransitionView: NSView {
+    private let shadowLayer = CALayer()
+    private let backdropLayer = CALayer()
+    private let outlineLayer = CALayer()
+    private let trafficLightsLayer = CALayer()
+    private let toolbarLayer: CaptureViewerToolbarLayer
+    private let mediaLayer = CALayer()
+    private let tintLayer = CALayer()
+    private let scale: CGFloat
+    private var hairline: CGFloat { 1 / max(1, scale) }
+
+    init(
+        frame frameRect: NSRect,
+        image: CGImage,
+        layout: CaptureViewerLayout,
+        scale: CGFloat,
+        appearance: NSAppearance
+    ) {
+        self.scale = scale
+        toolbarLayer = CaptureViewerToolbarLayer(
+            layout: layout,
+            appearance: appearance,
+            scale: scale
+        )
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+
+        shadowLayer.frame = bounds
+        shadowLayer.shadowColor = NSColor.black.cgColor
+        layer?.addSublayer(shadowLayer)
+
+        backdropLayer.backgroundColor = CaptureViewerStyle.windowBackgroundColor(for: appearance)
+        backdropLayer.borderColor = CaptureViewerStyle.windowInnerHighlightColor(for: appearance)
+        backdropLayer.borderWidth = 1
+        backdropLayer.masksToBounds = true
+        layer?.addSublayer(backdropLayer)
+
+        outlineLayer.borderColor = CaptureViewerStyle.windowOuterOutlineColor(for: appearance)
+        outlineLayer.borderWidth = 1 / max(1, scale)
+        layer?.addSublayer(outlineLayer)
+
+        // Below the media, so the lights are uncovered as the top bar opens.
+        trafficLightsLayer.anchorPoint = CGPoint(x: 0, y: 1)
+        layer?.addSublayer(trafficLightsLayer)
+        // Same for the tool keys, pinned to the window's bottom-left corner.
+        toolbarLayer.anchorPoint = .zero
+        layer?.addSublayer(toolbarLayer)
+
+        mediaLayer.contents = image
+        mediaLayer.contentsGravity = .resize
+        mediaLayer.contentsScale = scale
+        mediaLayer.minificationFilter = .trilinear
+        mediaLayer.magnificationFilter = .linear
+        mediaLayer.masksToBounds = true
+        mediaLayer.borderColor = CaptureViewerStyle.mediaBorderColor(for: appearance)
+        mediaLayer.borderWidth = 1 / max(1, scale)
+        layer?.addSublayer(mediaLayer)
+
+        tintLayer.backgroundColor = NSColor.black.cgColor
+        tintLayer.masksToBounds = true
+        layer?.addSublayer(tintLayer)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func setTrafficLights(_ lights: [CaptureViewerTrafficLight]) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let height = lights.map(\.frameFromTopLeft.maxY).max() ?? 0
+        let width = lights.map(\.frameFromTopLeft.maxX).max() ?? 0
+        trafficLightsLayer.bounds = CGRect(x: 0, y: 0, width: width, height: height)
+        trafficLightsLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
+        for light in lights {
+            let lightLayer = CALayer()
+            lightLayer.contents = light.image
+            lightLayer.contentsScale = scale
+            lightLayer.contentsGravity = .resize
+            lightLayer.frame = CGRect(
+                x: light.frameFromTopLeft.minX,
+                y: height - light.frameFromTopLeft.maxY,
+                width: light.frameFromTopLeft.width,
+                height: light.frameFromTopLeft.height
+            )
+            trafficLightsLayer.addSublayer(lightLayer)
+        }
+        CATransaction.commit()
+    }
+
+    func apply(_ geometry: CaptureViewerTransitionGeometry) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        backdropLayer.frame = geometry.backdropFrame
+        backdropLayer.cornerRadius = geometry.backdropCornerRadius
+        backdropLayer.opacity = geometry.backdropOpacity
+        outlineLayer.frame = outlineFrame(for: geometry)
+        outlineLayer.cornerRadius = geometry.backdropCornerRadius + hairline
+        outlineLayer.opacity = geometry.backdropOpacity
+        trafficLightsLayer.position = topLeft(of: geometry.backdropFrame)
+        trafficLightsLayer.opacity = geometry.backdropOpacity
+        toolbarLayer.position = geometry.backdropFrame.origin
+        toolbarLayer.opacity = geometry.backdropOpacity
+        shadowLayer.shadowPath = Self.roundedPath(
+            geometry.backdropFrame,
+            radius: geometry.backdropCornerRadius
+        )
+        shadowLayer.shadowOpacity = geometry.shadow.opacity
+        shadowLayer.shadowRadius = geometry.shadow.radius
+        shadowLayer.shadowOffset = geometry.shadow.offset
+        for layer in [mediaLayer, tintLayer] {
+            layer.frame = geometry.mediaFrame
+            layer.cornerRadius = geometry.mediaCornerRadius
+        }
+        tintLayer.opacity = geometry.tintOpacity
+        CATransaction.commit()
+    }
+
+    func animate(
+        from start: CaptureViewerTransitionGeometry,
+        to end: CaptureViewerTransitionGeometry,
+        duration: CFTimeInterval,
+        timing: CAMediaTimingFunction
+    ) {
+        apply(end)
+
+        backdropLayer.add(
+            Self.frameAnimation(
+                from: start.backdropFrame,
+                to: end.backdropFrame,
+                fromRadius: start.backdropCornerRadius,
+                toRadius: end.backdropCornerRadius,
+                fromOpacity: start.backdropOpacity,
+                toOpacity: end.backdropOpacity,
+                duration: duration,
+                timing: timing
+            ),
+            forKey: "viewer-backdrop"
+        )
+        outlineLayer.add(
+            Self.frameAnimation(
+                from: outlineFrame(for: start),
+                to: outlineFrame(for: end),
+                fromRadius: start.backdropCornerRadius + hairline,
+                toRadius: end.backdropCornerRadius + hairline,
+                fromOpacity: start.backdropOpacity,
+                toOpacity: end.backdropOpacity,
+                duration: duration,
+                timing: timing
+            ),
+            forKey: "viewer-outline"
+        )
+
+        let lightsPosition = CABasicAnimation(keyPath: #keyPath(CALayer.position))
+        lightsPosition.fromValue = NSValue(point: topLeft(of: start.backdropFrame))
+        lightsPosition.toValue = NSValue(point: topLeft(of: end.backdropFrame))
+        let lightsOpacity = CABasicAnimation(keyPath: #keyPath(CALayer.opacity))
+        lightsOpacity.fromValue = start.backdropOpacity
+        lightsOpacity.toValue = end.backdropOpacity
+        let lights = CAAnimationGroup()
+        lights.animations = [lightsPosition, lightsOpacity]
+        lights.duration = duration
+        lights.timingFunction = timing
+        trafficLightsLayer.add(lights, forKey: "viewer-traffic-lights")
+
+        let toolbarPosition = CABasicAnimation(keyPath: #keyPath(CALayer.position))
+        toolbarPosition.fromValue = NSValue(point: start.backdropFrame.origin)
+        toolbarPosition.toValue = NSValue(point: end.backdropFrame.origin)
+        let toolbarOpacity = CABasicAnimation(keyPath: #keyPath(CALayer.opacity))
+        toolbarOpacity.fromValue = start.backdropOpacity
+        toolbarOpacity.toValue = end.backdropOpacity
+        let toolbar = CAAnimationGroup()
+        toolbar.animations = [toolbarPosition, toolbarOpacity]
+        toolbar.duration = duration
+        toolbar.timingFunction = timing
+        toolbarLayer.add(toolbar, forKey: "viewer-toolbar")
+
+        mediaLayer.add(
+            Self.frameAnimation(
+                from: start.mediaFrame,
+                to: end.mediaFrame,
+                fromRadius: start.mediaCornerRadius,
+                toRadius: end.mediaCornerRadius,
+                duration: duration,
+                timing: timing
+            ),
+            forKey: "viewer-media"
+        )
+        // The thumbnail's light hairline becomes the viewer's media outline.
+        let border = CABasicAnimation(keyPath: #keyPath(CALayer.borderColor))
+        border.fromValue = NSColor.white.withAlphaComponent(
+            ScreenshotFeedbackStyle.thumbnailBorderOpacity
+        ).cgColor
+        border.toValue = mediaLayer.borderColor
+        border.duration = duration
+        border.timingFunction = timing
+        mediaLayer.add(border, forKey: "viewer-media-border")
+        tintLayer.add(
+            Self.frameAnimation(
+                from: start.mediaFrame,
+                to: end.mediaFrame,
+                fromRadius: start.mediaCornerRadius,
+                toRadius: end.mediaCornerRadius,
+                fromOpacity: start.tintOpacity,
+                toOpacity: end.tintOpacity,
+                duration: duration,
+                timing: timing
+            ),
+            forKey: "viewer-tint"
+        )
+
+        let shadowPath = CABasicAnimation(keyPath: #keyPath(CALayer.shadowPath))
+        shadowPath.fromValue = Self.roundedPath(
+            start.backdropFrame,
+            radius: start.backdropCornerRadius
+        )
+        shadowPath.toValue = Self.roundedPath(
+            end.backdropFrame,
+            radius: end.backdropCornerRadius
+        )
+        let shadowOpacity = CABasicAnimation(keyPath: #keyPath(CALayer.shadowOpacity))
+        shadowOpacity.fromValue = start.shadow.opacity
+        shadowOpacity.toValue = end.shadow.opacity
+        let shadowRadius = CABasicAnimation(keyPath: #keyPath(CALayer.shadowRadius))
+        shadowRadius.fromValue = start.shadow.radius
+        shadowRadius.toValue = end.shadow.radius
+        let shadowOffset = CABasicAnimation(keyPath: #keyPath(CALayer.shadowOffset))
+        shadowOffset.fromValue = NSValue(size: start.shadow.offset)
+        shadowOffset.toValue = NSValue(size: end.shadow.offset)
+        let shadowGroup = CAAnimationGroup()
+        shadowGroup.animations = [shadowPath, shadowOpacity, shadowRadius, shadowOffset]
+        shadowGroup.duration = duration
+        shadowGroup.timingFunction = timing
+        shadowLayer.add(shadowGroup, forKey: "viewer-shadow")
+    }
+
+    /// Scales only the overlay's shadow; everything else stays opaque until
+    /// the real window fully covers it.
+    func setShadowWeight(_ weight: Float) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        shadowLayer.opacity = weight
+        CATransaction.commit()
+    }
+
+    private func outlineFrame(for geometry: CaptureViewerTransitionGeometry) -> CGRect {
+        geometry.backdropFrame.insetBy(dx: -hairline, dy: -hairline)
+    }
+
+    private func topLeft(of rect: CGRect) -> CGPoint {
+        CGPoint(x: rect.minX, y: rect.maxY)
+    }
+
+    private static func frameAnimation(
+        from startFrame: CGRect,
+        to endFrame: CGRect,
+        fromRadius: CGFloat,
+        toRadius: CGFloat,
+        fromOpacity: Float? = nil,
+        toOpacity: Float? = nil,
+        duration: CFTimeInterval,
+        timing: CAMediaTimingFunction
+    ) -> CAAnimation {
+        let bounds = CABasicAnimation(keyPath: #keyPath(CALayer.bounds))
+        bounds.fromValue = NSValue(rect: CGRect(origin: .zero, size: startFrame.size))
+        bounds.toValue = NSValue(rect: CGRect(origin: .zero, size: endFrame.size))
+
+        let position = CABasicAnimation(keyPath: #keyPath(CALayer.position))
+        position.fromValue = NSValue(point: CGPoint(x: startFrame.midX, y: startFrame.midY))
+        position.toValue = NSValue(point: CGPoint(x: endFrame.midX, y: endFrame.midY))
+
+        let corner = CABasicAnimation(keyPath: #keyPath(CALayer.cornerRadius))
+        corner.fromValue = fromRadius
+        corner.toValue = toRadius
+
+        var animations: [CAAnimation] = [bounds, position, corner]
+        if let fromOpacity, let toOpacity {
+            let opacity = CABasicAnimation(keyPath: #keyPath(CALayer.opacity))
+            opacity.fromValue = fromOpacity
+            opacity.toValue = toOpacity
+            animations.append(opacity)
+        }
+
+        let group = CAAnimationGroup()
+        group.animations = animations
+        group.duration = duration
+        group.timingFunction = timing
+        return group
+    }
+
+    private static func roundedPath(_ rect: CGRect, radius: CGFloat) -> CGPath {
+        let radius = max(0, min(radius, min(rect.width, rect.height) / 2))
+        return CGPath(
+            roundedRect: rect,
+            cornerWidth: radius,
+            cornerHeight: radius,
+            transform: nil
+        )
+    }
+}

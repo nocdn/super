@@ -3060,54 +3060,47 @@ private final class ScreenshotPreviewItemController {
         presentationID: Int
     ) {
         guard self.presentationID == presentationID,
-              window === previewWindow else { return }
+              window === previewWindow,
+              !isFileDragVisualActive else { return }
 
-        do {
-            switch action {
-            case .image:
-                let imageURL = try fileURL(for: action)
-                guard let previewURL = NSWorkspace.shared.urlForApplication(
-                    withBundleIdentifier: "com.apple.Preview"
-                ) else {
-                    throw PreviewOpenError.previewUnavailable
-                }
-                open(
-                    imageURL,
-                    withApplicationAt: previewURL,
-                    successLog: "screenshot opened in Preview"
-                )
-            case .video(let videoURL):
-                if videoURL.pathExtension.lowercased() == RecordingFormat.gif.rawValue {
-                    if let previewURL = NSWorkspace.shared.urlForApplication(
-                        withBundleIdentifier: "com.apple.Preview"
-                    ) {
-                        open(
-                            videoURL,
-                            withApplicationAt: previewURL,
-                            successLog: "GIF recording opened in Preview"
-                        )
-                    } else if !NSWorkspace.shared.open(videoURL) {
-                        throw PreviewOpenError.videoPlayerUnavailable
-                    }
-                    break
-                }
-                if let quickTimeURL = NSWorkspace.shared.urlForApplication(
-                    withBundleIdentifier: "com.apple.QuickTimePlayerX"
-                ) {
-                    open(
-                        videoURL,
-                        withApplicationAt: quickTimeURL,
-                        successLog: "recording opened in QuickTime Player"
-                    )
-                } else if !NSWorkspace.shared.open(videoURL) {
-                    throw PreviewOpenError.videoPlayerUnavailable
-                }
-            }
-
-            dismiss(previewWindow, presentationID: presentationID)
-        } catch {
-            SnapLog.error(.capture, "opening preview item failed: \(error.localizedDescription)")
+        let media: CaptureViewerMedia
+        switch action {
+        case .image(let image, let fileNameStem):
+            media = .image(image, title: fileNameStem)
+        case .video(let videoURL):
+            guard let firstFrame = fileDragImage else { return }
+            media = videoURL.pathExtension.lowercased() == RecordingFormat.gif.rawValue
+                ? .animatedImage(videoURL, firstFrame: firstFrame)
+                : .video(videoURL, firstFrame: firstFrame)
         }
+
+        let sourceFrame = previewWindow.currentPreviewFrame
+        guard let screen = previewMotionScreen
+            ?? previewWindow.screen
+            ?? ScreenGeometry.screen(for: sourceFrame)
+            ?? NSScreen.main else { return }
+
+        // Freeze the thumbnail where it is; the viewer flies out of this frame.
+        dismissalTask?.cancel()
+        dismissalTask = nil
+        stopPreviewMotion()
+        previewWindow.movePreview(to: sourceFrame)
+        previewWindow.stopPlayback()
+        interactionWindow?.ignoresMouseEvents = true
+
+        CaptureViewerWindowController.open(
+            media,
+            from: sourceFrame,
+            sourceCornerRadius: ScreenshotFeedbackStyle.cornerRadius(for: sourceFrame.size),
+            sourceTintOpacity: isHoveringPreview
+                ? ScreenshotFeedbackStyle.previewHoverTintOpacity
+                : 0,
+            on: screen
+        ) { [weak self, weak previewWindow] in
+            guard let self, let previewWindow else { return }
+            self.dismiss(previewWindow, presentationID: presentationID)
+        }
+        SnapLog.info(.capture, "preview item opened in viewer")
     }
 
     /// Always opens the capture in Apple Preview (menu: "Open in Preview").
@@ -3271,13 +3264,9 @@ private final class ScreenshotPreviewItemController {
 
     private enum PreviewOpenError: LocalizedError {
         case previewUnavailable
-        case videoPlayerUnavailable
 
         var errorDescription: String? {
-            switch self {
-            case .previewUnavailable: return "Apple Preview is not available"
-            case .videoPlayerUnavailable: return "No video player is available"
-            }
+            "Apple Preview is not available"
         }
     }
 
