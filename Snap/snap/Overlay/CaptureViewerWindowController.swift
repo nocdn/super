@@ -161,6 +161,9 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
         window.onToolShortcut = { [weak viewerView] event in
             viewerView?.handleToolShortcut(event) ?? false
         }
+        window.onSpace = { [weak viewerView] isDown in
+            viewerView?.setPanOverride(isDown) ?? false
+        }
         window.onEscape = { [weak viewerView, weak window] in
             guard viewerView?.clearToolSelection() != true else { return }
             window?.performClose(nil)
@@ -499,6 +502,7 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
 
     func windowDidResignKey(_ notification: Notification) {
         HotkeyManager.shared.setCaptureViewerKey(false)
+        _ = viewerView.setPanOverride(false)
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -546,8 +550,10 @@ private final class CaptureViewerWindow: NSWindow {
     /// Tool shortcuts are plain letters, so they are caught here before any
     /// view (such as the video player) can claim them.
     var onToolShortcut: ((NSEvent) -> Bool)?
-    /// Escape clears the chosen tool first, then closes the window.
+    /// Escape deselects, then clears the chosen tool, then closes the window.
     var onEscape: (() -> Void)?
+    /// Space held or released; returns whether it was used.
+    var onSpace: ((Bool) -> Bool)?
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown, !(firstResponder is NSTextView) {
@@ -556,7 +562,13 @@ private final class CaptureViewerWindow: NSWindow {
                 if !event.isARepeat { onEscape() }
                 return
             }
+            if event.keyCode == 49, modifiers.isEmpty, onSpace?(true) == true {
+                return
+            }
             if onToolShortcut?(event) == true { return }
+        }
+        if event.type == .keyUp, event.keyCode == 49, onSpace?(false) == true {
+            return
         }
         super.sendEvent(event)
     }
@@ -669,6 +681,9 @@ private final class CaptureViewerContentView: NSView {
             annotationView?.contentFrameDidChange()
         }
         annotationView.activeTool = toolbarView.selectedTool
+        annotationView.onRequestSelectTool = { [weak toolbarView] in
+            toolbarView?.selectTool(.select)
+        }
         toolbarView.toolsWithOptions = [.arrow]
         toolbarView.onSelectionChange = { [weak self] tool in
             self?.toolSelectionDidChange(tool)
@@ -696,11 +711,20 @@ private final class CaptureViewerContentView: NSView {
     override var mouseDownCanMoveWindow: Bool { false }
 
     func handleToolShortcut(_ event: NSEvent) -> Bool {
-        toolbarView.handleToolShortcut(event)
+        annotationView.handleKeyDown(event) || toolbarView.handleToolShortcut(event)
     }
 
+    /// Holding Space lets a drag pan a zoomed image whatever tool is chosen.
+    /// Videos keep Space for play and pause.
+    func setPanOverride(_ active: Bool) -> Bool {
+        guard mediaView is CaptureViewerImageView else { return false }
+        annotationView.isPanOverrideActive = active
+        return true
+    }
+
+    /// Escape steps back one level: a selected stroke, then the tool.
     func clearToolSelection() -> Bool {
-        toolbarView.clearSelection()
+        annotationView.deselect() || toolbarView.clearSelection()
     }
 
     func setInfo(title: String, details: String) {

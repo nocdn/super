@@ -23,6 +23,7 @@ struct CaptureViewerArrowSettings: Equatable {
 @MainActor
 final class CaptureViewerArrowSettingsStore {
     static let shared = CaptureViewerArrowSettingsStore()
+    static let didChangeNotification = Notification.Name("CaptureViewerArrowSettingsDidChange")
 
     private static let styleKey = "snap.viewer.arrow.style"
     private static let colorKey = "snap.viewer.arrow.color"
@@ -35,6 +36,8 @@ final class CaptureViewerArrowSettingsStore {
             defaults.set(settings.style.rawValue, forKey: Self.styleKey)
             defaults.set(settings.color.rawValue, forKey: Self.colorKey)
             defaults.set(Double(settings.thickness), forKey: Self.thicknessKey)
+            guard settings != oldValue else { return }
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
         }
     }
 
@@ -143,11 +146,21 @@ final class CaptureViewerArrowOptionsController: NSViewController {
         self.view = view
         preferredContentSize = view.frame.size
         refreshSelection(animated: false)
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(settingsDidChange(_:)),
+            name: CaptureViewerArrowSettingsStore.didChangeNotification,
+            object: nil
+        )
+    }
+
+    /// Keeps the tiles in step when A or L switch the style while open.
+    @objc private func settingsDidChange(_ notification: Notification) {
+        refreshSelection(animated: true)
     }
 
     private func update(_ change: (inout CaptureViewerArrowSettings) -> Void) {
         change(&store.settings)
-        refreshSelection(animated: true)
     }
 
     private func refreshSelection(animated: Bool) {

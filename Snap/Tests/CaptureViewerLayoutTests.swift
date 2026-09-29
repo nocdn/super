@@ -119,9 +119,21 @@ private enum CaptureViewerLayoutTests {
         let snappedDiagonal = CaptureViewerAnnotationGeometry.snapped(CGPoint(x: 10, y: 9), from: .zero)
         precondition(abs(snappedDiagonal.x - snappedDiagonal.y) < 0.0001)
         let arrowBounds = CaptureViewerAnnotationGeometry.path(
-            for: .arrow, from: CGPoint(x: 0, y: 0), to: CGPoint(x: 100, y: 0), lineWidth: 4
+            for: .arrow, from: CGPoint(x: 0, y: 0), to: CGPoint(x: 100, y: 0),
+            lineWidth: 4, headLength: 16, headHalfWidth: 9
         ).boundingBoxOfPath
-        precondition(abs(arrowBounds.maxX + 2 - 100) < 0.001 && arrowBounds.minX == 0 && arrowBounds.height > 4)
+        precondition(abs(arrowBounds.maxX + 2 - 100) < 0.001 && arrowBounds.minX == 0 && arrowBounds.height == 18)
+        // The head handle sits on the base corner to the left of the arrow.
+        let head = CaptureViewerAnnotationGeometry.arrowHead(
+            from: .zero, to: CGPoint(x: 100, y: 0), lineWidth: 4, length: 16, halfWidth: 9
+        )!
+        precondition(head.leadingCorner == CGPoint(x: 82, y: 9) && head.trailingCorner == CGPoint(x: 82, y: -9))
+
+        // A selection box picks strokes it touches, not ones it only nears.
+        let box = CGRect(x: 40, y: 40, width: 20, height: 20)
+        precondition(CaptureViewerAnnotationGeometry.segment(from: CGPoint(x: 0, y: 50), to: CGPoint(x: 100, y: 50), intersects: box))
+        precondition(!CaptureViewerAnnotationGeometry.segment(from: CGPoint(x: 0, y: 70), to: CGPoint(x: 100, y: 70), intersects: box))
+        precondition(CaptureViewerAnnotationGeometry.triangle([CGPoint(x: 0, y: 0), CGPoint(x: 200, y: 0), CGPoint(x: 100, y: 200)], intersects: box))
 
         print("Capture viewer layout tests passed")
     }

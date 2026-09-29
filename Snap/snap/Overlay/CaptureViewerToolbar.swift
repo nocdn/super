@@ -36,6 +36,21 @@ enum CaptureViewerTool: CaseIterable {
         }
     }
 
+    /// Name/shortcut pairs for the hover popover. The Arrow key covers both
+    /// of its styles.
+    var hints: [(title: String, shortcut: String)] {
+        guard self == .arrow else { return [(title, shortcut)] }
+        return CaptureViewerLineStyle.allCases.map { ($0.title, $0.shortcut) }
+    }
+
+    /// The tool a plain letter picks, and for Arrow the style it switches to.
+    static func forShortcut(_ key: String) -> (tool: CaptureViewerTool, style: CaptureViewerLineStyle?)? {
+        if let style = CaptureViewerLineStyle.allCases.first(where: { $0.shortcut == key }) {
+            return (.arrow, style)
+        }
+        return allCases.first { $0.shortcut == key }.map { ($0, nil) }
+    }
+
     /// Single-key shortcut, pressed with no modifiers while the viewer is key.
     var shortcut: String {
         switch self {
@@ -98,6 +113,12 @@ final class CaptureViewerToolbarLayer: CALayer {
             keyFrames.append(frame)
         }
         select(Self.defaultTool.flatMap { tools.firstIndex(of: $0) }, animated: false)
+        // Both the window's strip and the flight copy start on the saved style.
+        setSymbolName(
+            CaptureViewerArrowSettingsStore.shared.settings.style.symbolName,
+            for: .arrow,
+            animated: false
+        )
     }
 
     override init(layer: Any) {
@@ -192,6 +213,12 @@ final class CaptureViewerToolbarLayer: CALayer {
         applyKeyLayout(animated: animated)
     }
 
+    func setSymbolName(_ name: String, for tool: CaptureViewerTool, animated: Bool) {
+        guard let index = CaptureViewerTool.allCases.firstIndex(of: tool),
+              keyLayers.indices.contains(index) else { return }
+        keyLayers[index].setSymbolName(name, animated: animated)
+    }
+
     func setHoveredIndex(_ index: Int?) {
         for (keyIndex, key) in keyLayers.enumerated() {
             key.setHovered(keyIndex == index)
@@ -210,6 +237,7 @@ final class CaptureViewerToolKeyLayer: CALayer {
     private static let heldScale: CGFloat = 0.94
 
     let tool: CaptureViewerTool
+    private var symbolName: String
     private var radii: CaptureViewerLayout.CornerRadii
     private let scale: CGFloat
     private let fillLayer = CAShapeLayer()
@@ -223,6 +251,7 @@ final class CaptureViewerToolKeyLayer: CALayer {
 
     init(tool: CaptureViewerTool, radii: CaptureViewerLayout.CornerRadii, scale: CGFloat) {
         self.tool = tool
+        symbolName = tool.symbolName
         self.radii = radii
         self.scale = scale
         super.init()
@@ -245,6 +274,7 @@ final class CaptureViewerToolKeyLayer: CALayer {
             fatalError("Unexpected layer copy")
         }
         tool = key.tool
+        symbolName = key.symbolName
         radii = key.radii
         scale = key.scale
         super.init(layer: layer)
@@ -382,11 +412,27 @@ final class CaptureViewerToolKeyLayer: CALayer {
     }
 
     func updateAppearance(_ appearance: NSAppearance) {
-        let palette = CaptureViewerToolKeyPalette(appearance: appearance)
-        self.palette = palette
-        glyph = Self.glyph(for: tool, color: palette.glyph, scale: scale)
-        selectedGlyph = Self.glyph(for: tool, color: palette.selectedGlyph, scale: scale)
-        applyState(duration: nil)
+        palette = CaptureViewerToolKeyPalette(appearance: appearance)
+        refreshGlyphs(animated: false)
+    }
+
+    /// Lets a key show its tool's current variant, e.g. Arrow drawn as Line.
+    func setSymbolName(_ name: String, animated: Bool) {
+        guard symbolName != name else { return }
+        symbolName = name
+        refreshGlyphs(animated: animated)
+    }
+
+    private func refreshGlyphs(animated: Bool) {
+        guard let palette else { return }
+        glyph = Self.glyph(symbolName, title: tool.title, color: palette.glyph, scale: scale)
+        selectedGlyph = Self.glyph(
+            symbolName,
+            title: tool.title,
+            color: palette.selectedGlyph,
+            scale: scale
+        )
+        applyState(duration: animated ? 0.16 : nil)
     }
 
     func setSelected(_ selected: Bool, animated: Bool) {
@@ -431,15 +477,16 @@ final class CaptureViewerToolKeyLayer: CALayer {
     }
 
     private static func glyph(
-        for tool: CaptureViewerTool,
+        _ symbolName: String,
+        title: String,
         color: NSColor,
         scale: CGFloat
     ) -> CGImage? {
         let configuration = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
             .applying(NSImage.SymbolConfiguration(paletteColors: [color]))
         guard let symbol = NSImage(
-            systemSymbolName: tool.symbolName,
-            accessibilityDescription: tool.title
+            systemSymbolName: symbolName,
+            accessibilityDescription: title
         )?.withSymbolConfiguration(configuration) else { return nil }
         let size = symbol.size
         guard let rep = NSBitmapImageRep(
@@ -591,6 +638,12 @@ final class CaptureViewerToolbarView: NSView, NSPopoverDelegate {
             name: NSColor.systemColorsDidChangeNotification,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(arrowSettingsDidChange(_:)),
+            name: CaptureViewerArrowSettingsStore.didChangeNotification,
+            object: nil
+        )
     }
 
     @available(*, unavailable)
@@ -624,6 +677,14 @@ final class CaptureViewerToolbarView: NSView, NSPopoverDelegate {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         stripLayer.updateAppearance(effectiveAppearance)
+    }
+
+    @objc private func arrowSettingsDidChange(_ notification: Notification) {
+        stripLayer.setSymbolName(
+            CaptureViewerArrowSettingsStore.shared.settings.style.symbolName,
+            for: .arrow,
+            animated: true
+        )
     }
 
     /// Follows accent colour changes in System Settings.
@@ -734,6 +795,14 @@ final class CaptureViewerToolbarView: NSView, NSPopoverDelegate {
         optionsPopover = nil
     }
 
+    /// Picks `tool` as if its key had been pressed, without toggling it off.
+    func selectTool(_ tool: CaptureViewerTool) {
+        guard let index = CaptureViewerTool.allCases.firstIndex(of: tool),
+              index != stripLayer.selectedIndex else { return }
+        stripLayer.select(index, animated: true)
+        onSelectionChange?(tool)
+    }
+
     /// Escape: clears the chosen tool. Returns false when none was chosen.
     func clearSelection() -> Bool {
         guard stripLayer.selectedIndex != nil else { return false }
@@ -778,11 +847,17 @@ final class CaptureViewerToolbarView: NSView, NSPopoverDelegate {
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift, .function])
         guard modifiers.isEmpty,
               let characters = event.charactersIgnoringModifiers?.uppercased(),
-              let index = CaptureViewerTool.allCases.firstIndex(where: { $0.shortcut == characters }),
+              let match = CaptureViewerTool.forShortcut(characters),
+              let index = CaptureViewerTool.allCases.firstIndex(of: match.tool),
               stripLayer.keyLayers.indices.contains(index) else { return false }
         guard !event.isARepeat else { return true }
         toolPopover.dismiss()
         stripLayer.setHeldIndex(index)
+        // A and L both pick the Arrow tool; each also sets its own style, so
+        // while Arrow is chosen they switch between arrow and line.
+        if let style = match.style {
+            CaptureViewerArrowSettingsStore.shared.settings.style = style
+        }
         choose(index)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
             guard let self, self.trackedKeyIndex == nil else { return }
@@ -881,16 +956,17 @@ private final class CaptureViewerToolTip {
     /// quieter, so it reads as secondary.
     private static func text(for tool: CaptureViewerTool) -> NSAttributedString {
         let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
-        let text = NSMutableAttributedString(
-            string: tool.title,
-            attributes: [.font: font, .foregroundColor: NSColor.labelColor]
-        )
-        text.append(
-            NSAttributedString(
-                string: "  " + tool.shortcut,
+        let text = NSMutableAttributedString()
+        for (index, hint) in tool.hints.enumerated() {
+            text.append(NSAttributedString(
+                string: (index == 0 ? "" : "     ") + hint.title,
+                attributes: [.font: font, .foregroundColor: NSColor.labelColor]
+            ))
+            text.append(NSAttributedString(
+                string: "  " + hint.shortcut,
                 attributes: [.font: font, .foregroundColor: NSColor.secondaryLabelColor]
-            )
-        )
+            ))
+        }
         return text
     }
 }
