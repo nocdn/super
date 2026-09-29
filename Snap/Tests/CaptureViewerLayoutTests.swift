@@ -42,11 +42,54 @@ private enum CaptureViewerLayoutTests {
 
         // The first tool key's bottom-left corner is concentric with the
         // window's, and every key sits inside the padded bottom bar.
-        let keys = layout.toolButtonFrames
+        let keys = layout.toolButtonFrames(inWindowOfWidth: size.width)
         precondition(keys.first?.origin == CGPoint(x: 8, y: 8))
         precondition(layout.toolButtonCornerRadii(at: 0).bottomLeft + layout.padding == layout.windowCornerRadius)
         precondition(keys.allSatisfy { $0.maxY + layout.padding <= layout.bottomBarHeight })
-        precondition(layout.minimumWindowSize.width >= keys.last!.maxX + layout.padding)
+        // Selecting a key tightens its corners and the facing corners of its
+        // neighbours only, and never the outer keys' window corners.
+        let arrow = layout.toolButtonCornerRadii(at: 3, selectedIndex: 3)
+        let draw = layout.toolButtonCornerRadii(at: 2, selectedIndex: 3)
+        let text = layout.toolButtonCornerRadii(at: 4, selectedIndex: 3)
+        precondition(arrow == .init(topLeft: 6, topRight: 6, bottomRight: 6, bottomLeft: 6))
+        precondition(draw == .init(topLeft: 8, topRight: 6, bottomRight: 6, bottomLeft: 8))
+        precondition(text == .init(topLeft: 6, topRight: 8, bottomRight: 8, bottomLeft: 6))
+        precondition(layout.toolButtonCornerRadii(at: 5, selectedIndex: 3) == layout.toolButtonCornerRadii(at: 5))
+        precondition(layout.toolButtonCornerRadii(at: 0, selectedIndex: 0).bottomLeft == layout.concentricInnerCornerRadius)
+        let last = CaptureViewerLayout.toolButtonCount - 1
+        precondition(layout.toolButtonCornerRadii(at: last).bottomRight == layout.concentricInnerCornerRadius)
+        precondition(layout.toolButtonCornerRadii(at: last, selectedIndex: last).bottomRight == layout.concentricInnerCornerRadius)
+
+        // Keys widen the closer they are to the selected one, keep their
+        // height, and the row still fills the bar at every window width.
+        let selectedRow = layout.toolButtonFrames(inWindowOfWidth: size.width, selectedIndex: 3)
+        let widths = selectedRow.map(\.width)
+        precondition(widths[3] > widths[2] && widths[2] > widths[1] && widths[1] > widths[0])
+        precondition(abs(widths[2] - widths[4]) < 0.01 && abs(widths[0] - widths[6]) < 0.01)
+        precondition(selectedRow.allSatisfy { $0.height == keys[0].height })
+        precondition(abs(selectedRow.last!.maxX + layout.padding - size.width) < 0.01)
+        // The selected key grows around the centre it has with nothing
+        // selected; the end keys can only grow inwards.
+        let home = layout.toolButtonFrames(inWindowOfWidth: size.width)
+        for selected in 1..<(CaptureViewerLayout.toolButtonCount - 1) {
+            let row = layout.toolButtonFrames(inWindowOfWidth: size.width, selectedIndex: selected)
+            precondition(abs(row[selected].midX - home[selected].midX) < 0.01)
+            precondition(abs(row.last!.maxX + layout.padding - size.width) < 0.01)
+            precondition(zip(row, row.dropFirst()).allSatisfy { abs($1.minX - $0.maxX - CaptureViewerLayout.toolButtonSpacing) < 0.01 })
+        }
+        precondition(layout.toolButtonFrames(inWindowOfWidth: size.width, selectedIndex: 0)[0].minX == layout.padding)
+
+        for selected in 0..<CaptureViewerLayout.toolButtonCount {
+            let narrow = layout.toolButtonFrames(inWindowOfWidth: layout.minimumWindowSize.width, selectedIndex: selected)
+            precondition(narrow.allSatisfy { $0.width >= CaptureViewerLayout.minimumToolButtonWidth - 0.01 })
+            precondition(narrow.last!.maxX + layout.padding <= layout.minimumWindowSize.width + 0.01)
+        }
+
+        // The keys fill the bar: the last one ends `padding` from the right edge.
+        precondition(abs(keys.last!.maxX + layout.padding - size.width) < 0.01)
+        let narrowest = layout.toolButtonFrames(inWindowOfWidth: layout.minimumWindowSize.width)
+        precondition(narrowest.allSatisfy { $0.width >= CaptureViewerLayout.minimumToolButtonWidth })
+        precondition(layout.minimumWindowSize.width >= narrowest.last!.maxX + layout.padding)
 
         print("Capture viewer layout tests passed")
     }

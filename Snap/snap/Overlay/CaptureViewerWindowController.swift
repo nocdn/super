@@ -119,6 +119,9 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
         window.collectionBehavior.insert(.fullScreenPrimary)
         window.minSize = layout.minimumWindowSize
         window.delegate = self
+        window.onToolShortcut = { [weak viewerView] event in
+            viewerView?.handleToolShortcut(event) ?? false
+        }
         window.contentView = viewerView
         window.initialFirstResponder = viewerView.preferredFirstResponder
 
@@ -438,6 +441,19 @@ private final class CaptureViewerWindow: NSWindow {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 
+    /// Tool shortcuts are plain letters, so they are caught here before any
+    /// view (such as the video player) can claim them.
+    var onToolShortcut: ((NSEvent) -> Bool)?
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown,
+           !(firstResponder is NSTextView),
+           onToolShortcut?(event) == true {
+            return
+        }
+        super.sendEvent(event)
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if modifiers == .command {
@@ -531,6 +547,10 @@ private final class CaptureViewerContentView: NSView {
 
     override var mouseDownCanMoveWindow: Bool { true }
 
+    func handleToolShortcut(_ event: NSEvent) -> Bool {
+        toolbarView.handleToolShortcut(event)
+    }
+
     override func layout() {
         super.layout()
         let frame = viewerLayout.mediaFrame(inWindowOfSize: bounds.size)
@@ -538,7 +558,12 @@ private final class CaptureViewerContentView: NSView {
         mediaView.layer?.cornerRadius = viewerLayout.mediaCornerRadius(forMediaSize: frame.size)
         let scale = window?.backingScaleFactor ?? 2
         mediaView.layer?.borderWidth = 1 / max(1, scale)
-        toolbarView.setFrameOrigin(.zero)
+        toolbarView.frame = CGRect(
+            x: 0,
+            y: 0,
+            width: bounds.width,
+            height: viewerLayout.bottomBarHeight
+        )
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -872,6 +897,10 @@ private final class CaptureViewerTransitionView: NSView {
         trafficLightsLayer.opacity = geometry.backdropOpacity
         toolbarLayer.position = geometry.backdropFrame.origin
         toolbarLayer.opacity = geometry.backdropOpacity
+        toolbarLayer.layoutKeys(
+            forWindowWidth: geometry.backdropFrame.width,
+            allowsCompression: true
+        )
         shadowLayer.shadowPath = Self.roundedPath(
             geometry.backdropFrame,
             radius: geometry.backdropCornerRadius
@@ -945,6 +974,12 @@ private final class CaptureViewerTransitionView: NSView {
         toolbar.duration = duration
         toolbar.timingFunction = timing
         toolbarLayer.add(toolbar, forKey: "viewer-toolbar")
+        toolbarLayer.animateKeys(
+            fromWindowWidth: start.backdropFrame.width,
+            toWindowWidth: end.backdropFrame.width,
+            duration: duration,
+            timing: timing
+        )
 
         mediaLayer.add(
             Self.frameAnimation(

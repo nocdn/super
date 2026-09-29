@@ -15,11 +15,32 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
 
     // Tool keys in the bottom bar.
     static let toolButtonCount = 7
-    static let toolButtonWidth: CGFloat = 40
+    /// Keys share the bar's width evenly but never get narrower than this.
+    static let minimumToolButtonWidth: CGFloat = 40
     static let toolButtonSpacing: CGFloat = 6
     static let toolButtonCornerRadius: CGFloat = 8
-    static let toolStripWidth = CGFloat(toolButtonCount) * toolButtonWidth
+    static let selectedToolCornerReduction: CGFloat = 2
+    /// Extra width the selected key takes. Its neighbours take a share that
+    /// halves (roughly) with each step away, and the whole row compresses to
+    /// pay for it, so the keys farthest from the selection end up narrowest.
+    static let selectedToolWidthGrowth: CGFloat = 14
+    static let toolWidthFalloff: CGFloat = 0.45
+
+    static func toolWidthWeight(at index: Int, selectedIndex: Int) -> CGFloat {
+        pow(toolWidthFalloff, CGFloat(abs(index - selectedIndex)))
+    }
+
+    /// The most extra width any selection hands out, for the minimum size.
+    static var maximumToolWidthBonus: CGFloat {
+        (0..<toolButtonCount).map { selected in
+            (0..<toolButtonCount).reduce(0) { total, index in
+                total + selectedToolWidthGrowth * toolWidthWeight(at: index, selectedIndex: selected)
+            }
+        }.max() ?? 0
+    }
+    static let toolStripWidth = CGFloat(toolButtonCount) * minimumToolButtonWidth
         + CGFloat(toolButtonCount - 1) * toolButtonSpacing
+        + maximumToolWidthBonus
 
     /// Smallest media well. Keeps the traffic lights, the tool keys and a
     /// usable drag surface available for tiny captures.
@@ -153,30 +174,127 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
         var bottomLeft: CGFloat
     }
 
-    /// Tool key frames in window coordinates (origin bottom-left), inset by
-    /// the padding inside the bottom bar and left-aligned.
-    var toolButtonFrames: [CGRect] {
+    /// Tool key frames in window coordinates (origin bottom-left). The keys
+    /// fill the bottom bar, inset by the padding on every side.
+    ///
+    /// With a selection, the selected key widens symmetrically around the
+    /// centre it has when nothing is selected, and the keys on each side
+    /// share what is left of their side, wider the closer they are to it.
+    /// Only when a side cannot fit its keys does the selected key shift
+    /// inwards, as little as possible.
+    ///
+    /// `allowsCompression` lets keys shrink below the minimum width, so the
+    /// opening transition can scale them linearly with a still-small window.
+    func toolButtonFrames(
+        inWindowOfWidth windowWidth: CGFloat,
+        selectedIndex: Int? = nil,
+        allowsCompression: Bool = false
+    ) -> [CGRect] {
+        let count = Self.toolButtonCount
+        let spacing = Self.toolButtonSpacing
+        let minimumWidth = allowsCompression ? 0 : Self.minimumToolButtonWidth
         let height = max(0, bottomBarHeight - padding * 2)
-        return (0..<Self.toolButtonCount).map { index in
-            CGRect(
-                x: padding + CGFloat(index) * (Self.toolButtonWidth + Self.toolButtonSpacing),
-                y: padding,
-                width: Self.toolButtonWidth,
-                height: height
-            )
+        let available = windowWidth - padding * 2 - spacing * CGFloat(count - 1)
+        let evenWidth = max(minimumWidth, available / CGFloat(count))
+
+        func row(from startX: CGFloat, widths: [CGFloat]) -> [CGRect] {
+            var x = startX
+            return widths.map { width in
+                defer { x += width + spacing }
+                return CGRect(x: x, y: padding, width: width, height: height)
+            }
         }
+
+        guard let selectedIndex, (0..<count).contains(selectedIndex) else {
+            return row(from: padding, widths: Array(repeating: evenWidth, count: count))
+        }
+
+        let bonuses: [CGFloat] = (0..<count).map { index in
+            Self.selectedToolWidthGrowth
+                * Self.toolWidthWeight(at: index, selectedIndex: selectedIndex)
+        }
+        let sharedWidth = max(
+            minimumWidth,
+            (available - bonuses.reduce(0, +)) / CGFloat(count)
+        )
+        let selectedWidth = sharedWidth + bonuses[selectedIndex]
+        let leftIndices = Array(0..<selectedIndex)
+        let rightIndices = Array((selectedIndex + 1)..<count)
+
+        /// Narrowest a side can be while each key keeps its minimum width
+        /// plus its share of the bonus, including the gap to the selection.
+        func minimumSpan(_ indices: [Int]) -> CGFloat {
+            indices.reduce(0) { $0 + minimumWidth + bonuses[$1] + spacing }
+        }
+
+        let homeCenter = padding + CGFloat(selectedIndex) * (evenWidth + spacing) + evenWidth / 2
+        let lowestX = padding + minimumSpan(leftIndices)
+        let highestX = windowWidth - padding - minimumSpan(rightIndices) - selectedWidth
+        var selectedX = homeCenter - selectedWidth / 2
+        if leftIndices.isEmpty {
+            selectedX = padding
+        } else if rightIndices.isEmpty {
+            selectedX = windowWidth - padding - selectedWidth
+        } else {
+            selectedX = min(max(selectedX, lowestX), max(lowestX, highestX))
+        }
+
+        /// Splits `span` across `indices`, keeping their falloff bonuses.
+        func sideWidths(_ indices: [Int], span: CGFloat) -> [CGFloat] {
+            guard !indices.isEmpty else { return [] }
+            let keysWidth = span - spacing * CGFloat(indices.count - 1)
+            let bonusTotal = indices.reduce(0) { $0 + bonuses[$1] }
+            let base = max(0, (keysWidth - bonusTotal) / CGFloat(indices.count))
+            return indices.map { base + bonuses[$0] }
+        }
+
+        let leftWidths = sideWidths(leftIndices, span: selectedX - spacing - padding)
+        let rightStart = selectedX + selectedWidth + spacing
+        let rightWidths = sideWidths(rightIndices, span: windowWidth - padding - rightStart)
+        return row(from: padding, widths: leftWidths)
+            + [CGRect(x: selectedX, y: padding, width: selectedWidth, height: height)]
+            + row(from: rightStart, widths: rightWidths)
     }
 
     /// The first key sits `padding` in from the window's bottom-left corner,
     /// so that corner stays concentric with it: outer = inner + padding.
-    func toolButtonCornerRadii(at index: Int) -> CornerRadii {
+    ///
+    /// The selected key tightens all its corners by
+    /// `selectedToolCornerReduction`, and its neighbours tighten only the
+    /// corners that face it. The outer keys' window corners stay concentric.
+    func toolButtonCornerRadii(at index: Int, selectedIndex: Int? = nil) -> CornerRadii {
         let radius = Self.toolButtonCornerRadius
-        return CornerRadii(
+        let windowCornerRadius = max(radius, concentricInnerCornerRadius)
+        let isFirst = index == 0
+        let isLast = index == Self.toolButtonCount - 1
+        var radii = CornerRadii(
             topLeft: radius,
             topRight: radius,
-            bottomRight: radius,
-            bottomLeft: index == 0 ? max(radius, concentricInnerCornerRadius) : radius
+            bottomRight: isLast ? windowCornerRadius : radius,
+            bottomLeft: isFirst ? windowCornerRadius : radius
         )
+        guard let selectedIndex else { return radii }
+        let reduction = Self.selectedToolCornerReduction
+        func tighten(_ corner: inout CGFloat) { corner = max(0, corner - reduction) }
+        if index == selectedIndex {
+            tighten(&radii.topLeft)
+            tighten(&radii.topRight)
+            tighten(&radii.bottomRight)
+            tighten(&radii.bottomLeft)
+        } else if index == selectedIndex - 1 {
+            tighten(&radii.topRight)
+            tighten(&radii.bottomRight)
+        } else if index == selectedIndex + 1 {
+            tighten(&radii.topLeft)
+            tighten(&radii.bottomLeft)
+        }
+        if isFirst {
+            radii.bottomLeft = windowCornerRadius
+        }
+        if isLast {
+            radii.bottomRight = windowCornerRadius
+        }
+        return radii
     }
 
     /// Keeps the media filling its padded well while the user resizes.

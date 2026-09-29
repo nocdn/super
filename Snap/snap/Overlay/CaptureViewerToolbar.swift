@@ -26,13 +26,26 @@ enum CaptureViewerTool: CaseIterable {
 
     var symbolName: String {
         switch self {
-        case .select: return "cursorarrow"
+        case .select: return "pointer.arrow.ipad.rays"
         case .crop: return "crop"
         case .draw: return "scribble.variable"
         case .arrow: return "arrow.up.right"
-        case .text: return "textformat"
+        case .text: return "character.cursor.ibeam"
         case .shape: return "square.on.circle"
         case .highlight: return "highlighter"
+        }
+    }
+
+    /// Single-key shortcut, pressed with no modifiers while the viewer is key.
+    var shortcut: String {
+        switch self {
+        case .select: return "S"
+        case .crop: return "C"
+        case .draw: return "D"
+        case .arrow: return "A"
+        case .text: return "T"
+        case .shape: return "R"
+        case .highlight: return "H"
         }
     }
 
@@ -59,16 +72,17 @@ final class CaptureViewerToolbarLayer: CALayer {
     private(set) var keyLayers: [CaptureViewerToolKeyLayer] = []
     private var keyFrames: [CGRect] = []
     private(set) var selectedIndex: Int?
+    private var layout: CaptureViewerLayout?
+    private var windowWidth: CGFloat = 0
+    private var allowsCompression = false
 
     init(layout: CaptureViewerLayout, appearance: NSAppearance, scale: CGFloat) {
+        self.layout = layout
         super.init()
-        let frames = layout.toolButtonFrames
-        bounds = CGRect(
-            x: 0,
-            y: 0,
-            width: (frames.last?.maxX ?? 0) + layout.padding,
-            height: layout.bottomBarHeight
-        )
+        let windowWidth = layout.minimumWindowSize.width
+        self.windowWidth = windowWidth
+        let frames = layout.toolButtonFrames(inWindowOfWidth: windowWidth)
+        bounds = CGRect(x: 0, y: 0, width: windowWidth, height: layout.bottomBarHeight)
         contentsScale = scale
         let tools = CaptureViewerTool.allCases
         for (index, frame) in frames.enumerated() where index < tools.count {
@@ -77,7 +91,7 @@ final class CaptureViewerToolbarLayer: CALayer {
                 radii: layout.toolButtonCornerRadii(at: index),
                 scale: scale
             )
-            key.frame = frame
+            key.setKeyFrame(frame)
             key.updateAppearance(appearance)
             addSublayer(key)
             keyLayers.append(key)
@@ -99,10 +113,65 @@ final class CaptureViewerToolbarLayer: CALayer {
         keyLayers.forEach { $0.updateAppearance(appearance) }
     }
 
+    /// Spreads the keys across a window of `windowWidth`.
+    func layoutKeys(forWindowWidth windowWidth: CGFloat, allowsCompression: Bool = false) {
+        self.windowWidth = windowWidth
+        self.allowsCompression = allowsCompression
+        applyKeyLayout(animated: false)
+    }
+
+    /// Moves every key to its frame and corner shape for the current width
+    /// and selection, springing there when `animated`.
+    private func applyKeyLayout(animated: Bool) {
+        guard let layout else { return }
+        let frames = layout.toolButtonFrames(
+            inWindowOfWidth: windowWidth,
+            selectedIndex: selectedIndex,
+            allowsCompression: allowsCompression
+        )
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        bounds = CGRect(x: 0, y: 0, width: windowWidth, height: layout.bottomBarHeight)
+        CATransaction.commit()
+        for (index, (key, frame)) in zip(keyLayers, frames).enumerated() {
+            key.update(
+                frame: frame,
+                radii: layout.toolButtonCornerRadii(at: index, selectedIndex: selectedIndex),
+                animated: animated
+            )
+        }
+        keyFrames = frames
+    }
+
+    /// Grows the keys with a window whose width animates between the two
+    /// values. Key frames are linear in the window width, so animating each
+    /// one with the window's own curve keeps them locked to its edges.
+    func animateKeys(
+        fromWindowWidth startWidth: CGFloat,
+        toWindowWidth endWidth: CGFloat,
+        duration: CFTimeInterval,
+        timing: CAMediaTimingFunction
+    ) {
+        guard let layout else { return }
+        let startFrames = layout.toolButtonFrames(
+            inWindowOfWidth: startWidth,
+            selectedIndex: selectedIndex,
+            allowsCompression: true
+        )
+        layoutKeys(forWindowWidth: endWidth, allowsCompression: true)
+        for (key, (startFrame, endFrame)) in zip(keyLayers, zip(startFrames, keyFrames)) {
+            key.animateKeyFrame(from: startFrame, to: endFrame, duration: duration, timing: timing)
+        }
+    }
+
     /// Hit-tests against the resting frames so a key shrinking while it is
     /// held never changes which key is under the pointer.
     func keyIndex(at point: CGPoint) -> Int? {
         keyFrames.firstIndex { $0.contains(point) }
+    }
+
+    func keyFrame(at index: Int) -> CGRect? {
+        keyFrames.indices.contains(index) ? keyFrames[index] : nil
     }
 
     func keyContains(_ index: Int, point: CGPoint) -> Bool {
@@ -120,6 +189,7 @@ final class CaptureViewerToolbarLayer: CALayer {
         if let index {
             keyLayers[index].setSelected(true, animated: animated)
         }
+        applyKeyLayout(animated: animated)
     }
 
     func setHoveredIndex(_ index: Int?) {
@@ -140,7 +210,7 @@ final class CaptureViewerToolKeyLayer: CALayer {
     private static let heldScale: CGFloat = 0.94
 
     let tool: CaptureViewerTool
-    private let radii: CaptureViewerLayout.CornerRadii
+    private var radii: CaptureViewerLayout.CornerRadii
     private let scale: CGFloat
     private let fillLayer = CAShapeLayer()
     private let glyphLayer = CALayer()
@@ -158,7 +228,13 @@ final class CaptureViewerToolKeyLayer: CALayer {
         super.init()
         contentsScale = scale
         fillLayer.contentsScale = scale
+        // Both sublayers are pinned at the key's origin, so resizing the key
+        // only changes their bounds and the path; nothing needs re-centring.
+        fillLayer.anchorPoint = .zero
+        fillLayer.position = .zero
         addSublayer(fillLayer)
+        glyphLayer.anchorPoint = .zero
+        glyphLayer.position = .zero
         glyphLayer.contentsGravity = .center
         glyphLayer.contentsScale = scale
         addSublayer(glyphLayer)
@@ -183,10 +259,126 @@ final class CaptureViewerToolKeyLayer: CALayer {
         super.layoutSublayers()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        fillLayer.frame = bounds
+        fillLayer.bounds = bounds
         fillLayer.path = captureViewerRoundedPath(bounds, radii: radii)
-        glyphLayer.frame = bounds
+        glyphLayer.bounds = bounds
         CATransaction.commit()
+    }
+
+    /// Moves the key to `frame` with `radii`. When animated, it springs
+    /// there from wherever it currently is on screen, so quick successive
+    /// selections carry their momentum instead of jumping.
+    func update(
+        frame: CGRect,
+        radii newRadii: CaptureViewerLayout.CornerRadii,
+        animated: Bool
+    ) {
+        let targetBounds = CGRect(origin: .zero, size: frame.size)
+        let targetPosition = CGPoint(x: frame.midX, y: frame.midY)
+        guard targetBounds != bounds || targetPosition != position || newRadii != radii else {
+            return
+        }
+        let fromBounds = presentation()?.bounds ?? bounds
+        let fromPosition = presentation()?.position ?? position
+        let fromPath = fillLayer.presentation()?.path ?? fillLayer.path
+        let fromGlyphBounds = glyphLayer.presentation()?.bounds ?? glyphLayer.bounds
+        radii = newRadii
+        setKeyFrame(frame)
+        guard animated,
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+
+        func spring(_ keyPath: String, _ from: Any?, _ to: Any?) -> CASpringAnimation {
+            let spring = CASpringAnimation(perceptualDuration: 0.25, bounce: 0.38)
+            spring.keyPath = keyPath
+            spring.fromValue = from
+            spring.toValue = to
+            spring.duration = spring.settlingDuration
+            return spring
+        }
+        add(
+            spring(#keyPath(CALayer.bounds), NSValue(rect: fromBounds), NSValue(rect: bounds)),
+            forKey: "tool-key-spring-bounds"
+        )
+        add(
+            spring(
+                #keyPath(CALayer.position),
+                NSValue(point: fromPosition),
+                NSValue(point: position)
+            ),
+            forKey: "tool-key-spring-position"
+        )
+        fillLayer.add(
+            spring("path", fromPath, fillLayer.path),
+            forKey: "tool-key-spring-path"
+        )
+        glyphLayer.add(
+            spring(
+                #keyPath(CALayer.bounds),
+                NSValue(rect: fromGlyphBounds),
+                NSValue(rect: glyphLayer.bounds)
+            ),
+            forKey: "tool-key-spring-glyph"
+        )
+    }
+
+    /// Sets the resting frame without disturbing the held-down scale.
+    func setKeyFrame(_ frame: CGRect) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        bounds = CGRect(origin: .zero, size: frame.size)
+        position = CGPoint(x: frame.midX, y: frame.midY)
+        CATransaction.commit()
+        layoutIfNeeded()
+    }
+
+    func animateKeyFrame(
+        from startFrame: CGRect,
+        to endFrame: CGRect,
+        duration: CFTimeInterval,
+        timing: CAMediaTimingFunction
+    ) {
+        func animation(_ keyPath: String, _ from: Any, _ to: Any) -> CABasicAnimation {
+            let animation = CABasicAnimation(keyPath: keyPath)
+            animation.fromValue = from
+            animation.toValue = to
+            animation.duration = duration
+            animation.timingFunction = timing
+            return animation
+        }
+        let startBounds = CGRect(origin: .zero, size: startFrame.size)
+        let endBounds = CGRect(origin: .zero, size: endFrame.size)
+        let group = CAAnimationGroup()
+        group.animations = [
+            animation(
+                #keyPath(CALayer.bounds),
+                NSValue(rect: startBounds),
+                NSValue(rect: endBounds)
+            ),
+            animation(
+                #keyPath(CALayer.position),
+                NSValue(point: CGPoint(x: startFrame.midX, y: startFrame.midY)),
+                NSValue(point: CGPoint(x: endFrame.midX, y: endFrame.midY))
+            ),
+        ]
+        group.duration = duration
+        group.timingFunction = timing
+        add(group, forKey: "tool-key-frame")
+        fillLayer.add(
+            animation(
+                "path",
+                captureViewerRoundedPath(startBounds, radii: radii),
+                captureViewerRoundedPath(endBounds, radii: radii)
+            ),
+            forKey: "tool-key-path"
+        )
+        glyphLayer.add(
+            animation(
+                #keyPath(CALayer.bounds),
+                NSValue(rect: startBounds),
+                NSValue(rect: endBounds)
+            ),
+            forKey: "tool-key-glyph"
+        )
     }
 
     func updateAppearance(_ appearance: NSAppearance) {
@@ -357,6 +549,9 @@ func captureViewerRoundedPath(
 final class CaptureViewerToolbarView: NSView {
     private let stripLayer: CaptureViewerToolbarLayer
     private var trackedKeyIndex: Int?
+    private let toolPopover = CaptureViewerToolTip()
+    /// A clicked key keeps its tooltip hidden until the pointer moves on.
+    private var toolTipSuppressedIndex: Int?
 
     init(layout: CaptureViewerLayout, scale: CGFloat) {
         stripLayer = CaptureViewerToolbarLayer(
@@ -388,11 +583,23 @@ final class CaptureViewerToolbarView: NSView {
     override var isFlipped: Bool { false }
     override var mouseDownCanMoveWindow: Bool { false }
 
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        stripLayer.layoutKeys(forWindowWidth: newSize.width)
+    }
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         stripLayer.updateAppearance(effectiveAppearance)
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            toolPopover.dismiss()
+        }
     }
 
     override func viewDidMoveToWindow() {
@@ -429,6 +636,8 @@ final class CaptureViewerToolbarView: NSView {
     override func mouseMoved(with event: NSEvent) { updateHover(with: event) }
 
     override func mouseExited(with event: NSEvent) {
+        toolTipSuppressedIndex = nil
+        toolPopover.hover(over: nil, of: self)
         guard trackedKeyIndex == nil else { return }
         stripLayer.setHoveredIndex(nil)
     }
@@ -439,6 +648,8 @@ final class CaptureViewerToolbarView: NSView {
         let point = convert(event.locationInWindow, from: nil)
         guard let index = stripLayer.keyIndex(at: point) else { return }
         trackedKeyIndex = index
+        toolTipSuppressedIndex = index
+        toolPopover.dismiss()
         stripLayer.setHeldIndex(index)
     }
 
@@ -465,6 +676,139 @@ final class CaptureViewerToolbarView: NSView {
     private func updateHover(with event: NSEvent) {
         guard trackedKeyIndex == nil else { return }
         let point = convert(event.locationInWindow, from: nil)
-        stripLayer.setHoveredIndex(stripLayer.keyIndex(at: point))
+        let index = stripLayer.keyIndex(at: point)
+        stripLayer.setHoveredIndex(index)
+        if index != toolTipSuppressedIndex {
+            toolTipSuppressedIndex = nil
+        }
+        let toolTipIndex = index == toolTipSuppressedIndex ? nil : index
+        toolPopover.hover(
+            over: toolTipIndex.flatMap { index in
+                stripLayer.keyFrame(at: index).map { (CaptureViewerTool.allCases[index], $0) }
+            },
+            of: self
+        )
+    }
+
+    /// Picks the tool for a plain letter key, the same as clicking its key:
+    /// it selects the tool, or clears it if it is already selected.
+    func handleToolShortcut(_ event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift, .function])
+        guard modifiers.isEmpty,
+              let characters = event.charactersIgnoringModifiers?.uppercased(),
+              let index = CaptureViewerTool.allCases.firstIndex(where: { $0.shortcut == characters }),
+              stripLayer.keyLayers.indices.contains(index) else { return false }
+        guard !event.isARepeat else { return true }
+        toolPopover.dismiss()
+        stripLayer.setHeldIndex(index)
+        stripLayer.select(index == stripLayer.selectedIndex ? nil : index, animated: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self, self.trackedKeyIndex == nil else { return }
+            self.stripLayer.setHeldIndex(nil)
+        }
+        return true
+    }
+}
+
+// MARK: - Tooltip
+
+/// A native popover naming the hovered tool with its shortcut beside it.
+/// It waits a moment before first appearing, then follows the pointer from
+/// key to key straight away, like system tooltips do.
+@MainActor
+private final class CaptureViewerToolTip {
+    private static let showDelay: TimeInterval = 0.5
+    private static let hideGrace: TimeInterval = 0.15
+
+    private let popover = NSPopover()
+    private let controller = NSViewController()
+    private let label = NSTextField(labelWithString: "")
+    private var pendingShow: DispatchWorkItem?
+    private var pendingHide: DispatchWorkItem?
+    private var shownTool: CaptureViewerTool?
+
+    init() {
+        let container = NSView()
+        label.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 10),
+            label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
+            label.topAnchor.constraint(equalTo: container.topAnchor, constant: 6),
+            label.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -6),
+        ])
+        controller.view = container
+        popover.contentViewController = controller
+        popover.behavior = .applicationDefined
+        popover.animates = true
+    }
+
+    /// `target` is the hovered tool and its key frame in `view`, or `nil`
+    /// when the pointer is not over a key.
+    func hover(over target: (tool: CaptureViewerTool, frame: CGRect)?, of view: NSView) {
+        guard let target else {
+            pendingShow?.cancel()
+            pendingShow = nil
+            guard popover.isShown, pendingHide == nil else { return }
+            let hide = DispatchWorkItem { [weak self] in self?.dismiss() }
+            pendingHide = hide
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.hideGrace, execute: hide)
+            return
+        }
+        pendingHide?.cancel()
+        pendingHide = nil
+        if popover.isShown {
+            show(target.tool, at: target.frame, of: view)
+            return
+        }
+        pendingShow?.cancel()
+        let show = DispatchWorkItem { [weak self, weak view] in
+            guard let self, let view, view.window != nil else { return }
+            self.pendingShow = nil
+            self.show(target.tool, at: target.frame, of: view)
+        }
+        pendingShow = show
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.showDelay, execute: show)
+    }
+
+    func dismiss() {
+        pendingShow?.cancel()
+        pendingShow = nil
+        pendingHide?.cancel()
+        pendingHide = nil
+        shownTool = nil
+        if popover.isShown {
+            popover.close()
+        }
+    }
+
+    private func show(_ tool: CaptureViewerTool, at frame: CGRect, of view: NSView) {
+        if shownTool != tool {
+            shownTool = tool
+            label.attributedStringValue = Self.text(for: tool)
+            controller.preferredContentSize = controller.view.fittingSize
+        }
+        if popover.isShown {
+            popover.positioningRect = frame
+        } else {
+            popover.show(relativeTo: frame, of: view, preferredEdge: .maxY)
+        }
+    }
+
+    /// Title and shortcut share one font; only the shortcut's colour is
+    /// quieter, so it reads as secondary.
+    private static func text(for tool: CaptureViewerTool) -> NSAttributedString {
+        let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        let text = NSMutableAttributedString(
+            string: tool.title,
+            attributes: [.font: font, .foregroundColor: NSColor.labelColor]
+        )
+        text.append(
+            NSAttributedString(
+                string: "  " + tool.shortcut,
+                attributes: [.font: font, .foregroundColor: NSColor.secondaryLabelColor]
+            )
+        )
+        return text
     }
 }
