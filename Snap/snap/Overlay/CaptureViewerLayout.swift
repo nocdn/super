@@ -70,6 +70,16 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
         self.padding = padding
     }
 
+    /// The same window chrome around media of another size, e.g. a crop.
+    func withNaturalMediaSize(_ size: CGSize) -> CaptureViewerLayout {
+        CaptureViewerLayout(
+            windowCornerRadius: windowCornerRadius,
+            titlebarHeight: titlebarHeight,
+            naturalMediaSize: size,
+            padding: padding
+        )
+    }
+
     /// Radius for anything inset `padding` from a window corner, so the two
     /// stay concentric: the window radius minus the padding between them.
     var concentricInnerCornerRadius: CGFloat { max(0, windowCornerRadius - padding) }

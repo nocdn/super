@@ -152,6 +152,43 @@ private enum CaptureViewerLayoutTests {
         precondition(CaptureViewerAnnotationGeometry.snappedRotation(70 * degree) == 70 * degree)
         precondition(CaptureViewerAnnotationGeometry.shapePath(.triangle, in: CGRect(x: 0, y: 0, width: 10, height: 8)).boundingBoxOfPath == CGRect(x: 0, y: 0, width: 10, height: 8))
 
+        // Crop: aspect fitting, resizing within the image, and moving.
+        let media = CGSize(width: 200, height: 100)
+        let square = CaptureViewerCropGeometry.fitted(ratio: 1, inside: CaptureViewerCropGeometry.full, mediaSize: media)
+        precondition(square == CGRect(x: 0.25, y: 0, width: 0.5, height: 1))
+        let dragged = CaptureViewerCropGeometry.resized(
+            CaptureViewerCropGeometry.full,
+            handle: CaptureViewerCropHandle(x: 1, y: 1),
+            to: CGPoint(x: 1.4, y: 0.5),
+            ratio: nil,
+            minimumSize: 10,
+            mediaSize: media
+        )
+        precondition(dragged == CGRect(x: 0, y: 0, width: 1, height: 0.5))
+        let tiny = CaptureViewerCropGeometry.resized(
+            CaptureViewerCropGeometry.full,
+            handle: CaptureViewerCropHandle(x: -1, y: 0),
+            to: CGPoint(x: 1, y: 0.5),
+            ratio: nil,
+            minimumSize: 10,
+            mediaSize: media
+        )
+        precondition(abs(tiny.width - 0.05) < 0.0001 && abs(tiny.maxX - 1) < 0.0001)
+        let squareCorner = CaptureViewerCropGeometry.corner(
+            from: .zero,
+            to: CGPoint(x: 80, y: 30),
+            ratio: 1,
+            minimumSize: 10,
+            bounds: CGRect(origin: .zero, size: media)
+        )
+        precondition(squareCorner == CGRect(x: 0, y: 0, width: 80, height: 80))
+        precondition(CaptureViewerCropGeometry.moved(square, by: CGPoint(x: 0.5, y: 0.2)) == CGRect(x: 0.5, y: 0, width: 0.5, height: 1))
+
+        // Drawings keep their points inside their box.
+        let freehand = CaptureViewerAnnotationGeometry.freehandBox(for: [CGPoint(x: 2, y: 4), CGPoint(x: 6, y: 4), CGPoint(x: 4, y: 8)])
+        precondition(freehand.box == CGRect(x: 2, y: 4, width: 4, height: 4))
+        precondition(freehand.local == [CGPoint(x: 0, y: 0), CGPoint(x: 1, y: 0), CGPoint(x: 0.5, y: 1)])
+
         print("Capture viewer layout tests passed")
     }
 }

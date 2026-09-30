@@ -84,7 +84,7 @@ nonisolated enum CaptureViewerShapeKind: String, CaseIterable, Sendable {
 }
 
 nonisolated enum CaptureViewerAnnotationKind: String, Sendable {
-    case arrow, line, rectangle, roundedRectangle, oval, triangle, text
+    case arrow, line, rectangle, roundedRectangle, oval, triangle, text, freehand
 
     init(_ style: CaptureViewerLineStyle) {
         self = style == .arrow ? .arrow : .line
@@ -104,6 +104,7 @@ nonisolated enum CaptureViewerAnnotationKind: String, Sendable {
         case .arrow: return "Arrow"
         case .line: return "Line"
         case .text: return "Text"
+        case .freehand: return "Drawing"
         default: return CaptureViewerShapeKind(self)?.title ?? "Shape"
         }
     }
@@ -154,8 +155,12 @@ nonisolated struct CaptureViewerAnnotation: Equatable, Sendable {
     var isBold = false
     /// Text only: when set, the text sits in a rounded rectangle of this colour.
     var textBackground: CaptureViewerAnnotationColor? = nil
-    /// Shapes and text turn about their centre; radians, anticlockwise.
+    /// Shapes, text and drawings turn about their centre; radians, anticlockwise.
     var rotation: CGFloat = 0
+    /// Drawings only: the stroke's points in unit coordinates of the box
+    /// from `start` to `end`, so moving, resizing and rotating it work like
+    /// a shape's.
+    var points: [CGPoint] = []
 
     var resolvedHead: (length: CGFloat, halfWidth: CGFloat) {
         let standard = CaptureViewerAnnotationGeometry.defaultHead(forThickness: thickness)
@@ -319,6 +324,45 @@ nonisolated enum CaptureViewerAnnotationGeometry {
         default:
             return CGPath(rect: box, transform: nil)
         }
+    }
+
+    /// A drawing's box and its points inside it, from points in any space.
+    /// A flat stroke keeps a zero-size side, with its points on its edge.
+    static func freehandBox(for points: [CGPoint]) -> (box: CGRect, local: [CGPoint]) {
+        guard let first = points.first else { return (.zero, []) }
+        var box = CGRect(origin: first, size: .zero)
+        for point in points.dropFirst() {
+            box = box.union(CGRect(origin: point, size: .zero))
+        }
+        let local = points.map { point in
+            CGPoint(
+                x: box.width > 0 ? (point.x - box.minX) / box.width : 0.5,
+                y: box.height > 0 ? (point.y - box.minY) / box.height : 0.5
+            )
+        }
+        return (box, local)
+    }
+
+    /// A smooth path through `points`: straight to the first midpoint, then
+    /// curves through each midpoint with the points as controls.
+    static func smoothPath(through points: [CGPoint]) -> CGPath {
+        let path = CGMutablePath()
+        guard let first = points.first else { return path }
+        path.move(to: first)
+        guard points.count > 2 else {
+            path.addLine(to: points.count == 2 ? points[1] : first)
+            return path
+        }
+        for index in 1..<(points.count - 1) {
+            let control = points[index]
+            let next = points[index + 1]
+            path.addQuadCurve(
+                to: CGPoint(x: (control.x + next.x) / 2, y: (control.y + next.y) / 2),
+                control: control
+            )
+        }
+        path.addLine(to: points[points.count - 1])
+        return path
     }
 
     /// Rotation lands on the nearest 45° when within `threshold` of it, so

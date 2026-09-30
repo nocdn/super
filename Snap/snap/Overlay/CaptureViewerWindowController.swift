@@ -110,6 +110,9 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
     private var handoffLink: CADisplayLink?
     private var handoffStart: CFTimeInterval = 0
     private var handoffDuration: CFTimeInterval = 0
+    /// The applied crop and the media's length, for the top bar's details.
+    private var cropRect = CaptureViewerCropGeometry.full
+    private var duration: TimeInterval?
 
     private init(media: CaptureViewerMedia, screen: NSScreen) {
         self.media = media
@@ -163,6 +166,11 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
         }
         window.onSpace = { [weak viewerView] isDown in
             viewerView?.setPanOverride(isDown) ?? false
+        }
+        viewerView.onCropChange = { [weak self] rect in
+            guard let self else { return }
+            self.cropRect = rect
+            self.showInfo(duration: self.duration)
         }
         window.onEscape = { [weak viewerView, weak window] in
             guard viewerView?.clearToolSelection() != true else { return }
@@ -369,10 +377,15 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
     }
 
     private func showInfo(duration: TimeInterval?) {
+        self.duration = duration
+        let pixelSize = CGSize(
+            width: (media.pixelSize.width * cropRect.width).rounded(),
+            height: (media.pixelSize.height * cropRect.height).rounded()
+        )
         viewerView.setInfo(
             title: media.title,
             details: CaptureViewerInfo.details(
-                pixelSize: media.pixelSize,
+                pixelSize: pixelSize,
                 duration: duration,
                 format: media.fileURL?.pathExtension,
                 byteCount: media.byteCount
@@ -483,11 +496,11 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
 
     func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
         guard !sender.styleMask.contains(.fullScreen) else { return frameSize }
-        return layout.constrainedWindowSize(from: sender.frame.size, proposed: frameSize)
+        return viewerView.viewerLayout.constrainedWindowSize(from: sender.frame.size, proposed: frameSize)
     }
 
     func windowWillUseStandardFrame(_ window: NSWindow, defaultFrame newFrame: NSRect) -> NSRect {
-        let size = layout.initialWindowSize(fitting: newFrame.size)
+        let size = viewerView.viewerLayout.initialWindowSize(fitting: newFrame.size)
         let current = window.frame
         let origin = CGPoint(
             x: min(max(current.midX - size.width / 2, newFrame.minX), newFrame.maxX - size.width),
@@ -613,15 +626,47 @@ private final class CaptureViewerWindow: NSWindow {
 
 @MainActor
 private final class CaptureViewerContentView: NSView {
-    private let viewerLayout: CaptureViewerLayout
+    /// Follows the crop: the window keeps the shape of what it shows.
+    private(set) var viewerLayout: CaptureViewerLayout
+    private let fullMediaSize: CGSize
+    /// Clips the media to the rounded well, and to the crop for media that
+    /// can't show part of itself (animated images).
+    private let mediaClipView = NSView()
     private let mediaView: NSView
+    private let cropView = CaptureViewerCropView()
+    /// The applied crop, what it was when the Crop tool opened, and the part
+    /// of the image the well shows right now (all of it while cropping).
+    private var appliedCrop = CaptureViewerCropGeometry.full
+    private var cropAtToolStart = CaptureViewerCropGeometry.full
+    private var shownRect = CaptureViewerCropGeometry.full
+    private var cropAspect = CaptureViewerCropAspect.free
+    private var shownRectTransition: (
+        link: CADisplayLink,
+        startTime: CFTimeInterval?,
+        fromRect: CGRect,
+        toRect: CGRect,
+        fromFrame: CGRect?,
+        toFrame: CGRect?
+    )?
+    /// Options asked for while the window animates to a new size, shown
+    /// once it lands (a popover opening mid-resize holds the window back).
+    private var deferredOptionsTool: CaptureViewerTool?
+    var onCropChange: ((CGRect) -> Void)?
     private let toolbarView: CaptureViewerToolbarView
     private let titlebarDragView = CaptureViewerTitlebarDragView()
     private let annotationView: CaptureViewerAnnotationView
     private lazy var toolOptions: [CaptureViewerTool: CaptureViewerOptionsController] = [
+        .draw: .draw(),
         .arrow: .arrow(),
         .shape: .shape(),
         .text: .text(),
+        .crop: .crop(
+            aspect: { [weak self] in self?.cropAspect ?? .free },
+            setAspect: { [weak self] in self?.setCropAspect($0) },
+            canReset: { [weak self] in self?.cropView.cropRect != CaptureViewerCropGeometry.full },
+            reset: { [weak self] in self?.resetCrop() },
+            done: { [weak self] in self?.toolbarView.selectTool(.select) }
+        ),
     ]
     private let player: AVPlayer?
     private let playerCoverView: NSImageView?
@@ -631,6 +676,7 @@ private final class CaptureViewerContentView: NSView {
 
     init(media: CaptureViewerMedia, layout: CaptureViewerLayout, scale: CGFloat) {
         self.viewerLayout = layout
+        fullMediaSize = layout.naturalMediaSize
         toolbarView = CaptureViewerToolbarView(layout: layout, scale: scale)
         annotationView = CaptureViewerAnnotationView(naturalMediaSize: layout.naturalMediaSize)
         switch media {
@@ -674,54 +720,309 @@ private final class CaptureViewerContentView: NSView {
 
         mediaView.wantsLayer = true
         mediaView.layer?.masksToBounds = true
-        mediaView.layer?.borderWidth = 1
-        addSubview(mediaView)
+        mediaClipView.wantsLayer = true
+        mediaClipView.layer?.masksToBounds = true
+        mediaClipView.layer?.borderWidth = 1
+        mediaClipView.addSubview(mediaView)
+        addSubview(mediaClipView)
         addSubview(annotationView)
+        cropView.isHidden = true
+        cropView.alphaValue = 0
+        addSubview(cropView)
         addSubview(toolbarView)
         addSubview(titlebarDragView)
         updateMediaBorderColor()
         observePlayback()
 
         annotationView.gestureTarget = mediaView
-        annotationView.contentFrameProvider = { [weak mediaView] in
-            guard let mediaView else { return .zero }
-            return (mediaView as? CaptureViewerImageView)?.imageFrame ?? mediaView.bounds
+        annotationView.contentFrameProvider = { [weak self] in self?.imageFrame ?? .zero }
+        (mediaView as? CaptureViewerImageView)?.onImageFrameChange = { [weak self] in
+            self?.annotationView.contentFrameDidChange()
+            self?.cropView.imageFrameDidChange()
         }
-        (mediaView as? CaptureViewerImageView)?.onImageFrameChange = { [weak annotationView] in
-            annotationView?.contentFrameDidChange()
+        cropView.gestureTarget = mediaView
+        cropView.mediaSize = fullMediaSize
+        cropView.imageFrameProvider = { [weak self] in self?.imageFrame ?? .zero }
+        cropView.onChange = { [weak self] _ in self?.toolOptions[.crop]?.refresh() }
+        cropView.onCommit = { [weak self] in self?.toolbarView.selectTool(.select) }
+        if case .video = media {
+            // The player's own controls would be cropped away with the frame.
+            toolbarView.setEnabled(false, for: .crop)
+        }
+        annotationView.onSelectionChange = { [weak self] tools in
+            self?.selectionFocusDidChange(tools)
         }
         annotationView.activeTool = toolbarView.selectedTool
         annotationView.onRequestSelectTool = { [weak toolbarView] in
             toolbarView?.selectTool(.select)
         }
-        annotationView.onRequestOptions = { [weak self] in
-            self?.showOptionsForSelectedTool()
+        annotationView.onRequestOptions = { [weak self] tool in
+            self?.showOptions(for: tool)
         }
         annotationView.onDismissOptions = { [weak toolbarView] in
             toolbarView?.closeOptions()
         }
-        toolbarView.toolsWithOptions = [.arrow, .shape, .text]
+        toolbarView.toolsWithOptions = [.crop, .draw, .arrow, .shape, .text]
         toolbarView.onSelectionChange = { [weak self] tool in
             self?.toolSelectionDidChange(tool)
         }
     }
 
-    /// Picking markup up with its own tool brings back that tool's options,
-    /// if they were closed, so the pick can be restyled straight away.
-    private func showOptionsForSelectedTool() {
-        guard let tool = toolbarView.selectedTool,
-              let options = toolOptions[tool],
-              !toolbarView.isShowingOptions(for: tool) else { return }
+    /// Opens a tool's options (if not already open), for markup picked up
+    /// or clicked again, or a tool starting to draw.
+    private func showOptions(for tool: CaptureViewerTool) {
+        guard let options = toolOptions[tool], !toolbarView.isShowingOptions(for: tool) else { return }
+        guard !isResizingWindow else {
+            deferredOptionsTool = tool
+            return
+        }
         toolbarView.showOptions(options, for: tool)
     }
 
+    private var isResizingWindow: Bool {
+        guard let transition = shownRectTransition, let toFrame = transition.toFrame else { return false }
+        return toFrame != transition.fromFrame
+    }
+
+    /// In Select (or no tool), options opened for picked-up markup close
+    /// once nothing they style is selected.
+    private func selectionFocusDidChange(_ tools: Set<CaptureViewerTool>) {
+        guard toolbarView.selectedTool == .select || toolbarView.selectedTool == nil,
+              let shown = toolbarView.shownOptionsTool,
+              !tools.contains(shown) else { return }
+        toolbarView.closeOptions()
+    }
+
     private func toolSelectionDidChange(_ tool: CaptureViewerTool?) {
+        let wasCropping = annotationView.activeTool == .crop
         annotationView.activeTool = tool
-        if let tool, let options = toolOptions[tool] {
-            toolbarView.showOptions(options, for: tool)
+        if tool == .crop, !wasCropping {
+            beginCropping()
+        } else if tool != .crop, wasCropping {
+            finishCropping()
+        }
+        if let tool, toolOptions[tool] != nil {
+            showOptions(for: tool)
         } else {
+            deferredOptionsTool = nil
             toolbarView.closeOptions()
         }
+    }
+
+    // MARK: Crop
+
+    /// Where the whole image is drawn, in the media well's coordinates.
+    private var imageFrame: CGRect {
+        if let imageView = mediaView as? CaptureViewerImageView {
+            return imageView.imageFrame
+        }
+        return CaptureViewerCropGeometry.imageFrame(showing: shownRect, in: mediaClipView.bounds)
+    }
+
+    /// Shows the whole image under the crop frame.
+    private func beginCropping() {
+        cropAtToolStart = appliedCrop
+        cropView.setCropRect(appliedCrop, animated: false)
+        cropView.aspectRatio = cropAspect.ratio(mediaSize: fullMediaSize, current: appliedCrop)
+        annotationView.unitBounds = CaptureViewerCropGeometry.full
+        setCropViewVisible(true)
+        transition(to: CaptureViewerCropGeometry.full)
+        toolOptions[.crop]?.refresh()
+    }
+
+    /// Leaving the tool applies the crop.
+    private func finishCropping() {
+        setCropViewVisible(false)
+        let crop = cropView.cropRect
+        if crop != appliedCrop {
+            applyCrop(crop)
+        } else {
+            annotationView.unitBounds = appliedCrop
+            transition(to: appliedCrop)
+        }
+    }
+
+    /// Sets the crop as one undoable step. While cropping it just moves the
+    /// frame; otherwise the window reshapes around the new crop.
+    private func applyCrop(_ crop: CGRect) {
+        let previous = appliedCrop
+        appliedCrop = crop
+        undoManager?.registerUndo(withTarget: self) { $0.applyCrop(previous) }
+        undoManager?.setActionName("Crop")
+        onCropChange?(crop)
+        if annotationView.activeTool == .crop {
+            cropView.setCropRect(crop, animated: true)
+            toolOptions[.crop]?.refresh()
+        } else {
+            annotationView.unitBounds = crop
+            transition(to: crop)
+        }
+    }
+
+    /// Escape while cropping puts the crop back as the tool found it.
+    private func cancelCropping() {
+        cropView.setCropRect(cropAtToolStart, animated: false)
+    }
+
+    private func setCropAspect(_ aspect: CaptureViewerCropAspect) {
+        cropAspect = aspect
+        let ratio = aspect.ratio(mediaSize: fullMediaSize, current: cropView.cropRect)
+        cropView.aspectRatio = ratio
+        if let ratio {
+            cropView.setCropRect(
+                CaptureViewerCropGeometry.fitted(ratio: ratio, inside: cropView.cropRect, mediaSize: fullMediaSize),
+                animated: true
+            )
+        }
+        toolOptions[.crop]?.refresh()
+    }
+
+    private func resetCrop() {
+        cropAspect = .free
+        cropView.aspectRatio = nil
+        cropView.setCropRect(CaptureViewerCropGeometry.full, animated: true)
+        toolOptions[.crop]?.refresh()
+    }
+
+    private func setCropViewVisible(_ visible: Bool) {
+        if visible {
+            cropView.isHidden = false
+        }
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = reduceMotion ? 0 : (visible ? 0.22 : 0.18)
+            cropView.animator().alphaValue = visible ? 1 : 0
+        } completionHandler: { [weak self] in
+            guard let self, !visible, self.annotationView.activeTool != .crop else { return }
+            self.cropView.isHidden = true
+        }
+    }
+
+    /// Glides the well to show `target` (unit rect of the image). The window
+    /// reshapes to fit, placed so the image stays where it is on screen, as
+    /// far as the screen allows.
+    private func transition(to target: CGRect) {
+        stopTransition()
+        // Nothing to reshape when the well already shows `target`.
+        guard target != shownRect else { return }
+        let fromFrame = window?.frame
+        let toFrame = targetWindowFrame(showing: target)
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, window != nil else {
+            applyShownRect(target, windowFrame: toFrame)
+            return
+        }
+        if let toFrame, toFrame != fromFrame {
+            toolbarView.dismissPopoversImmediately()
+        }
+        let link = displayLink(target: self, selector: #selector(transitionLinkDidFire(_:)))
+        DisplayLinkSetup.install(link)
+        shownRectTransition = (link, nil, shownRect, target, fromFrame, toFrame)
+    }
+
+    @objc private func transitionLinkDidFire(_ link: CADisplayLink) {
+        guard var transition = shownRectTransition else { return }
+        let startTime = transition.startTime ?? link.timestamp
+        transition.startTime = startTime
+        shownRectTransition = transition
+        let duration: CFTimeInterval = 0.42
+        let progress = min(1, (link.timestamp - startTime) / duration)
+        // Quick to start, settling gently.
+        let eased = CGFloat(1 - pow(1 - progress, 4))
+        var frame: CGRect?
+        if let from = transition.fromFrame, let to = transition.toFrame {
+            let step = CaptureViewerCropGeometry.interpolate(from, to, eased)
+            frame = CGRect(
+                x: step.minX.rounded(),
+                y: step.minY.rounded(),
+                width: step.width.rounded(),
+                height: step.height.rounded()
+            )
+        }
+        applyShownRect(
+            CaptureViewerCropGeometry.interpolate(transition.fromRect, transition.toRect, eased),
+            windowFrame: frame
+        )
+        if progress >= 1 {
+            stopTransition()
+            applyShownRect(transition.toRect, windowFrame: transition.toFrame)
+            if let tool = deferredOptionsTool {
+                deferredOptionsTool = nil
+                if tool == toolbarView.selectedTool || toolbarView.selectedTool == .select {
+                    showOptions(for: tool)
+                }
+            }
+        }
+    }
+
+    private func stopTransition() {
+        shownRectTransition?.link.invalidate()
+        shownRectTransition = nil
+    }
+
+    private func applyShownRect(_ rect: CGRect, windowFrame: CGRect?) {
+        shownRect = rect
+        viewerLayout = viewerLayout.withNaturalMediaSize(CGSize(
+            width: fullMediaSize.width * rect.width,
+            height: fullMediaSize.height * rect.height
+        ))
+        (mediaView as? CaptureViewerImageView)?.setShownRect(rect)
+        if let windowFrame, let window {
+            window.setFrame(windowFrame, display: true)
+        }
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+        annotationView.contentFrameDidChange()
+        cropView.imageFrameDidChange()
+    }
+
+    /// The window frame that shows `target` with the image at its current
+    /// size and place, shrunk to fit the screen and grown to the minimum
+    /// well. `nil` in full screen, where only the well changes.
+    private func targetWindowFrame(showing target: CGRect) -> CGRect? {
+        guard let window, !window.styleMask.contains(.fullScreen),
+              let screen = window.screen ?? NSScreen.main else { return nil }
+        let current = window.frame
+        let well = viewerLayout.mediaFrame(inWindowOfSize: current.size)
+            .offsetBy(dx: current.minX, dy: current.minY)
+        let scale = well.width / max(1, shownRect.width * fullMediaSize.width)
+        var media = CGRect(
+            x: well.minX + (target.minX - shownRect.minX) * fullMediaSize.width * scale,
+            y: well.minY + (target.minY - shownRect.minY) * fullMediaSize.height * scale,
+            width: target.width * fullMediaSize.width * scale,
+            height: target.height * fullMediaSize.height * scale
+        )
+        let visible = screen.visibleFrame
+        let layout = viewerLayout.withNaturalMediaSize(CGSize(
+            width: fullMediaSize.width * target.width,
+            height: fullMediaSize.height * target.height
+        ))
+        let maximumArea = CGSize(
+            width: visible.width - layout.padding * 2,
+            height: visible.height - layout.titlebarHeight - layout.bottomBarHeight
+        )
+        let fit = min(1, maximumArea.width / max(1, media.width), maximumArea.height / max(1, media.height))
+        if fit < 1 {
+            media = CGRect(
+                x: media.midX - media.width * fit / 2,
+                y: media.midY - media.height * fit / 2,
+                width: media.width * fit,
+                height: media.height * fit
+            )
+        }
+        let area = CGSize(
+            width: max(CaptureViewerLayout.minimumMediaAreaSize.width, media.width.rounded()),
+            height: max(CaptureViewerLayout.minimumMediaAreaSize.height, media.height.rounded())
+        )
+        let size = layout.windowSize(forMediaAreaSize: area)
+        var frame = CGRect(
+            x: (media.midX - size.width / 2).rounded(),
+            y: (media.midY - layout.bottomBarHeight - area.height / 2).rounded(),
+            width: size.width,
+            height: size.height
+        )
+        frame.origin.x = min(max(frame.minX, visible.minX), visible.maxX - frame.width)
+        frame.origin.y = min(max(frame.minY, visible.minY), visible.maxY - frame.height)
+        return frame
     }
 
     @available(*, unavailable)
@@ -736,7 +1037,12 @@ private final class CaptureViewerContentView: NSView {
     override var mouseDownCanMoveWindow: Bool { false }
 
     func handleToolShortcut(_ event: NSEvent) -> Bool {
-        annotationView.handleKeyDown(event) || toolbarView.handleToolShortcut(event)
+        // Return applies the crop.
+        if annotationView.activeTool == .crop, event.keyCode == 36 || event.keyCode == 76 {
+            toolbarView.selectTool(.select)
+            return true
+        }
+        return annotationView.handleKeyDown(event) || toolbarView.handleToolShortcut(event)
     }
 
     /// Holding Space lets a drag pan a zoomed image whatever tool is chosen.
@@ -749,7 +1055,10 @@ private final class CaptureViewerContentView: NSView {
 
     /// Escape steps back one level: a selected stroke, then the tool.
     func clearToolSelection() -> Bool {
-        annotationView.deselect() || toolbarView.clearSelection()
+        if annotationView.activeTool == .crop {
+            cancelCropping()
+        }
+        return annotationView.deselect() || toolbarView.clearSelection()
     }
 
     func setInfo(title: String, details: String) {
@@ -767,12 +1076,18 @@ private final class CaptureViewerContentView: NSView {
     override func layout() {
         super.layout()
         let frame = viewerLayout.mediaFrame(inWindowOfSize: bounds.size)
-        mediaView.frame = frame
-        mediaView.layer?.cornerRadius = viewerLayout.mediaCornerRadius(forMediaSize: frame.size)
+        let radius = viewerLayout.mediaCornerRadius(forMediaSize: frame.size)
+        mediaClipView.frame = frame
+        mediaClipView.layer?.cornerRadius = radius
+        mediaView.frame = mediaView is CaptureViewerImageView
+            ? mediaClipView.bounds
+            : CaptureViewerCropGeometry.imageFrame(showing: shownRect, in: mediaClipView.bounds)
         annotationView.frame = frame
-        annotationView.layer?.cornerRadius = viewerLayout.mediaCornerRadius(forMediaSize: frame.size)
+        annotationView.layer?.cornerRadius = radius
+        cropView.frame = frame
+        cropView.cornerRadius = radius
         let scale = window?.backingScaleFactor ?? 2
-        mediaView.layer?.borderWidth = 1 / max(1, scale)
+        mediaClipView.layer?.borderWidth = 1 / max(1, scale)
         toolbarView.frame = CGRect(
             x: 0,
             y: 0,
@@ -828,7 +1143,7 @@ private final class CaptureViewerContentView: NSView {
     }
 
     private func updateMediaBorderColor() {
-        mediaView.layer?.borderColor = CaptureViewerStyle.mediaBorderColor(for: effectiveAppearance)
+        mediaClipView.layer?.borderColor = CaptureViewerStyle.mediaBorderColor(for: effectiveAppearance)
     }
 }
 
@@ -856,9 +1171,27 @@ private final class CaptureViewerImageView: NSView {
     private var dragLocation: CGPoint?
     private var showsPanCursor = false
 
-    /// Where the image is drawn at the current zoom, in this view's space.
-    var imageFrame: CGRect { zoom.imageFrame(in: bounds) }
+    /// The part of the image that fills the view unzoomed: all of it, or
+    /// the crop. Zoom and pan stay within it.
+    private(set) var shownRect = CaptureViewerCropGeometry.full
+
+    /// Where the whole image is drawn at the current zoom, in this view's space.
+    var imageFrame: CGRect {
+        CaptureViewerCropGeometry.imageFrame(showing: shownRect, in: zoom.imageFrame(in: bounds))
+    }
     var onImageFrameChange: (() -> Void)?
+
+    /// Shows another part of the image, back at the unzoomed fit.
+    func setShownRect(_ rect: CGRect) {
+        guard rect != shownRect else { return }
+        shownRect = rect
+        if zoom.isZoomed || zoomLink != nil {
+            stopZoomAnimation()
+            zoom = CaptureViewerZoom()
+            targetScale = 1
+        }
+        applyZoom()
+    }
 
     init(image: CGImage) {
         self.image = image
@@ -1032,7 +1365,7 @@ private final class CaptureViewerImageView: NSView {
     private func applyZoom() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        let frame = zoom.imageFrame(in: bounds)
+        let frame = imageFrame
         imageLayer.frame = frame
         let backingScale = window?.backingScaleFactor ?? 2
         imageLayer.contentsScale = backingScale
@@ -1668,3 +2001,4 @@ private final class CaptureViewerTransitionView: NSView {
         )
     }
 }
+

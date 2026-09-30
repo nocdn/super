@@ -2,7 +2,8 @@
 //  CaptureViewerToolOptions.swift
 //  snap
 //
-//  Options popovers for the markup tools (Arrow, Shape, Text). Each one is a
+//  Options popovers for the markup tools (Draw, Arrow, Shape, Text) and
+//  Crop. Each one is a
 //  stack of rows built from the same quiet tiles as the bottom toolbar, with
 //  the accent tint marking every current choice, and a row of colour dots.
 //  Rows that don't apply (thickness for a filled shape) fade out but keep
@@ -18,6 +19,13 @@ struct CaptureViewerArrowSettings: Equatable {
     static let thicknessOptions: [CGFloat] = [2, 4, 6, 10]
 
     var style: CaptureViewerLineStyle = .arrow
+    var color: CaptureViewerAnnotationColor = .red
+    var thickness: CGFloat = 4
+}
+
+struct CaptureViewerDrawSettings: Equatable {
+    static let thicknessOptions: [CGFloat] = [2, 4, 6, 10]
+
     var color: CaptureViewerAnnotationColor = .red
     var thickness: CGFloat = 4
 }
@@ -44,6 +52,8 @@ struct CaptureViewerTextSettings: Equatable {
 /// One option the user changed, so selected markup can follow just that
 /// option and keep the rest of its look.
 enum CaptureViewerMarkupChange {
+    case drawColor(CaptureViewerAnnotationColor)
+    case drawThickness(CGFloat)
     case arrowStyle(CaptureViewerLineStyle)
     case arrowColor(CaptureViewerAnnotationColor)
     case arrowThickness(CGFloat)
@@ -70,6 +80,14 @@ final class CaptureViewerMarkupSettingsStore {
     private let defaults: UserDefaults
     private var isAdopting = false
 
+    var draw: CaptureViewerDrawSettings {
+        didSet {
+            var changes: [CaptureViewerMarkupChange] = []
+            if draw.color != oldValue.color { changes.append(.drawColor(draw.color)) }
+            if draw.thickness != oldValue.thickness { changes.append(.drawThickness(draw.thickness)) }
+            settingsDidChange(changes)
+        }
+    }
     var arrow: CaptureViewerArrowSettings {
         didSet {
             var changes: [CaptureViewerMarkupChange] = []
@@ -102,6 +120,11 @@ final class CaptureViewerMarkupSettingsStore {
 
     private init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        var draw = CaptureViewerDrawSettings()
+        if let color = Self.color(defaults, Keys.drawColor) { draw.color = color }
+        if let thickness = Self.option(defaults, Keys.drawThickness, CaptureViewerDrawSettings.thicknessOptions) {
+            draw.thickness = thickness
+        }
         var arrow = CaptureViewerArrowSettings()
         if let style = defaults.string(forKey: Keys.arrowStyle).flatMap(CaptureViewerLineStyle.init) {
             arrow.style = style
@@ -128,12 +151,15 @@ final class CaptureViewerMarkupSettingsStore {
             text.isBold = defaults.bool(forKey: Keys.textBold)
         }
         text.background = Self.color(defaults, Keys.textBackground)
+        self.draw = draw
         self.arrow = arrow
         self.shape = shape
         self.text = text
     }
 
     private enum Keys {
+        static let drawColor = "snap.viewer.draw.color"
+        static let drawThickness = "snap.viewer.draw.thickness"
         static let arrowStyle = "snap.viewer.arrow.style"
         static let arrowColor = "snap.viewer.arrow.color"
         static let arrowThickness = "snap.viewer.arrow.thickness"
@@ -167,6 +193,8 @@ final class CaptureViewerMarkupSettingsStore {
     }
 
     private func settingsDidChange(_ changes: [CaptureViewerMarkupChange]) {
+        defaults.set(draw.color.rawValue, forKey: Keys.drawColor)
+        defaults.set(Double(draw.thickness), forKey: Keys.drawThickness)
         defaults.set(arrow.style.rawValue, forKey: Keys.arrowStyle)
         defaults.set(arrow.color.rawValue, forKey: Keys.arrowColor)
         defaults.set(Double(arrow.thickness), forKey: Keys.arrowThickness)
@@ -202,6 +230,8 @@ struct CaptureViewerOptionItem {
     let glyph: (NSColor, CGFloat) -> CGImage?
     let isSelected: () -> Bool
     let select: () -> Void
+    /// Fades just this tile out when it doesn't apply.
+    var isEnabled: (() -> Bool)? = nil
 }
 
 enum CaptureViewerOptionRow {
@@ -274,7 +304,7 @@ final class CaptureViewerOptionsController: NSViewController {
                     view.addSubview(tile)
                     refreshers.append { animated in
                         tile.setSelected(item.isSelected(), animated: animated)
-                        tile.setEnabled(isEnabled?() ?? true, animated: animated)
+                        tile.setEnabled((isEnabled?() ?? true) && (item.isEnabled?() ?? true), animated: animated)
                     }
                 }
             case .colors(let current, let select):
@@ -339,6 +369,12 @@ final class CaptureViewerOptionsController: NSViewController {
     /// Keeps the tiles in step with shortcuts that change a setting while
     /// the popover is open.
     @objc private func settingsDidChange(_ notification: Notification) {
+        refresh()
+    }
+
+    /// Re-reads every row, for options kept outside the settings store.
+    func refresh() {
+        guard isViewLoaded else { return }
         refreshers.forEach { $0(true) }
     }
 }
@@ -363,6 +399,54 @@ extension CaptureViewerOptionsController {
                 select: { select(thickness) }
             )
         }, isEnabled: isEnabled)
+    }
+
+    /// Colour and thickness of freehand drawing.
+    static func draw() -> CaptureViewerOptionsController {
+        CaptureViewerOptionsController(rows: [
+            .colors(current: { store.draw.color }, select: { store.draw.color = $0 }),
+            strokeTiles(
+                CaptureViewerDrawSettings.thicknessOptions,
+                current: { store.draw.thickness },
+                select: { store.draw.thickness = $0 }
+            ),
+        ])
+    }
+
+    /// Aspect ratio, then Reset (back to the whole image; faded out when
+    /// there is nothing to reset) and Done (applies the crop).
+    static func crop(
+        aspect: @escaping () -> CaptureViewerCropAspect,
+        setAspect: @escaping (CaptureViewerCropAspect) -> Void,
+        canReset: @escaping () -> Bool,
+        reset: @escaping () -> Void,
+        done: @escaping () -> Void
+    ) -> CaptureViewerOptionsController {
+        CaptureViewerOptionsController(rows: [
+            .tiles(CaptureViewerCropAspect.allCases.map { option in
+                CaptureViewerOptionItem(
+                    label: option == .widescreen ? "16:9 (Widescreen)" : option.title,
+                    glyph: { CaptureViewerOptionGlyphs.text(option.title, pointSize: NSFont.systemFontSize, bold: false, color: $0, scale: $1) },
+                    isSelected: { aspect() == option },
+                    select: { setAspect(option) }
+                )
+            }),
+            .tiles([
+                CaptureViewerOptionItem(
+                    label: "Reset",
+                    glyph: { CaptureViewerOptionGlyphs.label("Reset", symbol: "arrow.counterclockwise", color: $0, scale: $1) },
+                    isSelected: { false },
+                    select: reset,
+                    isEnabled: canReset
+                ),
+                CaptureViewerOptionItem(
+                    label: "Done",
+                    glyph: { CaptureViewerOptionGlyphs.label("Done", symbol: "checkmark", color: $0, scale: $1) },
+                    isSelected: { false },
+                    select: done
+                ),
+            ]),
+        ])
     }
 
     /// Style (arrow or line), colour, thickness.

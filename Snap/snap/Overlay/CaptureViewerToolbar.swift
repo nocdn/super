@@ -64,6 +64,16 @@ enum CaptureViewerTool: CaseIterable {
         return allCases.first { $0.shortcut == key }.map { ($0, nil) }
     }
 
+    /// The tool whose options style this kind of markup.
+    static func forMarkup(_ kind: CaptureViewerAnnotationKind) -> CaptureViewerTool {
+        switch kind {
+        case .arrow, .line: return .arrow
+        case .text: return .text
+        case .freehand: return .draw
+        case .rectangle, .roundedRectangle, .oval, .triangle: return .shape
+        }
+    }
+
     /// Single-key shortcut, pressed with no modifiers while the viewer is key.
     var shortcut: String {
         switch self {
@@ -629,6 +639,9 @@ final class CaptureViewerToolbarView: NSView {
     }
     /// A clicked key keeps its tooltip hidden until the pointer moves on.
     private var toolTipSuppressedIndex: Int?
+    /// Tools that don't apply to this media (Crop, for videos); their keys
+    /// fade back and ignore clicks and shortcuts.
+    private var disabledTools: Set<CaptureViewerTool> = []
 
     init(layout: CaptureViewerLayout, scale: CGFloat) {
         stripLayer = CaptureViewerToolbarLayer(
@@ -835,8 +848,38 @@ final class CaptureViewerToolbarView: NSView {
         optionsPopover = nil
     }
 
+    /// Closes the options and hover popovers at once, with no fade. A
+    /// popover is a child of the viewer window, and while one is fading out
+    /// the window server holds the viewer at its old frame, so this has to
+    /// happen before the window animates to a new size.
+    func dismissPopoversImmediately() {
+        toolPopover.dismiss(animated: false)
+        if let optionsPopover {
+            optionsPopover.animates = false
+            optionsPopover.close()
+        }
+        optionsPopover = nil
+    }
+
     func isShowingOptions(for tool: CaptureViewerTool) -> Bool {
-        optionsPopover?.isShown == true && optionsTool == tool
+        shownOptionsTool == tool
+    }
+
+    /// Whose options are showing, which is not always the chosen tool: in
+    /// Select, picked-up markup shows its own tool's options.
+    var shownOptionsTool: CaptureViewerTool? {
+        optionsPopover?.isShown == true ? optionsTool : nil
+    }
+
+    func setEnabled(_ enabled: Bool, for tool: CaptureViewerTool) {
+        guard let index = CaptureViewerTool.allCases.firstIndex(of: tool),
+              stripLayer.keyLayers.indices.contains(index) else { return }
+        if enabled {
+            disabledTools.remove(tool)
+        } else {
+            disabledTools.insert(tool)
+        }
+        stripLayer.keyLayers[index].opacity = enabled ? 1 : 0.35
     }
 
     /// Picks `tool` as if its key had been pressed, without toggling it off.
@@ -862,6 +905,7 @@ final class CaptureViewerToolbarView: NSView {
     /// R/O can switch variants while it shows.
     private func choose(_ index: Int, viaShortcut: Bool = false) {
         let tool = CaptureViewerTool.allCases[index]
+        guard !disabledTools.contains(tool) else { return }
         guard index == stripLayer.selectedIndex else {
             stripLayer.select(index, animated: true)
             onSelectionChange?(tool)
@@ -962,14 +1006,16 @@ private final class CaptureViewerToolTip {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.showDelay, execute: show)
     }
 
-    func dismiss() {
+    func dismiss(animated: Bool = true) {
         pendingShow?.cancel()
         pendingShow = nil
         pendingHide?.cancel()
         pendingHide = nil
         shownTool = nil
         if popover.isShown {
+            popover.animates = animated
             popover.close()
+            popover.animates = true
         }
     }
 
