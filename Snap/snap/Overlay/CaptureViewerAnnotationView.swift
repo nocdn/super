@@ -32,6 +32,14 @@
 //  Holding Space hands the mouse to the media, so a zoomed image can be
 //  dragged around whichever tool is chosen.
 //
+//  Highlight draws translucent highlighter strokes by hand (⇧ keeps one
+//  straight).
+//
+//  On a video, markup shows for a stretch of it (see
+//  CaptureViewerMarkupTiming): new markup starts at the playhead, only
+//  what shows at the playhead is drawn and can be picked, and changing
+//  markup that has keyframes sets its pose at the playhead.
+//
 
 import AppKit
 import QuartzCore
@@ -123,11 +131,24 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
     /// Asks to close the options popover: a drawing tool's selection was
     /// just deleted, so there is nothing left for it to change.
     var onDismissOptions: (() -> Void)?
+    /// On a video: the timing new markup gets, starting at the playhead.
+    /// `nil` on photos, where markup always shows.
+    var newMarkupTiming: (() -> CaptureViewerMarkupTiming?)?
+    /// The markup or what's selected changed (for the video's timeline).
+    var onMarkupChange: (() -> Void)?
+    /// A press is about to draw or change markup, so a video can pause.
+    var onWillEdit: (() -> Void)?
+    /// On a video: the playhead, in seconds of the source. `nil` on photos.
+    private(set) var currentTime: Double?
 
     private let naturalMediaSize: CGSize
     private let settings = CaptureViewerMarkupSettingsStore.shared
     private(set) var annotations: [CaptureViewerAnnotation] = []
     private var annotationLayers: [CALayer] = []
+    /// What each layer was last drawn as (`nil`: hidden at this moment).
+    private var layerStates: [CaptureViewerAnnotation?] = []
+    /// The markup as it was when a drag began, for its undo.
+    private var interactionStart: [CaptureViewerAnnotation] = []
     private var draft: CaptureViewerAnnotation?
     /// A drawing in progress, in unit coordinates of the media.
     private var draftPoints: [CGPoint] = []
@@ -170,7 +191,7 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
     private var interactiveTool: CaptureViewerTool? {
         guard !isPanOverrideActive,
               let activeTool,
-              [.select, .draw, .arrow, .shape, .text].contains(activeTool) else { return nil }
+              [.select, .draw, .arrow, .shape, .text, .highlight].contains(activeTool) else { return nil }
         return activeTool
     }
 
@@ -178,7 +199,7 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
     private func owns(_ kind: CaptureViewerAnnotationKind) -> Bool {
         switch activeTool {
         case .select?: return true
-        case .draw?, .arrow?, .shape?, .text?: return CaptureViewerTool.forMarkup(kind) == activeTool
+        case .draw?, .arrow?, .shape?, .text?, .highlight?: return CaptureViewerTool.forMarkup(kind) == activeTool
         default: return false
         }
     }
@@ -216,7 +237,7 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
 
     override func resetCursorRects() {
         switch interactiveTool {
-        case .draw?, .arrow?, .shape?: addCursorRect(bounds, cursor: .crosshair)
+        case .draw?, .arrow?, .shape?, .highlight?: addCursorRect(bounds, cursor: .crosshair)
         case .text?: addCursorRect(bounds, cursor: .iBeam)
         default: break
         }
@@ -246,8 +267,8 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
     func contentFrameDidChange() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        for (annotation, annotationLayer) in zip(annotations, annotationLayers) {
-            render(annotation, into: annotationLayer)
+        for index in annotations.indices {
+            renderLayer(at: index, force: true)
         }
         if let draft {
             render(draft, into: draftLayer)
@@ -263,11 +284,12 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
     func handleKeyDown(_ event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
         let key = event.charactersIgnoringModifiers?.lowercased()
-        if modifiers == .command, key == "a", !annotations.isEmpty {
+        let showing = Set(annotations.indices.filter { display($0) != nil })
+        if modifiers == .command, key == "a", !showing.isEmpty {
             if activeTool != .select {
                 onRequestSelectTool?()
             }
-            setSelection(Set(annotations.indices))
+            setSelection(showing)
             return true
         }
         if modifiers == .command, key == "d", !selectedIndices.isEmpty {
@@ -279,6 +301,12 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
               !selectedIndices.isEmpty else { return false }
         remove(selectedIndices)
         return true
+    }
+
+    /// Finishes any typing and picks nothing.
+    func clearSelection() {
+        finishTextEditing()
+        setSelection([])
     }
 
     /// Escape finishes typing, then clears the selection, before anything else.
@@ -352,12 +380,14 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
             return
         }
         guard let tool = interactiveTool else { return }
+        onWillEdit?()
         let extending = event.modifierFlags.contains(.shift)
         let duplicating = event.modifierFlags.contains(.option)
 
         // Handles win over ⇧, which then constrains the drag instead.
-        if !duplicating, let hit = handle(at: point) {
-            interaction = .handle(hit.handle, index: hit.index, original: annotations[hit.index], startPoint: point)
+        if !duplicating, let hit = handle(at: point), let original = display(hit.index) {
+            interactionStart = annotations
+            interaction = .handle(hit.handle, index: hit.index, original: original, startPoint: point)
             return
         }
         let index = annotationIndex(at: point)
@@ -423,9 +453,9 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
         switch interaction {
         case .move(let originals, let startPoint, _, _):
             let moved = move(originals, by: CGPoint(x: point.x - startPoint.x, y: point.y - startPoint.y))
-            moved.forEach { setAnnotation($0.value, at: $0.key) }
+            moved.forEach { setShown($0.value, at: $0.key) }
         case .handle(let handle, let index, let original, let startPoint):
-            setAnnotation(
+            setShown(
                 reshaped(original, dragging: handle, from: startPoint, to: point, constrained: shift),
                 at: index
             )
@@ -467,7 +497,7 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
         self.interaction = nil
         switch interaction {
         case .move(let originals, _, let duplicates, let clicked):
-            let changed = originals.filter { annotations[$0.key] != $0.value }
+            let changed = changes(since: interactionStart, among: Set(originals.keys))
             if let duplicates {
                 if changed.isEmpty {
                     // ⌥-click without a drag: no copy after all.
@@ -486,8 +516,9 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
                 requestOptions(for: clicked)
             }
         case .handle(_, let index, let original, _):
-            if annotations[index] != original {
-                registerUndoRestoring([index: original], actionName: "Edit \(original.kind.title)")
+            let changed = changes(since: interactionStart, among: [index])
+            if !changed.isEmpty {
+                registerUndoRestoring(changed, actionName: "Edit \(original.kind.title)")
             }
         case .marquee(_, let baseSelection, let isDragging):
             hideMarquee()
@@ -524,8 +555,11 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
             setSelection(copyIndices)
             duplicates = (copyIndices, previous)
         }
+        interactionStart = annotations
         interaction = .move(
-            originals: Dictionary(uniqueKeysWithValues: selectedIndices.map { ($0, annotations[$0]) }),
+            originals: Dictionary(uniqueKeysWithValues: selectedIndices.compactMap { index in
+                display(index).map { (index, $0) }
+            }),
             startPoint: point,
             duplicates: duplicates,
             clicked: clicked
@@ -538,13 +572,18 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
         let frame = contentFrame
         guard frame.width > 0, frame.height > 0 else { return }
         let offset = CGPoint(x: Self.duplicateOffset / frame.width, y: -Self.duplicateOffset / frame.height)
-        let copies = selectedIndices.sorted().map { annotations[$0] }
+        let copies = selectedIndices.sorted().compactMap { index in display(index).map { (annotations[index], $0) } }
         let moved = move(
-            Dictionary(uniqueKeysWithValues: copies.enumerated().map { ($0.offset, $0.element) }),
+            Dictionary(uniqueKeysWithValues: copies.enumerated().map { ($0.offset, $0.element.1) }),
             by: CGPoint(x: offset.x * frame.width, y: offset.y * frame.height)
         )
         let firstCopy = annotations.count
-        insert(moved.sorted { $0.key < $1.key }.map { (firstCopy + $0.key, $0.value) })
+        // Keyframed copies move along every keyframe.
+        insert(moved.sorted { $0.key < $1.key }.map { key, shown in
+            let original = copies[key]
+            let delta = CGPoint(x: shown.start.x - original.1.start.x, y: shown.start.y - original.1.start.y)
+            return (firstCopy + key, original.0.offset(by: delta))
+        })
         undoManager?.setActionName("Duplicate")
         setSelection(Set(firstCopy..<annotations.count))
     }
@@ -606,7 +645,7 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
             around: .zero,
             by: -annotation.rotation
         )
-        if constrained, annotation.kind == .freehand, box.width > 0, box.height > 0 {
+        if constrained, annotation.kind.isFreehand, box.width > 0, box.height > 0 {
             let outer = CGSize(width: box.width + pad * 2, height: box.height + pad * 2)
             let factor = max(abs(local.x) / outer.width, abs(local.y) / outer.height)
             local = CGPoint(
@@ -631,7 +670,7 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
     /// How far a drawing's handles and outline sit outside its box: past
     /// the stroke, so a flat line still has room for them.
     private func handlePad(of annotation: CaptureViewerAnnotation) -> CGFloat {
-        annotation.kind == .freehand ? annotation.thickness * displayScale / 2 + Self.textOutlineInset : 0
+        annotation.kind.isFreehand ? annotation.thickness * displayScale / 2 + Self.textOutlineInset : 0
     }
 
     /// Dragging a text corner scales its size, keeping the opposite corner of
@@ -670,12 +709,13 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
     private func beginDraft(at point: CGPoint) {
         let start = unitPoint(for: point)
         var draft: CaptureViewerAnnotation
-        if activeTool == .draw {
+        if activeTool == .draw || activeTool == .highlight {
             draftPoints = [start]
+            let isHighlight = activeTool == .highlight
             draft = CaptureViewerAnnotation(
-                kind: .freehand,
-                color: settings.draw.color,
-                thickness: settings.draw.thickness,
+                kind: isHighlight ? .highlight : .freehand,
+                color: isHighlight ? settings.highlight.color : settings.draw.color,
+                thickness: isHighlight ? settings.highlight.thickness : settings.draw.thickness,
                 start: start,
                 end: start
             )
@@ -706,12 +746,18 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
 
     private func continueDraft(to point: CGPoint, constrained: Bool) {
         guard var draft else { return }
-        if draft.kind == .freehand {
-            // Skip jitter closer than a point and a half to the last sample.
+        if draft.kind.isFreehand {
             let unit = unitPoint(for: point)
-            guard let last = draftPoints.last,
-                  distance(viewPoint(for: last), viewPoint(for: unit)) >= 1.5 else { return }
-            draftPoints.append(unit)
+            if draft.kind == .highlight, constrained, let first = draftPoints.first {
+                // ⇧: one straight stroke, at 45° steps.
+                let end = endpoint(at: point, other: first, kind: .line, constrained: true)
+                draftPoints = [first, end]
+            } else {
+                // Skip jitter closer than a point and a half to the last sample.
+                guard let last = draftPoints.last,
+                      distance(viewPoint(for: last), viewPoint(for: unit)) >= 1.5 else { return }
+                draftPoints.append(unit)
+            }
             let layout = CaptureViewerAnnotationGeometry.freehandBox(for: draftPoints)
             draft.start = layout.box.origin
             draft.end = CGPoint(x: layout.box.maxX, y: layout.box.maxY)
@@ -737,6 +783,8 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
     private func finishDraft(_ draft: CaptureViewerAnnotation) -> Bool {
         cancelDraft()
         guard isDeliberate(draft) else { return false }
+        var draft = draft
+        draft.timing = newMarkupTiming?()
         insert([(annotations.count, draft)])
         setSelection([annotations.count - 1])
         return true
@@ -783,9 +831,9 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
     }
 
     private func beginTextEditing(editing index: Int) {
-        guard annotations.indices.contains(index) else { return }
+        guard annotations.indices.contains(index), let shown = display(index) else { return }
         annotationLayers[index].isHidden = true
-        startEditor(for: annotations[index], index: index)
+        startEditor(for: shown, index: index)
         // After the editor, so the text still counts as in focus.
         setSelection([])
     }
@@ -838,16 +886,19 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
         editing.editor.removeFromSuperview()
         let isEmpty = annotation.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if let index = editing.index, annotations.indices.contains(index) {
-            annotationLayers[index].isHidden = false
+            renderLayer(at: index, force: true)
             if isEmpty {
                 remove([index])
                 return
             }
-            if annotation != annotations[index] {
-                replace([index: annotation], actionName: "Edit Text")
+            let edited = annotations[index].applying(shown: annotation, at: currentTime)
+            if edited != annotations[index] {
+                replace([index: edited], actionName: "Edit Text")
             }
             setSelection([index])
         } else if !isEmpty {
+            annotation.opacity = 1
+            annotation.timing = newMarkupTiming?()
             insert([(annotations.count, annotation)])
             setSelection([annotations.count - 1])
         }
@@ -921,6 +972,7 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
             annotation.isFilled = filled
         case .textSize(let size) where kind == .text:
             annotation.fontSize = size
+            annotation.timing?.setFontSize(size)
         case .textBold(let bold) where kind == .text:
             annotation.isBold = bold
         case .textBackground(let background) where kind == .text:
@@ -928,6 +980,10 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
         case .drawColor(let color) where kind == .freehand:
             annotation.color = color
         case .drawThickness(let thickness) where kind == .freehand:
+            annotation.thickness = thickness
+        case .highlightColor(let color) where kind == .highlight:
+            annotation.color = color
+        case .highlightThickness(let thickness) where kind == .highlight:
             annotation.thickness = thickness
         default:
             break
@@ -940,6 +996,8 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
         settings.adopt { store in
             if annotation.kind == .freehand {
                 store.draw = CaptureViewerDrawSettings(color: annotation.color, thickness: annotation.thickness)
+            } else if annotation.kind == .highlight {
+                store.highlight = CaptureViewerHighlightSettings(color: annotation.color, thickness: annotation.thickness)
             } else if annotation.kind.isStroke {
                 store.arrow = CaptureViewerArrowSettings(
                     style: annotation.kind.lineStyle,
@@ -1063,11 +1121,12 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
         var selection = selectedIndices
         for (index, annotation) in items.sorted(by: { $0.index < $1.index }) {
             let annotationLayer = makeLayer(for: annotation.kind)
-            render(annotation, into: annotationLayer)
             // Markup layers sit first, below the draft and the decorations.
             layer?.insertSublayer(annotationLayer, at: UInt32(index))
             annotations.insert(annotation, at: index)
             annotationLayers.insert(annotationLayer, at: index)
+            layerStates.insert(nil, at: index)
+            renderLayer(at: index, force: true)
             selection = Set(selection.map { $0 >= index ? $0 + 1 : $0 })
         }
         if registersUndo {
@@ -1076,6 +1135,7 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
             undoManager?.setActionName(items.count == 1 ? items[0].annotation.kind.title : "Markup")
         }
         setSelection(selection)
+        onMarkupChange?()
     }
 
     private func remove(_ indices: Set<Int>, registersUndo: Bool = true) {
@@ -1085,6 +1145,7 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
         for index in indices.sorted(by: >) {
             removed.append((index, annotations.remove(at: index)))
             annotationLayers.remove(at: index).removeFromSuperlayer()
+            layerStates.remove(at: index)
         }
         let selection = Set(selectedIndices.subtracting(indices).map { selected in
             selected - indices.filter { $0 < selected }.count
@@ -1102,6 +1163,7 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
         if registersUndo, deletedSelection, activeTool != .select {
             onDismissOptions?()
         }
+        onMarkupChange?()
     }
 
     /// Records putting `previous` back; that undo records its own redo.
@@ -1114,13 +1176,13 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
         var previous: [Int: CaptureViewerAnnotation] = [:]
         for (index, annotation) in replacements where annotations.indices.contains(index) {
             previous[index] = annotations[index]
-            setAnnotation(annotation, at: index)
+            setStored(annotation, at: index)
         }
         registerUndoRestoring(previous, actionName: actionName)
     }
 
     /// Applies an edit without recording it, for live dragging.
-    private func setAnnotation(_ annotation: CaptureViewerAnnotation, at index: Int) {
+    private func setStored(_ annotation: CaptureViewerAnnotation, at index: Int) {
         guard annotations.indices.contains(index) else { return }
         let kindChanged = (annotations[index].kind == .text) != (annotation.kind == .text)
         annotations[index] = annotation
@@ -1131,9 +1193,45 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
             layer?.replaceSublayer(annotationLayers[index], with: replacement)
             annotationLayers[index] = replacement
         }
-        render(annotation, into: annotationLayers[index])
+        renderLayer(at: index, force: true)
         updateSelectionDecorations()
         CATransaction.commit()
+        onMarkupChange?()
+    }
+
+    /// Applies what markup should now look like at the playhead (a drag's
+    /// latest step); with keyframes, that sets its pose there.
+    private func setShown(_ shown: CaptureViewerAnnotation, at index: Int) {
+        guard annotations.indices.contains(index) else { return }
+        setStored(annotations[index].applying(shown: shown, at: currentTime), at: index)
+    }
+
+    /// How markup shows at the playhead, or `nil` when it doesn't show then.
+    private func display(_ index: Int) -> CaptureViewerAnnotation? {
+        annotations.indices.contains(index) ? annotations[index].shown(at: currentTime) : nil
+    }
+
+    /// Draws markup as it shows now, if that changed (or `force`); hidden
+    /// when it doesn't show, or while its text is being edited.
+    private func renderLayer(at index: Int, force: Bool = false) {
+        guard annotations.indices.contains(index) else { return }
+        let shown = display(index)
+        guard force || shown != layerStates[index] else { return }
+        layerStates[index] = shown
+        let annotationLayer = annotationLayers[index]
+        annotationLayer.isHidden = shown == nil || textEditing?.index == index
+        if let shown {
+            render(shown, into: annotationLayer)
+        }
+    }
+
+    /// Items among `indices` changed since `before`, as they were then.
+    private func changes(since before: [CaptureViewerAnnotation], among indices: Set<Int>) -> [Int: CaptureViewerAnnotation] {
+        Dictionary(uniqueKeysWithValues: indices.compactMap { index in
+            guard before.indices.contains(index), annotations.indices.contains(index),
+                  annotations[index] != before[index] else { return nil }
+            return (index, before[index])
+        })
     }
 
     private func setSelection(_ indices: Set<Int>) {
@@ -1148,6 +1246,7 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
             adoptStyle(of: annotations[index])
         }
         onSelectionChange?(focusedTools)
+        onMarkupChange?()
     }
 
     // MARK: Hit testing
@@ -1155,7 +1254,8 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
     /// The handle under `point`, checking the topmost selected item first.
     private func handle(at point: CGPoint) -> (handle: Handle, index: Int)? {
         for index in selectedIndices.sorted(by: >) {
-            for (handle, center) in handles(of: annotations[index]).reversed()
+            guard let annotation = display(index) else { continue }
+            for (handle, center) in handles(of: annotation).reversed()
             where distance(point, center) <= Self.handleHitRadius {
                 return (handle, index)
             }
@@ -1166,7 +1266,7 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
     /// The topmost item under `point`.
     private func annotationIndex(at point: CGPoint) -> Int? {
         annotations.indices.reversed().first { index in
-            let annotation = annotations[index]
+            guard let annotation = display(index) else { return false }
             let slop = max(annotation.thickness * displayScale / 2 + Self.strokeHitSlop, 6)
             switch annotation.kind {
             case .arrow, .line:
@@ -1189,7 +1289,7 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
                 return !inner.contains(local)
             case .text:
                 return textOutline(of: annotation).contains(unrotated(point, for: annotation))
-            case .freehand:
+            case .freehand, .highlight:
                 let points = freehandViewPoints(of: annotation)
                 guard points.count > 1 else {
                     return points.first.map { distance($0, point) <= slop } ?? false
@@ -1204,7 +1304,7 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
     /// Every item the selection box touches, counting its stroke width.
     private func annotationIndices(touching box: CGRect) -> Set<Int> {
         Set(annotations.indices.filter { index in
-            let annotation = annotations[index]
+            guard let annotation = display(index) else { return false }
             let reach = annotation.thickness * displayScale / 2
             let area = box.insetBy(dx: -reach, dy: -reach)
             switch annotation.kind {
@@ -1238,7 +1338,7 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
                     CaptureViewerAnnotationGeometry.rotatedCorners(of: textPlate(for: annotation), by: annotation.rotation),
                     intersects: area
                 )
-            case .freehand:
+            case .freehand, .highlight:
                 let points = freehandViewPoints(of: annotation)
                 guard points.count > 1 else { return points.first.map(area.contains) ?? false }
                 return zip(points, points.dropFirst()).contains { segment in
@@ -1274,15 +1374,7 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
 
     /// A drawing's points in view coordinates, turned with it.
     private func freehandViewPoints(of annotation: CaptureViewerAnnotation) -> [CGPoint] {
-        let box = viewBox(of: annotation)
-        let center = CGPoint(x: box.midX, y: box.midY)
-        return annotation.points.map { local in
-            CaptureViewerAnnotationGeometry.rotate(
-                CGPoint(x: box.minX + local.x * box.width, y: box.minY + local.y * box.height),
-                around: center,
-                by: annotation.rotation
-            )
-        }
+        renderer.freehandViewPoints(of: annotation)
     }
 
     /// `point` expressed in the item's unrotated frame.
@@ -1293,66 +1385,15 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
     // MARK: Rendering
 
     private func makeLayer(for kind: CaptureViewerAnnotationKind) -> CALayer {
-        guard kind != .text else {
-            let textLayer = CALayer()
-            textLayer.contentsGravity = .resize
-            return textLayer
-        }
-        let shapeLayer = CAShapeLayer()
-        configure(shapeLayer)
-        return shapeLayer
+        CaptureViewerMarkupRenderer.makeLayer(for: kind, scale: window?.backingScaleFactor ?? 2)
     }
 
     private func configure(_ shapeLayer: CAShapeLayer) {
-        shapeLayer.lineCap = .round
-        shapeLayer.lineJoin = .round
-        shapeLayer.contentsScale = window?.backingScaleFactor ?? 2
+        CaptureViewerMarkupRenderer.configure(shapeLayer, scale: window?.backingScaleFactor ?? 2)
     }
 
     private func render(_ annotation: CaptureViewerAnnotation, into annotationLayer: CALayer) {
-        let color = annotation.color.nsColor.cgColor
-        let scale = displayScale
-        if annotation.kind == .text {
-            let backingScale = window?.backingScaleFactor ?? 2
-            let frame = textPlate(for: annotation)
-            annotationLayer.transform = CATransform3DIdentity
-            annotationLayer.bounds = CGRect(origin: .zero, size: frame.size)
-            annotationLayer.position = CGPoint(x: frame.midX, y: frame.midY)
-            annotationLayer.transform = CATransform3DMakeRotation(annotation.rotation, 0, 0, 1)
-            annotationLayer.contentsScale = backingScale
-            annotationLayer.contents = textImage(for: annotation, scale: backingScale)
-            return
-        }
-        guard let shapeLayer = annotationLayer as? CAShapeLayer else { return }
-        let lineWidth = annotation.thickness * scale
-        shapeLayer.frame = bounds
-        shapeLayer.lineWidth = lineWidth
-        shapeLayer.strokeColor = color
-        if annotation.kind.isShape {
-            let box = viewBox(of: annotation)
-            var turn = CGAffineTransform(translationX: box.midX, y: box.midY)
-                .rotated(by: annotation.rotation)
-                .translatedBy(x: -box.midX, y: -box.midY)
-            shapeLayer.path = CaptureViewerAnnotationGeometry.shapePath(annotation.kind, in: box)
-                .copy(using: &turn)
-            shapeLayer.fillColor = annotation.isFilled ? color : nil
-            return
-        }
-        if annotation.kind == .freehand {
-            shapeLayer.path = CaptureViewerAnnotationGeometry.smoothPath(through: freehandViewPoints(of: annotation))
-            shapeLayer.fillColor = nil
-            return
-        }
-        let head = annotation.resolvedHead
-        shapeLayer.path = CaptureViewerAnnotationGeometry.path(
-            for: annotation.kind.lineStyle,
-            from: viewPoint(for: annotation.start),
-            to: viewPoint(for: annotation.end),
-            lineWidth: lineWidth,
-            headLength: head.length * scale,
-            headHalfWidth: head.halfWidth * scale
-        )
-        shapeLayer.fillColor = annotation.kind == .arrow ? color : nil
+        renderer.render(annotation, into: annotationLayer, layerBounds: bounds)
     }
 
     private func head(of annotation: CaptureViewerAnnotation) -> CaptureViewerArrowHead? {
@@ -1375,10 +1416,7 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
     }
 
     private func viewBox(of annotation: CaptureViewerAnnotation) -> CGRect {
-        CaptureViewerAnnotationGeometry.box(
-            from: viewPoint(for: annotation.start),
-            to: viewPoint(for: annotation.end)
-        )
+        renderer.viewBox(of: annotation)
     }
 
     /// What shapes and text rotate about.
@@ -1399,7 +1437,7 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
                 handles.append((.head, head.leadingCorner))
             }
             return handles
-        case .rectangle, .roundedRectangle, .oval, .triangle, .text, .freehand:
+        case .rectangle, .roundedRectangle, .oval, .triangle, .text, .freehand, .highlight:
             let box = outlineBox(of: annotation)
             let corners = CaptureViewerAnnotationGeometry.rotatedCorners(of: box, by: annotation.rotation)
             let topMiddle = CaptureViewerAnnotationGeometry.rotate(
@@ -1415,7 +1453,7 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
     private func outlineBox(of annotation: CaptureViewerAnnotation) -> CGRect {
         switch annotation.kind {
         case .text: return textOutline(of: annotation)
-        case .freehand:
+        case .freehand, .highlight:
             let pad = handlePad(of: annotation)
             return viewBox(of: annotation).insetBy(dx: -pad, dy: -pad)
         default: return viewBox(of: annotation)
@@ -1424,108 +1462,27 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
 
     // MARK: Text layout
 
-    private func textFont(for annotation: CaptureViewerAnnotation) -> NSFont {
-        .systemFont(
-            ofSize: max(1, annotation.fontSize * displayScale),
-            weight: annotation.isBold ? .bold : .regular
-        )
-    }
-
-    private func textAttributes(for annotation: CaptureViewerAnnotation) -> [NSAttributedString.Key: Any] {
-        [.font: textFont(for: annotation), .foregroundColor: textColor(for: annotation)]
-    }
-
-    /// Text on a background of its own colour turns black or white, so
-    /// picking either never makes it vanish.
-    private func textColor(for annotation: CaptureViewerAnnotation) -> NSColor {
-        guard annotation.textBackground == annotation.color else { return annotation.color.nsColor }
-        let rgb = annotation.color.components
-        let luminance = 0.299 * rgb.red + 0.587 * rgb.green + 0.114 * rgb.blue
-        return (luminance > 0.6 ? CaptureViewerAnnotationColor.black : .white).nsColor
-    }
-
-    /// Room around text inside its background, in proportion to its size.
-    private func textPadding(for annotation: CaptureViewerAnnotation) -> CGSize {
-        guard annotation.textBackground != nil else { return .zero }
-        let size = annotation.fontSize * displayScale
-        return CGSize(width: ceil(size * 0.45), height: ceil(size * 0.2))
-    }
-
-    private func textPlateRadius(for annotation: CaptureViewerAnnotation) -> CGFloat {
-        annotation.fontSize * displayScale * 0.4
-    }
-
-    /// The text with its background, if it has one.
-    private func textPlate(for annotation: CaptureViewerAnnotation) -> CGRect {
-        let padding = textPadding(for: annotation)
-        return textFrame(for: annotation).insetBy(dx: -padding.width, dy: -padding.height)
-    }
-
-    /// Unrotated text box; `start` is its top-left corner. Measured with the
-    /// same text system the editor uses, so finishing never shifts it.
-    private func textFrame(for annotation: CaptureViewerAnnotation) -> CGRect {
-        let string = annotation.text.isEmpty ? " " : annotation.text
-        let measured = NSAttributedString(string: string, attributes: textAttributes(for: annotation))
-            .boundingRect(
-                with: CGSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude),
-                options: [.usesLineFragmentOrigin, .usesFontLeading]
-            )
-        let lineHeight = NSLayoutManager().defaultLineHeight(for: textFont(for: annotation))
-        let lineCount = CGFloat(max(1, string.components(separatedBy: "\n").count))
-        let size = CGSize(
-            width: ceil(measured.width),
-            height: ceil(max(measured.height, lineHeight * lineCount))
-        )
-        let topLeft = viewPoint(for: annotation.start)
-        return CGRect(x: topLeft.x, y: topLeft.y - size.height, width: size.width, height: size.height)
-    }
+    private func textFont(for annotation: CaptureViewerAnnotation) -> NSFont { renderer.textFont(for: annotation) }
+    private func textColor(for annotation: CaptureViewerAnnotation) -> NSColor { renderer.textColor(for: annotation) }
+    private func textPadding(for annotation: CaptureViewerAnnotation) -> CGSize { renderer.textPadding(for: annotation) }
+    private func textPlateRadius(for annotation: CaptureViewerAnnotation) -> CGFloat { renderer.textPlateRadius(for: annotation) }
+    private func textPlate(for annotation: CaptureViewerAnnotation) -> CGRect { renderer.textPlate(for: annotation) }
+    private func textFrame(for annotation: CaptureViewerAnnotation) -> CGRect { renderer.textFrame(for: annotation) }
 
     /// The text's selection box, which also carries its handles.
     private func textOutline(of annotation: CaptureViewerAnnotation) -> CGRect {
         textPlate(for: annotation).insetBy(dx: -Self.textOutlineInset, dy: -Self.textOutlineInset)
     }
 
-    private func textImage(for annotation: CaptureViewerAnnotation, scale: CGFloat) -> CGImage? {
-        let frame = textPlate(for: annotation)
-        let padding = textPadding(for: annotation)
-        guard frame.width > 0, frame.height > 0,
-              let rep = NSBitmapImageRep(
-                  bitmapDataPlanes: nil,
-                  pixelsWide: Int((frame.width * scale).rounded(.up)),
-                  pixelsHigh: Int((frame.height * scale).rounded(.up)),
-                  bitsPerSample: 8,
-                  samplesPerPixel: 4,
-                  hasAlpha: true,
-                  isPlanar: false,
-                  colorSpaceName: .deviceRGB,
-                  bytesPerRow: 0,
-                  bitsPerPixel: 0
-              ) else { return nil }
-        rep.size = frame.size
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-        let plate = CGRect(origin: .zero, size: frame.size)
-        if let background = annotation.textBackground {
-            let radius = min(textPlateRadius(for: annotation), plate.height / 2)
-            background.nsColor.setFill()
-            NSBezierPath(roundedRect: plate, xRadius: radius, yRadius: radius).fill()
-        }
-        NSAttributedString(string: annotation.text, attributes: textAttributes(for: annotation)).draw(
-            with: plate.insetBy(dx: padding.width, dy: padding.height),
-            options: [.usesLineFragmentOrigin, .usesFontLeading]
-        )
-        NSGraphicsContext.restoreGraphicsState()
-        return rep.cgImage
-    }
-
     // MARK: Selection decorations
 
     /// Handles for everything selected, plus a thin outline around text.
     private func updateSelectionDecorations() {
-        let selected = selectedIndices.sorted().map { annotations[$0] }
+        // Markup not showing at the playhead keeps its selection, unmarked.
+        let selected = selectedIndices.sorted().compactMap { display($0) }
         let centers = selected.flatMap { handles(of: $0).map(\.1) }
         // Text and drawings have no edge of their own to show their box.
-        let outlines = selected.filter { $0.kind == .text || $0.kind == .freehand }.map {
+        let outlines = selected.filter { $0.kind == .text || $0.kind.isFreehand }.map {
             CaptureViewerAnnotationGeometry.rotatedCorners(of: outlineBox(of: $0), by: $0.rotation)
         }
         while handleLayers.count < centers.count {
@@ -1631,6 +1588,14 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
 
     private var contentFrame: CGRect { contentFrameProvider?() ?? bounds }
 
+    private var renderer: CaptureViewerMarkupRenderer {
+        CaptureViewerMarkupRenderer(
+            contentFrame: contentFrame,
+            naturalMediaSize: naturalMediaSize,
+            backingScale: window?.backingScaleFactor ?? 2
+        )
+    }
+
     /// View points per media point at the current zoom.
     private var displayScale: CGFloat { contentFrame.width / max(1, naturalMediaSize.width) }
 
@@ -1648,8 +1613,7 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
     }
 
     private func viewPoint(for unit: CGPoint) -> CGPoint {
-        let frame = contentFrame
-        return CGPoint(x: frame.minX + unit.x * frame.width, y: frame.minY + unit.y * frame.height)
+        renderer.viewPoint(for: unit)
     }
 
     private func mediaPoint(for unit: CGPoint) -> CGPoint {
@@ -1659,6 +1623,316 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
     private func clampedUnit(_ point: CGPoint) -> CGPoint {
         let limits = unitBounds
         return CGPoint(x: min(max(point.x, limits.minX), limits.maxX), y: min(max(point.y, limits.minY), limits.maxY))
+    }
+
+    // MARK: Video
+
+    /// Shows the markup as it is at `time` (seconds of the source video).
+    /// Moving away from text being typed finishes it first, where it was
+    /// typed (not the moment's drift as a click pauses the video).
+    func setCurrentTime(_ time: Double?) {
+        guard time != currentTime else { return }
+        if textEditing != nil, let time, let currentTime, abs(time - currentTime) > 0.1 {
+            finishTextEditing()
+        }
+        currentTime = time
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for index in annotations.indices {
+            renderLayer(at: index)
+        }
+        updateSelectionDecorations()
+        CATransaction.commit()
+    }
+
+    /// Picks markup from the timeline, switching to Select for markup the
+    /// chosen tool doesn't draw.
+    func selectMarkup(_ index: Int) {
+        guard annotations.indices.contains(index) else { return }
+        if textEditing != nil {
+            finishTextEditing()
+        }
+        if !owns(annotations[index].kind) {
+            onRequestSelectTool?()
+        }
+        setSelection([index])
+    }
+
+    /// A live change to when markup shows (dragging its bar), not recorded.
+    func setTiming(_ timing: CaptureViewerMarkupTiming, at index: Int) {
+        guard annotations.indices.contains(index), annotations[index].timing != timing else { return }
+        var annotation = annotations[index]
+        annotation.timing = timing
+        setStored(annotation, at: index)
+    }
+
+    /// Records a finished timing drag as one undo step.
+    func commitTiming(restoring before: CaptureViewerAnnotation, at index: Int, actionName: String) {
+        guard annotations.indices.contains(index), annotations[index] != before else { return }
+        registerUndoRestoring([index: before], actionName: actionName)
+    }
+
+    /// F: pins the selected markup's pose at `time` with a keyframe, or
+    /// removes the keyframe already there. Returns whether anything showing
+    /// then was selected.
+    @discardableResult
+    func toggleKeyframes(at time: Double) -> Bool {
+        var updates: [Int: CaptureViewerAnnotation] = [:]
+        var added = false
+        for index in selectedIndices where annotations.indices.contains(index) {
+            var annotation = annotations[index]
+            guard var timing = annotation.timing, let shown = annotation.shown(at: time) else { continue }
+            if timing.toggleKeyframe(at: time, pose: shown.pose) != nil {
+                added = true
+            } else if timing.keyframes.isEmpty {
+                // Without keyframes it stays as it was here.
+                annotation.pose = shown.pose
+            }
+            annotation.timing = timing
+            updates[index] = annotation
+        }
+        guard !updates.isEmpty else { return false }
+        replace(updates, actionName: added ? "Add Keyframe" : "Delete Keyframe")
+        return true
+    }
+
+    func removeKeyframe(_ id: UUID, at index: Int) {
+        guard annotations.indices.contains(index), var timing = annotations[index].timing,
+              let keyframe = timing.keyframes.first(where: { $0.id == id }) else { return }
+        var annotation = annotations[index]
+        timing.removeKeyframe(id)
+        if timing.keyframes.isEmpty {
+            annotation.pose = keyframe.pose
+        }
+        annotation.timing = timing
+        replace([index: annotation], actionName: "Delete Keyframe")
+    }
+
+    /// Whether the selected markup fades in and out (the first one's).
+    var selectionFades: (in: Bool, out: Bool)? {
+        guard let timing = selectedIndices.sorted().lazy.compactMap({ self.annotations[$0].timing }).first else { return nil }
+        return (timing.fadesIn, timing.fadesOut)
+    }
+
+    func setFade(fadeIn: Bool, on: Bool) {
+        var updates: [Int: CaptureViewerAnnotation] = [:]
+        for index in selectedIndices where annotations[index].timing != nil {
+            var annotation = annotations[index]
+            if fadeIn {
+                annotation.timing?.fadesIn = on
+            } else {
+                annotation.timing?.fadesOut = on
+            }
+            if annotation != annotations[index] {
+                updates[index] = annotation
+            }
+        }
+        guard !updates.isEmpty else { return }
+        replace(updates, actionName: fadeIn ? "Fade In" : "Fade Out")
+    }
+
+    /// Clears everything without undo, once a save draws it into the video.
+    func removeAllMarkup() {
+        finishTextEditing()
+        cancelDraft()
+        interaction = nil
+        remove(Set(annotations.indices), registersUndo: false)
+    }
+}
+
+/// Draws markup into layers for media shown in `contentFrame`: the viewer
+/// uses it live, and saving a video uses it to draw the markup into the
+/// frames, so both look the same.
+@MainActor
+struct CaptureViewerMarkupRenderer {
+    let contentFrame: CGRect
+    let naturalMediaSize: CGSize
+    /// Pixels per point of the layers' contents.
+    let backingScale: CGFloat
+
+    /// Highlighter strokes let what's under them show through.
+    static let highlightAlpha: CGFloat = 0.45
+
+    /// Points of `contentFrame` per media point.
+    var displayScale: CGFloat { contentFrame.width / max(1, naturalMediaSize.width) }
+
+    func viewPoint(for unit: CGPoint) -> CGPoint {
+        CGPoint(x: contentFrame.minX + unit.x * contentFrame.width, y: contentFrame.minY + unit.y * contentFrame.height)
+    }
+
+    func viewBox(of annotation: CaptureViewerAnnotation) -> CGRect {
+        CaptureViewerAnnotationGeometry.box(from: viewPoint(for: annotation.start), to: viewPoint(for: annotation.end))
+    }
+
+    /// A drawing's points, turned with it.
+    func freehandViewPoints(of annotation: CaptureViewerAnnotation) -> [CGPoint] {
+        let box = viewBox(of: annotation)
+        let center = CGPoint(x: box.midX, y: box.midY)
+        return annotation.points.map { local in
+            CaptureViewerAnnotationGeometry.rotate(
+                CGPoint(x: box.minX + local.x * box.width, y: box.minY + local.y * box.height),
+                around: center,
+                by: annotation.rotation
+            )
+        }
+    }
+
+    static func makeLayer(for kind: CaptureViewerAnnotationKind, scale: CGFloat) -> CALayer {
+        guard kind != .text else {
+            let textLayer = CALayer()
+            textLayer.contentsGravity = .resize
+            return textLayer
+        }
+        let shapeLayer = CAShapeLayer()
+        configure(shapeLayer, scale: scale)
+        return shapeLayer
+    }
+
+    static func configure(_ shapeLayer: CAShapeLayer, scale: CGFloat) {
+        shapeLayer.lineCap = .round
+        shapeLayer.lineJoin = .round
+        shapeLayer.contentsScale = scale
+    }
+
+    /// Shape layers span `layerBounds`, the space `contentFrame` is in.
+    func render(_ annotation: CaptureViewerAnnotation, into annotationLayer: CALayer, layerBounds: CGRect) {
+        annotationLayer.opacity = Float(annotation.opacity)
+        let color = annotation.color.nsColor.cgColor
+        let scale = displayScale
+        if annotation.kind == .text {
+            let frame = textPlate(for: annotation)
+            annotationLayer.transform = CATransform3DIdentity
+            annotationLayer.bounds = CGRect(origin: .zero, size: frame.size)
+            annotationLayer.position = CGPoint(x: frame.midX, y: frame.midY)
+            annotationLayer.transform = CATransform3DMakeRotation(annotation.rotation, 0, 0, 1)
+            annotationLayer.contentsScale = backingScale
+            annotationLayer.contents = textImage(for: annotation, scale: backingScale)
+            return
+        }
+        guard let shapeLayer = annotationLayer as? CAShapeLayer else { return }
+        let lineWidth = annotation.thickness * scale
+        shapeLayer.frame = layerBounds
+        shapeLayer.lineWidth = lineWidth
+        shapeLayer.strokeColor = color
+        if annotation.kind.isShape {
+            let box = viewBox(of: annotation)
+            var turn = CGAffineTransform(translationX: box.midX, y: box.midY)
+                .rotated(by: annotation.rotation)
+                .translatedBy(x: -box.midX, y: -box.midY)
+            shapeLayer.path = CaptureViewerAnnotationGeometry.shapePath(annotation.kind, in: box)
+                .copy(using: &turn)
+            shapeLayer.fillColor = annotation.isFilled ? color : nil
+            return
+        }
+        if annotation.kind.isFreehand {
+            shapeLayer.path = CaptureViewerAnnotationGeometry.smoothPath(through: freehandViewPoints(of: annotation))
+            shapeLayer.fillColor = nil
+            if annotation.kind == .highlight {
+                shapeLayer.strokeColor = annotation.color.nsColor.withAlphaComponent(Self.highlightAlpha).cgColor
+            }
+            return
+        }
+        let head = annotation.resolvedHead
+        shapeLayer.path = CaptureViewerAnnotationGeometry.path(
+            for: annotation.kind.lineStyle,
+            from: viewPoint(for: annotation.start),
+            to: viewPoint(for: annotation.end),
+            lineWidth: lineWidth,
+            headLength: head.length * scale,
+            headHalfWidth: head.halfWidth * scale
+        )
+        shapeLayer.fillColor = annotation.kind == .arrow ? color : nil
+    }
+
+    // MARK: Text
+
+    func textFont(for annotation: CaptureViewerAnnotation) -> NSFont {
+        .systemFont(
+            ofSize: max(1, annotation.fontSize * displayScale),
+            weight: annotation.isBold ? .bold : .regular
+        )
+    }
+
+    func textAttributes(for annotation: CaptureViewerAnnotation) -> [NSAttributedString.Key: Any] {
+        [.font: textFont(for: annotation), .foregroundColor: textColor(for: annotation)]
+    }
+
+    /// Text on a background of its own colour turns black or white, so
+    /// picking either never makes it vanish.
+    func textColor(for annotation: CaptureViewerAnnotation) -> NSColor {
+        guard annotation.textBackground == annotation.color else { return annotation.color.nsColor }
+        let rgb = annotation.color.components
+        let luminance = 0.299 * rgb.red + 0.587 * rgb.green + 0.114 * rgb.blue
+        return (luminance > 0.6 ? CaptureViewerAnnotationColor.black : .white).nsColor
+    }
+
+    /// Room around text inside its background, in proportion to its size.
+    func textPadding(for annotation: CaptureViewerAnnotation) -> CGSize {
+        guard annotation.textBackground != nil else { return .zero }
+        let size = annotation.fontSize * displayScale
+        return CGSize(width: ceil(size * 0.45), height: ceil(size * 0.2))
+    }
+
+    func textPlateRadius(for annotation: CaptureViewerAnnotation) -> CGFloat {
+        annotation.fontSize * displayScale * 0.4
+    }
+
+    /// The text with its background, if it has one.
+    func textPlate(for annotation: CaptureViewerAnnotation) -> CGRect {
+        let padding = textPadding(for: annotation)
+        return textFrame(for: annotation).insetBy(dx: -padding.width, dy: -padding.height)
+    }
+
+    /// Unrotated text box; `start` is its top-left corner. Measured with the
+    /// same text system the editor uses, so finishing never shifts it.
+    func textFrame(for annotation: CaptureViewerAnnotation) -> CGRect {
+        let string = annotation.text.isEmpty ? " " : annotation.text
+        let measured = NSAttributedString(string: string, attributes: textAttributes(for: annotation))
+            .boundingRect(
+                with: CGSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin, .usesFontLeading]
+            )
+        let lineHeight = NSLayoutManager().defaultLineHeight(for: textFont(for: annotation))
+        let lineCount = CGFloat(max(1, string.components(separatedBy: "\n").count))
+        let size = CGSize(
+            width: ceil(measured.width),
+            height: ceil(max(measured.height, lineHeight * lineCount))
+        )
+        let topLeft = viewPoint(for: annotation.start)
+        return CGRect(x: topLeft.x, y: topLeft.y - size.height, width: size.width, height: size.height)
+    }
+
+    func textImage(for annotation: CaptureViewerAnnotation, scale: CGFloat) -> CGImage? {
+        let frame = textPlate(for: annotation)
+        let padding = textPadding(for: annotation)
+        guard frame.width > 0, frame.height > 0,
+              let rep = NSBitmapImageRep(
+                  bitmapDataPlanes: nil,
+                  pixelsWide: Int((frame.width * scale).rounded(.up)),
+                  pixelsHigh: Int((frame.height * scale).rounded(.up)),
+                  bitsPerSample: 8,
+                  samplesPerPixel: 4,
+                  hasAlpha: true,
+                  isPlanar: false,
+                  colorSpaceName: .deviceRGB,
+                  bytesPerRow: 0,
+                  bitsPerPixel: 0
+              ) else { return nil }
+        rep.size = frame.size
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        let plate = CGRect(origin: .zero, size: frame.size)
+        if let background = annotation.textBackground {
+            let radius = min(textPlateRadius(for: annotation), plate.height / 2)
+            background.nsColor.setFill()
+            NSBezierPath(roundedRect: plate, xRadius: radius, yRadius: radius).fill()
+        }
+        NSAttributedString(string: annotation.text, attributes: textAttributes(for: annotation)).draw(
+            with: plate.insetBy(dx: padding.width, dy: padding.height),
+            options: [.usesLineFragmentOrigin, .usesFontLeading]
+        )
+        NSGraphicsContext.restoreGraphicsState()
+        return rep.cgImage
     }
 }
 

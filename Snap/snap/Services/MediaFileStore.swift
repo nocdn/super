@@ -228,19 +228,23 @@ enum MediaFileStore {
     /// `original`. A saved capture is replaced where it is, its original
     /// moved to the Trash so it can be recovered; a recording not saved yet
     /// is saved to Downloads, as the preview's save button does.
-    nonisolated static func publishEditedRecording(_ output: URL, replacing original: URL) throws -> URL {
+    /// `stem` names the result instead of the original's name.
+    nonisolated static func publishEditedRecording(_ output: URL, replacing original: URL, stem: String? = nil) throws -> URL {
         try withWriteLock {
             let original = original.standardizedFileURL
+            let name = (stem ?? original.deletingPathExtension().lastPathComponent) + "." + original.pathExtension
             if isUnsavedRecording(original) {
                 let folder = try validatedDirectory(directory(.downloadsDirectory))
-                let destination = availableURL(for: folder.appendingPathComponent(original.lastPathComponent))
+                let destination = availableURL(for: folder.appendingPathComponent(name))
                 try FileManager.default.moveItem(at: output, to: destination)
                 return destination
             }
             var trashed: NSURL?
             try FileManager.default.trashItem(at: original, resultingItemURL: &trashed)
+            let renamed = original.deletingLastPathComponent().appendingPathComponent(name)
+            let destination = renamed == original ? original : availableURL(for: renamed)
             do {
-                try FileManager.default.moveItem(at: output, to: original)
+                try FileManager.default.moveItem(at: output, to: destination)
             } catch {
                 // Put the original back rather than leave nothing there.
                 if let trashed = trashed as URL? {
@@ -248,8 +252,36 @@ enum MediaFileStore {
                 }
                 throw error
             }
-            return original
+            return destination
         }
+    }
+
+    /// Renames a saved capture where it is, keeping its extension; a short
+    /// suffix is added if the name is taken by another file.
+    nonisolated static func renameFile(_ url: URL, toStem stem: String) throws -> URL {
+        try withWriteLock {
+            let source = url.standardizedFileURL
+            var preferred = source.deletingLastPathComponent().appendingPathComponent(stem)
+            if !source.pathExtension.isEmpty { preferred.appendPathExtension(source.pathExtension) }
+            guard preferred != source else { return source }
+            // Only the letters' case changing: the name isn't "taken" by
+            // this same file, so go through a temporary name.
+            if preferred.path.lowercased() == source.path.lowercased() {
+                let step = source.deletingLastPathComponent().appendingPathComponent(".snap-rename-\(UUID().uuidString)")
+                try FileManager.default.moveItem(at: source, to: step)
+                try FileManager.default.moveItem(at: step, to: preferred)
+                return preferred
+            }
+            let destination = availableURL(for: preferred)
+            try FileManager.default.moveItem(at: source, to: destination)
+            return destination
+        }
+    }
+
+    /// A copy of a recording that isn't saved yet, in Downloads under `stem`.
+    nonisolated static func copyRecordingToDownloads(_ sourceURL: URL, stem: String) throws -> URL {
+        let name = sourceURL.pathExtension.isEmpty ? stem : stem + "." + sourceURL.pathExtension
+        return try copyRecording(sourceURL, to: directory(.downloadsDirectory), fileName: name)
     }
 
     nonisolated static func copyRecordingForClipboard(_ sourceURL: URL) throws -> URL {

@@ -34,6 +34,19 @@ nonisolated enum CaptureViewerInfo {
         return parts.joined(separator: separator)
     }
 
+    /// A typed name made fit for a file: trimmed, with no path separators
+    /// or leading dot, and not too long. `nil` when nothing usable is left.
+    static func fileStem(from typed: String) -> String? {
+        var stem = typed
+            .components(separatedBy: .newlines).joined(separator: " ")
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespaces)
+        while stem.hasPrefix(".") { stem.removeFirst() }
+        stem = String(stem.prefix(200)).trimmingCharacters(in: .whitespaces)
+        return stem.isEmpty ? nil : stem
+    }
+
     /// "0:05", "1:02", "1:02:03". Short clips round up so they never read 0:00.
     static func durationText(_ duration: TimeInterval) -> String {
         let seconds = max(1, Int(duration.rounded()))

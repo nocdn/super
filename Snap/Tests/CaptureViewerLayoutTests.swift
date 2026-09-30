@@ -189,6 +189,35 @@ private enum CaptureViewerLayoutTests {
         precondition(freehand.box == CGRect(x: 2, y: 4, width: 4, height: 4))
         precondition(freehand.local == [CGPoint(x: 0, y: 0), CGPoint(x: 1, y: 0), CGPoint(x: 0.5, y: 1)])
 
+        // Typed file names: cleaned up, or nothing when nothing is left.
+        precondition(CaptureViewerInfo.fileStem(from: "  ..Trip/Day:1 ") == "Trip-Day-1")
+        precondition(CaptureViewerInfo.fileStem(from: " . ") == nil)
+
+        // Markup on a video: shows for its stretch, fades at its ends, and
+        // eases between keyframed poses. Editing it where it has keyframes
+        // adds one there; without any, it just moves.
+        var markup = CaptureViewerAnnotation(kind: .arrow, color: .red, thickness: 4, start: .zero, end: CGPoint(x: 0.2, y: 0.2))
+        markup.timing = CaptureViewerMarkupTiming(start: 1, end: 3)
+        markup.timing?.fadesIn = true
+        precondition(markup.shown(at: 0.5) == nil && markup.shown(at: 3.5) == nil)
+        precondition(abs(markup.shown(at: 1.15)!.opacity - 0.5) < 0.001 && markup.shown(at: 2)!.opacity == 1)
+        var moved = markup.shown(at: 2)!
+        moved.start = CGPoint(x: 0.5, y: 0.5)
+        precondition(markup.applying(shown: moved, at: 2).start == CGPoint(x: 0.5, y: 0.5))
+        let pose = markup.pose
+        markup.timing?.setPose(pose, at: 1)
+        markup = markup.applying(shown: moved, at: 3)
+        precondition(markup.timing?.keyframes.count == 2 && markup.start == .zero)
+        let halfway = markup.shown(at: 2)!.start
+        precondition(abs(halfway.x - 0.25) < 0.001 && abs(halfway.y - 0.25) < 0.001)
+        precondition(markup.shown(at: 1)!.start == .zero && markup.shown(at: 3)!.start == CGPoint(x: 0.5, y: 0.5))
+        markup.timing?.move(to: 4, duration: 5)
+        precondition(markup.timing?.start == 3 && markup.timing?.keyframes.map(\.time) == [3, 5])
+
+        // Markup bars stack in rows only where they overlap.
+        let bars = [(0.0, 2.0), (1.0, 3.0), (2.0, 4.0), (0.5, 5.0), (0.6, 1.0)].map { CaptureViewerMarkupTiming(start: $0.0, end: $0.1) }
+        precondition(CaptureViewerMarkupTiming.rows(for: bars, maximum: 3) == [0, 2, 0, 1, 2])
+
         // Video edits: cutting, trimming within a slot, deleting, and where
         // segments sit on the track.
         var edit = CaptureViewerVideoEdit(duration: 10)

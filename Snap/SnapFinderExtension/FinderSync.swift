@@ -23,15 +23,28 @@ final class FinderSync: FIFinderSync {
 
     override func menu(for menuKind: FIMenuKind) -> NSMenu? {
         guard menuKind == .contextualMenuForItems,
-              let selectedURLs = FIFinderSyncController.default().selectedItemURLs(),
-              let menuConfiguration = Self.menuConfiguration(for: selectedURLs) else {
+              let selectedURLs = FIFinderSyncController.default().selectedItemURLs() else {
             return nil
         }
+        let supportsMarkup = Self.supportsMarkup(selectedURLs)
+        let menuConfiguration = Self.menuConfiguration(for: selectedURLs)
+        guard supportsMarkup || menuConfiguration != nil else { return nil }
 
         let menu = NSMenu(title: "")
+        if supportsMarkup {
+            let markupItem = NSMenuItem(title: "Markup", action: #selector(markup(_:)), keyEquivalent: "")
+            markupItem.target = self
+            menu.addItem(markupItem)
+        }
+        guard let menuConfiguration else { return menu }
         if let title = menuConfiguration.directActionTitle {
-            addFormatItems(menuConfiguration.primaryTargets, to: menu)
-            menu.items.first?.title = title
+            let directMenu = NSMenu(title: "")
+            addFormatItems(menuConfiguration.primaryTargets, to: directMenu)
+            if let item = directMenu.items.first {
+                directMenu.removeItem(item)
+                item.title = title
+                menu.addItem(item)
+            }
             return menu
         }
 
@@ -58,6 +71,28 @@ final class FinderSync: FIFinderSync {
         convertItem.submenu = submenu
         menu.addItem(convertItem)
         return menu
+    }
+
+    /// Opens each selected photo or video in Snap's editor.
+    @objc private func markup(_ sender: NSMenuItem) {
+        guard let selectedURLs = FIFinderSyncController.default().selectedItemURLs(),
+              Self.supportsMarkup(selectedURLs),
+              var components = URLComponents(string: "snapsnap://markup") else {
+            return
+        }
+        components.queryItems = selectedURLs.map { URLQueryItem(name: "source", value: $0.absoluteString) }
+        guard let requestURL = components.url else { return }
+        Self.logger.info("Opening \(selectedURLs.count) item(s) for markup")
+        NSWorkspace.shared.open(requestURL, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+            if let error {
+                Self.logger.error("Could not open Snap Snap: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+    }
+
+    private static func supportsMarkup(_ sourceURLs: [URL]) -> Bool {
+        sourceURLs.allSatisfy { !$0.hasDirectoryPath }
+            && FinderConversionMenuCatalog.supportsMarkup(pathExtensions: sourceURLs.map(\.pathExtension))
     }
 
     @objc private func convertCustom(_ sender: NSMenuItem) {

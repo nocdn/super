@@ -13,7 +13,7 @@ import CoreGraphics
 nonisolated struct CaptureViewerLayout: Equatable, Sendable {
     static let contentPadding: CGFloat = 8
 
-    // Tool keys in the bottom bar: seven, or six for a video without sound.
+    // Tool keys in the bottom bar: seven for photos, up to eight for videos.
     static let toolButtonCount = 7
     /// Keys share the bar's width evenly but never get narrower than this.
     static let minimumToolButtonWidth: CGFloat = 40
@@ -30,21 +30,25 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
         pow(toolWidthFalloff, CGFloat(abs(index - selectedIndex)))
     }
 
-    /// The most extra width any selection hands out, for the minimum size.
-    static var maximumToolWidthBonus: CGFloat {
-        (0..<toolButtonCount).map { selected in
-            (0..<toolButtonCount).reduce(0) { total, index in
+    /// Wide enough for `count` keys at their narrowest, plus the most extra
+    /// width any selection hands out.
+    static func toolStripWidth(count: Int) -> CGFloat {
+        let bonus = (0..<count).map { selected in
+            (0..<count).reduce(0) { total, index in
                 total + selectedToolWidthGrowth * toolWidthWeight(at: index, selectedIndex: selected)
             }
         }.max() ?? 0
+        return CGFloat(count) * minimumToolButtonWidth + CGFloat(count - 1) * toolButtonSpacing + bonus
     }
-    static let toolStripWidth = CGFloat(toolButtonCount) * minimumToolButtonWidth
-        + CGFloat(toolButtonCount - 1) * toolButtonSpacing
-        + maximumToolWidthBonus
+    static let toolStripWidth = toolStripWidth(count: toolButtonCount)
 
     /// Smallest media well. Keeps the traffic lights, the tool keys and a
     /// usable drag surface available for tiny captures.
-    static let minimumMediaAreaSize = CGSize(width: max(180, toolStripWidth), height: 100)
+    static let minimumMediaAreaSize = minimumMediaAreaSize(toolCount: toolButtonCount)
+
+    static func minimumMediaAreaSize(toolCount: Int) -> CGSize {
+        CGSize(width: max(180, toolStripWidth(count: toolCount)), height: 100)
+    }
     /// Space kept between an initially opened window and the screen edges.
     static let screenMargin: CGFloat = 80
 
@@ -55,17 +59,29 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
     let naturalMediaSize: CGSize
     let padding: CGFloat
     /// Videos have a timeline row between the media and the tool keys: a
-    /// 48pt track (taller with a lane for sound), plus the gap above it.
+    /// 48pt track (taller with a lane for sound, and for markup), plus the
+    /// gap above it.
     let timelineHeight: CGFloat
     static let timelineRowHeight: CGFloat = 56
     static let timelineRowHeightWithAudio: CGFloat = 98
+    /// The most keys the bottom bar holds, which sets the narrowest window.
+    let toolCount: Int
+
+    /// Room for `rows` rows of markup above a video's frames.
+    static func markupLaneHeight(rows: Int) -> CGFloat {
+        guard rows > 0 else { return 0 }
+        return CaptureViewerTimelineMetrics.laneGap
+            + CGFloat(rows) * CaptureViewerTimelineMetrics.markupRowHeight
+            + CGFloat(rows - 1) * CaptureViewerTimelineMetrics.markupRowGap
+    }
 
     init(
         windowCornerRadius: CGFloat,
         titlebarHeight: CGFloat,
         naturalMediaSize: CGSize,
         padding: CGFloat = CaptureViewerLayout.contentPadding,
-        timelineHeight: CGFloat = 0
+        timelineHeight: CGFloat = 0,
+        toolCount: Int = CaptureViewerLayout.toolButtonCount
     ) {
         self.windowCornerRadius = windowCornerRadius
         self.titlebarHeight = titlebarHeight
@@ -75,6 +91,7 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
         )
         self.padding = padding
         self.timelineHeight = timelineHeight
+        self.toolCount = toolCount
     }
 
     /// The same window chrome around media of another size, e.g. a crop.
@@ -84,9 +101,25 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
             titlebarHeight: titlebarHeight,
             naturalMediaSize: size,
             padding: padding,
-            timelineHeight: timelineHeight
+            timelineHeight: timelineHeight,
+            toolCount: toolCount
         )
     }
+
+    /// The same, with a taller or shorter timeline (markup rows coming and going).
+    func withTimelineHeight(_ height: CGFloat) -> CaptureViewerLayout {
+        CaptureViewerLayout(
+            windowCornerRadius: windowCornerRadius,
+            titlebarHeight: titlebarHeight,
+            naturalMediaSize: naturalMediaSize,
+            padding: padding,
+            timelineHeight: height,
+            toolCount: toolCount
+        )
+    }
+
+    /// The smallest well for this many tool keys.
+    var minimumAreaSize: CGSize { Self.minimumMediaAreaSize(toolCount: toolCount) }
 
     /// Radius for anything inset `padding` from a window corner, so the two
     /// stay concentric: the window radius minus the padding between them.
@@ -102,12 +135,12 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
     /// Media smaller than the minimum well is shown at its natural size
     /// instead of being upscaled to fill the window.
     var showsMediaAtNaturalSize: Bool {
-        naturalMediaSize.width < Self.minimumMediaAreaSize.width
-            || naturalMediaSize.height < Self.minimumMediaAreaSize.height
+        naturalMediaSize.width < minimumAreaSize.width
+            || naturalMediaSize.height < minimumAreaSize.height
     }
 
     var minimumWindowSize: CGSize {
-        windowSize(forMediaAreaSize: Self.minimumMediaAreaSize)
+        windowSize(forMediaAreaSize: minimumAreaSize)
     }
 
     func windowSize(forMediaAreaSize areaSize: CGSize) -> CGSize {
@@ -130,11 +163,11 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
     func initialWindowSize(fitting visibleSize: CGSize) -> CGSize {
         let maximumArea = CGSize(
             width: max(
-                Self.minimumMediaAreaSize.width,
+                minimumAreaSize.width,
                 visibleSize.width - Self.screenMargin * 2 - padding * 2
             ),
             height: max(
-                Self.minimumMediaAreaSize.height,
+                minimumAreaSize.height,
                 visibleSize.height - Self.screenMargin * 2 - titlebarHeight - bottomBarHeight - timelineHeight
             )
         )
@@ -145,11 +178,11 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
         )
         let areaSize = CGSize(
             width: max(
-                Self.minimumMediaAreaSize.width,
+                minimumAreaSize.width,
                 (naturalMediaSize.width * scale).rounded()
             ),
             height: max(
-                Self.minimumMediaAreaSize.height,
+                minimumAreaSize.height,
                 (naturalMediaSize.height * scale).rounded()
             )
         )
@@ -338,12 +371,22 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
         }
         let minimumScale = max(
             1,
-            Self.minimumMediaAreaSize.width / max(1, area.width),
-            Self.minimumMediaAreaSize.height / max(1, area.height)
+            minimumAreaSize.width / max(1, area.width),
+            minimumAreaSize.height / max(1, area.height)
         )
         area.width *= minimumScale
         area.height *= minimumScale
         let size = windowSize(forMediaAreaSize: area)
         return CGSize(width: size.width.rounded(), height: size.height.rounded())
     }
+}
+
+/// Sizes in the video timeline that the window's layout depends on.
+nonisolated enum CaptureViewerTimelineMetrics {
+    /// Between the lanes (frames, sound, markup).
+    static let laneGap: CGFloat = 4
+    static let markupRowHeight: CGFloat = 22
+    static let markupRowGap: CGFloat = 3
+    /// Rows beyond this share the last one.
+    static let maximumMarkupRows = 3
 }

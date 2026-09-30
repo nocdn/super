@@ -3,7 +3,7 @@
 //  snap
 //
 //  Markup drawn over a capture in the viewer: arrows, lines, rectangles,
-//  ovals and text. Points are stored in unit coordinates of the media
+//  ovals, text, drawings and highlighter strokes. Points are stored in unit coordinates of the media
 //  (0...1, origin bottom-left) and sizes in the media's own points, so
 //  markup stays attached to the same part of the image, at the same
 //  relative weight, while the viewer zooms and resizes.
@@ -84,7 +84,7 @@ nonisolated enum CaptureViewerShapeKind: String, CaseIterable, Sendable {
 }
 
 nonisolated enum CaptureViewerAnnotationKind: String, Sendable {
-    case arrow, line, rectangle, roundedRectangle, oval, triangle, text, freehand
+    case arrow, line, rectangle, roundedRectangle, oval, triangle, text, freehand, highlight
 
     init(_ style: CaptureViewerLineStyle) {
         self = style == .arrow ? .arrow : .line
@@ -105,12 +105,27 @@ nonisolated enum CaptureViewerAnnotationKind: String, Sendable {
         case .line: return "Line"
         case .text: return "Text"
         case .freehand: return "Drawing"
+        case .highlight: return "Highlight"
         default: return CaptureViewerShapeKind(self)?.title ?? "Shape"
         }
     }
 
     var isStroke: Bool { self == .arrow || self == .line }
     var isShape: Bool { CaptureViewerShapeKind(self) != nil }
+    /// Drawn by hand: a pen drawing or a highlighter stroke, points in a box.
+    var isFreehand: Bool { self == .freehand || self == .highlight }
+
+    /// Its icon, on the timeline.
+    var symbolName: String {
+        switch self {
+        case .arrow: return "arrow.up.right"
+        case .line: return "line.diagonal"
+        case .text: return "character.cursor.ibeam"
+        case .freehand: return "scribble.variable"
+        case .highlight: return "highlighter"
+        default: return CaptureViewerShapeKind(self)?.symbolName ?? "square.on.circle"
+        }
+    }
     var lineStyle: CaptureViewerLineStyle { self == .arrow ? .arrow : .line }
 }
 
@@ -157,10 +172,14 @@ nonisolated struct CaptureViewerAnnotation: Equatable, Sendable {
     var textBackground: CaptureViewerAnnotationColor? = nil
     /// Shapes, text and drawings turn about their centre; radians, anticlockwise.
     var rotation: CGFloat = 0
-    /// Drawings only: the stroke's points in unit coordinates of the box
-    /// from `start` to `end`, so moving, resizing and rotating it work like
-    /// a shape's.
+    /// Drawings and highlights only: the stroke's points in unit
+    /// coordinates of the box from `start` to `end`, so moving, resizing
+    /// and rotating it work like a shape's.
     var points: [CGPoint] = []
+    /// On a video: when it shows, and how it moves. `nil` on photos.
+    var timing: CaptureViewerMarkupTiming? = nil
+    /// How opaque it shows right now (fading in or out on a video).
+    var opacity: CGFloat = 1
 
     var resolvedHead: (length: CGFloat, halfWidth: CGFloat) {
         let standard = CaptureViewerAnnotationGeometry.defaultHead(forThickness: thickness)

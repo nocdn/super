@@ -2,8 +2,9 @@
 //  CaptureViewerToolOptions.swift
 //  snap
 //
-//  Options popovers for the markup tools (Draw, Arrow, Shape, Text) and
-//  Crop. Each one is a
+//  Options popovers for the markup tools (Draw, Arrow, Shape, Text,
+//  Highlight) and Crop; on a video, the markup tools' popovers also fade
+//  the selected markup in and out. Each one is a
 //  stack of rows built from the same quiet tiles as the bottom toolbar, with
 //  the accent tint marking every current choice, and a row of colour dots.
 //  Rows that don't apply (thickness for a filled shape) fade out but keep
@@ -30,6 +31,13 @@ struct CaptureViewerDrawSettings: Equatable {
     var thickness: CGFloat = 4
 }
 
+struct CaptureViewerHighlightSettings: Equatable {
+    static let thicknessOptions: [CGFloat] = [8, 12, 18, 24]
+
+    var color: CaptureViewerAnnotationColor = .yellow
+    var thickness: CGFloat = 18
+}
+
 struct CaptureViewerShapeSettings: Equatable {
     static let thicknessOptions: [CGFloat] = [2, 4, 6, 10]
 
@@ -54,6 +62,8 @@ struct CaptureViewerTextSettings: Equatable {
 enum CaptureViewerMarkupChange {
     case drawColor(CaptureViewerAnnotationColor)
     case drawThickness(CGFloat)
+    case highlightColor(CaptureViewerAnnotationColor)
+    case highlightThickness(CGFloat)
     case arrowStyle(CaptureViewerLineStyle)
     case arrowColor(CaptureViewerAnnotationColor)
     case arrowThickness(CGFloat)
@@ -85,6 +95,14 @@ final class CaptureViewerMarkupSettingsStore {
             var changes: [CaptureViewerMarkupChange] = []
             if draw.color != oldValue.color { changes.append(.drawColor(draw.color)) }
             if draw.thickness != oldValue.thickness { changes.append(.drawThickness(draw.thickness)) }
+            settingsDidChange(changes)
+        }
+    }
+    var highlight: CaptureViewerHighlightSettings {
+        didSet {
+            var changes: [CaptureViewerMarkupChange] = []
+            if highlight.color != oldValue.color { changes.append(.highlightColor(highlight.color)) }
+            if highlight.thickness != oldValue.thickness { changes.append(.highlightThickness(highlight.thickness)) }
             settingsDidChange(changes)
         }
     }
@@ -125,6 +143,11 @@ final class CaptureViewerMarkupSettingsStore {
         if let thickness = Self.option(defaults, Keys.drawThickness, CaptureViewerDrawSettings.thicknessOptions) {
             draw.thickness = thickness
         }
+        var highlight = CaptureViewerHighlightSettings()
+        if let color = Self.color(defaults, Keys.highlightColor) { highlight.color = color }
+        if let thickness = Self.option(defaults, Keys.highlightThickness, CaptureViewerHighlightSettings.thicknessOptions) {
+            highlight.thickness = thickness
+        }
         var arrow = CaptureViewerArrowSettings()
         if let style = defaults.string(forKey: Keys.arrowStyle).flatMap(CaptureViewerLineStyle.init) {
             arrow.style = style
@@ -152,6 +175,7 @@ final class CaptureViewerMarkupSettingsStore {
         }
         text.background = Self.color(defaults, Keys.textBackground)
         self.draw = draw
+        self.highlight = highlight
         self.arrow = arrow
         self.shape = shape
         self.text = text
@@ -160,6 +184,8 @@ final class CaptureViewerMarkupSettingsStore {
     private enum Keys {
         static let drawColor = "snap.viewer.draw.color"
         static let drawThickness = "snap.viewer.draw.thickness"
+        static let highlightColor = "snap.viewer.highlight.color"
+        static let highlightThickness = "snap.viewer.highlight.thickness"
         static let arrowStyle = "snap.viewer.arrow.style"
         static let arrowColor = "snap.viewer.arrow.color"
         static let arrowThickness = "snap.viewer.arrow.thickness"
@@ -195,6 +221,8 @@ final class CaptureViewerMarkupSettingsStore {
     private func settingsDidChange(_ changes: [CaptureViewerMarkupChange]) {
         defaults.set(draw.color.rawValue, forKey: Keys.drawColor)
         defaults.set(Double(draw.thickness), forKey: Keys.drawThickness)
+        defaults.set(highlight.color.rawValue, forKey: Keys.highlightColor)
+        defaults.set(Double(highlight.thickness), forKey: Keys.highlightThickness)
         defaults.set(arrow.style.rawValue, forKey: Keys.arrowStyle)
         defaults.set(arrow.color.rawValue, forKey: Keys.arrowColor)
         defaults.set(Double(arrow.thickness), forKey: Keys.arrowThickness)
@@ -223,6 +251,13 @@ extension CaptureViewerAnnotationColor {
 }
 
 // MARK: - Popover content
+
+/// Reads and sets whether the selected markup on a video fades in and out.
+struct CaptureViewerMarkupFadeControl {
+    /// `nil` with no markup selected.
+    let current: () -> (in: Bool, out: Bool)?
+    let set: (_ fadeIn: Bool, _ on: Bool) -> Void
+}
 
 /// One option in a tile row.
 struct CaptureViewerOptionItem {
@@ -399,24 +434,54 @@ final class CaptureViewerOptionsController: NSViewController {
 extension CaptureViewerOptionsController {
     private static var store: CaptureViewerMarkupSettingsStore { .shared }
 
+    /// `drawn` is how thick each option looks on its tile, for options
+    /// too thick to draw at their size.
     private static func strokeTiles(
         _ options: [CGFloat],
         current: @escaping () -> CGFloat,
         select: @escaping (CGFloat) -> Void,
-        isEnabled: (() -> Bool)? = nil
+        isEnabled: (() -> Bool)? = nil,
+        drawn: [CGFloat]? = nil
     ) -> CaptureViewerOptionRow {
-        .tiles(options.map { thickness in
+        .tiles(options.enumerated().map { index, thickness in
             CaptureViewerOptionItem(
                 label: "\(Int(thickness)) point thickness",
-                glyph: { CaptureViewerOptionGlyphs.stroke(thickness: thickness, color: $0, scale: $1) },
+                glyph: {
+                    CaptureViewerOptionGlyphs.stroke(thickness: drawn?[index] ?? thickness, color: $0, scale: $1)
+                },
                 isSelected: { current() == thickness },
                 select: { select(thickness) }
             )
         }, isEnabled: isEnabled)
     }
 
+    /// On a video: Fade In and Fade Out for the selected markup (faded out
+    /// with nothing selected).
+    private static func fadeRow(_ fades: CaptureViewerMarkupFadeControl?) -> [CaptureViewerOptionRow] {
+        guard let fades else { return [] }
+        return [.tiles([true, false].map { fadeIn in
+            let title = fadeIn ? "Fade In" : "Fade Out"
+            return CaptureViewerOptionItem(
+                label: title,
+                glyph: {
+                    CaptureViewerOptionGlyphs.label(
+                        title,
+                        symbol: fadeIn ? "chart.line.uptrend.xyaxis" : "chart.line.downtrend.xyaxis",
+                        color: $0,
+                        scale: $1
+                    )
+                },
+                isSelected: { fadeIn ? fades.current()?.in == true : fades.current()?.out == true },
+                select: {
+                    let isOn = fadeIn ? fades.current()?.in == true : fades.current()?.out == true
+                    fades.set(fadeIn, !isOn)
+                }
+            )
+        }, isEnabled: { fades.current() != nil })]
+    }
+
     /// Colour and thickness of freehand drawing.
-    static func draw() -> CaptureViewerOptionsController {
+    static func draw(fades: CaptureViewerMarkupFadeControl? = nil) -> CaptureViewerOptionsController {
         CaptureViewerOptionsController(rows: [
             .colors(current: { store.draw.color }, select: { store.draw.color = $0 }),
             strokeTiles(
@@ -424,7 +489,20 @@ extension CaptureViewerOptionsController {
                 current: { store.draw.thickness },
                 select: { store.draw.thickness = $0 }
             ),
-        ])
+        ] + fadeRow(fades))
+    }
+
+    /// Colour and thickness of highlighter strokes.
+    static func highlight(fades: CaptureViewerMarkupFadeControl? = nil) -> CaptureViewerOptionsController {
+        CaptureViewerOptionsController(rows: [
+            .colors(current: { store.highlight.color }, select: { store.highlight.color = $0 }),
+            strokeTiles(
+                CaptureViewerHighlightSettings.thicknessOptions,
+                current: { store.highlight.thickness },
+                select: { store.highlight.thickness = $0 },
+                drawn: [4, 6, 8, 10]
+            ),
+        ] + fadeRow(fades))
     }
 
     /// Aspect ratio, then Reset (back to the whole image; faded out when
@@ -545,7 +623,7 @@ extension CaptureViewerOptionsController {
     }
 
     /// Style (arrow or line), colour, thickness.
-    static func arrow() -> CaptureViewerOptionsController {
+    static func arrow(fades: CaptureViewerMarkupFadeControl? = nil) -> CaptureViewerOptionsController {
         CaptureViewerOptionsController(rows: [
             .tiles(CaptureViewerLineStyle.allCases.map { style in
                 CaptureViewerOptionItem(
@@ -561,12 +639,12 @@ extension CaptureViewerOptionsController {
                 current: { store.arrow.thickness },
                 select: { store.arrow.thickness = $0 }
             ),
-        ])
+        ] + fadeRow(fades))
     }
 
     /// Kind (the shape itself, unlabelled), colour, outline thickness (faded
     /// out for filled shapes, which have none), outline or fill.
-    static func shape() -> CaptureViewerOptionsController {
+    static func shape(fades: CaptureViewerMarkupFadeControl? = nil) -> CaptureViewerOptionsController {
         CaptureViewerOptionsController(rows: [
             .tiles(CaptureViewerShapeKind.allCases.map { kind in
                 CaptureViewerOptionItem(
@@ -593,11 +671,11 @@ extension CaptureViewerOptionsController {
                     select: { store.shape.isFilled = filled }
                 )
             }),
-        ])
+        ] + fadeRow(fades))
     }
 
     /// Weight (regular or bold), colour, size, background.
-    static func text() -> CaptureViewerOptionsController {
+    static func text(fades: CaptureViewerMarkupFadeControl? = nil) -> CaptureViewerOptionsController {
         CaptureViewerOptionsController(rows: [
             .tiles([false, true].map { bold in
                 let title = bold ? "Bold" : "Regular"
@@ -626,7 +704,7 @@ extension CaptureViewerOptionsController {
                 )
             }),
             .optionalColors(current: { store.text.background }, select: { store.text.background = $0 }),
-        ])
+        ] + fadeRow(fades))
     }
 }
 

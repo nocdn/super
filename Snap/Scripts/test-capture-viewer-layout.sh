@@ -10,6 +10,7 @@ xcrun swiftc \
   "${ROOT}/snap/Overlay/CaptureViewerZoom.swift" \
   "${ROOT}/snap/Overlay/CaptureViewerInfo.swift" \
   "${ROOT}/snap/Overlay/CaptureViewerAnnotation.swift" \
+  "${ROOT}/snap/Overlay/CaptureViewerMarkupTiming.swift" \
   "${ROOT}/snap/Overlay/CaptureViewerCrop.swift" \
   "${ROOT}/snap/Overlay/CaptureViewerTrim.swift" \
   "${ROOT}/Tests/CaptureViewerLayoutTests.swift" \

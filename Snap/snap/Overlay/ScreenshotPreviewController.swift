@@ -3088,6 +3088,9 @@ private final class ScreenshotPreviewItemController {
         previewWindow.stopPlayback()
         interactionWindow?.ignoresMouseEvents = true
 
+        CaptureViewerWindowController.onFileMoved = { source, destination in
+            ScreenshotPreviewController.shared.captureFileMoved(from: source, to: destination)
+        }
         CaptureViewerWindowController.open(
             media,
             from: sourceFrame,

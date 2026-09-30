@@ -95,6 +95,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
+        // Finder's Markup item opens photos and videos in the editor.
+        for request in urls.compactMap(FinderMarkupRequest.parse) {
+            SnapLog.info(.capture, "Finder markup requested: \(request.sourceURLs.count) item(s)")
+            for sourceURL in request.sourceURLs {
+                Task { @MainActor in
+                    await CaptureViewerWindowController.open(file: sourceURL)
+                }
+            }
+        }
         FinderConversionRequestHandler.shared.handle(urls)
     }
 

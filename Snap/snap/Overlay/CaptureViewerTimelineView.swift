@@ -19,9 +19,29 @@
 //  set that keyframe's. While dragging, a popover above shows the time, or
 //  the volume.
 //
+//  Markup drawn on the video sits in a lane above the frames: a bar in its
+//  own colour, with its icon and name, for the stretch it shows (stacked
+//  in rows where they overlap). Click one to pick it, drag it to move it,
+//  or drag its ends to change when it shows up and goes; its keyframes are
+//  diamonds on it, which drag along it.
+//
 
 import AppKit
 import QuartzCore
+
+/// One piece of markup on the timeline.
+struct CaptureViewerTimelineMarkup: Equatable {
+    /// Its place among the viewer's markup.
+    let index: Int
+    let kind: CaptureViewerAnnotationKind
+    let color: CaptureViewerAnnotationColor
+    /// Its text, or what kind of markup it is.
+    let label: String
+    let timing: CaptureViewerMarkupTiming
+    let isSelected: Bool
+    /// Which row of the markup lane it sits in, from the frames up.
+    let row: Int
+}
 
 @MainActor
 final class CaptureViewerTimelineView: NSView {
@@ -37,12 +57,22 @@ final class CaptureViewerTimelineView: NSView {
     private static let stripCornerRadius: CGFloat = 5
     /// Handles are easier to grab than they look.
     private static let handleSlop: CGFloat = 6
-    /// The sound lane, and the gap between it and the frames.
+    /// The frames' lane; the sound lane below it, and the gap between lanes.
+    private static let videoLaneHeight: CGFloat = 48
     private static let audioLaneHeight: CGFloat = 38
-    private static let laneGap: CGFloat = 4
+    private static let laneGap = CaptureViewerTimelineMetrics.laneGap
+    private static let markupRowHeight = CaptureViewerTimelineMetrics.markupRowHeight
+    private static let markupRowGap = CaptureViewerTimelineMetrics.markupRowGap
+    /// How near a markup bar's end the pointer must be to trim it.
+    private static let markupEdgeReach: CGFloat = 6
+    private static let markupKeyframeSide: CGFloat = 7
     /// How near the volume line (or a dot on it) the pointer must be.
     private static let volumeReach: CGFloat = 6
     private static let volumeDotDiameter: CGFloat = 7
+    /// How much of each end of a snapshot keeps its shape while the
+    /// opening flight stretches the middle: the padding, the handle and the
+    /// rounded corners.
+    static let flightCapWidth: CGFloat = 36
 
     private enum Lane {
         case video, audio
@@ -60,6 +90,11 @@ final class CaptureViewerTimelineView: NSView {
         case segmentVolume(UUID, time: Double, before: CaptureViewerVideoEdit)
         case keyframeVolume(UUID, before: CaptureViewerVideoEdit)
         case scrub
+        /// A markup bar (its markup's index), grabbed at `grabTime`.
+        case markupMove(Int, grabTime: Double, before: CaptureViewerMarkupTiming)
+        case markupStart(Int, offset: CGFloat, before: CaptureViewerMarkupTiming)
+        case markupEnd(Int, offset: CGFloat, before: CaptureViewerMarkupTiming)
+        case markupKeyframe(Int, UUID, offset: CGFloat, before: CaptureViewerMarkupTiming)
     }
 
     /// The playhead was clicked or dragged to a time.
@@ -72,10 +107,22 @@ final class CaptureViewerTimelineView: NSView {
     var onSelectionChange: (() -> Void)?
     /// A drag finished having changed the edit from `before`.
     var onEditCommit: ((_ before: CaptureViewerVideoEdit, _ actionName: String) -> Void)?
+    /// A markup bar was clicked (its markup's index), or empty space in
+    /// the markup lane (`nil`).
+    var onMarkupSelect: ((Int?) -> Void)?
+    /// A markup bar is being dragged: when that markup now shows.
+    var onMarkupTimingChange: ((Int, CaptureViewerMarkupTiming) -> Void)?
+    /// A markup bar drag finished, having changed its timing from `before`.
+    var onMarkupTimingCommit: ((Int, _ before: CaptureViewerMarkupTiming, _ actionName: String) -> Void)?
 
     private let viewerLayout: CaptureViewerLayout
     private let hasAudio: Bool
-    private(set) var edit = CaptureViewerVideoEdit(duration: 0)
+    /// Until the video's length is known, one whole clip filled with its
+    /// first frame stands in, so the timeline is there from the start (and
+    /// flies in with the window). It takes no clicks.
+    private(set) var edit = CaptureViewerVideoEdit(duration: 1)
+    private var isPlaceholder = true
+    private let posterFrame: CGImage?
     private(set) var selectedSegmentID: UUID?
     /// A keyframe or a segment is selected, never both.
     private(set) var selectedKeyframeID: UUID?
@@ -83,6 +130,14 @@ final class CaptureViewerTimelineView: NSView {
     private var thumbnails: [CGImage] = []
     private var waveform: [Float] = []
     private var drag: Drag?
+    private(set) var markups: [CaptureViewerTimelineMarkup] = []
+    /// Rows of the markup lane; none hides it.
+    private var markupRows = 0
+    /// A markup keyframe picked on its bar (its markup's index and id).
+    private(set) var selectedMarkupKeyframe: (index: Int, id: UUID)?
+    private let markupLayer = CALayer()
+    private let markupHintLayer = CATextLayer()
+    private var markupIcons: [String: CGImage] = [:]
 
     private let trackLayer = CALayer()
     private let trackMask = CAShapeLayer()
@@ -109,9 +164,10 @@ final class CaptureViewerTimelineView: NSView {
     private let timeBubble = NSPopover()
     private let timeLabel = NSTextField(labelWithString: "")
 
-    init(layout: CaptureViewerLayout, hasAudio: Bool) {
+    init(layout: CaptureViewerLayout, hasAudio: Bool, posterFrame: CGImage?) {
         viewerLayout = layout
         self.hasAudio = hasAudio
+        self.posterFrame = posterFrame
         super.init(frame: .zero)
         wantsLayer = true
         trackLayer.mask = trackMask
@@ -122,6 +178,14 @@ final class CaptureViewerTimelineView: NSView {
         }
         gripLayer.fillColor = NSColor.white.cgColor
         trackLayer.addSublayer(gripLayer)
+        trackLayer.addSublayer(markupLayer)
+        markupHintLayer.string = "Markup you draw on the video shows here"
+        markupHintLayer.font = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
+        markupHintLayer.fontSize = NSFont.smallSystemFontSize
+        markupHintLayer.alignmentMode = .center
+        markupHintLayer.truncationMode = .end
+        markupHintLayer.isHidden = true
+        trackLayer.addSublayer(markupHintLayer)
         for line in [speedLayer, volumeLayer] {
             line.fillColor = nil
             line.strokeColor = NSColor.white.withAlphaComponent(0.85).cgColor
@@ -177,6 +241,10 @@ final class CaptureViewerTimelineView: NSView {
     // MARK: State
 
     func setEdit(_ edit: CaptureViewerVideoEdit) {
+        if isPlaceholder, edit.duration > 0 {
+            isPlaceholder = false
+            builtStrips = nil
+        }
         self.edit = edit
         if let selectedSegmentID, edit.index(of: selectedSegmentID) == nil {
             self.selectedSegmentID = nil
@@ -229,6 +297,37 @@ final class CaptureViewerTimelineView: NSView {
         updateLayers()
     }
 
+    /// The markup to show, in a lane of `rows` rows above the frames (no
+    /// rows hides the lane; rows but no markup shows a hint).
+    func setMarkups(_ markups: [CaptureViewerTimelineMarkup], rows: Int) {
+        guard markups != self.markups || rows != markupRows else { return }
+        self.markups = markups
+        markupRows = rows
+        if let selected = selectedMarkupKeyframe, !markups.contains(where: { markup in
+            markup.index == selected.index && markup.timing.keyframes.contains { $0.id == selected.id }
+        }) {
+            selectedMarkupKeyframe = nil
+        }
+        updateLayers()
+    }
+
+    /// Returns whether the selection changed.
+    @discardableResult
+    func setSelectedMarkupKeyframe(_ keyframe: (index: Int, id: UUID)?) -> Bool {
+        guard selectedMarkupKeyframe?.id != keyframe?.id else { return false }
+        selectedMarkupKeyframe = keyframe
+        updateLayers()
+        return true
+    }
+
+    /// While a markup bar is being dragged; its row stays put meanwhile.
+    var isDraggingMarkup: Bool {
+        switch drag {
+        case .markupMove?, .markupStart?, .markupEnd?, .markupKeyframe?: return true
+        default: return false
+        }
+    }
+
     // MARK: Layout
 
     /// The full width between the side paddings, below the gap that
@@ -243,13 +342,26 @@ final class CaptureViewerTimelineView: NSView {
         )
     }
 
-    /// The frames' lane, in the track's coordinates: all of it, or the top
-    /// part above the sound.
+    /// The frames' lane, in the track's coordinates: at the bottom, or
+    /// above the sound.
     private var videoLane: CGRect {
         let track = trackFrame
-        guard hasAudio else { return CGRect(origin: .zero, size: track.size) }
-        let minY = Self.audioLaneHeight + Self.laneGap
-        return CGRect(x: 0, y: minY, width: track.width, height: max(0, track.height - minY))
+        let minY = hasAudio ? Self.audioLaneHeight + Self.laneGap : 0
+        return CGRect(x: 0, y: minY, width: track.width, height: max(0, min(Self.videoLaneHeight, track.height - minY)))
+    }
+
+    /// Above the frames, while there are markup rows.
+    private var markupLane: CGRect? {
+        guard markupRows > 0 else { return nil }
+        let minY = videoLane.maxY + Self.laneGap
+        return CGRect(x: 0, y: minY, width: trackFrame.width, height: max(0, trackFrame.height - minY))
+    }
+
+    /// Row `row` of the markup lane, counting up from the frames.
+    private func markupRowFrame(_ row: Int) -> CGRect? {
+        guard let lane = markupLane else { return nil }
+        let y = lane.minY + CGFloat(row) * (Self.markupRowHeight + Self.markupRowGap)
+        return CGRect(x: 0, y: y, width: lane.width, height: Self.markupRowHeight)
     }
 
     private var audioLane: CGRect? {
@@ -279,7 +391,7 @@ final class CaptureViewerTimelineView: NSView {
         )
         for sublayer in [
             mutedFrameLayer, frameLayer, mutedAudioFrameLayer, audioFrameLayer, gripLayer,
-            playheadLayer, speedLayer, volumeLayer, volumeDotLayer,
+            playheadLayer, speedLayer, volumeLayer, volumeDotLayer, markupLayer,
         ] {
             sublayer.frame = CGRect(origin: .zero, size: track.size)
         }
@@ -300,6 +412,8 @@ final class CaptureViewerTimelineView: NSView {
            built.thumbnails == thumbnails.count, built.waveform == waveform.count {
             return
         }
+        // The first frame fills in until the real thumbnails arrive.
+        let thumbnails = self.thumbnails.isEmpty ? (posterFrame.map { [$0] } ?? []) : self.thumbnails
         builtStrips = (slots, size, thumbnails.count, waveform.count)
         stripLayers.forEach { $0.removeFromSuperlayer() }
         stripLayers = []
@@ -319,7 +433,7 @@ final class CaptureViewerTimelineView: NSView {
                     let tileMinX = CGFloat(index) * tileWidth
                     let fraction = (tileMinX + min(tileMinX + tileWidth, strip.width)) / 2 / strip.width
                     let time = slot.lowerBound + Double(fraction) * (slot.upperBound - slot.lowerBound)
-                    let nearest = min(thumbnails.count - 1, Int(time / edit.duration * Double(thumbnails.count)))
+                    let nearest = max(0, min(thumbnails.count - 1, Int(time / edit.duration * Double(thumbnails.count))))
                     let tile = CALayer()
                     tile.contentsGravity = .resizeAspectFill
                     tile.masksToBounds = true
@@ -439,6 +553,7 @@ final class CaptureViewerTimelineView: NSView {
         updateKeyframes(geometry)
         updateSpeedLine(geometry)
         updateVolumeLine(geometry)
+        updateMarkupLayers(geometry)
         updatePlayhead()
     }
 
@@ -557,7 +672,229 @@ final class CaptureViewerTimelineView: NSView {
     /// Where a keyframe's diamond is centred, in this view: on the frames'
     /// top edge at its time.
     private func keyframeCenter(_ keyframe: CaptureViewerVideoKeyframe, in segment: Int, _ geometry: CaptureViewerTimelineGeometry) -> CGPoint {
-        CGPoint(x: trackFrame.minX + geometry.x(for: keyframe.time, in: segment), y: trackFrame.maxY - Self.borderWidth / 2)
+        CGPoint(x: trackFrame.minX + geometry.x(for: keyframe.time, in: segment), y: trackFrame.minY + videoLane.maxY - Self.borderWidth / 2)
+    }
+
+    // MARK: Markup lane
+
+    /// Where a markup's bar shows: a piece for each segment keeping part of
+    /// its stretch, in the track's coordinates, noting which pieces hold
+    /// its start and its end.
+    private struct MarkupPiece {
+        let rect: CGRect
+        let segment: Int
+        let from: Double
+        let to: Double
+        let holdsStart: Bool
+        let holdsEnd: Bool
+    }
+
+    private func markupPieces(_ markup: CaptureViewerTimelineMarkup, _ geometry: CaptureViewerTimelineGeometry) -> [MarkupPiece] {
+        guard let row = markupRowFrame(markup.row) else { return [] }
+        let timing = markup.timing
+        var pieces: [MarkupPiece] = []
+        for (index, segment) in edit.segments.enumerated() {
+            let from = max(timing.start, segment.start)
+            let to = min(timing.end, segment.end)
+            guard to >= from else { continue }
+            let minX = geometry.x(for: from, in: index)
+            let maxX = max(geometry.x(for: to, in: index), minX + 4)
+            pieces.append(MarkupPiece(
+                rect: CGRect(x: minX, y: row.minY, width: maxX - minX, height: row.height),
+                segment: index,
+                from: from,
+                to: to,
+                holdsStart: abs(from - timing.start) < 0.000_1,
+                holdsEnd: abs(to - timing.end) < 0.000_1
+            ))
+        }
+        return pieces
+    }
+
+    /// Black or white, whichever reads on the markup's colour.
+    private static func ink(on color: CaptureViewerAnnotationColor) -> NSColor {
+        let rgb = color.components
+        let luminance = 0.299 * rgb.red + 0.587 * rgb.green + 0.114 * rgb.blue
+        return luminance > 0.6 ? NSColor.black.withAlphaComponent(0.82) : .white
+    }
+
+    /// Bars in each markup's colour, with its icon and name; while one is
+    /// picked the rest fade back, and it shows grips at the ends it trims
+    /// from. Keyframes are small diamonds along it.
+    private func updateMarkupLayers(_ geometry: CaptureViewerTimelineGeometry) {
+        markupLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
+        guard markupLane != nil, edit.duration > 0, !isPlaceholder else {
+            markupHintLayer.isHidden = true
+            return
+        }
+        let scale = window?.backingScaleFactor ?? 2
+        if markups.isEmpty, let row = markupRowFrame(0) {
+            markupHintLayer.isHidden = false
+            markupHintLayer.contentsScale = scale
+            markupHintLayer.foregroundColor = NSColor.secondaryLabelColor.cgColor
+            let lineHeight: CGFloat = 15
+            markupHintLayer.frame = CGRect(x: 8, y: row.midY - lineHeight / 2, width: max(0, row.width - 16), height: lineHeight)
+        } else {
+            markupHintLayer.isHidden = true
+        }
+        let palette = CaptureViewerToolKeyPalette(appearance: effectiveAppearance)
+        let anySelected = markups.contains(where: \.isSelected)
+        for markup in markups {
+            let ink = Self.ink(on: markup.color)
+            for piece in markupPieces(markup, geometry) {
+                let rect = piece.rect
+                let bar = CALayer()
+                bar.frame = rect
+                bar.cornerRadius = min(Self.stripCornerRadius, rect.height / 2, rect.width / 2)
+                bar.cornerCurve = .continuous
+                // Unclipped, so a keyframe right at an end shows whole.
+                bar.masksToBounds = false
+                bar.backgroundColor = markup.color.nsColor.cgColor
+                bar.borderColor = markup.isSelected ? ink.cgColor : NSColor.black.withAlphaComponent(0.16).cgColor
+                bar.borderWidth = markup.isSelected ? 1.5 : 1
+                bar.opacity = anySelected && !markup.isSelected ? 0.55 : 1
+                markupLayer.addSublayer(bar)
+                var textX: CGFloat = 5
+                if rect.width >= 18, let icon = markupIcon(markup.kind.symbolName, ink: ink, scale: scale) {
+                    let size = CGSize(width: CGFloat(icon.width) / scale, height: CGFloat(icon.height) / scale)
+                    let iconLayer = CALayer()
+                    iconLayer.contents = icon
+                    iconLayer.contentsScale = scale
+                    iconLayer.frame = CGRect(x: 5, y: ((rect.height - size.height) / 2).rounded(), width: size.width, height: size.height)
+                    bar.addSublayer(iconLayer)
+                    textX = iconLayer.frame.maxX + 4
+                }
+                if rect.width - textX - 6 >= 14 {
+                    let label = CATextLayer()
+                    label.string = markup.label
+                    label.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+                    label.fontSize = 11
+                    label.foregroundColor = ink.cgColor
+                    label.truncationMode = .end
+                    label.contentsScale = scale
+                    label.frame = CGRect(x: textX, y: ((rect.height - 14) / 2).rounded(), width: rect.width - textX - 6, height: 14)
+                    bar.addSublayer(label)
+                }
+                if markup.isSelected {
+                    let grips = CAShapeLayer()
+                    let path = CGMutablePath()
+                    let gripHeight = min(10, rect.height - 8)
+                    if piece.holdsStart {
+                        path.addRoundedRect(in: CGRect(x: 2.5, y: (rect.height - gripHeight) / 2, width: 2, height: gripHeight), cornerWidth: 1, cornerHeight: 1)
+                    }
+                    if piece.holdsEnd {
+                        path.addRoundedRect(in: CGRect(x: rect.width - 4.5, y: (rect.height - gripHeight) / 2, width: 2, height: gripHeight), cornerWidth: 1, cornerHeight: 1)
+                    }
+                    grips.path = path
+                    grips.fillColor = ink.withAlphaComponent(0.6).cgColor
+                    bar.addSublayer(grips)
+                }
+                let diamonds = CAShapeLayer()
+                let selectedDiamonds = CAShapeLayer()
+                let normal = CGMutablePath()
+                let picked = CGMutablePath()
+                for keyframe in markup.timing.keyframes where keyframe.time >= piece.from - 0.000_1 && keyframe.time <= piece.to + 0.000_1 {
+                    let center = CGPoint(x: geometry.x(for: keyframe.time, in: piece.segment) - rect.minX, y: rect.height / 2)
+                    let isPicked = selectedMarkupKeyframe?.id == keyframe.id
+                    (isPicked ? picked : normal).addPath(Self.diamond(at: center, side: Self.markupKeyframeSide))
+                }
+                for (shape, path, fill) in [(diamonds, normal, NSColor.white), (selectedDiamonds, picked, palette.accent)] {
+                    shape.path = path
+                    shape.fillColor = fill.cgColor
+                    shape.strokeColor = NSColor.black.withAlphaComponent(0.45).cgColor
+                    shape.lineWidth = 1
+                    bar.addSublayer(shape)
+                }
+            }
+        }
+    }
+
+    private static func diamond(at center: CGPoint, side: CGFloat) -> CGPath {
+        var turn = CGAffineTransform(translationX: center.x, y: center.y).rotated(by: .pi / 4)
+        return CGPath(
+            roundedRect: CGRect(x: -side / 2, y: -side / 2, width: side, height: side),
+            cornerWidth: 1.5,
+            cornerHeight: 1.5,
+            transform: &turn
+        )
+    }
+
+    private func markupIcon(_ symbolName: String, ink: NSColor, scale: CGFloat) -> CGImage? {
+        let key = "\(symbolName)-\(ink == .white ? "light" : "dark")-\(scale)"
+        if let cached = markupIcons[key] { return cached }
+        let configuration = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [ink]))
+        guard let symbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+                .withSymbolConfiguration(configuration) else { return nil }
+        let size = symbol.size
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: Int((size.width * scale).rounded(.up)),
+            pixelsHigh: Int((size.height * scale).rounded(.up)),
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else { return nil }
+        rep.size = size
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        symbol.draw(in: CGRect(origin: .zero, size: size))
+        NSGraphicsContext.restoreGraphicsState()
+        markupIcons[key] = rep.cgImage
+        return rep.cgImage
+    }
+
+    /// The markup bar under `point` (this view's coordinates), topmost first.
+    private func markupHit(at point: CGPoint) -> (markup: CaptureViewerTimelineMarkup, piece: MarkupPiece)? {
+        guard markupLane != nil, edit.duration > 0 else { return nil }
+        let local = CGPoint(x: point.x - trackFrame.minX, y: point.y - trackFrame.minY)
+        let geometry = geometry
+        for markup in markups.reversed() {
+            if let piece = markupPieces(markup, geometry).first(where: { $0.rect.insetBy(dx: -2, dy: -1).contains(local) }) {
+                return (markup, piece)
+            }
+        }
+        return nil
+    }
+
+    /// What pressing a markup bar at `point` grabs: a keyframe on it, an
+    /// end that holds its start or end, or the bar itself.
+    private func markupGrab(at point: CGPoint) -> Drag? {
+        guard let hit = markupHit(at: point) else { return nil }
+        let x = point.x - trackFrame.minX
+        let rect = hit.piece.rect
+        let markup = hit.markup
+        let geometry = geometry
+        if let keyframe = markup.timing.keyframes
+            .filter({ $0.time >= hit.piece.from - 0.000_1 && $0.time <= hit.piece.to + 0.000_1 })
+            .map({ ($0, geometry.x(for: $0.time, in: hit.piece.segment)) })
+            .filter({ abs($0.1 - x) <= Self.markupKeyframeSide })
+            .min(by: { abs($0.1 - x) < abs($1.1 - x) }) {
+            return .markupKeyframe(markup.index, keyframe.0.id, offset: keyframe.1 - x, before: markup.timing)
+        }
+        let reach = min(Self.markupEdgeReach, rect.width / 4)
+        if hit.piece.holdsStart, x - rect.minX <= reach {
+            return .markupStart(markup.index, offset: rect.minX - x, before: markup.timing)
+        }
+        if hit.piece.holdsEnd, rect.maxX - x <= reach {
+            return .markupEnd(markup.index, offset: rect.maxX - x, before: markup.timing)
+        }
+        return .markupMove(markup.index, grabTime: time(atX: x), before: markup.timing)
+    }
+
+    /// The source time under `x` (the track's coordinates).
+    private func time(atX x: CGFloat) -> Double {
+        let geometry = geometry
+        return geometry.time(for: x, in: geometry.segmentIndex(at: x) ?? 0)
+    }
+
+    /// Where `time` sits on the track, in the segment keeping it.
+    private func x(forTime time: Double) -> CGFloat {
+        geometry.x(for: time, in: edit.segmentIndex(at: time) ?? 0)
     }
 
     /// Squares turned on their corners, the corners softened like the
@@ -585,7 +922,7 @@ final class CaptureViewerTimelineView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
-        guard edit.duration > 0, let index = edit.segmentIndex(at: edit.clamped(playhead)) else {
+        guard !isPlaceholder, edit.duration > 0, let index = edit.segmentIndex(at: edit.clamped(playhead)) else {
             playheadLayer.isHidden = true
             return
         }
@@ -595,7 +932,7 @@ final class CaptureViewerTimelineView: NSView {
         let inset = Self.borderWidth + 1
         // One in each lane, moving together with the lanes' gap between.
         let path = CGMutablePath()
-        for lane in [videoLane, audioLane].compactMap({ $0 }) {
+        for lane in [markupLane, videoLane, audioLane].compactMap({ $0 }) {
             path.addPath(CGPath(
                 roundedRect: CGRect(x: x - 1.25, y: lane.minY + inset, width: 2.5, height: max(0, lane.height - inset * 2)),
                 cornerWidth: 1.25,
@@ -661,7 +998,7 @@ final class CaptureViewerTimelineView: NSView {
     /// Only the track and its keyframes take clicks; the gaps around them
     /// drag the window.
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard let superview else { return nil }
+        guard let superview, !isPlaceholder else { return nil }
         let local = convert(point, from: superview)
         return trackFrame.contains(local) || grabbedKeyframe(at: local) != nil ? self : nil
     }
@@ -672,6 +1009,13 @@ final class CaptureViewerTimelineView: NSView {
         if grabbedKeyframe(at: point) != nil {
             NSCursor.pointingHand.set()
             return
+        }
+        switch markupGrab(at: point) {
+        case .markupKeyframe?: NSCursor.pointingHand.set(); return
+        case .markupStart?: NSCursor.frameResize(position: .left, directions: .all).set(); return
+        case .markupEnd?: NSCursor.frameResize(position: .right, directions: .all).set(); return
+        case .markupMove?: NSCursor.openHand.set(); return
+        default: break
         }
         switch grabbedHandle(at: point) {
         case .start?: NSCursor.frameResize(position: .left, directions: .all).set()
@@ -703,6 +1047,39 @@ final class CaptureViewerTimelineView: NSView {
             return
         }
         guard trackFrame.contains(point) else { return }
+        if let grab = markupGrab(at: point), let hit = markupHit(at: point) {
+            drag = grab
+            onMarkupSelect?(hit.markup.index)
+            switch grab {
+            case .markupKeyframe(let index, let id, _, let before):
+                setSelectedMarkupKeyframe((index, id))
+                if let time = before.keyframes.first(where: { $0.id == id })?.time {
+                    playhead = time
+                    updatePlayhead()
+                    onScrub?(time)
+                }
+            case .markupMove:
+                setSelectedMarkupKeyframe(nil)
+                NSCursor.closedHand.set()
+                // Shows a frame where it's on screen.
+                if !hit.markup.timing.contains(playhead) {
+                    playhead = hit.markup.timing.start
+                    updatePlayhead()
+                    onScrub?(playhead)
+                }
+            default:
+                setSelectedMarkupKeyframe(nil)
+            }
+            return
+        }
+        if let lane = markupLane, lane.insetBy(dx: 0, dy: -Self.laneGap / 2).contains(CGPoint(x: point.x - trackFrame.minX, y: point.y - trackFrame.minY)) {
+            // Empty space above the frames: nothing picked, just scrubbing.
+            onMarkupSelect?(nil)
+            setSelectedMarkupKeyframe(nil)
+            drag = .scrub
+            mouseDragged(with: event)
+            return
+        }
         if let handle = grabbedHandle(at: point, alone: event.modifierFlags.contains(.option)) {
             drag = handle
         } else if let volume = grabbedVolume(at: point) {
@@ -803,7 +1180,37 @@ final class CaptureViewerTimelineView: NSView {
             updatePlayhead()
             onScrub?(playhead)
             showTime(playhead, atX: geometry.x(for: playhead, in: index))
+        case .markupMove(let index, let grabTime, let before):
+            var timing = before
+            timing.move(to: before.start + time(atX: x) - grabTime, duration: edit.duration)
+            onMarkupTimingChange?(index, timing)
+            showTime(timing.start, atX: self.x(forTime: timing.start))
+        case .markupStart(let index, let offset, let before):
+            var timing = before
+            timing.setStart(time(atX: x + offset))
+            onMarkupTimingChange?(index, timing)
+            scrubMarkupEdge(to: timing.start)
+        case .markupEnd(let index, let offset, let before):
+            var timing = before
+            timing.setEnd(time(atX: x + offset), duration: edit.duration)
+            onMarkupTimingChange?(index, timing)
+            scrubMarkupEdge(to: timing.end)
+        case .markupKeyframe(let index, let id, let offset, let before):
+            var timing = before
+            timing.moveKeyframe(id, to: time(atX: x + offset))
+            onMarkupTimingChange?(index, timing)
+            if let time = timing.keyframes.first(where: { $0.id == id })?.time {
+                scrubMarkupEdge(to: time)
+            }
         }
+    }
+
+    /// Shows the frame where a markup bar's end (or keyframe) now is.
+    private func scrubMarkupEdge(to time: Double) {
+        playhead = time
+        updatePlayhead()
+        onScrub?(time)
+        showTime(time, atX: x(forTime: time))
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -819,6 +1226,16 @@ final class CaptureViewerTimelineView: NSView {
             if before != edit { onEditCommit?(before, "Change Volume") }
         case .scrub:
             break
+        case .markupMove(let index, _, let before), .markupStart(let index, _, let before),
+             .markupEnd(let index, _, let before), .markupKeyframe(let index, _, _, let before):
+            guard let timing = markups.first(where: { $0.index == index })?.timing, timing != before else { break }
+            let actionName: String
+            switch drag {
+            case .markupMove: actionName = "Move Markup"
+            case .markupKeyframe: actionName = "Move Keyframe"
+            default: actionName = "Change Markup Timing"
+            }
+            onMarkupTimingCommit?(index, before, actionName)
         }
         mouseMoved(with: event)
     }

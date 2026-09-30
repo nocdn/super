@@ -7,8 +7,10 @@
 //  jumping over what was trimmed or deleted and stopping at the end, at
 //  the speeds the keyframes and the whole video set (followed live; audio
 //  keeps its pitch) and volumes. Saving joins the kept segments, without
-//  re-encoding unless speeds or volumes changed, puts the result in place
-//  of the original (see MediaFileStore.publishEditedRecording) and reloads.
+//  re-encoding unless speeds, volumes or markup changed (markup is drawn
+//  into the frames, see CaptureViewerMarkupOverlay), puts the result in
+//  place of the original (see MediaFileStore.publishEditedRecording) and
+//  reloads.
 //
 
 import AVFoundation
@@ -77,6 +79,12 @@ final class CaptureViewerVideoEditor {
     var isPlaying: Bool { player.timeControlStatus != .paused || isAdvancing }
 
     var currentTime: Double { Self.seconds(player.currentTime()) }
+
+    /// The file was renamed or saved elsewhere; later saves start from it.
+    /// Playback carries on from the file already open.
+    func fileDidMove(to url: URL) {
+        self.url = url
+    }
 
     /// Stops observing; the viewer is closing.
     func invalidate() {
@@ -343,12 +351,33 @@ final class CaptureViewerVideoEditor {
         }
     }
 
-    /// Joins the kept segments at their speeds, puts the result in place
-    /// and shows it. Returns where it was saved.
-    func save() async throws -> URL {
+    /// Joins the kept segments at their speeds, with `markup` (placed as on
+    /// a video `naturalMediaSize` points big) drawn in, puts the result in
+    /// place (named `stem`, if given) and shows it. Returns where it was saved.
+    func save(
+        renamingTo stem: String? = nil,
+        markup: [CaptureViewerAnnotation] = [],
+        naturalMediaSize: CGSize = .zero
+    ) async throws -> URL {
         pause()
         let source = url
         let edit = edit
+        var overlay: CaptureViewerMarkupOverlay?
+        if !markup.isEmpty {
+            let asset = AVURLAsset(url: source)
+            guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw SaveError.exportUnavailable }
+            let size = try await track.load(.naturalSize)
+            let transform = try await track.load(.preferredTransform)
+            let turned = CGRect(origin: .zero, size: size).applying(transform)
+            let rate = (try? await track.load(.nominalFrameRate)) ?? 30
+            overlay = CaptureViewerMarkupOverlay.make(
+                markup: markup,
+                naturalMediaSize: naturalMediaSize,
+                renderSize: CGSize(width: abs(turned.width).rounded(), height: abs(turned.height).rounded()),
+                frameRate: Int32(min(max(rate.rounded(), 24), 60)),
+                edit: edit
+            )
+        }
         let ranges = edit.segments.map { CMTimeRange(start: Self.time($0.start), end: Self.time($0.end)) }
         // Where each steady-speed chunk sits once the segments are joined,
         // and how long it should last; and its volume once it plays there.
@@ -382,9 +411,9 @@ final class CaptureViewerVideoEditor {
         let pathExtension = source.pathExtension.isEmpty ? "mp4" : source.pathExtension
         let output = folder.appendingPathComponent(UUID().uuidString).appendingPathExtension(pathExtension)
         let fileType: AVFileType = pathExtension.lowercased() == "mov" ? .mov : .mp4
-        try await Self.export(source, ranges: ranges, retimes: retimes, volumes: volumes, to: output, as: fileType)
+        try await Self.export(source, ranges: ranges, retimes: retimes, volumes: volumes, overlay: overlay, to: output, as: fileType)
         let saved = try await Task.detached(priority: .userInitiated) {
-            try MediaFileStore.publishEditedRecording(output, replacing: source)
+            try MediaFileStore.publishEditedRecording(output, replacing: source, stem: stem)
         }.value
         url = saved
         // Keyframes follow the video into the saved file, back at 1× now
@@ -405,6 +434,7 @@ final class CaptureViewerVideoEditor {
         ranges: [CMTimeRange],
         retimes: [(range: CMTimeRange, duration: CMTime)],
         volumes: [(range: CMTimeRange, start: Float, end: Float)],
+        overlay: CaptureViewerMarkupOverlay?,
         to output: URL,
         as fileType: AVFileType
     ) async throws {
@@ -422,17 +452,23 @@ final class CaptureViewerVideoEditor {
         if let transform = try? await asset.loadTracks(withMediaType: .video).first?.load(.preferredTransform) {
             composition.tracks.first { $0.mediaType == .video }?.preferredTransform = transform
         }
-        let preset = retimes.isEmpty && volumes.isEmpty ? AVAssetExportPresetPassthrough : AVAssetExportPresetHighestQuality
+        let preset = retimes.isEmpty && volumes.isEmpty && overlay == nil
+            ? AVAssetExportPresetPassthrough
+            : AVAssetExportPresetHighestQuality
         guard let session = AVAssetExportSession(asset: composition, presetName: preset) else {
             throw SaveError.exportUnavailable
         }
         session.audioTimePitchAlgorithm = .spectral
-        if !retimes.isEmpty {
+        if !retimes.isEmpty || overlay != nil {
             // Sped-up stretches pack frames closer than the encoder takes;
             // a steady frame rate (the source's) keeps the frames it needs.
             let video = try await AVMutableVideoComposition.videoComposition(withPropertiesOf: composition)
             let rate = (try? await asset.loadTracks(withMediaType: .video).first?.load(.nominalFrameRate)) ?? 30
-            video.frameDuration = CMTime(value: 1, timescale: CMTimeScale(min(max(rate.rounded(), 24), 60)))
+            video.frameDuration = CMTime(value: 1, timescale: overlay?.frameRate ?? CMTimeScale(min(max(rate.rounded(), 24), 60)))
+            if let overlay {
+                video.renderSize = overlay.renderSize
+                video.animationTool = overlay.tool
+            }
             session.videoComposition = video
         }
         if !volumes.isEmpty, let audio = composition.tracks.first(where: { $0.mediaType == .audio }) {

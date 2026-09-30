@@ -6,9 +6,11 @@
 //  subtle hover, a small press-in while held, and an accent tint for the
 //  chosen tool. They behave like a toggleable radio group: picking a tool
 //  releases the previous one, and picking the chosen tool again clears it.
-//  Photos and videos each have their own row of seven keys. Play/Pause is
-//  an action rather than a tool: pressing it plays or pauses, and it never
-//  stays chosen.
+//  Photos and videos each have their own row of keys. Play/Pause is an
+//  action rather than a tool: pressing it plays or pauses, and it never
+//  stays chosen. A video's Markup key swaps its row for the markup tools
+//  (with a key back to the video tools), the keys trading places in a
+//  quick spring.
 //
 //  The whole strip is plain Core Animation layers so the viewer's opening
 //  transition can fly an identical copy in with the window.
@@ -34,12 +36,19 @@ enum CaptureViewerTool: CaseIterable {
     case volume
     case videoCrop
     case snapshot
+    /// Swaps a video's keys for the markup tools, and back.
+    case markup
+    case markupDone
 
     static let photoTools: [CaptureViewerTool] = [.select, .crop, .draw, .arrow, .text, .shape, .highlight]
-    static let videoTools: [CaptureViewerTool] = [.playPause, .cut, .keyframe, .speed, .volume, .videoCrop, .snapshot]
+    static let videoTools: [CaptureViewerTool] = [.playPause, .cut, .keyframe, .speed, .volume, .markup, .videoCrop, .snapshot]
+    /// Drawing on a video: the photo's markup tools, less Crop.
+    static let videoMarkupTools: [CaptureViewerTool] = [.markupDone, .select, .draw, .arrow, .text, .shape, .highlight]
+    /// The most keys a row has, for the narrowest window.
+    static let mostTools = max(photoTools.count, videoTools.count, videoMarkupTools.count)
 
     /// Presses do something on the spot instead of choosing a tool.
-    var isAction: Bool { [.playPause, .cut, .keyframe].contains(self) }
+    var isAction: Bool { [.playPause, .cut, .keyframe, .markup, .markupDone].contains(self) }
 
     var symbolName: String {
         switch self {
@@ -57,6 +66,8 @@ enum CaptureViewerTool: CaseIterable {
         case .volume: return "speaker.wave.2"
         case .videoCrop: return "crop"
         case .snapshot: return "camera"
+        case .markup: return "pencil.and.scribble"
+        case .markupDone: return "chevron.backward"
         }
     }
 
@@ -98,6 +109,7 @@ enum CaptureViewerTool: CaseIterable {
         case .arrow, .line: return .arrow
         case .text: return .text
         case .freehand: return .draw
+        case .highlight: return .highlight
         case .rectangle, .roundedRectangle, .oval, .triangle: return .shape
         }
     }
@@ -119,6 +131,7 @@ enum CaptureViewerTool: CaseIterable {
         case .volume: return "V"
         case .videoCrop: return "C"
         case .snapshot: return "S"
+        case .markup, .markupDone: return "M"
         }
     }
 
@@ -138,6 +151,8 @@ enum CaptureViewerTool: CaseIterable {
         case .volume: return "Volume"
         case .videoCrop: return "Crop"
         case .snapshot: return "Snapshot"
+        case .markup: return "Markup"
+        case .markupDone: return "Video Tools"
         }
     }
 }
@@ -180,6 +195,69 @@ final class CaptureViewerToolbarLayer: CALayer {
         select(tools.firstIndex(of: .select), animated: false)
         // Both the window's strip and the flight copy start on the saved variants.
         updateVariantSymbols(animated: false)
+    }
+
+    /// Trades the keys for `newTools`: the old ones shrink away as the new
+    /// ones spring up in their place, one after another from the left.
+    /// Select is chosen if there is one.
+    func replaceTools(_ newTools: [CaptureViewerTool], appearance: NSAppearance, animated: Bool) {
+        guard let layout, newTools != tools else { return }
+        let oldKeys = keyLayers
+        tools = newTools
+        keyLayers = []
+        selectedIndex = nil
+        let scale = contentsScale
+        let frames = layout.toolButtonFrames(
+            inWindowOfWidth: windowWidth,
+            allowsCompression: allowsCompression,
+            count: newTools.count
+        )
+        for (index, frame) in frames.enumerated() {
+            let key = CaptureViewerToolKeyLayer(
+                tool: newTools[index],
+                radii: layout.toolButtonCornerRadii(at: index, count: newTools.count),
+                scale: scale
+            )
+            key.setKeyFrame(frame)
+            key.updateAppearance(appearance)
+            addSublayer(key)
+            keyLayers.append(key)
+        }
+        keyFrames = frames
+        select(newTools.firstIndex(of: .select), animated: false)
+        updateVariantSymbols(animated: false)
+        guard animated, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            oldKeys.forEach { $0.removeFromSuperlayer() }
+            return
+        }
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.14)
+        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeIn))
+        CATransaction.setCompletionBlock { oldKeys.forEach { $0.removeFromSuperlayer() } }
+        for key in oldKeys {
+            key.opacity = 0
+            key.transform = CATransform3DMakeScale(0.82, 0.82, 1)
+        }
+        CATransaction.commit()
+        for (index, key) in keyLayers.enumerated() {
+            let begin = key.convertTime(CACurrentMediaTime(), from: nil) + 0.06 + Double(index) * 0.022
+            let grow = CASpringAnimation(perceptualDuration: 0.32, bounce: 0.32)
+            grow.keyPath = "transform.scale"
+            grow.fromValue = 0.82
+            grow.toValue = 1
+            grow.duration = grow.settlingDuration
+            grow.beginTime = begin
+            grow.fillMode = .backwards
+            key.add(grow, forKey: "tool-key-swap-scale")
+            let fade = CABasicAnimation(keyPath: #keyPath(CALayer.opacity))
+            fade.fromValue = 0
+            fade.toValue = 1
+            fade.duration = 0.16
+            fade.beginTime = begin
+            fade.fillMode = .backwards
+            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            key.add(fade, forKey: "tool-key-swap-opacity")
+        }
     }
 
     /// Arrow and Shape keys show their current variant.
@@ -855,7 +933,6 @@ final class CaptureViewerToolbarView: NSView {
         let point = convert(event.locationInWindow, from: nil)
         if stripLayer.keyContains(index, point: point) {
             choose(index)
-            NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
         }
         updateHover(with: event)
     }
@@ -924,6 +1001,22 @@ final class CaptureViewerToolbarView: NSView {
     /// Select, picked-up markup shows its own tool's options.
     var shownOptionsTool: CaptureViewerTool? {
         optionsPopover?.isShown == true ? optionsTool : nil
+    }
+
+    /// Swaps the row for `newTools` (Select chosen if it's there). Nothing
+    /// is reported as chosen; the caller sets up for the new row itself.
+    func setTools(_ newTools: [CaptureViewerTool], animated: Bool = true) {
+        guard newTools != tools else { return }
+        toolPopover.dismiss(animated: false)
+        closeOptions()
+        trackedKeyIndex = nil
+        toolTipSuppressedIndex = nil
+        disabledTools = []
+        stripLayer.replaceTools(newTools, appearance: effectiveAppearance, animated: animated)
+        if let window {
+            let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+            stripLayer.setHoveredIndex(bounds.contains(point) ? stripLayer.keyIndex(at: point) : nil)
+        }
     }
 
     func setEnabled(_ enabled: Bool, for tool: CaptureViewerTool) {
