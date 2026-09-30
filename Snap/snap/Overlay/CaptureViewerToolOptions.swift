@@ -542,11 +542,11 @@ extension CaptureViewerOptionsController {
 /// it is the current choice.
 @MainActor
 final class CaptureViewerOptionTile: NSView {
-    private static let cornerRadius: CGFloat = 8
     private static let heldScale: CGFloat = 0.94
 
     var onPress: (() -> Void)?
-    private let makeGlyph: (NSColor, CGFloat) -> CGImage?
+    private let cornerRadius: CGFloat
+    private var makeGlyph: (NSColor, CGFloat) -> CGImage?
     /// Holds the fill and glyph so the press-in scales about the centre
     /// without touching the view's own backing layer.
     private let contentLayer = CALayer()
@@ -560,8 +560,13 @@ final class CaptureViewerOptionTile: NSView {
     private var isHeld = false
     private var isEnabled = true
 
-    init(accessibilityLabel: String, makeGlyph: @escaping (NSColor, CGFloat) -> CGImage?) {
+    init(
+        accessibilityLabel: String,
+        cornerRadius: CGFloat = 8,
+        makeGlyph: @escaping (NSColor, CGFloat) -> CGImage?
+    ) {
         self.makeGlyph = makeGlyph
+        self.cornerRadius = cornerRadius
         super.init(frame: .zero)
         wantsLayer = true
         contentLayer.addSublayer(fillLayer)
@@ -589,8 +594,8 @@ final class CaptureViewerOptionTile: NSView {
         fillLayer.frame = bounds
         fillLayer.path = CGPath(
             roundedRect: bounds,
-            cornerWidth: Self.cornerRadius,
-            cornerHeight: Self.cornerRadius,
+            cornerWidth: min(cornerRadius, bounds.height / 2),
+            cornerHeight: min(cornerRadius, bounds.height / 2),
             transform: nil
         )
         glyphLayer.frame = bounds
@@ -642,6 +647,13 @@ final class CaptureViewerOptionTile: NSView {
         isSelected = selected
         setAccessibilityValue(selected)
         applyState(duration: animated ? 0.16 : nil)
+    }
+
+    /// Swaps what the tile shows, e.g. a button's label as its state moves on.
+    func setGlyph(accessibilityLabel: String, _ makeGlyph: @escaping (NSColor, CGFloat) -> CGImage?) {
+        self.makeGlyph = makeGlyph
+        setAccessibilityLabel(accessibilityLabel)
+        refreshAppearance()
     }
 
     /// A disabled tile fades back and ignores the mouse, keeping its place.
@@ -864,6 +876,16 @@ enum CaptureViewerOptionGlyphs {
             ))
             text.draw(at: CGPoint(x: symbolSize.width + gap, y: (size.height - textSize.height) / 2))
         }
+    }
+
+    /// An SF Symbol on its own, e.g. the timeline's play key.
+    static func symbol(_ name: String, pointSize: CGFloat, color: NSColor, scale: CGFloat) -> CGImage? {
+        let configuration = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .medium)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [color]))
+        guard let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+            .withSymbolConfiguration(configuration) else { return nil }
+        let size = CGSize(width: ceil(image.size.width), height: ceil(image.size.height))
+        return render(size: size, scale: scale) { image.draw(in: CGRect(origin: .zero, size: size)) }
     }
 
     /// A word set in the system font, for weight and size choices.

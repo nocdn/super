@@ -48,6 +48,16 @@ enum CaptureViewerMedia {
         CGSize(width: posterImage.width, height: posterImage.height)
     }
 
+    var isVideo: Bool {
+        if case .video = self { return true }
+        return false
+    }
+
+    /// The bottom row: markup tools for images, video tools for videos.
+    var tools: [CaptureViewerTool] {
+        isVideo ? CaptureViewerTool.videoTools : CaptureViewerTool.photoTools
+    }
+
     var byteCount: Int64? {
         guard let fileURL,
               let size = try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize else {
@@ -113,6 +123,8 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
     /// The applied crop and the media's length, for the top bar's details.
     private var cropRect = CaptureViewerCropGeometry.full
     private var duration: TimeInterval?
+    /// A saved trim can move the video (to Downloads, when it wasn't saved yet).
+    private var videoURL: URL?
 
     private init(media: CaptureViewerMedia, screen: NSScreen) {
         self.media = media
@@ -144,7 +156,8 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
             naturalMediaSize: CGSize(
                 width: CGFloat(poster.width) / scale,
                 height: CGFloat(poster.height) / scale
-            )
+            ),
+            timelineHeight: media.isVideo ? CaptureViewerLayout.timelineRowHeight : 0
         )
         self.window = window
         self.layout = layout
@@ -167,6 +180,12 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
         window.onSpace = { [weak viewerView] isDown in
             viewerView?.setPanOverride(isDown) ?? false
         }
+        viewerView.onVideoChange = { [weak self] url, length in
+            guard let self else { return }
+            self.videoURL = url
+            self.showInfo(duration: length)
+        }
+        window.onSave = { [weak viewerView] in viewerView?.saveVideo() ?? false }
         viewerView.onCropChange = { [weak self] rect in
             guard let self else { return }
             self.cropRect = rect
@@ -269,6 +288,7 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
             screen: screen,
             image: media.posterImage,
             layout: layout,
+            tools: media.tools,
             appearance: appearance,
             geometry: start
         )
@@ -382,13 +402,18 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
             width: (media.pixelSize.width * cropRect.width).rounded(),
             height: (media.pixelSize.height * cropRect.height).rounded()
         )
+        let fileURL = videoURL ?? media.fileURL
+        let title = videoURL?.deletingPathExtension().lastPathComponent ?? media.title
+        window.title = title
         viewerView.setInfo(
-            title: media.title,
+            title: title,
             details: CaptureViewerInfo.details(
                 pixelSize: pixelSize,
                 duration: duration,
-                format: media.fileURL?.pathExtension,
-                byteCount: media.byteCount
+                format: fileURL?.pathExtension,
+                byteCount: videoURL.flatMap { url in
+                    (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
+                } ?? media.byteCount
             )
         )
         refreshTransitionTrafficLights()
@@ -567,6 +592,8 @@ private final class CaptureViewerWindow: NSWindow {
     var onEscape: (() -> Void)?
     /// Space held or released; returns whether it was used.
     var onSpace: ((Bool) -> Bool)?
+    /// ⌘S; returns whether there was anything to save.
+    var onSave: (() -> Bool)?
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown, !(firstResponder is NSTextView) {
@@ -614,6 +641,8 @@ private final class CaptureViewerWindow: NSWindow {
             case "m":
                 performMiniaturize(nil)
                 return true
+            case "s":
+                if onSave?() == true { return true }
             default:
                 break
             }
@@ -652,6 +681,28 @@ private final class CaptureViewerContentView: NSView {
     /// once it lands (a popover opening mid-resize holds the window back).
     private var deferredOptionsTool: CaptureViewerTool?
     var onCropChange: ((CGRect) -> Void)?
+    /// Videos get a timeline in place of the tools, and a Save button in
+    /// the top bar that saves the trimmed video.
+    private let videoEditor: CaptureViewerVideoEditor?
+    private let timelineView: CaptureViewerTimelineView?
+    private let saveButton: CaptureViewerOptionTile?
+    private var saveState = VideoSaveState.idle
+    private var saveStateReset: DispatchWorkItem?
+    /// The file shown and the length to show for it (the kept range while
+    /// trimming), for the top bar.
+    var onVideoChange: ((URL, TimeInterval) -> Void)?
+
+    private enum VideoSaveState {
+        case idle, saving, saved
+
+        var title: String {
+            switch self {
+            case .idle: return "Save"
+            case .saving: return "Saving…"
+            case .saved: return "Saved"
+            }
+        }
+    }
     private let toolbarView: CaptureViewerToolbarView
     private let titlebarDragView = CaptureViewerTitlebarDragView()
     private let annotationView: CaptureViewerAnnotationView
@@ -677,7 +728,7 @@ private final class CaptureViewerContentView: NSView {
     init(media: CaptureViewerMedia, layout: CaptureViewerLayout, scale: CGFloat) {
         self.viewerLayout = layout
         fullMediaSize = layout.naturalMediaSize
-        toolbarView = CaptureViewerToolbarView(layout: layout, scale: scale)
+        toolbarView = CaptureViewerToolbarView(layout: layout, tools: media.tools, scale: scale)
         annotationView = CaptureViewerAnnotationView(naturalMediaSize: layout.naturalMediaSize)
         switch media {
         case .image(let image, _, _):
@@ -700,7 +751,8 @@ private final class CaptureViewerContentView: NSView {
             let player = AVPlayer(url: url)
             let playerView = AVPlayerView()
             playerView.player = player
-            playerView.controlsStyle = .floating
+            // The timeline below is the controls.
+            playerView.controlsStyle = .none
             playerView.showsFullScreenToggleButton = false
             playerView.videoGravity = .resize
             // The first frame covers the player until it is actually playing,
@@ -716,6 +768,19 @@ private final class CaptureViewerContentView: NSView {
             self.player = player
             playerCoverView = coverView
         }
+        if case .video(let url, _) = media, let player {
+            videoEditor = CaptureViewerVideoEditor(player: player, url: url)
+            timelineView = CaptureViewerTimelineView(layout: layout)
+            saveButton = CaptureViewerOptionTile(
+                accessibilityLabel: VideoSaveState.idle.title,
+                cornerRadius: .greatestFiniteMagnitude,
+                makeGlyph: Self.saveGlyph(for: .idle)
+            )
+        } else {
+            videoEditor = nil
+            timelineView = nil
+            saveButton = nil
+        }
         super.init(frame: .zero)
 
         mediaView.wantsLayer = true
@@ -730,9 +795,13 @@ private final class CaptureViewerContentView: NSView {
         cropView.alphaValue = 0
         addSubview(cropView)
         addSubview(toolbarView)
+        if let timelineView {
+            addSubview(timelineView)
+        }
         addSubview(titlebarDragView)
         updateMediaBorderColor()
         observePlayback()
+        configureVideoEditing()
 
         annotationView.gestureTarget = mediaView
         annotationView.contentFrameProvider = { [weak self] in self?.imageFrame ?? .zero }
@@ -745,14 +814,11 @@ private final class CaptureViewerContentView: NSView {
         cropView.imageFrameProvider = { [weak self] in self?.imageFrame ?? .zero }
         cropView.onChange = { [weak self] _ in self?.toolOptions[.crop]?.refresh() }
         cropView.onCommit = { [weak self] in self?.toolbarView.selectTool(.select) }
-        if case .video = media {
-            // The player's own controls would be cropped away with the frame.
-            toolbarView.setEnabled(false, for: .crop)
-        }
         annotationView.onSelectionChange = { [weak self] tools in
             self?.selectionFocusDidChange(tools)
         }
-        annotationView.activeTool = toolbarView.selectedTool
+        // Videos have no markup tools, just the timeline.
+        annotationView.activeTool = videoEditor == nil ? toolbarView.selectedTool : nil
         annotationView.onRequestSelectTool = { [weak toolbarView] in
             toolbarView?.selectTool(.select)
         }
@@ -762,10 +828,214 @@ private final class CaptureViewerContentView: NSView {
         annotationView.onDismissOptions = { [weak toolbarView] in
             toolbarView?.closeOptions()
         }
-        toolbarView.toolsWithOptions = [.crop, .draw, .arrow, .shape, .text]
+        toolbarView.toolsWithOptions = videoEditor == nil ? [.crop, .draw, .arrow, .shape, .text] : []
         toolbarView.onSelectionChange = { [weak self] tool in
             self?.toolSelectionDidChange(tool)
         }
+    }
+
+    // MARK: Video
+
+    private func configureVideoEditing() {
+        guard let videoEditor, let timelineView, let saveButton else { return }
+        saveButton.setSelected(true, animated: false)
+        saveButton.onPress = { [weak self] in self?.saveVideo() }
+        sizeSaveButton()
+        titlebarDragView.accessoryView = saveButton
+        updateSaveButton()
+        videoEditor.onLoad = { [weak self] _, edit in
+            guard let self else { return }
+            // A new file (on open, or once saved): earlier edits no longer apply.
+            self.undoManager?.removeAllActions(withTarget: self)
+            self.showVideoEdit(edit)
+        }
+        videoEditor.onTimeChange = { [weak timelineView] time in timelineView?.setPlayhead(time) }
+        videoEditor.onPlayingChange = { [weak toolbarView] playing in
+            toolbarView?.setSymbolName(playing ? "pause.fill" : "play.fill", for: .playPause)
+        }
+        toolbarView.onAction = { [weak self] tool in
+            switch tool {
+            case .playPause: self?.videoEditor?.togglePlay()
+            case .cut: self?.cutAtPlayhead()
+            case .keyframe: self?.toggleKeyframeAtPlayhead()
+            default: break
+            }
+        }
+        videoEditor.onThumbnails = { [weak timelineView] images in timelineView?.setThumbnails(images) }
+        timelineView.onScrub = { [weak videoEditor] time in
+            videoEditor?.pause()
+            videoEditor?.seek(to: time)
+        }
+        // Trimming shows the handle's frame as it goes, and is one undo
+        // step once let go.
+        timelineView.onEditChange = { [weak self] edit, time in
+            guard let self, let videoEditor = self.videoEditor else { return }
+            videoEditor.pause()
+            videoEditor.setEdit(edit)
+            videoEditor.seek(to: time)
+            self.updateSaveButton()
+            self.reportVideo()
+        }
+        timelineView.onEditCommit = { [weak self] before, actionName in
+            self?.registerVideoUndo(restoring: before, actionName: actionName)
+        }
+    }
+
+    /// Cut, or B: splits the segment under the playhead in two there.
+    private func cutAtPlayhead() {
+        guard let videoEditor else { return }
+        var edit = videoEditor.edit
+        guard edit.cut(at: videoEditor.currentTime) else {
+            NSSound.beep()
+            return
+        }
+        setVideoEdit(edit, actionName: "Cut")
+    }
+
+    /// Return: segments drop what is trimmed off and close up, the same as
+    /// cutting those parts out and deleting them.
+    private func applyTrims() {
+        guard let videoEditor else { return }
+        var edit = videoEditor.edit
+        guard edit.applyTrims() else {
+            NSSound.beep()
+            return
+        }
+        setVideoEdit(edit, actionName: "Apply Trim")
+    }
+
+    /// Keyframe, or F: adds a keyframe at the playhead, selected, or removes
+    /// the one already there.
+    private func toggleKeyframeAtPlayhead() {
+        guard let videoEditor else { return }
+        var edit = videoEditor.edit
+        let added = edit.toggleKeyframe(at: videoEditor.currentTime)
+        guard added != nil || edit != videoEditor.edit else {
+            NSSound.beep()
+            return
+        }
+        setVideoEdit(edit, actionName: added == nil ? "Delete Keyframe" : "Add Keyframe")
+        if let added {
+            timelineView?.setSelectedKeyframe(added)
+        }
+    }
+
+    /// ⌫ deletes the selected keyframe, or the selected segment (the rest
+    /// close up; the last one stays).
+    private func deleteSelection() -> Bool {
+        guard let videoEditor, let timelineView else { return false }
+        if let keyframe = timelineView.selectedKeyframeID {
+            var edit = videoEditor.edit
+            edit.removeKeyframe(keyframe)
+            setVideoEdit(edit, actionName: "Delete Keyframe")
+            return true
+        }
+        guard let id = timelineView.selectedSegmentID else { return false }
+        var edit = videoEditor.edit
+        guard edit.remove(id) else {
+            NSSound.beep()
+            return true
+        }
+        setVideoEdit(edit, actionName: "Delete Segment")
+        return true
+    }
+
+    /// Applies an edit as one undoable step; its undo records its own redo.
+    private func setVideoEdit(_ edit: CaptureViewerVideoEdit, actionName: String) {
+        guard let videoEditor, edit != videoEditor.edit else { return }
+        registerVideoUndo(restoring: videoEditor.edit, actionName: actionName)
+        showVideoEdit(edit)
+    }
+
+    private func registerVideoUndo(restoring previous: CaptureViewerVideoEdit, actionName: String) {
+        undoManager?.registerUndo(withTarget: self) { view in
+            view.setVideoEdit(previous, actionName: actionName)
+        }
+        undoManager?.setActionName(actionName)
+    }
+
+    private func showVideoEdit(_ edit: CaptureViewerVideoEdit) {
+        guard let videoEditor else { return }
+        videoEditor.setEdit(edit)
+        timelineView?.setEdit(edit)
+        // A playhead left on a part that is gone moves to what comes next.
+        let now = videoEditor.currentTime
+        if !videoEditor.isPlaying, edit.clamped(now) != now {
+            videoEditor.seek(to: edit.clamped(now))
+            timelineView?.setPlayhead(edit.clamped(now))
+        }
+        updateSaveButton()
+        reportVideo()
+    }
+
+    private func reportVideo() {
+        guard let videoEditor, videoEditor.edit.duration > 0 else { return }
+        onVideoChange?(videoEditor.url, videoEditor.edit.length)
+    }
+
+    /// Wide enough for its longest label, so it never jumps between states.
+    private func sizeSaveButton() {
+        let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        let widest = [VideoSaveState.idle, .saving, .saved].map { state in
+            NSAttributedString(string: state.title, attributes: [.font: font]).size().width
+                + (state == .saved ? 20 : 0)
+        }.max() ?? 40
+        saveButton?.frame.size = CGSize(width: ceil(widest) + 28, height: 28)
+    }
+
+    /// Save is there once something is edited, and while it saves.
+    private func updateSaveButton() {
+        guard let saveButton, let videoEditor else { return }
+        saveButton.setGlyph(accessibilityLabel: saveState.title, Self.saveGlyph(for: saveState))
+        saveButton.setEnabled(saveState == .saved || (saveState == .idle && videoEditor.edit.isEdited), animated: true)
+    }
+
+    private static func saveGlyph(for state: VideoSaveState) -> (NSColor, CGFloat) -> CGImage? {
+        switch state {
+        case .saved:
+            return { CaptureViewerOptionGlyphs.label(state.title, symbol: "checkmark", color: $0, scale: $1) }
+        case .idle, .saving:
+            return {
+                CaptureViewerOptionGlyphs.text(state.title, pointSize: NSFont.systemFontSize, bold: false, color: $0, scale: $1)
+            }
+        }
+    }
+
+    /// ⌘S or the Save button: saves the kept range, showing Saving… then
+    /// Saved, or explains what went wrong.
+    @discardableResult
+    func saveVideo() -> Bool {
+        guard let videoEditor, saveState == .idle, videoEditor.edit.isEdited else { return false }
+        saveStateReset?.cancel()
+        saveState = .saving
+        updateSaveButton()
+        Task { @MainActor [weak self] in
+            do {
+                _ = try await videoEditor.save()
+                guard let self else { return }
+                self.saveState = .saved
+                self.updateSaveButton()
+                let reset = DispatchWorkItem { [weak self] in
+                    self?.saveState = .idle
+                    self?.updateSaveButton()
+                }
+                self.saveStateReset = reset
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: reset)
+            } catch {
+                guard let self else { return }
+                self.saveState = .idle
+                self.updateSaveButton()
+                let alert = NSAlert()
+                alert.messageText = "Couldn't Save the Video"
+                alert.informativeText = error.localizedDescription
+                if let window = self.window {
+                    alert.beginSheetModal(for: window) { _ in }
+                } else {
+                    alert.runModal()
+                }
+            }
+        }
+        return true
     }
 
     /// Opens a tool's options (if not already open), for markup picked up
@@ -794,6 +1064,8 @@ private final class CaptureViewerContentView: NSView {
     }
 
     private func toolSelectionDidChange(_ tool: CaptureViewerTool?) {
+        // Video tools are chosen ahead of doing anything.
+        guard videoEditor == nil else { return }
         let wasCropping = annotationView.activeTool == .crop
         annotationView.activeTool = tool
         if tool == .crop, !wasCropping {
@@ -998,7 +1270,7 @@ private final class CaptureViewerContentView: NSView {
         ))
         let maximumArea = CGSize(
             width: visible.width - layout.padding * 2,
-            height: visible.height - layout.titlebarHeight - layout.bottomBarHeight
+            height: visible.height - layout.titlebarHeight - layout.bottomBarHeight - layout.timelineHeight
         )
         let fit = min(1, maximumArea.width / max(1, media.width), maximumArea.height / max(1, media.height))
         if fit < 1 {
@@ -1016,7 +1288,7 @@ private final class CaptureViewerContentView: NSView {
         let size = layout.windowSize(forMediaAreaSize: area)
         var frame = CGRect(
             x: (media.midX - size.width / 2).rounded(),
-            y: (media.midY - layout.bottomBarHeight - area.height / 2).rounded(),
+            y: (media.midY - layout.bottomBarHeight - layout.timelineHeight - area.height / 2).rounded(),
             width: size.width,
             height: size.height
         )
@@ -1037,6 +1309,17 @@ private final class CaptureViewerContentView: NSView {
     override var mouseDownCanMoveWindow: Bool { false }
 
     func handleToolShortcut(_ event: NSEvent) -> Bool {
+        guard videoEditor == nil else {
+            let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            if modifiers.isEmpty, event.keyCode == 51 || event.keyCode == 117 {
+                return deleteSelection()
+            }
+            if modifiers.isEmpty, event.keyCode == 36 || event.keyCode == 76 {
+                applyTrims()
+                return true
+            }
+            return toolbarView.handleToolShortcut(event)
+        }
         // Return applies the crop.
         if annotationView.activeTool == .crop, event.keyCode == 36 || event.keyCode == 76 {
             toolbarView.selectTool(.select)
@@ -1048,6 +1331,11 @@ private final class CaptureViewerContentView: NSView {
     /// Holding Space lets a drag pan a zoomed image whatever tool is chosen.
     /// Videos keep Space for play and pause.
     func setPanOverride(_ active: Bool) -> Bool {
+        // For videos, Space plays and pauses the kept range.
+        if let videoEditor {
+            if active { videoEditor.togglePlay() }
+            return true
+        }
         guard mediaView is CaptureViewerImageView else { return false }
         annotationView.isPanOverrideActive = active
         return true
@@ -1055,6 +1343,12 @@ private final class CaptureViewerContentView: NSView {
 
     /// Escape steps back one level: a selected stroke, then the tool.
     func clearToolSelection() -> Bool {
+        // Escape: the selected keyframe or segment, then the chosen tool.
+        guard videoEditor == nil else {
+            return timelineView?.setSelectedKeyframe(nil) == true
+                || timelineView?.setSelectedSegment(nil) == true
+                || toolbarView.clearSelection()
+        }
         if annotationView.activeTool == .crop {
             cancelCropping()
         }
@@ -1094,6 +1388,13 @@ private final class CaptureViewerContentView: NSView {
             width: bounds.width,
             height: viewerLayout.bottomBarHeight
         )
+        // Its own row between the video and the tool keys.
+        timelineView?.frame = CGRect(
+            x: 0,
+            y: viewerLayout.bottomBarHeight,
+            width: bounds.width,
+            height: viewerLayout.timelineHeight
+        )
         titlebarDragView.frame = CGRect(
             x: 0,
             y: bounds.height - viewerLayout.titlebarHeight,
@@ -1108,10 +1409,15 @@ private final class CaptureViewerContentView: NSView {
     }
 
     func didPresent() {
-        player?.play()
+        if let videoEditor {
+            videoEditor.play()
+        } else {
+            player?.play()
+        }
     }
 
     func stopPlayback() {
+        videoEditor?.invalidate()
         playerStatusObservation?.invalidate()
         playerStatusObservation = nil
         player?.pause()
@@ -1400,6 +1706,16 @@ private final class CaptureViewerTitlebarDragView: NSView {
     private static let minimumTitleWidth: CGFloat = 60
 
     var leadingInset: CGFloat = 92 { didSet { needsLayout = true } }
+    /// A control at the trailing end (the video editor's Save button),
+    /// sized by its owner and inset to sit concentric with the window corner.
+    var accessoryView: NSView? {
+        didSet {
+            oldValue?.removeFromSuperview()
+            if let accessoryView { addSubview(accessoryView) }
+            needsLayout = true
+        }
+    }
+    private static let accessoryGap: CGFloat = 12
     private let titleLabel = CaptureViewerTitlebarDragView.makeLabel(
         color: .labelColor,
         truncation: .byTruncatingMiddle
@@ -1424,7 +1740,12 @@ private final class CaptureViewerTitlebarDragView: NSView {
 
     /// The labels are part of the bar: clicks on them drag the window too.
     override func hitTest(_ point: NSPoint) -> NSView? {
-        frame.contains(point) ? self : nil
+        guard frame.contains(point) else { return nil }
+        if let accessoryView, !accessoryView.isHidden,
+           let hit = accessoryView.hitTest(convert(point, from: superview)) {
+            return hit
+        }
+        return self
     }
 
     func setInfo(title: String, details: String) {
@@ -1440,7 +1761,13 @@ private final class CaptureViewerTitlebarDragView: NSView {
     /// the details step aside for the title.
     override func layout() {
         super.layout()
-        let right = bounds.maxX - Self.trailingInset
+        var right = bounds.maxX - Self.trailingInset
+        if let accessoryView, !accessoryView.isHidden {
+            let size = accessoryView.frame.size
+            let inset = ((bounds.height - size.height) / 2).rounded()
+            accessoryView.frame.origin = CGPoint(x: bounds.maxX - inset - size.width, y: inset)
+            right = accessoryView.frame.minX - Self.accessoryGap
+        }
         // Fitting size includes the cell's own padding; the bare intrinsic
         // width makes truncating labels clip their last few points.
         let details = detailsLabel.stringValue.isEmpty ? .zero : detailsLabel.fittingSize
@@ -1596,6 +1923,7 @@ private final class CaptureViewerTransitionWindow: NSPanel {
         screen: NSScreen,
         image: CGImage,
         layout: CaptureViewerLayout,
+        tools: [CaptureViewerTool],
         appearance: NSAppearance,
         geometry: CaptureViewerTransitionGeometry
     ) {
@@ -1603,6 +1931,7 @@ private final class CaptureViewerTransitionWindow: NSPanel {
             frame: CGRect(origin: .zero, size: screen.frame.size),
             image: image,
             layout: layout,
+            tools: tools,
             scale: screen.backingScaleFactor,
             appearance: appearance
         )
@@ -1673,12 +2002,14 @@ private final class CaptureViewerTransitionView: NSView {
         frame frameRect: NSRect,
         image: CGImage,
         layout: CaptureViewerLayout,
+        tools: [CaptureViewerTool],
         scale: CGFloat,
         appearance: NSAppearance
     ) {
         self.scale = scale
         toolbarLayer = CaptureViewerToolbarLayer(
             layout: layout,
+            tools: tools,
             appearance: appearance,
             scale: scale
         )

@@ -189,6 +189,35 @@ private enum CaptureViewerLayoutTests {
         precondition(freehand.box == CGRect(x: 2, y: 4, width: 4, height: 4))
         precondition(freehand.local == [CGPoint(x: 0, y: 0), CGPoint(x: 1, y: 0), CGPoint(x: 0.5, y: 1)])
 
+        // Video edits: cutting, trimming within a slot, deleting, and where
+        // segments sit on the track.
+        var edit = CaptureViewerVideoEdit(duration: 10)
+        precondition(!edit.isEdited && !edit.cut(at: 0.1))
+        precondition(edit.cut(at: 3) && edit.segments.count == 2)
+        let first = edit.segments[0].id
+        edit.setStart(-1, of: first)
+        edit.setEnd(9, of: first)
+        precondition(edit.segments[0].start == 0 && edit.segments[0].end == 3)
+        precondition(edit.remove(first) && !edit.remove(edit.segments[0].id))
+        precondition(edit.isEdited && edit.length == 7 && edit.clamped(1) == 3)
+        edit.setEnd(8, of: edit.segments[0].id)
+        precondition(edit.applyTrims() && edit.segments[0].slot == 3...8 && !edit.applyTrims())
+        // Keyframes: toggled at a time, moved within their segment, hidden
+        // outside what is kept, and mapped into the saved video.
+        let keyframe = edit.toggleKeyframe(at: 5)!
+        precondition(edit.toggleKeyframe(at: 1) == nil && edit.keyframes.count == 1)
+        edit.moveKeyframe(keyframe, to: 9)
+        precondition(edit.keyframes[0].time == 8 && edit.outputTime(of: 8) == 5)
+        edit.setEnd(6, of: edit.segments[0].id)
+        precondition(edit.visibleKeyframes.isEmpty && edit.keyframes.count == 1)
+        edit.setEnd(8, of: edit.segments[0].id)
+        precondition(edit.toggleKeyframe(at: 8.02) == nil && edit.keyframes.isEmpty)
+        precondition(CaptureViewerVideoEdit.timeText(63.25) == "1:03.3")
+        let track = CaptureViewerTimelineGeometry(width: 143, handleWidth: 10, slots: [0...4, 4...10])
+        precondition(track.x(for: 0, in: 0) == 10 && track.x(for: 4, in: 0) == 50)
+        precondition(track.x(for: 4, in: 1) == 73 && track.time(for: 103, in: 1) == 7)
+        precondition(track.segmentIndex(at: 60) == 0 && track.segmentIndex(at: 65) == 1)
+
         print("Capture viewer layout tests passed")
     }
 }

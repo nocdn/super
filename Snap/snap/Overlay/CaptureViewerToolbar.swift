@@ -6,7 +6,9 @@
 //  subtle hover, a small press-in while held, and an accent tint for the
 //  chosen tool. They behave like a toggleable radio group: picking a tool
 //  releases the previous one, and picking the chosen tool again clears it.
-//  Choosing a tool does nothing else yet.
+//  Photos and videos each have their own row of seven keys. Play/Pause is
+//  an action rather than a tool: pressing it plays or pauses, and it never
+//  stays chosen.
 //
 //  The whole strip is plain Core Animation layers so the viewer's opening
 //  transition can fly an identical copy in with the window.
@@ -23,6 +25,21 @@ enum CaptureViewerTool: CaseIterable {
     case text
     case shape
     case highlight
+    // Video editing. Play/Pause, Cut and Keyframe act on the spot; the rest
+    // can be chosen, by click or shortcut, ahead of what they will do.
+    case playPause
+    case cut
+    case keyframe
+    case speed
+    case volume
+    case videoCrop
+    case snapshot
+
+    static let photoTools: [CaptureViewerTool] = [.select, .crop, .draw, .arrow, .text, .shape, .highlight]
+    static let videoTools: [CaptureViewerTool] = [.playPause, .cut, .keyframe, .speed, .volume, .videoCrop, .snapshot]
+
+    /// Presses do something on the spot instead of choosing a tool.
+    var isAction: Bool { [.playPause, .cut, .keyframe].contains(self) }
 
     var symbolName: String {
         switch self {
@@ -33,6 +50,13 @@ enum CaptureViewerTool: CaseIterable {
         case .text: return "character.cursor.ibeam"
         case .shape: return "square.on.circle"
         case .highlight: return "highlighter"
+        case .playPause: return "play.fill"
+        case .cut: return "scissors"
+        case .keyframe: return "diamond"
+        case .speed: return "gauge.with.dots.needle.67percent"
+        case .volume: return "speaker.wave.2"
+        case .videoCrop: return "crop"
+        case .snapshot: return "camera"
         }
     }
 
@@ -49,19 +73,23 @@ enum CaptureViewerTool: CaseIterable {
         }
     }
 
-    /// The tool a plain letter picks, and the variant it switches to: A/L
-    /// pick Arrow as an arrow or a line, R/O pick Shape as a rectangle or an
-    /// oval. While the tool is chosen, its letters switch between variants.
+    /// The tool among `tools` a plain letter picks, and the variant it
+    /// switches to: A/L pick Arrow as an arrow or a line, R/O pick Shape as a
+    /// rectangle or an oval. While the tool is chosen, its letters switch
+    /// between variants.
     @MainActor
-    static func forShortcut(_ key: String) -> (tool: CaptureViewerTool, applyVariant: (() -> Void)?)? {
+    static func forShortcut(
+        _ key: String,
+        in tools: [CaptureViewerTool]
+    ) -> (tool: CaptureViewerTool, applyVariant: (() -> Void)?)? {
         let settings = CaptureViewerMarkupSettingsStore.shared
-        if let style = CaptureViewerLineStyle.allCases.first(where: { $0.shortcut == key }) {
+        if tools.contains(.arrow), let style = CaptureViewerLineStyle.allCases.first(where: { $0.shortcut == key }) {
             return (.arrow, { settings.arrow.style = style })
         }
-        if let kind = CaptureViewerShapeKind.allCases.first(where: { $0.shortcut == key }) {
+        if tools.contains(.shape), let kind = CaptureViewerShapeKind.allCases.first(where: { $0.shortcut == key }) {
             return (.shape, { settings.shape.kind = kind })
         }
-        return allCases.first { $0.shortcut == key }.map { ($0, nil) }
+        return tools.first { $0.shortcut == key }.map { ($0, nil) }
     }
 
     /// The tool whose options style this kind of markup.
@@ -84,6 +112,13 @@ enum CaptureViewerTool: CaseIterable {
         case .text: return "T"
         case .shape: return "R"
         case .highlight: return "H"
+        case .playPause: return "K"
+        case .cut: return "B"
+        case .keyframe: return "F"
+        case .speed: return "R"
+        case .volume: return "V"
+        case .videoCrop: return "C"
+        case .snapshot: return "S"
         }
     }
 
@@ -96,6 +131,13 @@ enum CaptureViewerTool: CaseIterable {
         case .text: return "Text"
         case .shape: return "Shape"
         case .highlight: return "Highlight"
+        case .playPause: return "Play/Pause"
+        case .cut: return "Cut"
+        case .keyframe: return "Keyframe"
+        case .speed: return "Speed"
+        case .volume: return "Volume"
+        case .videoCrop: return "Crop"
+        case .snapshot: return "Snapshot"
         }
     }
 }
@@ -105,8 +147,7 @@ enum CaptureViewerTool: CaseIterable {
 /// The bottom tool strip, in window coordinates (origin bottom-left).
 @MainActor
 final class CaptureViewerToolbarLayer: CALayer {
-    static let defaultTool: CaptureViewerTool? = .select
-
+    private(set) var tools: [CaptureViewerTool] = []
     private(set) var keyLayers: [CaptureViewerToolKeyLayer] = []
     private var keyFrames: [CGRect] = []
     private(set) var selectedIndex: Int?
@@ -114,15 +155,16 @@ final class CaptureViewerToolbarLayer: CALayer {
     private var windowWidth: CGFloat = 0
     private var allowsCompression = false
 
-    init(layout: CaptureViewerLayout, appearance: NSAppearance, scale: CGFloat) {
+    /// Photos start on Select; videos start with nothing chosen.
+    init(layout: CaptureViewerLayout, tools: [CaptureViewerTool], appearance: NSAppearance, scale: CGFloat) {
         self.layout = layout
+        self.tools = tools
         super.init()
         let windowWidth = layout.minimumWindowSize.width
         self.windowWidth = windowWidth
         let frames = layout.toolButtonFrames(inWindowOfWidth: windowWidth)
         bounds = CGRect(x: 0, y: 0, width: windowWidth, height: layout.bottomBarHeight)
         contentsScale = scale
-        let tools = CaptureViewerTool.allCases
         for (index, frame) in frames.enumerated() where index < tools.count {
             let key = CaptureViewerToolKeyLayer(
                 tool: tools[index],
@@ -135,7 +177,7 @@ final class CaptureViewerToolbarLayer: CALayer {
             keyLayers.append(key)
             keyFrames.append(frame)
         }
-        select(Self.defaultTool.flatMap { tools.firstIndex(of: $0) }, animated: false)
+        select(tools.firstIndex(of: .select), animated: false)
         // Both the window's strip and the flight copy start on the saved variants.
         updateVariantSymbols(animated: false)
     }
@@ -240,7 +282,7 @@ final class CaptureViewerToolbarLayer: CALayer {
     }
 
     func setSymbolName(_ name: String, for tool: CaptureViewerTool, animated: Bool) {
-        guard let index = CaptureViewerTool.allCases.firstIndex(of: tool),
+        guard let index = tools.firstIndex(of: tool),
               keyLayers.indices.contains(index) else { return }
         keyLayers[index].setSymbolName(name, animated: animated)
     }
@@ -630,12 +672,22 @@ final class CaptureViewerToolbarView: NSView {
     /// Called whenever the user picks or clears a tool, and again when a tool
     /// with options is picked while already selected, to reopen them.
     var onSelectionChange: ((CaptureViewerTool?) -> Void)?
+    /// An action key (Play/Pause) was pressed, by click or shortcut.
+    var onAction: ((CaptureViewerTool) -> Void)?
+
+    /// The keys in this toolbar, left to right.
+    var tools: [CaptureViewerTool] { stripLayer.tools }
+
+    /// Shows another symbol on a key, e.g. Play/Pause following playback.
+    func setSymbolName(_ name: String, for tool: CaptureViewerTool) {
+        stripLayer.setSymbolName(name, for: tool, animated: true)
+    }
     /// Tools with an options popover: choosing them again reopens it rather
     /// than clearing the selection. Escape clears instead.
     var toolsWithOptions: Set<CaptureViewerTool> = []
 
     var selectedTool: CaptureViewerTool? {
-        stripLayer.selectedIndex.map { CaptureViewerTool.allCases[$0] }
+        stripLayer.selectedIndex.map { tools[$0] }
     }
     /// A clicked key keeps its tooltip hidden until the pointer moves on.
     private var toolTipSuppressedIndex: Int?
@@ -643,9 +695,10 @@ final class CaptureViewerToolbarView: NSView {
     /// fade back and ignore clicks and shortcuts.
     private var disabledTools: Set<CaptureViewerTool> = []
 
-    init(layout: CaptureViewerLayout, scale: CGFloat) {
+    init(layout: CaptureViewerLayout, tools: [CaptureViewerTool], scale: CGFloat) {
         stripLayer = CaptureViewerToolbarLayer(
             layout: layout,
+            tools: tools,
             appearance: NSApp.effectiveAppearance,
             scale: scale
         )
@@ -818,7 +871,7 @@ final class CaptureViewerToolbarView: NSView {
         let toolTipIndex = index == toolTipSuppressedIndex || optionsShown ? nil : index
         toolPopover.hover(
             over: toolTipIndex.flatMap { index in
-                stripLayer.keyFrame(at: index).map { (CaptureViewerTool.allCases[index], $0) }
+                stripLayer.keyFrame(at: index).map { (tools[index], $0) }
             },
             of: self
         )
@@ -828,7 +881,7 @@ final class CaptureViewerToolbarView: NSView {
     /// the mirror of the hover popover above it.
     func showOptions(_ controller: NSViewController, for tool: CaptureViewerTool) {
         closeOptions()
-        guard let index = CaptureViewerTool.allCases.firstIndex(of: tool),
+        guard let index = tools.firstIndex(of: tool),
               let frame = stripLayer.keyFrame(at: index),
               window != nil else { return }
         toolPopover.dismiss()
@@ -872,7 +925,7 @@ final class CaptureViewerToolbarView: NSView {
     }
 
     func setEnabled(_ enabled: Bool, for tool: CaptureViewerTool) {
-        guard let index = CaptureViewerTool.allCases.firstIndex(of: tool),
+        guard let index = tools.firstIndex(of: tool),
               stripLayer.keyLayers.indices.contains(index) else { return }
         if enabled {
             disabledTools.remove(tool)
@@ -884,7 +937,7 @@ final class CaptureViewerToolbarView: NSView {
 
     /// Picks `tool` as if its key had been pressed, without toggling it off.
     func selectTool(_ tool: CaptureViewerTool) {
-        guard let index = CaptureViewerTool.allCases.firstIndex(of: tool),
+        guard let index = tools.firstIndex(of: tool),
               index != stripLayer.selectedIndex else { return }
         stripLayer.select(index, animated: true)
         onSelectionChange?(tool)
@@ -904,8 +957,12 @@ final class CaptureViewerToolbarView: NSView {
     /// closes its popover; its shortcut leaves the popover open, so A/L and
     /// R/O can switch variants while it shows.
     private func choose(_ index: Int, viaShortcut: Bool = false) {
-        let tool = CaptureViewerTool.allCases[index]
+        let tool = tools[index]
         guard !disabledTools.contains(tool) else { return }
+        if tool.isAction {
+            onAction?(tool)
+            return
+        }
         guard index == stripLayer.selectedIndex else {
             stripLayer.select(index, animated: true)
             onSelectionChange?(tool)
@@ -929,8 +986,8 @@ final class CaptureViewerToolbarView: NSView {
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift, .function])
         guard modifiers.isEmpty,
               let characters = event.charactersIgnoringModifiers?.uppercased(),
-              let match = CaptureViewerTool.forShortcut(characters),
-              let index = CaptureViewerTool.allCases.firstIndex(of: match.tool),
+              let match = CaptureViewerTool.forShortcut(characters, in: tools),
+              let index = tools.firstIndex(of: match.tool),
               stripLayer.keyLayers.indices.contains(index) else { return false }
         guard !event.isARepeat else { return true }
         toolPopover.dismiss()

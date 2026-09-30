@@ -215,6 +215,43 @@ enum MediaFileStore {
         }
     }
 
+    /// Whether a recording still lives in Snap's own temporary or clipboard
+    /// storage, rather than a folder it was saved to.
+    nonisolated static func isUnsavedRecording(_ url: URL) -> Bool {
+        let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+        return [FileManager.default.temporaryDirectory, clipboardRecordingsFolder].contains { root in
+            path.hasPrefix(root.standardizedFileURL.resolvingSymlinksInPath().path + "/")
+        }
+    }
+
+    /// Puts an edited recording (`output`, a finished file) in place of
+    /// `original`. A saved capture is replaced where it is, its original
+    /// moved to the Trash so it can be recovered; a recording not saved yet
+    /// is saved to Downloads, as the preview's save button does.
+    nonisolated static func publishEditedRecording(_ output: URL, replacing original: URL) throws -> URL {
+        try withWriteLock {
+            let original = original.standardizedFileURL
+            if isUnsavedRecording(original) {
+                let folder = try validatedDirectory(directory(.downloadsDirectory))
+                let destination = availableURL(for: folder.appendingPathComponent(original.lastPathComponent))
+                try FileManager.default.moveItem(at: output, to: destination)
+                return destination
+            }
+            var trashed: NSURL?
+            try FileManager.default.trashItem(at: original, resultingItemURL: &trashed)
+            do {
+                try FileManager.default.moveItem(at: output, to: original)
+            } catch {
+                // Put the original back rather than leave nothing there.
+                if let trashed = trashed as URL? {
+                    try? FileManager.default.moveItem(at: trashed, to: original)
+                }
+                throw error
+            }
+            return original
+        }
+    }
+
     nonisolated static func copyRecordingForClipboard(_ sourceURL: URL) throws -> URL {
         let folder = clipboardRecordingsFolder
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

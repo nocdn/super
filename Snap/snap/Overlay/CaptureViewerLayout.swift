@@ -54,12 +54,17 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
     var bottomBarHeight: CGFloat { titlebarHeight }
     let naturalMediaSize: CGSize
     let padding: CGFloat
+    /// Videos have a timeline row between the media and the tool keys: a
+    /// 48pt track, plus the gap above it.
+    let timelineHeight: CGFloat
+    static let timelineRowHeight: CGFloat = 56
 
     init(
         windowCornerRadius: CGFloat,
         titlebarHeight: CGFloat,
         naturalMediaSize: CGSize,
-        padding: CGFloat = CaptureViewerLayout.contentPadding
+        padding: CGFloat = CaptureViewerLayout.contentPadding,
+        timelineHeight: CGFloat = 0
     ) {
         self.windowCornerRadius = windowCornerRadius
         self.titlebarHeight = titlebarHeight
@@ -68,6 +73,7 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
             height: max(1, naturalMediaSize.height)
         )
         self.padding = padding
+        self.timelineHeight = timelineHeight
     }
 
     /// The same window chrome around media of another size, e.g. a crop.
@@ -76,7 +82,8 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
             windowCornerRadius: windowCornerRadius,
             titlebarHeight: titlebarHeight,
             naturalMediaSize: size,
-            padding: padding
+            padding: padding,
+            timelineHeight: timelineHeight
         )
     }
 
@@ -105,16 +112,16 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
     func windowSize(forMediaAreaSize areaSize: CGSize) -> CGSize {
         CGSize(
             width: areaSize.width + padding * 2,
-            height: areaSize.height + titlebarHeight + bottomBarHeight
+            height: areaSize.height + titlebarHeight + bottomBarHeight + timelineHeight
         )
     }
 
     func mediaArea(inWindowOfSize size: CGSize) -> CGRect {
         CGRect(
             x: padding,
-            y: bottomBarHeight,
+            y: bottomBarHeight + timelineHeight,
             width: max(0, size.width - padding * 2),
-            height: max(0, size.height - titlebarHeight - bottomBarHeight)
+            height: max(0, size.height - titlebarHeight - bottomBarHeight - timelineHeight)
         )
     }
 
@@ -127,7 +134,7 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
             ),
             height: max(
                 Self.minimumMediaAreaSize.height,
-                visibleSize.height - Self.screenMargin * 2 - titlebarHeight - bottomBarHeight
+                visibleSize.height - Self.screenMargin * 2 - titlebarHeight - bottomBarHeight - timelineHeight
             )
         )
         let scale = min(
