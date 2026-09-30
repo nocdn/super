@@ -13,7 +13,7 @@ import CoreGraphics
 nonisolated struct CaptureViewerLayout: Equatable, Sendable {
     static let contentPadding: CGFloat = 8
 
-    // Tool keys in the bottom bar.
+    // Tool keys in the bottom bar: seven, or six for a video without sound.
     static let toolButtonCount = 7
     /// Keys share the bar's width evenly but never get narrower than this.
     static let minimumToolButtonWidth: CGFloat = 40
@@ -55,9 +55,10 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
     let naturalMediaSize: CGSize
     let padding: CGFloat
     /// Videos have a timeline row between the media and the tool keys: a
-    /// 48pt track, plus the gap above it.
+    /// 48pt track (taller with a lane for sound), plus the gap above it.
     let timelineHeight: CGFloat
     static let timelineRowHeight: CGFloat = 56
+    static let timelineRowHeightWithAudio: CGFloat = 98
 
     init(
         windowCornerRadius: CGFloat,
@@ -205,9 +206,9 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
     func toolButtonFrames(
         inWindowOfWidth windowWidth: CGFloat,
         selectedIndex: Int? = nil,
-        allowsCompression: Bool = false
+        allowsCompression: Bool = false,
+        count: Int = CaptureViewerLayout.toolButtonCount
     ) -> [CGRect] {
-        let count = Self.toolButtonCount
         let spacing = Self.toolButtonSpacing
         let minimumWidth = allowsCompression ? 0 : Self.minimumToolButtonWidth
         let height = max(0, bottomBarHeight - padding * 2)
@@ -279,11 +280,15 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
     /// The selected key tightens all its corners by
     /// `selectedToolCornerReduction`, and its neighbours tighten only the
     /// corners that face it. The outer keys' window corners stay concentric.
-    func toolButtonCornerRadii(at index: Int, selectedIndex: Int? = nil) -> CornerRadii {
+    func toolButtonCornerRadii(
+        at index: Int,
+        selectedIndex: Int? = nil,
+        count: Int = CaptureViewerLayout.toolButtonCount
+    ) -> CornerRadii {
         let radius = Self.toolButtonCornerRadius
         let windowCornerRadius = max(radius, concentricInnerCornerRadius)
         let isFirst = index == 0
-        let isLast = index == Self.toolButtonCount - 1
+        let isLast = index == count - 1
         var radii = CornerRadii(
             topLeft: radius,
             topRight: radius,

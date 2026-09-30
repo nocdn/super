@@ -7,8 +7,21 @@
 //  part of it, between its two trim handles. Cutting splits a segment in
 //  two at a time; deleting removes one, and the rest close up. Keyframes
 //  mark times of the source; those in parts cut away are kept but hidden,
-//  so undoing brings them back. The timeline geometry maps times to where
-//  they sit on the track.
+//  so undoing brings them back.
+//
+//  Speed: each keyframe sets a speed, which ramps smoothly to the next
+//  keyframe's (or holds and jumps there, if the keyframe says so) and holds
+//  after the last; before the first, the video plays at 1×. Each segment's
+//  own speed and the whole video's multiply that.
+//
+//  Volume works the same way: keyframes set it (ramping or jumping), each
+//  segment's own volume and the whole video's multiply it, and a segment
+//  can fade in and out at its edges. A segment's sound can be trimmed on
+//  its own, shorter than its frames (never past them); the rest is silent.
+//  Playback and saving both work from the same chunks of steady speed,
+//  each with its volume at either end.
+//
+//  The timeline geometry maps times to where they sit on the track.
 //
 
 import CoreGraphics
@@ -22,8 +35,26 @@ nonisolated struct CaptureViewerVideoSegment: Equatable, Sendable {
     /// The part it keeps.
     var start: Double
     var end: Double
+    /// Multiplies the speed of everything in it.
+    var speed: Double = 1
+    /// Multiplies the volume of everything in it, from 0 (silent) to 1.
+    var volume: Double = 1
+    var fadesIn = false
+    var fadesOut = false
+    /// How far the sound starts after the frames do, and ends before them.
+    /// Trimming the frames keeps these, so the sound moves with them.
+    var audioLead: Double = 0
+    var audioTail: Double = 0
 
     var length: Double { end - start }
+    var audioStart: Double { start + audioLead }
+    var audioEnd: Double { end - audioTail }
+
+    /// Keeps the sound inside the frames.
+    mutating func fitAudio() {
+        audioLead = min(max(audioLead, 0), length)
+        audioTail = min(max(audioTail, 0), length - audioLead)
+    }
     var slot: ClosedRange<Double> { slotStart...slotEnd }
 }
 
@@ -31,6 +62,23 @@ nonisolated struct CaptureViewerVideoKeyframe: Equatable, Sendable {
     let id: UUID
     /// A time of the source video.
     var time: Double
+    /// The speed here.
+    var speed: Double = 1
+    /// The volume here, from 0 to 1.
+    var volume: Double = 1
+    /// Eases to the next keyframe's speed and volume; otherwise holds until it.
+    var ramps = true
+}
+
+/// A stretch of the source played at one steady speed.
+nonisolated struct CaptureViewerSpeedChunk: Equatable, Sendable {
+    var start: Double
+    var end: Double
+    /// How long it lasts once played at its speed.
+    var outputLength: Double
+    /// The volume at its start and end; it changes evenly in between.
+    var volumeStart: Double = 1
+    var volumeEnd: Double = 1
 }
 
 nonisolated struct CaptureViewerVideoEdit: Equatable, Sendable {
@@ -38,11 +86,22 @@ nonisolated struct CaptureViewerVideoEdit: Equatable, Sendable {
     static let minimumLength: Double = 0.2
     /// A keyframe this close to the playhead counts as on it.
     static let keyframeTolerance: Double = 0.05
+    static let speedOptions: [Double] = [0.25, 0.5, 0.75, 1, 1.5, 2, 4, 8]
+    static let speedRange: ClosedRange<Double> = 0.1...16
+    /// Ramps play and save as steps this long, too short to notice.
+    static let rampStep: Double = 0.05
+    static let volumeOptions: [Double] = [0, 0.25, 0.5, 0.75, 1]
+    /// How long a segment's fade in or out lasts, at most.
+    static let fadeLength: Double = 0.5
 
     private(set) var duration: Double
     private(set) var segments: [CaptureViewerVideoSegment]
     /// In time order.
     private(set) var keyframes: [CaptureViewerVideoKeyframe] = []
+    /// Multiplies every part's speed.
+    private(set) var speed: Double = 1
+    /// Multiplies every part's volume.
+    private(set) var volume: Double = 1
 
     init(duration: Double) {
         self.duration = max(0, duration)
@@ -55,13 +114,30 @@ nonisolated struct CaptureViewerVideoEdit: Equatable, Sendable {
         )]
     }
 
-    /// How long the edited video runs.
-    var length: Double { segments.reduce(0) { $0 + $1.length } }
+    /// How long the edited video runs, at its speeds.
+    var length: Double { speedChunks.reduce(0) { $0 + $1.outputLength } }
 
     /// Whether saving would change anything.
     var isEdited: Bool {
+        if isRetimed || isVolumeEdited { return true }
         guard segments.count == 1, let only = segments.first else { return true }
         return only.start > 0.001 || only.end < duration - 0.001
+    }
+
+    /// Whether anything kept plays at other than full volume.
+    var isVolumeEdited: Bool {
+        abs(volume - 1) > 0.001
+            || segments.contains {
+                abs($0.volume - 1) > 0.001 || $0.fadesIn || $0.fadesOut || $0.audioLead > 0.001 || $0.audioTail > 0.001
+            }
+            || visibleKeyframes.contains { abs($0.keyframe.volume - 1) > 0.001 }
+    }
+
+    /// Whether anything kept plays at other than 1×.
+    var isRetimed: Bool {
+        abs(speed - 1) > 0.001
+            || segments.contains { abs($0.speed - 1) > 0.001 }
+            || visibleKeyframes.contains { abs($0.keyframe.speed - 1) > 0.001 }
     }
 
     private var minimumLength: Double { min(Self.minimumLength, duration) }
@@ -70,16 +146,40 @@ nonisolated struct CaptureViewerVideoEdit: Equatable, Sendable {
         segments.firstIndex { $0.id == id }
     }
 
-    mutating func setStart(_ time: Double, of id: UUID) {
+    /// Moves a segment's start. Its sound moves with it, unless
+    /// `keepingAudio` (the frames alone), where the sound's start stays put
+    /// until the frames reach it.
+    mutating func setStart(_ time: Double, of id: UUID, keepingAudio: Bool = false) {
         guard let index = index(of: id) else { return }
         let segment = segments[index]
         segments[index].start = min(max(time, segment.slotStart), segment.end - minimumLength)
+        if keepingAudio {
+            segments[index].audioLead = segment.audioStart - segments[index].start
+        }
+        segments[index].fitAudio()
     }
 
-    mutating func setEnd(_ time: Double, of id: UUID) {
+    mutating func setEnd(_ time: Double, of id: UUID, keepingAudio: Bool = false) {
         guard let index = index(of: id) else { return }
         let segment = segments[index]
         segments[index].end = max(min(time, segment.slotEnd), segment.start + minimumLength)
+        if keepingAudio {
+            segments[index].audioTail = segments[index].end - segment.audioEnd
+        }
+        segments[index].fitAudio()
+    }
+
+    /// Trims a segment's sound alone, within its frames.
+    mutating func setAudioStart(_ time: Double, of id: UUID) {
+        guard let index = index(of: id) else { return }
+        segments[index].audioLead = time - segments[index].start
+        segments[index].audioLead = min(max(segments[index].audioLead, 0), segments[index].length - segments[index].audioTail)
+    }
+
+    mutating func setAudioEnd(_ time: Double, of id: UUID) {
+        guard let index = index(of: id) else { return }
+        segments[index].audioTail = segments[index].end - time
+        segments[index].audioTail = min(max(segments[index].audioTail, 0), segments[index].length - segments[index].audioLead)
     }
 
     /// Splits the segment kept around `time` in two there. Fails where
@@ -90,10 +190,20 @@ nonisolated struct CaptureViewerVideoEdit: Equatable, Sendable {
             time - $0.start >= minimumLength && $0.end - time >= minimumLength
         }) else { return false }
         let segment = segments[index]
-        segments.replaceSubrange(index...index, with: [
-            CaptureViewerVideoSegment(id: segment.id, slotStart: segment.slotStart, slotEnd: time, start: segment.start, end: time),
-            CaptureViewerVideoSegment(id: UUID(), slotStart: time, slotEnd: segment.slotEnd, start: time, end: segment.end),
-        ])
+        // Each half keeps the part of the sound over its frames.
+        var first = CaptureViewerVideoSegment(
+            id: segment.id, slotStart: segment.slotStart, slotEnd: time, start: segment.start, end: time,
+            speed: segment.speed, volume: segment.volume, fadesIn: segment.fadesIn, fadesOut: false,
+            audioLead: segment.audioLead, audioTail: max(0, time - segment.audioEnd)
+        )
+        var second = CaptureViewerVideoSegment(
+            id: UUID(), slotStart: time, slotEnd: segment.slotEnd, start: time, end: segment.end,
+            speed: segment.speed, volume: segment.volume, fadesIn: false, fadesOut: segment.fadesOut,
+            audioLead: max(0, segment.audioStart - time), audioTail: segment.audioTail
+        )
+        first.fitAudio()
+        second.fitAudio()
+        segments.replaceSubrange(index...index, with: [first, second])
         return true
     }
 
@@ -133,10 +243,22 @@ nonisolated struct CaptureViewerVideoEdit: Equatable, Sendable {
         return insertKeyframe(at: time)
     }
 
+    /// A new keyframe takes the speed already playing there (before the
+    /// segment's and the whole video's), and the way the one before it
+    /// moves on, so adding one changes nothing by itself. One ahead of the
+    /// others holds its 1× until the next.
     @discardableResult
     mutating func insertKeyframe(at time: Double) -> UUID? {
         guard segments.contains(where: { time >= $0.start && time <= $0.end }) else { return nil }
-        let keyframe = CaptureViewerVideoKeyframe(id: UUID(), time: time)
+        let visible = visibleKeyframes.map(\.keyframe)
+        let ramps = visible.last { $0.time <= time }?.ramps ?? visible.isEmpty
+        let keyframe = CaptureViewerVideoKeyframe(
+            id: UUID(),
+            time: time,
+            speed: keyframeSpeed(at: time),
+            volume: keyframeVolume(at: time),
+            ramps: ramps
+        )
         keyframes.append(keyframe)
         keyframes.sort { $0.time < $1.time }
         return keyframe.id
@@ -157,14 +279,165 @@ nonisolated struct CaptureViewerVideoEdit: Equatable, Sendable {
 
     /// Where a time of the source lands in the saved video, if it is kept.
     func outputTime(of time: Double) -> Double? {
+        guard segments.contains(where: { time >= $0.start && time <= $0.end }) else { return nil }
         var offset = 0.0
-        for segment in segments {
-            if time >= segment.start && time <= segment.end {
-                return offset + time - segment.start
+        for chunk in speedChunks {
+            if time <= chunk.start { break }
+            if time < chunk.end {
+                return offset + chunk.outputLength * (time - chunk.start) / (chunk.end - chunk.start)
             }
-            offset += segment.length
+            offset += chunk.outputLength
         }
-        return nil
+        return offset
+    }
+
+    // MARK: Speed
+
+    /// `speed` for one keyframe, one segment, or (with neither) the whole video.
+    mutating func setSpeed(_ speed: Double, keyframe: UUID? = nil, segment: UUID? = nil) {
+        let speed = min(max(speed, Self.speedRange.lowerBound), Self.speedRange.upperBound)
+        if let keyframe {
+            guard let index = keyframes.firstIndex(where: { $0.id == keyframe }) else { return }
+            keyframes[index].speed = speed
+        } else if let segment {
+            guard let index = index(of: segment) else { return }
+            segments[index].speed = speed
+        } else {
+            self.speed = speed
+        }
+    }
+
+    mutating func setRamps(_ ramps: Bool, keyframe id: UUID) {
+        guard let index = keyframes.firstIndex(where: { $0.id == id }) else { return }
+        keyframes[index].ramps = ramps
+    }
+
+    // MARK: Volume
+
+    /// `volume` (0 to 1) for one keyframe, one segment, or the whole video.
+    mutating func setVolume(_ volume: Double, keyframe: UUID? = nil, segment: UUID? = nil) {
+        let volume = min(max(volume, 0), 1)
+        if let keyframe {
+            guard let index = keyframes.firstIndex(where: { $0.id == keyframe }) else { return }
+            keyframes[index].volume = volume
+        } else if let segment {
+            guard let index = index(of: segment) else { return }
+            segments[index].volume = volume
+        } else {
+            self.volume = volume
+        }
+    }
+
+    mutating func setFades(in fadesIn: Bool? = nil, out fadesOut: Bool? = nil, segment id: UUID) {
+        guard let index = index(of: id) else { return }
+        if let fadesIn { segments[index].fadesIn = fadesIn }
+        if let fadesOut { segments[index].fadesOut = fadesOut }
+    }
+
+    /// The keyframes' volume at `time`, like their speed but eased evenly;
+    /// full before the first keyframe.
+    func keyframeVolume(at time: Double) -> Double {
+        let visible = visibleKeyframes.map(\.keyframe)
+        guard let first = visible.first, let last = visible.last else { return 1 }
+        if time < first.time { return 1 }
+        if time >= last.time { return last.volume }
+        guard let next = visible.firstIndex(where: { $0.time > time }) else { return last.volume }
+        let from = visible[next - 1]
+        let to = visible[next]
+        guard from.ramps, to.time > from.time else { return from.volume }
+        let progress = (time - from.time) / (to.time - from.time)
+        return from.volume + (to.volume - from.volume) * progress * progress * (3 - 2 * progress)
+    }
+
+    /// The volume playing at `time`, in `segment` (by default, the one keeping it).
+    func playbackVolume(at time: Double, segment id: UUID? = nil) -> Double {
+        let segment = id.flatMap(index(of:)).map { segments[$0] }
+            ?? segments.first { time >= $0.start && time < $0.end }
+            ?? segments.last { time >= $0.start && time <= $0.end }
+        // Silent outside the segment's sound; fades run from its edges.
+        var fade = 1.0
+        if let segment {
+            if time < segment.audioStart || time > segment.audioEnd { return 0 }
+            let length = min(Self.fadeLength, (segment.audioEnd - segment.audioStart) / 2)
+            if segment.fadesIn, length > 0 { fade = min(fade, (time - segment.audioStart) / length) }
+            if segment.fadesOut, length > 0 { fade = min(fade, (segment.audioEnd - time) / length) }
+        }
+        let product = volume * (segment?.volume ?? 1) * keyframeVolume(at: time) * min(max(fade, 0), 1)
+        return min(max(product, 0), 1)
+    }
+
+    /// The keyframes' speed at `time`, before the whole video's: eased
+    /// between keyframes that ramp, held otherwise. Only what is kept counts.
+    func keyframeSpeed(at time: Double) -> Double {
+        let visible = visibleKeyframes.map(\.keyframe)
+        guard let first = visible.first, let last = visible.last else { return 1 }
+        if time < first.time { return 1 }
+        if time >= last.time { return last.speed }
+        guard let next = visible.firstIndex(where: { $0.time > time }) else { return last.speed }
+        let from = visible[next - 1]
+        let to = visible[next]
+        guard from.ramps, to.time > from.time else { return from.speed }
+        let progress = (time - from.time) / (to.time - from.time)
+        let eased = progress * progress * (3 - 2 * progress)
+        // Ease in log space, so 1× to 4× passes 2× halfway, as it feels.
+        return exp(log(from.speed) + (log(to.speed) - log(from.speed)) * eased)
+    }
+
+    /// The speed playing at `time`, in `segment` (by default, the one
+    /// keeping it; segments can meet at a time).
+    func playbackSpeed(at time: Double, segment id: UUID? = nil) -> Double {
+        let segment = id.flatMap(index(of:)).map { segments[$0] }
+            ?? segments.first { time >= $0.start && time < $0.end }
+            ?? segments.last { time >= $0.start && time <= $0.end }
+        let product = speed * (segment?.speed ?? 1) * keyframeSpeed(at: time)
+        return min(max(product, Self.speedRange.lowerBound), Self.speedRange.upperBound)
+    }
+
+    /// Everything kept, in order, as stretches of steady speed: whole
+    /// stretches where speed and volume hold, short steps where either
+    /// ramps between keyframes. Fades change evenly, so they stay whole.
+    var speedChunks: [CaptureViewerSpeedChunk] {
+        let visible = visibleKeyframes.map(\.keyframe)
+        var chunks: [CaptureViewerSpeedChunk] = []
+        for segment in segments {
+            let fade = min(Self.fadeLength, (segment.audioEnd - segment.audioStart) / 2)
+            var marks = [segment.start, segment.end, segment.audioStart, segment.audioEnd]
+                + visible.map(\.time).filter { $0 > segment.start && $0 < segment.end }
+            if segment.fadesIn { marks.append(segment.audioStart + fade) }
+            if segment.fadesOut { marks.append(segment.audioEnd - fade) }
+            marks = Array(Set(marks)).sorted()
+            for (from, to) in zip(marks, marks.dropFirst()) where to > from {
+                let ramping = visible.last { $0.time <= from }.map { keyframe in
+                    keyframe.ramps && visible.contains {
+                        $0.time > keyframe.time
+                            && (abs($0.speed - keyframe.speed) > 0.0001 || abs($0.volume - keyframe.volume) > 0.0001)
+                    }
+                } ?? false
+                let steps = ramping ? max(1, Int(((to - from) / Self.rampStep).rounded(.up))) : 1
+                for step in 0..<steps {
+                    let start = from + (to - from) * Double(step) / Double(steps)
+                    let end = from + (to - from) * Double(step + 1) / Double(steps)
+                    let middle = playbackSpeed(at: (start + end) / 2, segment: segment.id)
+                    // Just inside each end, so a chunk of silence before the
+                    // sound starts stays silent throughout.
+                    let inset = min(0.000_001, (end - start) / 4)
+                    chunks.append(CaptureViewerSpeedChunk(
+                        start: start,
+                        end: end,
+                        outputLength: (end - start) / middle,
+                        volumeStart: playbackVolume(at: start + inset, segment: segment.id),
+                        volumeEnd: playbackVolume(at: end - inset, segment: segment.id)
+                    ))
+                }
+            }
+        }
+        return chunks
+    }
+
+    /// Once a save bakes the speeds into the video, keyframes return to 1×
+    /// at their new times, and segments and the whole video to 1×.
+    func keyframesAfterSaving() -> [Double] {
+        keyframes.compactMap { outputTime(of: $0.time) }
     }
 
     /// Deletes a segment; the last one can't go.

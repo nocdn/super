@@ -4,10 +4,11 @@
 //
 //  Playback and editing for a video in the viewer. Playing previews the
 //  edit: each kept segment in turn, from the playhead if it is in one,
-//  jumping over what was trimmed or deleted and stopping at the end.
-//  Saving joins the kept segments without re-encoding, puts the result in
-//  place of the original (see MediaFileStore.publishEditedRecording) and
-//  reloads.
+//  jumping over what was trimmed or deleted and stopping at the end, at
+//  the speeds the keyframes and the whole video set (followed live; audio
+//  keeps its pitch) and volumes. Saving joins the kept segments, without
+//  re-encoding unless speeds or volumes changed, puts the result in place
+//  of the original (see MediaFileStore.publishEditedRecording) and reloads.
 //
 
 import AVFoundation
@@ -24,6 +25,11 @@ final class CaptureViewerVideoEditor {
     var onTimeChange: ((Double) -> Void)?
     var onPlayingChange: ((Bool) -> Void)?
     var onThumbnails: (([CGImage]) -> Void)?
+    /// Loudness across the whole video, 0 to 1 per step, for the sound lane.
+    var onWaveform: (([Float]) -> Void)?
+
+    /// Sound is played (and saved) through a mix that follows the edit's volumes.
+    private var audioTrack: AVAssetTrack?
 
     private var timeObserver: Any?
     private var statusObservation: NSKeyValueObservation?
@@ -45,8 +51,12 @@ final class CaptureViewerVideoEditor {
             forInterval: CMTime(value: 1, timescale: 60),
             queue: .main
         ) { [weak self] time in
-            MainActor.assumeIsolated { self?.onTimeChange?(Self.seconds(time)) }
+            MainActor.assumeIsolated {
+                self?.followSpeed(at: Self.seconds(time))
+                self?.onTimeChange?(Self.seconds(time))
+            }
         }
+        player.currentItem?.audioTimePitchAlgorithm = .spectral
         statusObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
             Task { @MainActor [weak self] in self?.playingStatusDidChange() }
         }
@@ -124,7 +134,10 @@ final class CaptureViewerVideoEditor {
     /// Follows a new edit. Playing carries on in whichever segment now
     /// holds the playhead, or stops if it was cut away.
     func setEdit(_ edit: CaptureViewerVideoEdit) {
+        let volumeChanged = edit.speedChunks.map { [$0.start, $0.end, $0.volumeStart, $0.volumeEnd] }
+            != self.edit.speedChunks.map { [$0.start, $0.end, $0.volumeStart, $0.volumeEnd] }
         self.edit = edit
+        if volumeChanged { updateAudioMix() }
         guard isPlaying, !isAdvancing else { return }
         let now = currentTime
         if let segment = edit.segments.first(where: { now >= $0.start - 0.01 && now < $0.end }) {
@@ -139,7 +152,7 @@ final class CaptureViewerVideoEditor {
         playingSegmentID = segment.id
         guard seeking else {
             player.currentItem?.forwardPlaybackEndTime = Self.time(segment.end)
-            player.play()
+            player.playImmediately(atRate: rate(at: currentTime))
             return
         }
         player.currentItem?.forwardPlaybackEndTime = .invalid
@@ -147,8 +160,21 @@ final class CaptureViewerVideoEditor {
             Task { @MainActor [weak self] in
                 guard let self, finished, self.playingSegmentID == segment.id else { return }
                 self.player.currentItem?.forwardPlaybackEndTime = Self.time(segment.end)
-                self.player.play()
+                self.player.playImmediately(atRate: self.rate(at: segment.start))
             }
+        }
+    }
+
+    private func rate(at time: Double) -> Float {
+        Float(edit.playbackSpeed(at: time, segment: playingSegmentID))
+    }
+
+    /// Keeps the playing rate on the edit's speed as it ramps and changes.
+    private func followSpeed(at time: Double) {
+        guard playingSegmentID != nil, !isAdvancing, player.rate != 0 else { return }
+        let target = rate(at: time)
+        if abs(player.rate - target) > 0.005 {
+            player.rate = target
         }
     }
 
@@ -174,7 +200,7 @@ final class CaptureViewerVideoEditor {
                     return
                 }
                 self.player.currentItem?.forwardPlaybackEndTime = Self.time(next.end)
-                self.player.play()
+                self.player.playImmediately(atRate: self.rate(at: next.start))
             }
         }
     }
@@ -206,6 +232,8 @@ final class CaptureViewerVideoEditor {
             }
             self.carriedKeyframeTimes = []
             self.edit = edit
+            self.audioTrack = try? await asset.loadTracks(withMediaType: .audio).first
+            self.updateAudioMix()
             self.onLoad?(url, edit)
             if self.playsWhenLoaded {
                 self.playsWhenLoaded = false
@@ -214,7 +242,74 @@ final class CaptureViewerVideoEditor {
             let thumbnails = await Self.thumbnails(of: asset, duration: seconds)
             guard !Task.isCancelled else { return }
             self.onThumbnails?(thumbnails)
+            if self.audioTrack != nil {
+                let waveform = await Self.waveform(of: url, duration: seconds)
+                guard !Task.isCancelled else { return }
+                self.onWaveform?(waveform)
+            }
         }
+    }
+
+    /// Plays the sound at the edit's volumes: each steady chunk of the
+    /// source ramps evenly from its start volume to its end volume.
+    private func updateAudioMix() {
+        guard let audioTrack, let item = player.currentItem else { return }
+        guard edit.isVolumeEdited else {
+            item.audioMix = nil
+            return
+        }
+        let parameters = AVMutableAudioMixInputParameters(track: audioTrack)
+        for chunk in edit.speedChunks {
+            parameters.setVolumeRamp(
+                fromStartVolume: Float(chunk.volumeStart),
+                toEndVolume: Float(chunk.volumeEnd),
+                timeRange: CMTimeRange(start: Self.time(chunk.start), end: Self.time(chunk.end))
+            )
+        }
+        let mix = AVMutableAudioMix()
+        mix.inputParameters = [parameters]
+        item.audioMix = mix
+    }
+
+    /// The loudest sample in each of many short steps across the video,
+    /// scaled so the loudest step is 1. Read at a low rate; it's only drawn.
+    private nonisolated static func waveform(of url: URL, duration: Double) async -> [Float] {
+        let asset = AVURLAsset(url: url)
+        guard duration > 0,
+              let track = try? await asset.loadTracks(withMediaType: .audio).first,
+              let reader = try? AVAssetReader(asset: asset) else { return [] }
+        let sampleRate = 8000.0
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+            AVNumberOfChannelsKey: 1,
+            AVSampleRateKey: sampleRate,
+        ])
+        guard reader.canAdd(output) else { return [] }
+        reader.add(output)
+        guard reader.startReading() else { return [] }
+        let count = max(100, min(3000, Int(duration * 80)))
+        let samplesPerStep = max(1, sampleRate * duration / Double(count))
+        var peaks = [Float](repeating: 0, count: count)
+        var sampleIndex = 0
+        while let buffer = output.copyNextSampleBuffer() {
+            guard let block = CMSampleBufferGetDataBuffer(buffer) else { continue }
+            let length = CMBlockBufferGetDataLength(block)
+            var samples = [Int16](repeating: 0, count: length / 2)
+            samples.withUnsafeMutableBytes { bytes in
+                _ = CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: bytes.baseAddress!)
+            }
+            for sample in samples {
+                let step = min(count - 1, Int(Double(sampleIndex) / samplesPerStep))
+                peaks[step] = max(peaks[step], abs(Float(sample)) / Float(Int16.max))
+                sampleIndex += 1
+            }
+        }
+        let loudest = max(peaks.max() ?? 0, 0.05)
+        return peaks.map { min(1, $0 / loudest) }
     }
 
     /// Evenly spaced frames for the timeline's strips.
@@ -248,32 +343,68 @@ final class CaptureViewerVideoEditor {
         }
     }
 
-    /// Joins the kept segments (without re-encoding), puts the result in
-    /// place and shows it. Returns where it was saved.
+    /// Joins the kept segments at their speeds, puts the result in place
+    /// and shows it. Returns where it was saved.
     func save() async throws -> URL {
         pause()
         let source = url
+        let edit = edit
         let ranges = edit.segments.map { CMTimeRange(start: Self.time($0.start), end: Self.time($0.end)) }
+        // Where each steady-speed chunk sits once the segments are joined,
+        // and how long it should last; and its volume once it plays there.
+        var retimes: [(range: CMTimeRange, duration: CMTime)] = []
+        var volumes: [(range: CMTimeRange, start: Float, end: Float)] = []
+        if edit.isVolumeEdited {
+            var offset = 0.0
+            for chunk in edit.speedChunks {
+                volumes.append((
+                    CMTimeRange(start: Self.time(offset), duration: Self.time(chunk.outputLength)),
+                    Float(chunk.volumeStart),
+                    Float(chunk.volumeEnd)
+                ))
+                offset += chunk.outputLength
+            }
+        }
+        if edit.isRetimed {
+            var offset = 0.0
+            for segment in edit.segments {
+                for chunk in edit.speedChunks where chunk.start >= segment.start - 0.000_001 && chunk.end <= segment.end + 0.000_001 {
+                    retimes.append((
+                        CMTimeRange(start: Self.time(offset + chunk.start - segment.start), duration: Self.time(chunk.end - chunk.start)),
+                        Self.time(chunk.outputLength)
+                    ))
+                }
+                offset += segment.length
+            }
+        }
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("SnapTrim", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let pathExtension = source.pathExtension.isEmpty ? "mp4" : source.pathExtension
         let output = folder.appendingPathComponent(UUID().uuidString).appendingPathExtension(pathExtension)
         let fileType: AVFileType = pathExtension.lowercased() == "mov" ? .mov : .mp4
-        try await Self.export(source, ranges: ranges, to: output, as: fileType)
+        try await Self.export(source, ranges: ranges, retimes: retimes, volumes: volumes, to: output, as: fileType)
         let saved = try await Task.detached(priority: .userInitiated) {
             try MediaFileStore.publishEditedRecording(output, replacing: source)
         }.value
         url = saved
-        // Keyframes follow the video into the saved file.
-        carriedKeyframeTimes = edit.keyframes.compactMap { edit.outputTime(of: $0.time) }
-        player.replaceCurrentItem(with: AVPlayerItem(url: saved))
+        // Keyframes follow the video into the saved file, back at 1× now
+        // that their speeds are part of it.
+        carriedKeyframeTimes = edit.keyframesAfterSaving()
+        let item = AVPlayerItem(url: saved)
+        item.audioTimePitchAlgorithm = .spectral
+        audioTrack = nil
+        player.replaceCurrentItem(with: item)
         load(saved)
         return saved
     }
 
+    /// Without speed or volume changes the frames are copied as they are;
+    /// changed timing or sound has to be encoded afresh.
     private nonisolated static func export(
         _ source: URL,
         ranges: [CMTimeRange],
+        retimes: [(range: CMTimeRange, duration: CMTime)],
+        volumes: [(range: CMTimeRange, start: Float, end: Float)],
         to output: URL,
         as fileType: AVFileType
     ) async throws {
@@ -284,11 +415,34 @@ final class CaptureViewerVideoEditor {
             try await composition.insertTimeRange(range, of: asset, at: cursor)
             cursor = cursor + range.duration
         }
+        // Last first, so each scaling leaves the earlier positions as they were.
+        for retime in retimes.reversed() where abs(retime.range.duration.seconds - retime.duration.seconds) > 0.000_01 {
+            composition.scaleTimeRange(retime.range, toDuration: retime.duration)
+        }
         if let transform = try? await asset.loadTracks(withMediaType: .video).first?.load(.preferredTransform) {
             composition.tracks.first { $0.mediaType == .video }?.preferredTransform = transform
         }
-        guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough) else {
+        let preset = retimes.isEmpty && volumes.isEmpty ? AVAssetExportPresetPassthrough : AVAssetExportPresetHighestQuality
+        guard let session = AVAssetExportSession(asset: composition, presetName: preset) else {
             throw SaveError.exportUnavailable
+        }
+        session.audioTimePitchAlgorithm = .spectral
+        if !retimes.isEmpty {
+            // Sped-up stretches pack frames closer than the encoder takes;
+            // a steady frame rate (the source's) keeps the frames it needs.
+            let video = try await AVMutableVideoComposition.videoComposition(withPropertiesOf: composition)
+            let rate = (try? await asset.loadTracks(withMediaType: .video).first?.load(.nominalFrameRate)) ?? 30
+            video.frameDuration = CMTime(value: 1, timescale: CMTimeScale(min(max(rate.rounded(), 24), 60)))
+            session.videoComposition = video
+        }
+        if !volumes.isEmpty, let audio = composition.tracks.first(where: { $0.mediaType == .audio }) {
+            let parameters = AVMutableAudioMixInputParameters(track: audio)
+            for volume in volumes {
+                parameters.setVolumeRamp(fromStartVolume: volume.start, toEndVolume: volume.end, timeRange: volume.range)
+            }
+            let mix = AVMutableAudioMix()
+            mix.inputParameters = [parameters]
+            session.audioMix = mix
         }
         do {
             try await session.export(to: output, as: fileType)
@@ -301,7 +455,7 @@ final class CaptureViewerVideoEditor {
     // MARK: Time
 
     private nonisolated static func time(_ seconds: Double) -> CMTime {
-        CMTime(seconds: seconds, preferredTimescale: 600)
+        CMTime(seconds: seconds, preferredTimescale: 6000)
     }
 
     private nonisolated static func seconds(_ time: CMTime) -> Double {

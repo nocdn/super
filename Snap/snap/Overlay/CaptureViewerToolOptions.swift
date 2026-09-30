@@ -240,10 +240,12 @@ enum CaptureViewerOptionRow {
     case colors(current: () -> CaptureViewerAnnotationColor, select: (CaptureViewerAnnotationColor) -> Void)
     /// Colours led by a "none" swatch.
     case optionalColors(current: () -> CaptureViewerAnnotationColor?, select: (CaptureViewerAnnotationColor?) -> Void)
+    /// A quiet line of text saying what the options below change.
+    case label(() -> String)
 
     var swatchCount: Int {
         switch self {
-        case .tiles: return 0
+        case .tiles, .label: return 0
         case .colors: return CaptureViewerAnnotationColor.allCases.count
         case .optionalColors: return CaptureViewerAnnotationColor.allCases.count + 1
         }
@@ -258,6 +260,7 @@ final class CaptureViewerOptionsController: NSViewController {
     private static let tileHeight: CGFloat = 32
     private static let swatchSize: CGFloat = 26
     private static let swatchGap: CGFloat = 4
+    private static let labelHeight: CGFloat = 16
 
     private let rows: [CaptureViewerOptionRow]
     private var refreshers: [(Bool) -> Void] = []
@@ -277,8 +280,11 @@ final class CaptureViewerOptionsController: NSViewController {
         let swatchCount = CGFloat(max(CaptureViewerAnnotationColor.allCases.count, rows.map(\.swatchCount).max() ?? 0))
         let rowWidth = swatchCount * Self.swatchSize + (swatchCount - 1) * Self.swatchGap
         let rowHeights = rows.map { row -> CGFloat in
-            if case .tiles = row { return Self.tileHeight }
-            return Self.swatchSize
+            switch row {
+            case .tiles: return Self.tileHeight
+            case .label: return Self.labelHeight
+            case .colors, .optionalColors: return Self.swatchSize
+            }
         }
         let height = Self.padding * 2 + rowHeights.reduce(0, +)
             + Self.rowGap * CGFloat(max(0, rows.count - 1))
@@ -325,6 +331,14 @@ final class CaptureViewerOptionsController: NSViewController {
                     current: current,
                     select: select
                 )
+            case .label(let text):
+                let label = NSTextField(labelWithString: text())
+                label.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+                label.textColor = .secondaryLabelColor
+                label.lineBreakMode = .byTruncatingTail
+                label.frame = CGRect(x: Self.padding + 2, y: y, width: rowWidth - 4, height: rowHeight)
+                view.addSubview(label)
+                refreshers.append { _ in label.stringValue = text() }
             }
             top = y - Self.rowGap
         }
@@ -446,6 +460,87 @@ extension CaptureViewerOptionsController {
                     select: done
                 ),
             ]),
+        ])
+    }
+
+    /// What it changes (the selected keyframe, or the whole video), the
+    /// speed, and whether a keyframe ramps to the next one or jumps there.
+    static func speed(
+        target: @escaping () -> String,
+        current: @escaping () -> Double,
+        select: @escaping (Double) -> Void,
+        ramps: @escaping () -> Bool?,
+        setRamps: @escaping (Bool) -> Void
+    ) -> CaptureViewerOptionsController {
+        let options = CaptureViewerVideoEdit.speedOptions
+        func speedTiles(_ speeds: ArraySlice<Double>) -> CaptureViewerOptionRow {
+            .tiles(speeds.map { speed in
+                let title = speed.formatted(.number.precision(.fractionLength(0...2))) + "×"
+                return CaptureViewerOptionItem(
+                    label: "\(title) speed",
+                    glyph: { CaptureViewerOptionGlyphs.text(title, pointSize: NSFont.systemFontSize, bold: false, color: $0, scale: $1) },
+                    isSelected: { abs(current() - speed) < 0.001 },
+                    select: { select(speed) }
+                )
+            })
+        }
+        return CaptureViewerOptionsController(rows: [
+            .label(target),
+            speedTiles(options[..<4]),
+            speedTiles(options[4...]),
+            .tiles([true, false].map { ramp in
+                let title = ramp ? "Ramp" : "Jump"
+                return CaptureViewerOptionItem(
+                    label: ramp ? "Ease to the next keyframe's speed" : "Hold until the next keyframe",
+                    glyph: {
+                        CaptureViewerOptionGlyphs.label(title, symbol: ramp ? "point.bottomleft.forward.to.point.topright.scurvepath" : "stairs", color: $0, scale: $1)
+                    },
+                    isSelected: { ramps() == ramp },
+                    select: { setRamps(ramp) }
+                )
+            }, isEnabled: { ramps() != nil }),
+        ])
+    }
+
+    /// What it changes (as for speed), the volume, and fades at the edges
+    /// (a segment's, or the whole video's start and end; not a keyframe's).
+    static func volume(
+        target: @escaping () -> String,
+        current: @escaping () -> Double,
+        select: @escaping (Double) -> Void,
+        fades: @escaping () -> (in: Bool, out: Bool)?,
+        setFade: @escaping (_ fadeIn: Bool, _ on: Bool) -> Void
+    ) -> CaptureViewerOptionsController {
+        CaptureViewerOptionsController(rows: [
+            .label(target),
+            .tiles(CaptureViewerVideoEdit.volumeOptions.map { volume in
+                let title = volume == 0 ? "Mute" : "\(Int(volume * 100))%"
+                return CaptureViewerOptionItem(
+                    label: volume == 0 ? "Mute" : "\(title) volume",
+                    glyph: { CaptureViewerOptionGlyphs.text(title, pointSize: NSFont.systemFontSize, bold: false, color: $0, scale: $1) },
+                    isSelected: { abs(current() - volume) < 0.001 },
+                    select: { select(volume) }
+                )
+            }),
+            .tiles([true, false].map { fadeIn in
+                let title = fadeIn ? "Fade In" : "Fade Out"
+                return CaptureViewerOptionItem(
+                    label: title,
+                    glyph: {
+                        CaptureViewerOptionGlyphs.label(
+                            title,
+                            symbol: fadeIn ? "chart.line.uptrend.xyaxis" : "chart.line.downtrend.xyaxis",
+                            color: $0,
+                            scale: $1
+                        )
+                    },
+                    isSelected: { fadeIn ? fades()?.in == true : fades()?.out == true },
+                    select: {
+                        let isOn = fadeIn ? fades()?.in == true : fades()?.out == true
+                        setFade(fadeIn, !isOn)
+                    }
+                )
+            }, isEnabled: { fades() != nil }),
         ])
     }
 

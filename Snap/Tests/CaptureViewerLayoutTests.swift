@@ -212,6 +212,65 @@ private enum CaptureViewerLayoutTests {
         precondition(edit.visibleKeyframes.isEmpty && edit.keyframes.count == 1)
         edit.setEnd(8, of: edit.segments[0].id)
         precondition(edit.toggleKeyframe(at: 8.02) == nil && edit.keyframes.isEmpty)
+
+        // Speed: the whole video multiplies; keyframes hold or ramp, and the
+        // saved length and times follow.
+        var timed = CaptureViewerVideoEdit(duration: 8)
+        timed.setSpeed(2)
+        precondition(abs(timed.length - 4) < 0.0001 && timed.isEdited && timed.outputTime(of: 6) == 3)
+        timed.setSpeed(1)
+        let slow = timed.insertKeyframe(at: 2)!
+        let fast = timed.insertKeyframe(at: 6)!
+        precondition(!timed.isEdited && timed.keyframes[0].speed == 1)
+        timed.setSpeed(1, keyframe: slow)
+        timed.setSpeed(4, keyframe: fast)
+        precondition(timed.playbackSpeed(at: 1) == 1 && timed.playbackSpeed(at: 7) == 4)
+        precondition(abs(timed.playbackSpeed(at: 4) - 2) < 0.0001)
+        timed.setRamps(false, keyframe: slow)
+        precondition(timed.playbackSpeed(at: 5.9) == 1 && abs(timed.length - 6.5) < 0.0001)
+
+        // One segment sped up; and a fast stretch from two keyframes, 1×
+        // before the first.
+        var parts = CaptureViewerVideoEdit(duration: 6)
+        parts.cut(at: 2)
+        parts.cut(at: 4)
+        parts.setSpeed(4, segment: parts.segments[1].id)
+        precondition(parts.playbackSpeed(at: 1) == 1 && parts.playbackSpeed(at: 3) == 4 && abs(parts.length - 4.5) < 0.0001)
+        var stretch = CaptureViewerVideoEdit(duration: 6)
+        let rise = stretch.insertKeyframe(at: 2)!
+        stretch.insertKeyframe(at: 4)
+        stretch.setSpeed(4, keyframe: rise)
+        stretch.setRamps(false, keyframe: rise)
+        precondition(stretch.playbackSpeed(at: 1) == 1 && stretch.playbackSpeed(at: 3) == 4 && stretch.playbackSpeed(at: 5) == 1)
+        precondition(stretch.insertKeyframe(at: 1) != nil && !stretch.keyframes[0].ramps && abs(stretch.length - 4.5) < 0.0001)
+
+        // Volume: segments multiply, keyframes set it, and fades shape the ends.
+        var sound = CaptureViewerVideoEdit(duration: 4)
+        sound.cut(at: 2)
+        sound.setVolume(0.5, segment: sound.segments[1].id)
+        sound.setFades(in: true, segment: sound.segments[0].id)
+        precondition(sound.isEdited && sound.playbackVolume(at: 0.25) == 0.5 && sound.playbackVolume(at: 1) == 1)
+        precondition(sound.playbackVolume(at: 3) == 0.5)
+        let quiet = sound.insertKeyframe(at: 2.5)!
+        sound.setVolume(0, keyframe: quiet)
+        precondition(sound.playbackVolume(at: 3) == 0 && sound.playbackVolume(at: 1) == 1)
+        let chunks = sound.speedChunks
+        precondition(abs(chunks.first!.volumeStart) < 0.001 && abs(chunks.first!.volumeEnd - 1) < 0.001 && abs(chunks.last!.volumeEnd) < 0.001)
+
+        // Sound trimmed on its own: silent where cut, moves with the frames
+        // when they're trimmed together, stays put when they're trimmed alone.
+        var linked = CaptureViewerVideoEdit(duration: 6)
+        let clip = linked.segments[0].id
+        linked.setAudioStart(1, of: clip)
+        precondition(linked.playbackVolume(at: 0.5) == 0 && linked.playbackVolume(at: 1.5) == 1 && linked.isEdited)
+        linked.setStart(0.5, of: clip)
+        precondition(linked.segments[0].audioStart == 1.5)
+        linked.setStart(0, of: clip, keepingAudio: true)
+        precondition(linked.segments[0].audioStart == 1.5 && linked.segments[0].audioLead == 1.5)
+        linked.setAudioEnd(9, of: clip)
+        precondition(linked.segments[0].audioEnd == 6)
+        linked.cut(at: 1)
+        precondition(linked.segments[0].audioStart == 1 && linked.segments[1].audioStart == 1.5)
         precondition(CaptureViewerVideoEdit.timeText(63.25) == "1:03.3")
         let track = CaptureViewerTimelineGeometry(width: 143, handleWidth: 10, slots: [0...4, 4...10])
         precondition(track.x(for: 0, in: 0) == 10 && track.x(for: 4, in: 0) == 50)

@@ -53,9 +53,25 @@ enum CaptureViewerMedia {
         return false
     }
 
-    /// The bottom row: markup tools for images, video tools for videos.
-    var tools: [CaptureViewerTool] {
-        isVideo ? CaptureViewerTool.videoTools : CaptureViewerTool.photoTools
+    /// The bottom row: markup tools for images, video tools for videos
+    /// (Volume only when there is sound).
+    func tools(hasAudio: Bool) -> [CaptureViewerTool] {
+        guard isVideo else { return CaptureViewerTool.photoTools }
+        return CaptureViewerTool.videoTools.filter { $0 != .volume || hasAudio }
+    }
+
+    /// Whether a video has a sound track. Asked as the viewer opens, before
+    /// its tool keys are laid out; a local file answers in moments.
+    var hasAudio: Bool {
+        guard case .video(let url, _) = self else { return false }
+        let answer = CaptureViewerAudioCheck()
+        let done = DispatchSemaphore(value: 0)
+        Task.detached {
+            answer.value = (try? await AVURLAsset(url: url).loadTracks(withMediaType: .audio).isEmpty == false) ?? false
+            done.signal()
+        }
+        _ = done.wait(timeout: .now() + 1)
+        return answer.value
     }
 
     var byteCount: Int64? {
@@ -109,6 +125,7 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
     }
 
     private let media: CaptureViewerMedia
+    private let tools: [CaptureViewerTool]
     private let screen: NSScreen
     private let window: CaptureViewerWindow
     private let viewerView: CaptureViewerContentView
@@ -129,6 +146,8 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
     private init(media: CaptureViewerMedia, screen: NSScreen) {
         self.media = media
         self.screen = screen
+        let hasAudio = media.hasAudio
+        tools = media.tools(hasAudio: hasAudio)
 
         let window = CaptureViewerWindow(
             contentRect: CGRect(x: 0, y: 0, width: 400, height: 300),
@@ -157,11 +176,13 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
                 width: CGFloat(poster.width) / scale,
                 height: CGFloat(poster.height) / scale
             ),
-            timelineHeight: media.isVideo ? CaptureViewerLayout.timelineRowHeight : 0
+            timelineHeight: media.isVideo
+                ? (hasAudio ? CaptureViewerLayout.timelineRowHeightWithAudio : CaptureViewerLayout.timelineRowHeight)
+                : 0
         )
         self.window = window
         self.layout = layout
-        viewerView = CaptureViewerContentView(media: media, layout: layout, scale: scale)
+        viewerView = CaptureViewerContentView(media: media, layout: layout, tools: tools, hasAudio: hasAudio, scale: scale)
         super.init()
 
         window.title = media.title
@@ -288,7 +309,7 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
             screen: screen,
             image: media.posterImage,
             layout: layout,
-            tools: media.tools,
+            tools: tools,
             appearance: appearance,
             geometry: start
         )
@@ -566,6 +587,12 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
     }
 }
 
+/// The answer to an audio check, filled in by a background task while the
+/// asking thread waits for it.
+private nonisolated final class CaptureViewerAudioCheck: @unchecked Sendable {
+    var value = false
+}
+
 // MARK: - Window
 
 @MainActor
@@ -718,6 +745,20 @@ private final class CaptureViewerContentView: NSView {
             reset: { [weak self] in self?.resetCrop() },
             done: { [weak self] in self?.toolbarView.selectTool(.select) }
         ),
+        .volume: .volume(
+            target: { [weak self] in self?.speedTargetTitle ?? "Whole Video" },
+            current: { [weak self] in self?.volumeTarget ?? 1 },
+            select: { [weak self] volume in self?.setVolume(volume) },
+            fades: { [weak self] in self?.fadeTarget },
+            setFade: { [weak self] fadeIn, on in self?.setFade(fadeIn: fadeIn, on: on) }
+        ),
+        .speed: .speed(
+            target: { [weak self] in self?.speedTargetTitle ?? "Whole Video" },
+            current: { [weak self] in self?.speedTarget.speed ?? 1 },
+            select: { [weak self] speed in self?.setSpeed(speed) },
+            ramps: { [weak self] in self?.speedTarget.keyframe?.ramps },
+            setRamps: { [weak self] ramps in self?.setRamps(ramps) }
+        ),
     ]
     private let player: AVPlayer?
     private let playerCoverView: NSImageView?
@@ -725,10 +766,10 @@ private final class CaptureViewerContentView: NSView {
 
     var preferredFirstResponder: NSView { mediaView }
 
-    init(media: CaptureViewerMedia, layout: CaptureViewerLayout, scale: CGFloat) {
+    init(media: CaptureViewerMedia, layout: CaptureViewerLayout, tools: [CaptureViewerTool], hasAudio: Bool, scale: CGFloat) {
         self.viewerLayout = layout
         fullMediaSize = layout.naturalMediaSize
-        toolbarView = CaptureViewerToolbarView(layout: layout, tools: media.tools, scale: scale)
+        toolbarView = CaptureViewerToolbarView(layout: layout, tools: tools, scale: scale)
         annotationView = CaptureViewerAnnotationView(naturalMediaSize: layout.naturalMediaSize)
         switch media {
         case .image(let image, _, _):
@@ -770,7 +811,7 @@ private final class CaptureViewerContentView: NSView {
         }
         if case .video(let url, _) = media, let player {
             videoEditor = CaptureViewerVideoEditor(player: player, url: url)
-            timelineView = CaptureViewerTimelineView(layout: layout)
+            timelineView = CaptureViewerTimelineView(layout: layout, hasAudio: hasAudio)
             saveButton = CaptureViewerOptionTile(
                 accessibilityLabel: VideoSaveState.idle.title,
                 cornerRadius: .greatestFiniteMagnitude,
@@ -828,7 +869,7 @@ private final class CaptureViewerContentView: NSView {
         annotationView.onDismissOptions = { [weak toolbarView] in
             toolbarView?.closeOptions()
         }
-        toolbarView.toolsWithOptions = videoEditor == nil ? [.crop, .draw, .arrow, .shape, .text] : []
+        toolbarView.toolsWithOptions = videoEditor == nil ? [.crop, .draw, .arrow, .shape, .text] : [.speed, .volume]
         toolbarView.onSelectionChange = { [weak self] tool in
             self?.toolSelectionDidChange(tool)
         }
@@ -862,6 +903,15 @@ private final class CaptureViewerContentView: NSView {
             }
         }
         videoEditor.onThumbnails = { [weak timelineView] images in timelineView?.setThumbnails(images) }
+        videoEditor.onWaveform = { [weak timelineView] peaks in timelineView?.setWaveform(peaks) }
+        // Dragging a volume line changes the sound as it goes, no seeking.
+        timelineView.onVolumeChange = { [weak self] edit in
+            guard let self else { return }
+            self.videoEditor?.setEdit(edit)
+            self.updateSaveButton()
+            self.reportVideo()
+            self.toolOptions[.volume]?.refresh()
+        }
         timelineView.onScrub = { [weak videoEditor] time in
             videoEditor?.pause()
             videoEditor?.seek(to: time)
@@ -879,6 +929,98 @@ private final class CaptureViewerContentView: NSView {
         timelineView.onEditCommit = { [weak self] before, actionName in
             self?.registerVideoUndo(restoring: before, actionName: actionName)
         }
+        timelineView.onSelectionChange = { [weak self] in
+            self?.toolOptions[.speed]?.refresh()
+            self?.toolOptions[.volume]?.refresh()
+        }
+    }
+
+    /// Speed changes the selected keyframe, else the selected segment,
+    /// else the whole video.
+    private var speedTarget: (keyframe: CaptureViewerVideoKeyframe?, segment: Int?, speed: Double) {
+        guard let videoEditor else { return (nil, nil, 1) }
+        let edit = videoEditor.edit
+        if let id = timelineView?.selectedKeyframeID, let keyframe = edit.keyframes.first(where: { $0.id == id }) {
+            return (keyframe, nil, keyframe.speed)
+        }
+        if let id = timelineView?.selectedSegmentID, let index = edit.index(of: id) {
+            return (nil, index, edit.segments[index].speed)
+        }
+        return (nil, nil, edit.speed)
+    }
+
+    private var speedTargetTitle: String {
+        let target = speedTarget
+        if let keyframe = target.keyframe {
+            return "Keyframe at " + CaptureViewerVideoEdit.timeText(keyframe.time)
+        }
+        if let segment = target.segment, let count = videoEditor?.edit.segments.count {
+            return "Segment \(segment + 1) of \(count)"
+        }
+        return "Whole Video"
+    }
+
+    private func setSpeed(_ speed: Double) {
+        guard let videoEditor else { return }
+        let target = speedTarget
+        var edit = videoEditor.edit
+        edit.setSpeed(
+            speed,
+            keyframe: target.keyframe?.id,
+            segment: target.segment.map { edit.segments[$0].id }
+        )
+        setVideoEdit(edit, actionName: "Change Speed")
+    }
+
+    /// The volume of what Volume changes: the selected keyframe, else the
+    /// selected segment, else the whole video.
+    private var volumeTarget: Double {
+        guard let videoEditor else { return 1 }
+        let target = speedTarget
+        if let keyframe = target.keyframe { return keyframe.volume }
+        if let segment = target.segment { return videoEditor.edit.segments[segment].volume }
+        return videoEditor.edit.volume
+    }
+
+    /// Fades at the selected segment's edges, or at the whole video's start
+    /// and end (its first and last segments); a keyframe has none.
+    private var fadeTarget: (in: Bool, out: Bool)? {
+        guard let videoEditor, speedTarget.keyframe == nil else { return nil }
+        let segments = videoEditor.edit.segments
+        if let segment = speedTarget.segment {
+            return (segments[segment].fadesIn, segments[segment].fadesOut)
+        }
+        guard let first = segments.first, let last = segments.last else { return nil }
+        return (first.fadesIn, last.fadesOut)
+    }
+
+    private func setVolume(_ volume: Double) {
+        guard let videoEditor else { return }
+        let target = speedTarget
+        var edit = videoEditor.edit
+        edit.setVolume(volume, keyframe: target.keyframe?.id, segment: target.segment.map { edit.segments[$0].id })
+        setVideoEdit(edit, actionName: volume == 0 ? "Mute" : "Change Volume")
+    }
+
+    private func setFade(fadeIn: Bool, on: Bool) {
+        guard let videoEditor, speedTarget.keyframe == nil else { return }
+        var edit = videoEditor.edit
+        let segments = edit.segments
+        let segment = speedTarget.segment.map { segments[$0] } ?? (fadeIn ? segments.first : segments.last)
+        guard let segment else { return }
+        if fadeIn {
+            edit.setFades(in: on, segment: segment.id)
+        } else {
+            edit.setFades(out: on, segment: segment.id)
+        }
+        setVideoEdit(edit, actionName: fadeIn ? "Fade In" : "Fade Out")
+    }
+
+    private func setRamps(_ ramps: Bool) {
+        guard let videoEditor, let keyframe = speedTarget.keyframe else { return }
+        var edit = videoEditor.edit
+        edit.setRamps(ramps, keyframe: keyframe.id)
+        setVideoEdit(edit, actionName: ramps ? "Ramp Speed" : "Jump Speed")
     }
 
     /// Cut, or B: splits the segment under the playhead in two there.
@@ -966,6 +1108,8 @@ private final class CaptureViewerContentView: NSView {
         }
         updateSaveButton()
         reportVideo()
+        toolOptions[.speed]?.refresh()
+        toolOptions[.volume]?.refresh()
     }
 
     private func reportVideo() {
@@ -1064,8 +1208,16 @@ private final class CaptureViewerContentView: NSView {
     }
 
     private func toolSelectionDidChange(_ tool: CaptureViewerTool?) {
-        // Video tools are chosen ahead of doing anything.
-        guard videoEditor == nil else { return }
+        // Video tools with options show them; the rest are chosen ahead of
+        // doing anything.
+        guard videoEditor == nil else {
+            if let tool, CaptureViewerTool.videoTools.contains(tool), toolOptions[tool] != nil {
+                showOptions(for: tool)
+            } else {
+                toolbarView.closeOptions()
+            }
+            return
+        }
         let wasCropping = annotationView.activeTool == .crop
         annotationView.activeTool = tool
         if tool == .crop, !wasCropping {

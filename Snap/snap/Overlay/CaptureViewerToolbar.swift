@@ -162,13 +162,13 @@ final class CaptureViewerToolbarLayer: CALayer {
         super.init()
         let windowWidth = layout.minimumWindowSize.width
         self.windowWidth = windowWidth
-        let frames = layout.toolButtonFrames(inWindowOfWidth: windowWidth)
+        let frames = layout.toolButtonFrames(inWindowOfWidth: windowWidth, count: tools.count)
         bounds = CGRect(x: 0, y: 0, width: windowWidth, height: layout.bottomBarHeight)
         contentsScale = scale
         for (index, frame) in frames.enumerated() where index < tools.count {
             let key = CaptureViewerToolKeyLayer(
                 tool: tools[index],
-                radii: layout.toolButtonCornerRadii(at: index),
+                radii: layout.toolButtonCornerRadii(at: index, count: tools.count),
                 scale: scale
             )
             key.setKeyFrame(frame)
@@ -216,7 +216,8 @@ final class CaptureViewerToolbarLayer: CALayer {
         let frames = layout.toolButtonFrames(
             inWindowOfWidth: windowWidth,
             selectedIndex: selectedIndex,
-            allowsCompression: allowsCompression
+            allowsCompression: allowsCompression,
+            count: tools.count
         )
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -225,7 +226,7 @@ final class CaptureViewerToolbarLayer: CALayer {
         for (index, (key, frame)) in zip(keyLayers, frames).enumerated() {
             key.update(
                 frame: frame,
-                radii: layout.toolButtonCornerRadii(at: index, selectedIndex: selectedIndex),
+                radii: layout.toolButtonCornerRadii(at: index, selectedIndex: selectedIndex, count: tools.count),
                 animated: animated
             )
         }
@@ -245,7 +246,8 @@ final class CaptureViewerToolbarLayer: CALayer {
         let startFrames = layout.toolButtonFrames(
             inWindowOfWidth: startWidth,
             selectedIndex: selectedIndex,
-            allowsCompression: true
+            allowsCompression: true,
+            count: tools.count
         )
         layoutKeys(forWindowWidth: endWidth, allowsCompression: true)
         for (key, (startFrame, endFrame)) in zip(keyLayers, zip(startFrames, keyFrames)) {
