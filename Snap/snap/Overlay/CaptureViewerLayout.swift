@@ -385,7 +385,7 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
 nonisolated enum CaptureViewerTimelineMetrics {
     /// Between the lanes (frames, sound, markup).
     static let laneGap: CGFloat = 4
-    static let markupRowHeight: CGFloat = 22
+    static let markupRowHeight: CGFloat = 26
     static let markupRowGap: CGFloat = 3
     /// Rows beyond this share the last one.
     static let maximumMarkupRows = 3

@@ -11,8 +11,8 @@
 //  a rounded rectangle of colour. A drawing tool keeps what it just made
 //  selected, and a click on existing markup of its kind selects it and
 //  brings back the tool's options popover, so there is always something to
-//  change. A click on markup of another kind switches to Select with it
-//  selected. Picking up a single item makes its look the tool's settings.
+//  change. A click on markup of another kind switches to that markup's own
+//  tool, with it selected and its options open. Picking up a single item makes its look the tool's settings.
 //  Deleting what a drawing tool has selected closes its popover (nothing is
 //  left to change); it comes back as soon as that tool starts drawing again.
 //
@@ -23,8 +23,8 @@
 //  its base-corner handle. Shapes and text have corner handles (resize, and
 //  for text, scale its size) and a handle in the middle of the top edge to
 //  rotate them (it clicks onto every 45° when close; ⇧ snaps to 15°).
-//  Double-click text to edit it. Clicking something already selected, or
-//  right-clicking anything, opens its tool's options popover to restyle it;
+//  Double-click text to edit it. Clicking something (without dragging it),
+//  or right-clicking anything, opens its tool's options popover to restyle it;
 //  in Select that popover closes again once the selection moves off it. ⌫ deletes the
 //  selection, ⌘D duplicates it, ⌘A selects everything, and every change is
 //  undoable.
@@ -123,6 +123,11 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
     var unitBounds = CGRect(x: 0, y: 0, width: 1, height: 1)
     /// Asks the toolbar to switch to the Select tool.
     var onRequestSelectTool: (() -> Void)?
+    /// Asks the toolbar for the tool that draws some markup, to restyle it.
+    var onRequestTool: ((CaptureViewerTool) -> Void)?
+    /// On a video, with no tool chosen (its own keys showing): a click on
+    /// markup on screen still picks it up.
+    var picksUpWithoutTool = false
     /// Asks for a tool's options popover: markup was clicked again or
     /// right-clicked, picked up by its own tool, or a tool starts drawing.
     var onRequestOptions: ((CaptureViewerTool) -> Void)?
@@ -222,8 +227,27 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
         if let editor = textEditing?.editor, editor.frame.contains(local) {
             return editor.hitTest(local)
         }
-        guard interactiveTool != nil || textEditing != nil || isSecondaryClick(on: local) else { return nil }
+        guard interactiveTool != nil || textEditing != nil || isSecondaryClick(on: local) || isPickUpClick(on: local) else {
+            return nil
+        }
         return self
+    }
+
+    private func isPickUpClick(on point: CGPoint) -> Bool {
+        guard picksUpWithoutTool, activeTool == nil, NSApp.currentEvent?.type == .leftMouseDown else { return false }
+        return annotationIndex(at: point) != nil
+    }
+
+    /// Selects markup and opens its options, switching to the tool that
+    /// draws it first if another is chosen (Select keeps it).
+    private func pickUp(_ index: Int) {
+        guard annotations.indices.contains(index) else { return }
+        let tool = CaptureViewerTool.forMarkup(annotations[index].kind)
+        if activeTool != tool, activeTool != .select {
+            onRequestTool?(tool)
+        }
+        setSelection([index])
+        requestOptions(for: index)
     }
 
     /// A right-click (or ⌃-click) on markup is ours whatever the tool, so it
@@ -349,7 +373,7 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
     }
 
     /// Picks the markup up (keeping a selection it is part of) and opens
-    /// its tool's options; markup the tool doesn't own switches to Select.
+    /// its tool's options; markup the tool doesn't own switches to its tool.
     override func rightMouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         if textEditing != nil {
@@ -359,8 +383,9 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
             super.rightMouseDown(with: event)
             return
         }
-        if !owns(annotations[index].kind) {
-            onRequestSelectTool?()
+        guard owns(annotations[index].kind) else {
+            pickUp(index)
+            return
         }
         if !selectedIndices.contains(index) {
             setSelection([index])
@@ -379,7 +404,14 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
             finishTextEditing()
             return
         }
-        guard let tool = interactiveTool else { return }
+        guard let tool = interactiveTool else {
+            // A video's own keys showing: a click on markup picks it up.
+            if !isPanOverrideActive, picksUpWithoutTool, activeTool == nil, let index = annotationIndex(at: point) {
+                onWillEdit?()
+                pickUp(index)
+            }
+            return
+        }
         onWillEdit?()
         let extending = event.modifierFlags.contains(.shift)
         let duplicating = event.modifierFlags.contains(.option)
@@ -424,14 +456,14 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
                 return
             }
             setSelection([index])
-            beginMove(from: point, duplicating: duplicating)
+            // A click (not a drag) opens its options too.
+            beginMove(from: point, duplicating: duplicating, clicked: duplicating ? nil : index)
         case .text:
             if let index, annotations[index].kind == .text {
                 setSelection([index])
                 interaction = .pendingText(index: index, startPoint: point)
             } else if let index {
-                onRequestSelectTool?()
-                setSelection([index])
+                pickUp(index)
             } else {
                 setSelection([])
                 beginTextEditing(at: point)
@@ -480,15 +512,9 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
             let clickedIndex = clickedAnnotationIndex
             clickedAnnotationIndex = nil
             if !finishDraft(draft), let clickedIndex {
-                // A click, not a drag: pick the item up rather than drawing.
-                let owned = owns(annotations[clickedIndex].kind)
-                if !owned {
-                    onRequestSelectTool?()
-                }
-                setSelection([clickedIndex])
-                if owned {
-                    requestOptions(for: clickedIndex)
-                }
+                // A click, not a drag: pick the item up (in its own tool)
+                // rather than drawing.
+                pickUp(clickedIndex)
                 mouseMoved(with: event)
             }
             return
@@ -1645,17 +1671,19 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
         CATransaction.commit()
     }
 
-    /// Picks markup from the timeline, switching to Select for markup the
-    /// chosen tool doesn't draw.
+    /// Picks markup from the timeline: its own tool is chosen, with it
+    /// selected and its options open.
     func selectMarkup(_ index: Int) {
         guard annotations.indices.contains(index) else { return }
         if textEditing != nil {
             finishTextEditing()
         }
-        if !owns(annotations[index].kind) {
-            onRequestSelectTool?()
+        let tool = CaptureViewerTool.forMarkup(annotations[index].kind)
+        if activeTool != tool {
+            onRequestTool?(tool)
         }
         setSelection([index])
+        requestOptions(for: index)
     }
 
     /// A live change to when markup shows (dragging its bar), not recorded.

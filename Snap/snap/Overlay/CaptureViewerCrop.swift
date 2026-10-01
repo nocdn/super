@@ -8,6 +8,7 @@
 //
 
 import CoreGraphics
+import Foundation
 
 nonisolated enum CaptureViewerCropAspect: String, CaseIterable, Sendable {
     case free, original, square, widescreen
@@ -18,6 +19,13 @@ nonisolated enum CaptureViewerCropAspect: String, CaseIterable, Sendable {
         case .original: return "Original"
         case .square: return "Square"
         case .widescreen: return "16:9"
+        }
+    }
+
+    var accessibilityTitle: String {
+        switch self {
+        case .widescreen: return "16:9 (Widescreen)"
+        default: return title
         }
     }
 
@@ -32,6 +40,40 @@ nonisolated enum CaptureViewerCropAspect: String, CaseIterable, Sendable {
             let portrait = current.height * mediaSize.height > current.width * mediaSize.width
             return portrait ? 9.0 / 16.0 : 16.0 / 9.0
         }
+    }
+}
+
+/// The last crop applied in any viewer, so the next image can be cropped
+/// the same way. Kept as a share of the image (it fits images of other
+/// sizes in proportion), with its aspect setting. Survives relaunches.
+nonisolated struct CaptureViewerLastCrop: Equatable, Sendable {
+    var rect: CGRect
+    var aspect: CaptureViewerCropAspect
+
+    private static let rectKey = "snap.viewer.crop.last.rect"
+    private static let aspectKey = "snap.viewer.crop.last.aspect"
+
+    static func load(from defaults: UserDefaults = .standard) -> CaptureViewerLastCrop? {
+        guard let values = defaults.array(forKey: rectKey) as? [Double], values.count == 4 else { return nil }
+        let rect = CGRect(x: values[0], y: values[1], width: values[2], height: values[3])
+        guard rect.width > 0, rect.height > 0, CaptureViewerCropGeometry.full.insetBy(dx: -0.000_1, dy: -0.000_1).contains(rect) else {
+            return nil
+        }
+        let aspect = defaults.string(forKey: aspectKey).flatMap(CaptureViewerCropAspect.init) ?? .free
+        return CaptureViewerLastCrop(rect: rect, aspect: aspect)
+    }
+
+    func save(to defaults: UserDefaults = .standard) {
+        defaults.set([rect.minX, rect.minY, rect.width, rect.height].map(Double.init), forKey: Self.rectKey)
+        defaults.set(aspect.rawValue, forKey: Self.aspectKey)
+    }
+
+    /// The aspect to pick with it on an image of `mediaSize`: its own, if
+    /// the crop still has that shape there, else free.
+    func aspect(onMediaOfSize mediaSize: CGSize) -> CaptureViewerCropAspect {
+        guard let ratio = aspect.ratio(mediaSize: mediaSize, current: rect) else { return .free }
+        let shape = rect.width * mediaSize.width / max(.ulpOfOne, rect.height * mediaSize.height)
+        return abs(shape / ratio - 1) < 0.01 ? aspect : .free
     }
 }
 
@@ -115,6 +157,63 @@ nonisolated enum CaptureViewerCropGeometry {
             result.size.height = height
         }
         return toUnit(result, mediaSize)
+    }
+
+    /// ⇧ on a handle: `rect` resized about its centre, so the opposite side
+    /// moves by as much (unit coordinates in and out), kept inside the
+    /// image, at least `minimumSize` media points, and in `ratio` if set.
+    static func resizedSymmetrically(
+        _ rect: CGRect,
+        handle: CaptureViewerCropHandle,
+        to point: CGPoint,
+        ratio: CGFloat?,
+        minimumSize: CGFloat,
+        mediaSize: CGSize
+    ) -> CGRect {
+        let original = toPoints(rect, mediaSize)
+        return toUnit(centered(
+            at: CGPoint(x: original.midX, y: original.midY),
+            reaching: CGPoint(x: point.x * mediaSize.width, y: point.y * mediaSize.height),
+            axes: (handle.x != 0, handle.y != 0),
+            size: original.size,
+            ratio: ratio,
+            minimumSize: minimumSize,
+            bounds: CGRect(origin: .zero, size: mediaSize)
+        ), mediaSize)
+    }
+
+    /// A rectangle centred on `center` reaching `target` on the given
+    /// axes (the others keep `size`), in media points, kept inside `bounds`.
+    static func centered(
+        at center: CGPoint,
+        reaching target: CGPoint,
+        axes: (x: Bool, y: Bool),
+        size: CGSize,
+        ratio: CGFloat?,
+        minimumSize: CGFloat,
+        bounds: CGRect
+    ) -> CGRect {
+        let room = CGSize(
+            width: min(center.x - bounds.minX, bounds.maxX - center.x),
+            height: min(center.y - bounds.minY, bounds.maxY - center.y)
+        )
+        let minimum = minimumSize / 2
+        var halfWidth = axes.x ? abs(target.x - center.x) : size.width / 2
+        var halfHeight = axes.y ? abs(target.y - center.y) : size.height / 2
+        if let ratio {
+            if axes.x, axes.y {
+                halfWidth = max(halfWidth, halfHeight * ratio)
+            } else if axes.y {
+                halfWidth = halfHeight * ratio
+            }
+            halfWidth = max(halfWidth, minimum * max(1, ratio))
+            halfWidth = min(halfWidth, room.width, room.height * ratio)
+            halfHeight = halfWidth / ratio
+        } else {
+            halfWidth = min(max(halfWidth, minimum), room.width)
+            halfHeight = min(max(halfHeight, minimum), room.height)
+        }
+        return CGRect(x: center.x - halfWidth, y: center.y - halfHeight, width: halfWidth * 2, height: halfHeight * 2)
     }
 
     /// A rectangle from `anchor` towards `target` (media points), in

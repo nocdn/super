@@ -21,9 +21,14 @@
 //
 //  Markup drawn on the video sits in a lane above the frames: a bar in its
 //  own colour, with its icon and name, for the stretch it shows (stacked
-//  in rows where they overlap). Click one to pick it, drag it to move it,
-//  or drag its ends to change when it shows up and goes; its keyframes are
-//  diamonds on it, which drag along it.
+//  in rows where they overlap). Click one to pick it: grips spring up at
+//  its ends as its icon and name slide over for them. Drag it to move it
+//  (popovers show when it starts and ends), or drag its ends to change
+//  when it shows up and goes; its keyframes are diamonds on it, which
+//  drag along it.
+//
+//  Scrubbing snaps the playhead to the cuts and to where markup starts and
+//  ends, when close; hold ⌘ to scrub freely.
 //
 
 import AppKit
@@ -64,8 +69,18 @@ final class CaptureViewerTimelineView: NSView {
     private static let markupRowHeight = CaptureViewerTimelineMetrics.markupRowHeight
     private static let markupRowGap = CaptureViewerTimelineMetrics.markupRowGap
     /// How near a markup bar's end the pointer must be to trim it.
-    private static let markupEdgeReach: CGFloat = 6
+    private static let markupEdgeReach: CGFloat = 8
     private static let markupKeyframeSide: CGFloat = 7
+    /// How far a picked bar's icon and name move over for its grips.
+    private static let markupGripRoom: CGFloat = 5
+    /// How far in from a bar's end its grip sits.
+    private static let markupGripInset: CGFloat = 4
+    private static let markupSelectionDuration: CFTimeInterval = 0.2
+    /// How near (in points) the playhead snaps to a cut or a markup's end.
+    private static let snapReach: CGFloat = 6
+    /// Wide enough apart for a moving bar's start and end to have a
+    /// popover each; closer, one shows both.
+    private static let separateBubblesWidth: CGFloat = 120
     /// How near the volume line (or a dot on it) the pointer must be.
     private static let volumeReach: CGFloat = 6
     private static let volumeDotDiameter: CGFloat = 7
@@ -138,6 +153,20 @@ final class CaptureViewerTimelineView: NSView {
     private let markupLayer = CALayer()
     private let markupHintLayer = CATextLayer()
     private var markupIcons: [String: CGImage] = [:]
+    /// The bar end the pointer is near (or dragging), showing its grip.
+    /// Bars are rebuilt on every change, so each grip's coming and going is
+    /// kept here, and each rebuild carries it on.
+    private struct MarkupEdge: Hashable {
+        let index: Int
+        let isStart: Bool
+    }
+    private var hoveredMarkupEdge: MarkupEdge?
+    private var markupEdgeTransitions: [MarkupEdge: (appearing: Bool, start: CFTimeInterval)] = [:]
+    /// While a bar moves, where the playhead sits in it.
+    private var markupPlayheadOffset: Double = 0
+    /// Two-finger scrubbing: where the pointer would be, unsnapped.
+    private var scrollX: CGFloat?
+    private var scrollEnd: DispatchWorkItem?
 
     private let trackLayer = CALayer()
     private let trackMask = CAShapeLayer()
@@ -161,8 +190,9 @@ final class CaptureViewerTimelineView: NSView {
     /// the frames' top edge.
     private let keyframeLayer = CAShapeLayer()
     private let selectedKeyframeLayer = CAShapeLayer()
-    private let timeBubble = NSPopover()
-    private let timeLabel = NSTextField(labelWithString: "")
+    private let timeBubble = CaptureViewerTimeBubble()
+    /// A moving markup bar's end.
+    private let endTimeBubble = CaptureViewerTimeBubble()
 
     init(layout: CaptureViewerLayout, hasAudio: Bool, posterFrame: CGImage?) {
         viewerLayout = layout
@@ -218,7 +248,6 @@ final class CaptureViewerTimelineView: NSView {
             shape.shadowOffset = CGSize(width: 0, height: -0.5)
             layer?.addSublayer(shape)
         }
-        configureTimeBubble()
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
         setAccessibilityLabel("Timeline")
@@ -739,6 +768,7 @@ final class CaptureViewerTimelineView: NSView {
         }
         let palette = CaptureViewerToolKeyPalette(appearance: effectiveAppearance)
         let anySelected = markups.contains(where: \.isSelected)
+        let now = CACurrentMediaTime()
         for markup in markups {
             let ink = Self.ink(on: markup.color)
             for piece in markupPieces(markup, geometry) {
@@ -749,22 +779,34 @@ final class CaptureViewerTimelineView: NSView {
                 bar.cornerCurve = .continuous
                 // Unclipped, so a keyframe right at an end shows whole.
                 bar.masksToBounds = false
+                // Solid; only white needs an edge to stand out from the window.
                 bar.backgroundColor = markup.color.nsColor.cgColor
-                bar.borderColor = markup.isSelected ? ink.cgColor : NSColor.black.withAlphaComponent(0.16).cgColor
-                bar.borderWidth = markup.isSelected ? 1.5 : 1
+                bar.borderColor = NSColor.black.withAlphaComponent(0.1).cgColor
+                bar.borderWidth = markup.color == .white ? 1 : 0
                 bar.opacity = anySelected && !markup.isSelected ? 0.55 : 1
                 markupLayer.addSublayer(bar)
-                var textX: CGFloat = 5
-                if rect.width >= 18, let icon = markupIcon(markup.kind.symbolName, ink: ink, scale: scale) {
+                // A grip shows at an end while the pointer is near it (or
+                // drags it); the icon and name move over for the start's.
+                let startEdge = MarkupEdge(index: markup.index, isStart: true)
+                let endEdge = MarkupEdge(index: markup.index, isStart: false)
+                let startShown = piece.holdsStart && hoveredMarkupEdge == startEdge
+                let endShown = piece.holdsEnd && hoveredMarkupEdge == endEdge
+                let contents = CALayer()
+                contents.frame = bar.bounds
+                bar.addSublayer(contents)
+                let room = startShown ? Self.markupGripRoom : 0
+                var textX = 5 + room
+                if rect.width >= 18 + room, let icon = markupIcon(markup.kind.symbolName, ink: ink, scale: scale) {
                     let size = CGSize(width: CGFloat(icon.width) / scale, height: CGFloat(icon.height) / scale)
                     let iconLayer = CALayer()
                     iconLayer.contents = icon
                     iconLayer.contentsScale = scale
-                    iconLayer.frame = CGRect(x: 5, y: ((rect.height - size.height) / 2).rounded(), width: size.width, height: size.height)
-                    bar.addSublayer(iconLayer)
+                    iconLayer.frame = CGRect(x: textX, y: ((rect.height - size.height) / 2).rounded(), width: size.width, height: size.height)
+                    contents.addSublayer(iconLayer)
                     textX = iconLayer.frame.maxX + 4
                 }
-                if rect.width - textX - 6 >= 14 {
+                let trailing = 6 + (endShown ? Self.markupGripRoom : 0)
+                if rect.width - textX - trailing >= 14 {
                     let label = CATextLayer()
                     label.string = markup.label
                     label.font = NSFont.systemFont(ofSize: 11, weight: .medium)
@@ -772,22 +814,29 @@ final class CaptureViewerTimelineView: NSView {
                     label.foregroundColor = ink.cgColor
                     label.truncationMode = .end
                     label.contentsScale = scale
-                    label.frame = CGRect(x: textX, y: ((rect.height - 14) / 2).rounded(), width: rect.width - textX - 6, height: 14)
-                    bar.addSublayer(label)
+                    label.frame = CGRect(x: textX, y: ((rect.height - 14) / 2).rounded(), width: rect.width - textX - trailing, height: 14)
+                    contents.addSublayer(label)
                 }
-                if markup.isSelected {
-                    let grips = CAShapeLayer()
-                    let path = CGMutablePath()
-                    let gripHeight = min(10, rect.height - 8)
-                    if piece.holdsStart {
-                        path.addRoundedRect(in: CGRect(x: 2.5, y: (rect.height - gripHeight) / 2, width: 2, height: gripHeight), cornerWidth: 1, cornerHeight: 1)
+                let gripHeight = min(12, rect.height - 10)
+                for (edge, holds, shown, gripX) in [
+                    (startEdge, piece.holdsStart, startShown, Self.markupGripInset),
+                    (endEdge, piece.holdsEnd, endShown, rect.width - Self.markupGripInset - 2),
+                ] where holds {
+                    let transition = markupEdgeTransitions[edge].flatMap { now - $0.start < Self.markupSelectionDuration + 0.05 ? $0 : nil }
+                    guard shown || transition?.appearing == false else { continue }
+                    let grip = CAShapeLayer()
+                    grip.frame = bar.bounds
+                    grip.path = CGPath(
+                        roundedRect: CGRect(x: gripX, y: (rect.height - gripHeight) / 2, width: 2, height: gripHeight),
+                        cornerWidth: 1,
+                        cornerHeight: 1,
+                        transform: nil
+                    )
+                    grip.fillColor = ink.withAlphaComponent(0.6).cgColor
+                    bar.addSublayer(grip)
+                    if let transition {
+                        animateGrip(grip, contents: edge.isStart ? contents : nil, appearing: transition.appearing, since: transition.start)
                     }
-                    if piece.holdsEnd {
-                        path.addRoundedRect(in: CGRect(x: rect.width - 4.5, y: (rect.height - gripHeight) / 2, width: 2, height: gripHeight), cornerWidth: 1, cornerHeight: 1)
-                    }
-                    grips.path = path
-                    grips.fillColor = ink.withAlphaComponent(0.6).cgColor
-                    bar.addSublayer(grips)
                 }
                 let diamonds = CAShapeLayer()
                 let selectedDiamonds = CAShapeLayer()
@@ -807,6 +856,34 @@ final class CaptureViewerTimelineView: NSView {
                 }
             }
         }
+    }
+
+    /// A grip grows in (or shrinks away) at a bar's end, quick and soft,
+    /// from `start` on; at the start, the icon and name slide over for it.
+    private func animateGrip(_ grip: CAShapeLayer, contents: CALayer?, appearing: Bool, since start: CFTimeInterval) {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            if !appearing { grip.removeFromSuperlayer() }
+            return
+        }
+        let timing = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.3, 1)
+        func animation(_ keyPath: String, from: Any, to: Any) -> CABasicAnimation {
+            let animation = CABasicAnimation(keyPath: keyPath)
+            animation.fromValue = from
+            animation.toValue = to
+            animation.beginTime = start
+            animation.duration = Self.markupSelectionDuration
+            animation.timingFunction = timing
+            animation.fillMode = .both
+            return animation
+        }
+        let room = Self.markupGripRoom
+        contents?.add(animation("transform.translation.x", from: appearing ? -room : room, to: 0), forKey: "markup-slide")
+        if !appearing {
+            // Only here to fade out; gone once it has.
+            grip.opacity = 0
+        }
+        grip.add(animation(#keyPath(CALayer.opacity), from: appearing ? 0 : 1, to: appearing ? 1 : 0), forKey: "markup-grip-fade")
+        grip.add(animation("transform.scale.y", from: appearing ? 0.3 : 1, to: appearing ? 1 : 0.3), forKey: "markup-grip-grow")
     }
 
     private static func diamond(at center: CGPoint, side: CGFloat) -> CGPath {
@@ -1010,7 +1087,13 @@ final class CaptureViewerTimelineView: NSView {
             NSCursor.pointingHand.set()
             return
         }
-        switch markupGrab(at: point) {
+        let grab = markupGrab(at: point)
+        switch grab {
+        case .markupStart(let index, _, _)?: setHoveredMarkupEdge(MarkupEdge(index: index, isStart: true))
+        case .markupEnd(let index, _, _)?: setHoveredMarkupEdge(MarkupEdge(index: index, isStart: false))
+        default: setHoveredMarkupEdge(nil)
+        }
+        switch grab {
         case .markupKeyframe?: NSCursor.pointingHand.set(); return
         case .markupStart?: NSCursor.frameResize(position: .left, directions: .all).set(); return
         case .markupEnd?: NSCursor.frameResize(position: .right, directions: .all).set(); return
@@ -1031,7 +1114,22 @@ final class CaptureViewerTimelineView: NSView {
 
     override func mouseExited(with event: NSEvent) {
         guard drag == nil else { return }
+        setHoveredMarkupEdge(nil)
         NSCursor.arrow.set()
+    }
+
+    private func setHoveredMarkupEdge(_ edge: MarkupEdge?) {
+        guard edge != hoveredMarkupEdge else { return }
+        let now = CACurrentMediaTime()
+        if let old = hoveredMarkupEdge { markupEdgeTransitions[old] = (false, now) }
+        if let edge { markupEdgeTransitions[edge] = (true, now) }
+        hoveredMarkupEdge = edge
+        updateLayers()
+    }
+
+    /// ⌘ or ⌃ held: the playhead and bars move freely, never snapping.
+    private static func movesFreely(_ event: NSEvent) -> Bool {
+        !event.modifierFlags.intersection([.command, .control]).isEmpty
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -1061,9 +1159,11 @@ final class CaptureViewerTimelineView: NSView {
             case .markupMove:
                 setSelectedMarkupKeyframe(nil)
                 NSCursor.closedHand.set()
-                // Shows a frame where it's on screen.
-                if !hit.markup.timing.contains(playhead) {
-                    playhead = hit.markup.timing.start
+                // Shows a frame where it's on screen, and moves with it.
+                let timing = hit.markup.timing
+                markupPlayheadOffset = timing.contains(playhead) ? playhead - timing.start : 0
+                if !timing.contains(playhead) {
+                    playhead = timing.start
                     updatePlayhead()
                     onScrub?(playhead)
                 }
@@ -1174,25 +1274,36 @@ final class CaptureViewerTimelineView: NSView {
             onVolumeChange?(edit)
             showVolume(edit.playbackVolume(at: entry.keyframe.time, segment: segmentID), atX: geometry.x(for: entry.keyframe.time, in: entry.segment))
         case .scrub:
-            guard let index = geometry.segmentIndex(at: x) else { return }
-            let segment = edit.segments[index]
-            playhead = min(max(geometry.time(for: x, in: index), segment.start), segment.end)
-            updatePlayhead()
-            onScrub?(playhead)
-            showTime(playhead, atX: geometry.x(for: playhead, in: index))
+            scrub(toX: x, free: Self.movesFreely(event))
         case .markupMove(let index, let grabTime, let before):
             var timing = before
             timing.move(to: before.start + time(atX: x) - grabTime, duration: edit.duration)
+            // Its start or end lands on a cut or another markup's end when
+            // close (⌘ or ⌃: never).
+            if !Self.movesFreely(event) {
+                let snaps = [timing.start, timing.end].compactMap { edge in
+                    markupSnap(near: edge, excluding: index).map { ($0 - edge, abs(self.x(forTime: $0) - self.x(forTime: edge))) }
+                }
+                if let best = snaps.min(by: { $0.1 < $1.1 }) {
+                    timing.move(to: timing.start + best.0, duration: edit.duration)
+                }
+            }
             onMarkupTimingChange?(index, timing)
-            showTime(timing.start, atX: self.x(forTime: timing.start))
+            // The playhead moves with it, showing the same moment of it.
+            playhead = min(max(timing.start + markupPlayheadOffset, timing.start), timing.end)
+            updatePlayhead()
+            onScrub?(playhead)
+            showRange(timing.start, timing.end)
         case .markupStart(let index, let offset, let before):
             var timing = before
-            timing.setStart(time(atX: x + offset))
+            let target = time(atX: x + offset)
+            timing.setStart(Self.movesFreely(event) ? target : markupSnap(near: target, excluding: index) ?? target)
             onMarkupTimingChange?(index, timing)
             scrubMarkupEdge(to: timing.start)
         case .markupEnd(let index, let offset, let before):
             var timing = before
-            timing.setEnd(time(atX: x + offset), duration: edit.duration)
+            let target = time(atX: x + offset)
+            timing.setEnd(Self.movesFreely(event) ? target : markupSnap(near: target, excluding: index) ?? target, duration: edit.duration)
             onMarkupTimingChange?(index, timing)
             scrubMarkupEdge(to: timing.end)
         case .markupKeyframe(let index, let id, let offset, let before):
@@ -1203,6 +1314,94 @@ final class CaptureViewerTimelineView: NSView {
                 scrubMarkupEdge(to: time)
             }
         }
+    }
+
+    /// Moves the playhead to `x` (the track's coordinates), snapping to a
+    /// cut or a markup's end when close unless `free`.
+    private func scrub(toX x: CGFloat, free: Bool) {
+        let geometry = geometry
+        guard var index = geometry.segmentIndex(at: x) else { return }
+        let segment = edit.segments[index]
+        playhead = min(max(geometry.time(for: x, in: index), segment.start), segment.end)
+        if !free, let snap = snapTarget(nearX: x, geometry) {
+            playhead = snap.time
+            index = snap.segment
+        }
+        updatePlayhead()
+        onScrub?(playhead)
+        showTime(playhead, atX: geometry.x(for: playhead, in: index))
+    }
+
+    /// A cut, or another markup's start or end, within reach of `time`
+    /// for a markup bar's end being dragged.
+    private func markupSnap(near time: Double, excluding index: Int) -> Double? {
+        var targets: [Double] = []
+        for segment in edit.segments {
+            targets += [segment.start, segment.end]
+        }
+        for markup in markups where markup.index != index {
+            targets += [markup.timing.start, markup.timing.end]
+        }
+        let x = self.x(forTime: time)
+        return targets
+            .map { ($0, abs(self.x(forTime: $0) - x)) }
+            .filter { $0.1 <= Self.snapReach }
+            .min { $0.1 < $1.1 }?.0
+    }
+
+    // MARK: Two-finger scrubbing
+
+    /// Sideways scrolling moves the playhead (all its lanes) the way the
+    /// fingers go, snapping like a drag (⌘ or ⌃: freely); up and down
+    /// scrolling passes on.
+    override func scrollWheel(with event: NSEvent) {
+        let dx = event.scrollingDeltaX
+        let dy = event.scrollingDeltaY
+        guard !isPlaceholder, edit.duration > 0, drag == nil,
+              scrollX != nil ? dx != 0 || dy == 0 : abs(dx) > abs(dy) else {
+            super.scrollWheel(with: event)
+            return
+        }
+        guard dx != 0 else { return }
+        if event.phase == .began || scrollX == nil {
+            let index = edit.segmentIndex(at: edit.clamped(playhead)) ?? 0
+            scrollX = geometry.x(for: playhead, in: index)
+        }
+        let fingers = event.isDirectionInvertedFromDevice ? dx : -dx
+        let step = fingers * (event.hasPreciseScrollingDeltas ? 1 : 8)
+        let x = min(max((scrollX ?? 0) + step, 0), trackFrame.width)
+        scrollX = x
+        scrub(toX: x, free: Self.movesFreely(event))
+        // Done once the fingers (and any glide after) stop.
+        scrollEnd?.cancel()
+        let end = DispatchWorkItem { [weak self] in
+            self?.scrollX = nil
+            self?.hideTime()
+        }
+        scrollEnd = end
+        let finished = event.momentumPhase == .ended || (event.phase == .ended && event.momentumPhase == [])
+        DispatchQueue.main.asyncAfter(deadline: .now() + (finished ? 0.35 : 0.6), execute: end)
+    }
+
+    /// The cut or markup end within reach of `x` (the track's
+    /// coordinates), nearest first: the ends of what each segment keeps,
+    /// and where each piece of markup shows up and goes.
+    private func snapTarget(nearX x: CGFloat, _ geometry: CaptureViewerTimelineGeometry) -> (time: Double, segment: Int)? {
+        var targets: [(time: Double, segment: Int)] = []
+        for (index, segment) in edit.segments.enumerated() {
+            targets.append((segment.start, index))
+            targets.append((segment.end, index))
+        }
+        for markup in markups {
+            for piece in markupPieces(markup, geometry) {
+                if piece.holdsStart { targets.append((piece.from, piece.segment)) }
+                if piece.holdsEnd { targets.append((piece.to, piece.segment)) }
+            }
+        }
+        return targets
+            .map { ($0, abs(geometry.x(for: $0.time, in: $0.segment) - x)) }
+            .filter { $0.1 <= Self.snapReach }
+            .min { $0.1 < $1.1 }?.0
     }
 
     /// Shows the frame where a markup bar's end (or keyframe) now is.
@@ -1309,24 +1508,6 @@ final class CaptureViewerTimelineView: NSView {
 
     // MARK: Time bubble
 
-    private func configureTimeBubble() {
-        let container = NSView()
-        timeLabel.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
-        timeLabel.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(timeLabel)
-        NSLayoutConstraint.activate([
-            timeLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 10),
-            timeLabel.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
-            timeLabel.topAnchor.constraint(equalTo: container.topAnchor, constant: 6),
-            timeLabel.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -6),
-        ])
-        let controller = NSViewController()
-        controller.view = container
-        timeBubble.contentViewController = controller
-        timeBubble.behavior = .applicationDefined
-        timeBubble.animates = true
-    }
-
     /// `x` is in the track's coordinates.
     private func showTime(_ time: Double, atX x: CGFloat, speed: Double? = nil) {
         showBubble(
@@ -1340,21 +1521,100 @@ final class CaptureViewerTimelineView: NSView {
         showBubble(volume <= 0.001 ? "Muted" : "\(Int((volume * 100).rounded()))%", atX: x)
     }
 
-    private func showBubble(_ text: String, atX x: CGFloat) {
+    private func showBubble(_ text: String, atX x: CGFloat, bubble: CaptureViewerTimeBubble? = nil) {
         guard window != nil else { return }
-        timeLabel.stringValue = text
-        timeBubble.contentViewController?.preferredContentSize = timeBubble.contentViewController?.view.fittingSize ?? .zero
-        let anchor = CGRect(x: trackFrame.minX + x - 1, y: trackFrame.minY, width: 2, height: trackFrame.height)
-        if timeBubble.isShown {
-            timeBubble.positioningRect = anchor
-        } else {
-            timeBubble.show(relativeTo: anchor, of: self, preferredEdge: .maxY)
+        let bubble = bubble ?? timeBubble
+        if bubble === timeBubble {
+            endTimeBubble.hide()
         }
+        bubble.show(text, at: CGRect(x: trackFrame.minX + x - 1, y: trackFrame.minY, width: 2, height: trackFrame.height), of: self)
+    }
+
+    /// A moving markup bar: when it starts over its start, and when it ends
+    /// over its end, or both over its middle when they're close.
+    private func showRange(_ start: Double, _ end: Double) {
+        guard window != nil else { return }
+        let startX = x(forTime: start)
+        let endX = x(forTime: end)
+        guard endX - startX >= Self.separateBubblesWidth else {
+            showBubble(CaptureViewerVideoEdit.timeText(start) + " – " + CaptureViewerVideoEdit.timeText(end), atX: (startX + endX) / 2)
+            return
+        }
+        timeBubble.show(CaptureViewerVideoEdit.timeText(start), at: CGRect(x: trackFrame.minX + startX - 1, y: trackFrame.minY, width: 2, height: trackFrame.height), of: self)
+        endTimeBubble.show(CaptureViewerVideoEdit.timeText(end), at: CGRect(x: trackFrame.minX + endX - 1, y: trackFrame.minY, width: 2, height: trackFrame.height), of: self)
     }
 
     private func hideTime() {
-        if timeBubble.isShown {
-            timeBubble.close()
+        timeBubble.hide()
+        endTimeBubble.hide()
+    }
+}
+
+/// A small popover above the timeline naming a time (or a volume).
+@MainActor
+private final class CaptureViewerTimeBubble {
+    private let popover = NSPopover()
+    private let label = NSTextField(labelWithString: "")
+
+    init() {
+        let container = NSView()
+        label.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 10),
+            label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
+            label.topAnchor.constraint(equalTo: container.topAnchor, constant: 6),
+            label.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -6),
+        ])
+        let controller = NSViewController()
+        controller.view = container
+        popover.contentViewController = controller
+        popover.behavior = .applicationDefined
+        popover.animates = true
+    }
+
+    /// Counts hides, so a fade-out that's overtaken (shown again) stops.
+    private var hideGeneration = 0
+
+    func show(_ text: String, at anchor: CGRect, of view: NSView) {
+        hideGeneration += 1
+        label.stringValue = text
+        popover.contentViewController?.preferredContentSize = popover.contentViewController?.view.fittingSize ?? .zero
+        if popover.isShown {
+            if let window = popover.contentViewController?.view.window, window.alphaValue < 1 {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0
+                    window.animator().alphaValue = 1
+                }
+            }
+            popover.positioningRect = anchor
+        } else {
+            popover.show(relativeTo: anchor, of: view, preferredEdge: .maxY)
+        }
+    }
+
+    /// Fades out itself rather than leaving it to the popover, so two
+    /// closing together (a moving bar's start and end) fade alike.
+    func hide() {
+        guard popover.isShown else { return }
+        hideGeneration += 1
+        let generation = hideGeneration
+        guard let window = popover.contentViewController?.view.window,
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            popover.close()
+            return
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.16
+            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            window.animator().alphaValue = 0
+        } completionHandler: { [weak self] in
+            guard let self, self.hideGeneration == generation else { return }
+            self.popover.animates = false
+            self.popover.close()
+            self.popover.animates = true
+            window.alphaValue = 1
         }
     }
 }

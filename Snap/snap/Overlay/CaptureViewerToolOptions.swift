@@ -267,6 +267,8 @@ struct CaptureViewerOptionItem {
     let select: () -> Void
     /// Fades just this tile out when it doesn't apply.
     var isEnabled: (() -> Bool)? = nil
+    /// Said in a small popover after a moment's hover.
+    var explanation: String? = nil
 }
 
 enum CaptureViewerOptionRow {
@@ -299,6 +301,8 @@ final class CaptureViewerOptionsController: NSViewController {
 
     private let rows: [CaptureViewerOptionRow]
     private var refreshers: [(Bool) -> Void] = []
+    /// Each row's views, and which rows are showing.
+    private let hint = CaptureViewerOptionHint()
 
     init(rows: [CaptureViewerOptionRow]) {
         self.rows = rows
@@ -334,14 +338,25 @@ final class CaptureViewerOptionsController: NSViewController {
                 let width = (rowWidth - Self.tileGap * (count - 1)) / count
                 for (index, item) in items.enumerated() {
                     let tile = CaptureViewerOptionTile(accessibilityLabel: item.label, makeGlyph: item.glyph)
-                    tile.toolTip = item.label
                     tile.frame = CGRect(
                         x: Self.padding + CGFloat(index) * (width + Self.tileGap),
                         y: y,
                         width: width,
                         height: rowHeight
                     )
-                    tile.onPress = item.select
+                    tile.onPress = { [weak self] in
+                        self?.hint.dismiss()
+                        item.select()
+                    }
+                    if let explanation = item.explanation {
+                        tile.setAccessibilityHelp(explanation)
+                        tile.onHoverChange = { [weak self, weak tile] hovered in
+                            guard let self, let tile else { return }
+                            self.hint.hover(hovered ? (explanation, tile) : nil)
+                        }
+                    } else {
+                        tile.toolTip = item.label
+                    }
                     view.addSubview(tile)
                     refreshers.append { animated in
                         tile.setSelected(item.isSelected(), animated: animated)
@@ -426,6 +441,67 @@ final class CaptureViewerOptionsController: NSViewController {
         guard isViewLoaded else { return }
         refreshers.forEach { $0(true) }
     }
+
+    override func viewWillDisappear() {
+        super.viewWillDisappear()
+        hint.dismiss()
+    }
+}
+
+/// A small popover above an option tile explaining it, shown after the
+/// pointer rests on it a moment, like the tool keys' names.
+@MainActor
+private final class CaptureViewerOptionHint {
+    private static let showDelay: TimeInterval = 0.5
+
+    private let popover = NSPopover()
+    private let label = NSTextField(labelWithString: "")
+    private var pending: DispatchWorkItem?
+
+    init() {
+        let container = NSView()
+        label.font = .systemFont(ofSize: NSFont.systemFontSize)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 10),
+            label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
+            label.topAnchor.constraint(equalTo: container.topAnchor, constant: 6),
+            label.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -6),
+        ])
+        let controller = NSViewController()
+        controller.view = container
+        popover.contentViewController = controller
+        popover.behavior = .applicationDefined
+        popover.animates = true
+    }
+
+    /// The text and tile under the pointer, or `nil` once it leaves.
+    func hover(_ target: (text: String, tile: NSView)?) {
+        pending?.cancel()
+        pending = nil
+        guard let target else {
+            dismiss()
+            return
+        }
+        let show = DispatchWorkItem { [weak self, weak tile = target.tile] in
+            guard let self, let tile, tile.window != nil else { return }
+            self.pending = nil
+            self.label.stringValue = target.text
+            self.popover.contentViewController?.preferredContentSize = self.popover.contentViewController?.view.fittingSize ?? .zero
+            self.popover.show(relativeTo: tile.bounds, of: tile, preferredEdge: .maxY)
+        }
+        pending = show
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.showDelay, execute: show)
+    }
+
+    func dismiss() {
+        pending?.cancel()
+        pending = nil
+        if popover.isShown {
+            popover.close()
+        }
+    }
 }
 
 // MARK: - Tool popovers
@@ -505,11 +581,15 @@ extension CaptureViewerOptionsController {
         ] + fadeRow(fades))
     }
 
-    /// Aspect ratio, then Reset (back to the whole image; faded out when
-    /// there is nothing to reset) and Done (applies the crop).
+    /// Aspect ratio, then Last (the frame of the last crop saved, to crop
+    /// several images alike; faded out without one, or when it's already
+    /// there), then Reset (back to the whole image; faded out when there is
+    /// nothing to reset) and Done (applies the crop).
     static func crop(
         aspect: @escaping () -> CaptureViewerCropAspect,
         setAspect: @escaping (CaptureViewerCropAspect) -> Void,
+        canUseLast: @escaping () -> Bool,
+        useLast: @escaping () -> Void,
         canReset: @escaping () -> Bool,
         reset: @escaping () -> Void,
         done: @escaping () -> Void
@@ -517,12 +597,22 @@ extension CaptureViewerOptionsController {
         CaptureViewerOptionsController(rows: [
             .tiles(CaptureViewerCropAspect.allCases.map { option in
                 CaptureViewerOptionItem(
-                    label: option == .widescreen ? "16:9 (Widescreen)" : option.title,
+                    label: option.accessibilityTitle,
                     glyph: { CaptureViewerOptionGlyphs.text(option.title, pointSize: NSFont.systemFontSize, bold: false, color: $0, scale: $1) },
                     isSelected: { aspect() == option },
                     select: { setAspect(option) }
                 )
             }),
+            .tiles([
+                CaptureViewerOptionItem(
+                    label: "Last",
+                    glyph: { CaptureViewerOptionGlyphs.label("Last", symbol: "clock.arrow.circlepath", color: $0, scale: $1) },
+                    isSelected: { false },
+                    select: useLast,
+                    isEnabled: canUseLast,
+                    explanation: "Applies the last crop you saved"
+                ),
+            ]),
             .tiles([
                 CaptureViewerOptionItem(
                     label: "Reset",
@@ -718,6 +808,8 @@ final class CaptureViewerOptionTile: NSView {
     private static let heldScale: CGFloat = 0.94
 
     var onPress: (() -> Void)?
+    /// The pointer came onto the tile or left it, enabled or not.
+    var onHoverChange: ((Bool) -> Void)?
     private let cornerRadius: CGFloat
     private var makeGlyph: (NSColor, CGFloat) -> CGImage?
     /// Holds the fill and glyph so the press-in scales about the centre
@@ -749,6 +841,7 @@ final class CaptureViewerOptionTile: NSView {
         setAccessibilityElement(true)
         setAccessibilityRole(.radioButton)
         setAccessibilityLabel(accessibilityLabel)
+        setAccessibilityEnabled(true)
     }
 
     @available(*, unavailable)
@@ -796,8 +889,15 @@ final class CaptureViewerOptionTile: NSView {
         ))
     }
 
-    override func mouseEntered(with event: NSEvent) { setHovered(true) }
-    override func mouseExited(with event: NSEvent) { setHovered(false) }
+    override func mouseEntered(with event: NSEvent) {
+        setHovered(true)
+        onHoverChange?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        setHovered(false)
+        onHoverChange?(false)
+    }
 
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }

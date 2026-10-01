@@ -765,6 +765,9 @@ private final class CaptureViewerContentView: NSView {
     private var cropAtToolStart = CaptureViewerCropGeometry.full
     private var shownRect = CaptureViewerCropGeometry.full
     private var cropAspect = CaptureViewerCropAspect.free
+    /// Owns the undo steps made while cropping (each drag, aspect and
+    /// Reset), so they can all go once the crop is applied or abandoned.
+    private let cropStepUndoTarget = NSObject()
     private var shownRectTransition: (
         link: CADisplayLink,
         startTime: CFTimeInterval?,
@@ -840,6 +843,11 @@ private final class CaptureViewerContentView: NSView {
         .crop: .crop(
             aspect: { [weak self] in self?.cropAspect ?? .free },
             setAspect: { [weak self] in self?.setCropAspect($0) },
+            canUseLast: { [weak self] in
+                guard let self, let last = CaptureViewerLastCrop.load() else { return false }
+                return self.cropView.cropRect != last.rect
+            },
+            useLast: { [weak self] in self?.useLastCrop() },
             canReset: { [weak self] in self?.cropView.cropRect != CaptureViewerCropGeometry.full },
             reset: { [weak self] in self?.resetCrop() },
             done: { [weak self] in self?.toolbarView.selectTool(.select) }
@@ -961,12 +969,25 @@ private final class CaptureViewerContentView: NSView {
         cropView.mediaSize = fullMediaSize
         cropView.imageFrameProvider = { [weak self] in self?.imageFrame ?? .zero }
         cropView.onChange = { [weak self] _ in self?.toolOptions[.crop]?.refresh() }
+        cropView.onEdit = { [weak self] before in
+            guard let self else { return }
+            self.registerCropStep(restoring: before, aspect: self.cropAspect, actionName: "Crop")
+        }
         cropView.onCommit = { [weak self] in self?.toolbarView.selectTool(.select) }
         annotationView.onSelectionChange = { [weak self] tools in
             self?.selectionFocusDidChange(tools)
         }
         // Videos have no markup tools, just the timeline.
         annotationView.activeTool = videoEditor == nil ? toolbarView.selectedTool : nil
+        annotationView.picksUpWithoutTool = videoEditor != nil
+        annotationView.onRequestTool = { [weak self] tool in
+            guard let self else { return }
+            // On a video showing its own keys, the markup tools come up first.
+            if self.videoEditor != nil, !self.isMarkingUp {
+                self.setMarkingUp(true)
+            }
+            self.toolbarView.selectTool(tool)
+        }
         annotationView.onRequestSelectTool = { [weak toolbarView] in
             toolbarView?.selectTool(.select)
         }
@@ -1585,8 +1606,32 @@ private final class CaptureViewerContentView: NSView {
         return CaptureViewerCropGeometry.imageFrame(showing: shownRect, in: mediaClipView.bounds)
     }
 
+    /// One step back while cropping: the frame (and aspect) as they were.
+    /// Its undo records its own redo.
+    private func registerCropStep(restoring rect: CGRect, aspect: CaptureViewerCropAspect, actionName: String) {
+        undoManager?.registerUndo(withTarget: cropStepUndoTarget) { [weak self] _ in
+            self?.restoreCropStep(rect, aspect: aspect, actionName: actionName)
+        }
+        undoManager?.setActionName(actionName)
+    }
+
+    private func restoreCropStep(_ rect: CGRect, aspect: CaptureViewerCropAspect, actionName: String) {
+        guard annotationView.activeTool == .crop else { return }
+        registerCropStep(restoring: cropView.cropRect, aspect: cropAspect, actionName: actionName)
+        cropAspect = aspect
+        cropView.aspectRatio = aspect.ratio(mediaSize: fullMediaSize, current: rect)
+        cropView.setCropRect(rect, animated: true)
+        toolOptions[.crop]?.refresh()
+    }
+
+    /// The steps made while cropping mean nothing once it's over.
+    private func clearCropSteps() {
+        undoManager?.removeAllActions(withTarget: cropStepUndoTarget)
+    }
+
     /// Shows the whole image under the crop frame.
     private func beginCropping() {
+        clearCropSteps()
         cropAtToolStart = appliedCrop
         cropView.setCropRect(appliedCrop, animated: false)
         cropView.aspectRatio = cropAspect.ratio(mediaSize: fullMediaSize, current: appliedCrop)
@@ -1598,9 +1643,14 @@ private final class CaptureViewerContentView: NSView {
 
     /// Leaving the tool applies the crop.
     private func finishCropping() {
+        clearCropSteps()
         setCropViewVisible(false)
         let crop = cropView.cropRect
         if crop != appliedCrop {
+            // Remembered for the next image (not a crop back to the whole one).
+            if crop != CaptureViewerCropGeometry.full {
+                CaptureViewerLastCrop(rect: crop, aspect: cropAspect).save()
+            }
             applyCrop(crop)
         } else {
             annotationView.unitBounds = appliedCrop
@@ -1627,10 +1677,17 @@ private final class CaptureViewerContentView: NSView {
 
     /// Escape while cropping puts the crop back as the tool found it.
     private func cancelCropping() {
+        clearCropSteps()
         cropView.setCropRect(cropAtToolStart, animated: false)
     }
 
     private func setCropAspect(_ aspect: CaptureViewerCropAspect) {
+        let before = (cropView.cropRect, cropAspect)
+        defer {
+            if before.0 != cropView.cropRect || before.1 != cropAspect {
+                registerCropStep(restoring: before.0, aspect: before.1, actionName: "Change Aspect")
+            }
+        }
         cropAspect = aspect
         let ratio = aspect.ratio(mediaSize: fullMediaSize, current: cropView.cropRect)
         cropView.aspectRatio = ratio
@@ -1643,7 +1700,20 @@ private final class CaptureViewerContentView: NSView {
         toolOptions[.crop]?.refresh()
     }
 
+    /// Last Crop: the frame goes where the last applied crop was.
+    private func useLastCrop() {
+        guard let last = CaptureViewerLastCrop.load(), cropView.cropRect != last.rect else { return }
+        registerCropStep(restoring: cropView.cropRect, aspect: cropAspect, actionName: "Last Crop")
+        cropAspect = last.aspect(onMediaOfSize: fullMediaSize)
+        cropView.aspectRatio = cropAspect.ratio(mediaSize: fullMediaSize, current: last.rect)
+        cropView.setCropRect(last.rect, animated: true)
+        toolOptions[.crop]?.refresh()
+    }
+
     private func resetCrop() {
+        if cropView.cropRect != CaptureViewerCropGeometry.full || cropAspect != .free {
+            registerCropStep(restoring: cropView.cropRect, aspect: cropAspect, actionName: "Reset Crop")
+        }
         cropAspect = .free
         cropView.aspectRatio = nil
         cropView.setCropRect(CaptureViewerCropGeometry.full, animated: true)

@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 
 @main
 private enum CaptureViewerLayoutTests {
@@ -192,6 +193,39 @@ private enum CaptureViewerLayoutTests {
         // Typed file names: cleaned up, or nothing when nothing is left.
         precondition(CaptureViewerInfo.fileStem(from: "  ..Trip/Day:1 ") == "Trip-Day-1")
         precondition(CaptureViewerInfo.fileStem(from: " . ") == nil)
+
+        // ⇧ on a crop handle takes as much off the opposite side, and stops
+        // where either side meets the image's edge.
+        let symmetric = CaptureViewerCropGeometry.resizedSymmetrically(
+            CGRect(x: 0.2, y: 0.2, width: 0.6, height: 0.6),
+            handle: CaptureViewerCropHandle(x: 1, y: 0),
+            to: CGPoint(x: 0.7, y: 0.5),
+            ratio: nil,
+            minimumSize: 10,
+            mediaSize: CGSize(width: 100, height: 100)
+        )
+        precondition(abs(symmetric.minX - 0.3) < 0.0001 && abs(symmetric.maxX - 0.7) < 0.0001 && symmetric.height == 0.6)
+        let corner = CaptureViewerCropGeometry.resizedSymmetrically(
+            CGRect(x: 0.2, y: 0.2, width: 0.6, height: 0.6),
+            handle: CaptureViewerCropHandle(x: 1, y: 1),
+            to: CGPoint(x: 1, y: 0.9),
+            ratio: nil,
+            minimumSize: 10,
+            mediaSize: CGSize(width: 100, height: 100)
+        )
+        precondition(abs(corner.minX) < 0.0001 && abs(corner.maxX - 1) < 0.0001 && abs(corner.minY - 0.1) < 0.0001)
+
+        // The last crop comes back as saved, keeping its aspect only on an
+        // image where it still has that shape.
+        let defaults = UserDefaults(suiteName: "snap-last-crop-tests")!
+        defaults.removePersistentDomain(forName: "snap-last-crop-tests")
+        precondition(CaptureViewerLastCrop.load(from: defaults) == nil)
+        let lastCrop = CaptureViewerLastCrop(rect: CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5), aspect: .square)
+        lastCrop.save(to: defaults)
+        precondition(CaptureViewerLastCrop.load(from: defaults) == lastCrop)
+        precondition(lastCrop.aspect(onMediaOfSize: CGSize(width: 100, height: 100)) == .square)
+        precondition(lastCrop.aspect(onMediaOfSize: CGSize(width: 160, height: 90)) == .free)
+        defaults.removePersistentDomain(forName: "snap-last-crop-tests")
 
         // Markup on a video: shows for its stretch, fades at its ends, and
         // eases between keyframed poses. Editing it where it has keyframes

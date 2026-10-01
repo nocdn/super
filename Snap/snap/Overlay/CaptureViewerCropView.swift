@@ -4,8 +4,10 @@
 //
 //  The Crop tool's frame over the whole image: everything outside the crop
 //  is dimmed, and bracket handles at the corners and bars on the edges
-//  resize it (a set aspect ratio holds; ⇧ on a corner keeps the current
-//  one). Dragging inside moves it, dragging outside draws a new one, and a
+//  resize it (a set aspect ratio holds; ⇧ takes as much off the opposite
+//  side, symmetric about the middle; ⌥ on a corner keeps the current
+//  shape). Dragging inside moves it, dragging outside draws a new one (⌘:
+//  anywhere, even over the crop; ⇧ draws it out from its middle), and a
 //  rule-of-thirds grid shows while it changes. Double-clicking inside
 //  applies it.
 //
@@ -26,7 +28,7 @@ final class CaptureViewerCropView: NSView {
     private enum Drag {
         case handle(CaptureViewerCropHandle, original: CGRect, startPoint: CGPoint)
         /// A new crop from where the press landed, once the drag is real.
-        case draw(anchor: CGPoint, startPoint: CGPoint)
+        case draw(anchor: CGPoint, startPoint: CGPoint, original: CGRect)
     }
 
     /// Where the whole image is drawn, in this view's coordinates.
@@ -42,6 +44,8 @@ final class CaptureViewerCropView: NSView {
     }
     /// After a drag changes the crop.
     var onChange: ((CGRect) -> Void)?
+    /// A drag changed the crop from `before` (one undo step).
+    var onEdit: ((_ before: CGRect) -> Void)?
     /// A double-click inside the crop: apply it.
     var onCommit: (() -> Void)?
 
@@ -52,6 +56,8 @@ final class CaptureViewerCropView: NSView {
     private let gridLayer = CAShapeLayer()
     private let borderLayer = CAShapeLayer()
     private let handlesLayer = CAShapeLayer()
+    /// Follows ⌘ while the pointer is over the crop, for the crosshair.
+    private var flagsMonitor: Any?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -98,6 +104,28 @@ final class CaptureViewerCropView: NSView {
         gridLayer.lineWidth = 1 / max(1, window?.backingScaleFactor ?? 2)
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let flagsMonitor {
+            NSEvent.removeMonitor(flagsMonitor)
+            self.flagsMonitor = nil
+        }
+        guard window != nil else { return }
+        flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            self?.flagsDidChange(event)
+            return event
+        }
+    }
+
+    /// Pressing or letting go of ⌘ over the crop swaps in (or out) the
+    /// crosshair that draws a new one.
+    private func flagsDidChange(_ event: NSEvent) {
+        guard drag == nil, !isHidden, alphaValue > 0, let window, event.window === window else { return }
+        let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        guard bounds.contains(point) else { return }
+        cursor(at: point, modifiers: event.modifierFlags).set()
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         trackingAreas.forEach(removeTrackingArea)
@@ -130,7 +158,11 @@ final class CaptureViewerCropView: NSView {
 
     override func mouseMoved(with event: NSEvent) {
         guard drag == nil else { return }
-        cursor(for: handle(at: convert(event.locationInWindow, from: nil))).set()
+        cursor(at: convert(event.locationInWindow, from: nil), modifiers: event.modifierFlags).set()
+    }
+
+    private func cursor(at point: CGPoint, modifiers: NSEvent.ModifierFlags) -> NSCursor {
+        modifiers.contains(.command) ? .crosshair : cursor(for: handle(at: point))
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -140,7 +172,8 @@ final class CaptureViewerCropView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
-        let grabbed = handle(at: point)
+        // ⌘ draws a new crop wherever the press lands.
+        let grabbed = event.modifierFlags.contains(.command) ? nil : handle(at: point)
         if event.clickCount == 2, grabbed == CaptureViewerCropHandle(x: 0, y: 0) {
             onCommit?()
             return
@@ -151,7 +184,8 @@ final class CaptureViewerCropView: NSView {
                 NSCursor.closedHand.set()
             }
         } else {
-            drag = .draw(anchor: unitPoint(for: point), startPoint: point)
+            drag = .draw(anchor: unitPoint(for: point), startPoint: point, original: cropRect)
+            NSCursor.crosshair.set()
         }
         setGridVisible(true)
     }
@@ -170,29 +204,35 @@ final class CaptureViewerCropView: NSView {
                     y: (point.y - startPoint.y) / frame.height
                 ))
             } else {
-                let keepsShape = handle.isCorner && event.modifierFlags.contains(.shift)
+                let keepsShape = handle.isCorner && event.modifierFlags.contains(.option)
                 let ratio = aspectRatio ?? (keepsShape
                     ? original.width * mediaSize.width / max(.ulpOfOne, original.height * mediaSize.height)
                     : nil)
-                cropRect = CaptureViewerCropGeometry.resized(
-                    original,
-                    handle: handle,
-                    to: unitPoint(for: point),
-                    ratio: ratio,
-                    minimumSize: minimum,
-                    mediaSize: mediaSize
-                )
+                // ⇧: the opposite side follows, mirrored about the middle.
+                let resize = event.modifierFlags.contains(.shift)
+                    ? CaptureViewerCropGeometry.resizedSymmetrically
+                    : CaptureViewerCropGeometry.resized
+                cropRect = resize(original, handle, unitPoint(for: point), ratio, minimum, mediaSize)
             }
-        case .draw(let anchor, let startPoint):
+        case .draw(let anchor, let startPoint, _):
             guard hypot(point.x - startPoint.x, point.y - startPoint.y) >= Self.dragThreshold else { return }
+            NSCursor.crosshair.set()
             let target = unitPoint(for: point)
-            let drawn = CaptureViewerCropGeometry.corner(
-                from: CGPoint(x: anchor.x * mediaSize.width, y: anchor.y * mediaSize.height),
-                to: CGPoint(x: target.x * mediaSize.width, y: target.y * mediaSize.height),
-                ratio: aspectRatio,
-                minimumSize: minimum,
-                bounds: CGRect(origin: .zero, size: mediaSize)
-            )
+            let from = CGPoint(x: anchor.x * mediaSize.width, y: anchor.y * mediaSize.height)
+            let to = CGPoint(x: target.x * mediaSize.width, y: target.y * mediaSize.height)
+            let bounds = CGRect(origin: .zero, size: mediaSize)
+            // ⇧: out from where the press landed, as its middle.
+            let drawn = event.modifierFlags.contains(.shift)
+                ? CaptureViewerCropGeometry.centered(
+                    at: from,
+                    reaching: to,
+                    axes: (true, true),
+                    size: .zero,
+                    ratio: aspectRatio,
+                    minimumSize: minimum,
+                    bounds: bounds
+                )
+                : CaptureViewerCropGeometry.corner(from: from, to: to, ratio: aspectRatio, minimumSize: minimum, bounds: bounds)
             cropRect = CGRect(
                 x: drawn.minX / mediaSize.width,
                 y: drawn.minY / mediaSize.height,
@@ -207,12 +247,12 @@ final class CaptureViewerCropView: NSView {
         guard let drag else { return }
         self.drag = nil
         setGridVisible(false)
-        let changed: Bool
+        let original: CGRect
         switch drag {
-        case .handle(_, let original, _): changed = original != cropRect
-        case .draw: changed = true
+        case .handle(_, let rect, _), .draw(_, _, let rect): original = rect
         }
-        if changed {
+        if original != cropRect {
+            onEdit?(original)
             onChange?(cropRect)
         }
         mouseMoved(with: event)
