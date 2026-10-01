@@ -101,6 +101,8 @@ final class SuperGlobalHotKeyController {
                 self.delegate?.toggleBrightScreenFromShortcut()
             case .toggleNoSleepLidClose:
                 self.delegate?.toggleNoSleepLidCloseFromShortcut()
+            case .timedNoSleepLidClose:
+                self.delegate?.showNoSleepLidCloseTimerFromShortcut()
             case .toggleMaxFanSpeed:
                 self.delegate?.toggleMaxFanSpeedFromShortcut()
             case .toggleLowerFanSpeed:
@@ -208,6 +210,7 @@ protocol SuperGlobalHotKeyControllerDelegate: AnyObject {
     func toggleMiniBrowserFromShortcut()
     func toggleBrightScreenFromShortcut()
     func toggleNoSleepLidCloseFromShortcut()
+    func showNoSleepLidCloseTimerFromShortcut()
     func toggleMaxFanSpeedFromShortcut()
     func toggleLowerFanSpeedFromShortcut()
     func pastePlainTextFromShortcut()

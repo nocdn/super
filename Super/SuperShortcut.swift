@@ -11,6 +11,7 @@ nonisolated enum SuperShortcutAction: String, CaseIterable, Identifiable, Sendab
     case toggleMiniBrowser
     case toggleBrightScreen
     case toggleNoSleepLidClose
+    case timedNoSleepLidClose
     case toggleMaxFanSpeed
     case toggleLowerFanSpeed
     case pastePlainText
@@ -25,6 +26,8 @@ nonisolated enum SuperShortcutAction: String, CaseIterable, Identifiable, Sendab
             return "Extra brightness"
         case .toggleNoSleepLidClose:
             return "No sleep on lid close"
+        case .timedNoSleepLidClose:
+            return "No sleep for a set time"
         case .toggleMaxFanSpeed:
             return "Max fan speed"
         case .toggleLowerFanSpeed:
@@ -42,6 +45,8 @@ nonisolated enum SuperShortcutAction: String, CaseIterable, Identifiable, Sendab
             return "Keyboard shortcut to enable or disable boosted display brightness."
         case .toggleNoSleepLidClose:
             return "Keyboard shortcut to allow or prevent sleep when the lid closes."
+        case .timedNoSleepLidClose:
+            return "Keyboard shortcut to pick how long to prevent sleep when the lid closes."
         case .toggleMaxFanSpeed:
             return "Keyboard shortcut to run fans at the SMC maximum or restore automatic control."
         case .toggleLowerFanSpeed:
@@ -56,6 +61,7 @@ nonisolated enum SuperShortcutAction: String, CaseIterable, Identifiable, Sendab
         case .toggleMiniBrowser: return 1
         case .toggleBrightScreen: return 2
         case .toggleNoSleepLidClose: return 3
+        case .timedNoSleepLidClose: return 8
         case .pastePlainText: return 4
         case .toggleMaxFanSpeed: return 5
         case .toggleLowerFanSpeed: return 7
@@ -77,6 +83,11 @@ extension SuperShortcut {
     static let defaultNoSleepLidClose = SuperShortcut(
         keyCode: UInt32(kVK_ANSI_S),
         modifiers: [.command, .option],
+        keyLabel: "S"
+    )
+    static let defaultTimedNoSleepLidClose = SuperShortcut(
+        keyCode: UInt32(kVK_ANSI_S),
+        modifiers: [.control, .option, .command],
         keyLabel: "S"
     )
     static let defaultPurePaste = SuperShortcut(

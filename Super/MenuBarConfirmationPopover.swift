@@ -15,8 +15,11 @@ final class MenuBarConfirmationPopover: NSObject, NSPopoverDelegate {
         super.init()
     }
 
-    func show(feature: String, isEnabled: Bool) {
-        present(Self.makeContent(feature: feature, isEnabled: isEnabled), autoDismiss: true)
+    func show(feature: String, isEnabled: Bool, detail: String? = nil) {
+        present(
+            Self.makeContent(feature: feature, isEnabled: isEnabled, detail: detail),
+            autoDismiss: true
+        )
     }
 
     func dismiss() {
@@ -34,7 +37,7 @@ final class MenuBarConfirmationPopover: NSObject, NSPopoverDelegate {
     }
 
     private func present(_ content: NSView, autoDismiss: Bool) {
-        guard let button = Self.statusBarButton() else {
+        guard let button = Self.menuBarButton() else {
             SuperLog.warning("menu bar confirmation skipped; status item button not found")
             return
         }
@@ -86,7 +89,7 @@ final class MenuBarConfirmationPopover: NSObject, NSPopoverDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.visibleDuration, execute: work)
     }
 
-    private static func makeContent(feature: String, isEnabled: Bool) -> NSView {
+    private static func makeContent(feature: String, isEnabled: Bool, detail: String?) -> NSView {
         let text = NSMutableAttributedString(
             string: "\(feature) ",
             attributes: [
@@ -103,6 +106,17 @@ final class MenuBarConfirmationPopover: NSObject, NSPopoverDelegate {
                 ]
             )
         )
+        if let detail {
+            text.append(
+                NSAttributedString(
+                    string: " \(detail)",
+                    attributes: [
+                        .font: NSFont.menuBarFont(ofSize: 0),
+                        .foregroundColor: NSColor.labelColor,
+                    ]
+                )
+            )
+        }
 
         let label = NSTextField(labelWithAttributedString: text)
         let textSize = label.fittingSize
@@ -125,7 +139,8 @@ final class MenuBarConfirmationPopover: NSObject, NSPopoverDelegate {
         return view
     }
 
-    private static func statusBarButton() -> NSStatusBarButton? {
+    /// Super's main MenuBarExtra button, used as the anchor for its popovers.
+    static func menuBarButton() -> NSStatusBarButton? {
         for window in NSApp.windows {
             if let button = firstStatusBarButton(in: window.contentView) {
                 return button

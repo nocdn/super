@@ -119,7 +119,7 @@ private struct SuperMenuBarContent: View {
         .help("Boosts MacBook Pro XDR display brightness for non-HDR content using EDR engagement and gamma table scaling. Reminds you after one hour.")
 
         Toggle(
-            appState.noSleepLidCloseEnabled ? "Not sleeping on close" : "No sleep on lid close",
+            noSleepMenuTitle,
             isOn: Binding(
                 get: { appState.noSleepLidCloseEnabled },
                 set: { appState.setNoSleepLidCloseEnabled($0) }
@@ -128,6 +128,8 @@ private struct SuperMenuBarContent: View {
         .keyboardShortcut("s", modifiers: [.command, .option])
         .disabled(appState.noSleepLidCloseIsBusy)
         .help("Reflects the live lid-close sleep state. When enabled, keeps the Mac awake when the lid closes and reminds you after two hours. Shortcut: Option-Command-S.")
+
+        timedNoSleepMenuButton
 
         maxFanSpeedMenuToggle
 
@@ -168,6 +170,34 @@ private struct SuperMenuBarContent: View {
             NSApplication.shared.terminate(nil)
         }
         .keyboardShortcut("q", modifiers: .command)
+    }
+
+    private var noSleepMenuTitle: String {
+        guard appState.noSleepLidCloseEnabled else {
+            return "No sleep on lid close"
+        }
+        guard let deadline = appState.noSleepLidCloseDeadline else {
+            return "Not sleeping on close"
+        }
+        let time = Calendar.current.isDateInToday(deadline)
+            ? deadline.formatted(date: .omitted, time: .shortened)
+            : deadline.formatted(.dateTime.weekday(.abbreviated).hour().minute())
+        return "Not sleeping on close until \(time)"
+    }
+
+    @ViewBuilder
+    private var timedNoSleepMenuButton: some View {
+        let button = Button("No sleep for…") {
+            NoSleepTimerPopover.shared.toggle()
+        }
+        .disabled(appState.noSleepLidCloseIsBusy)
+        .help("Pick how long to keep the Mac awake when the lid closes; it turns itself off afterwards.")
+
+        if let shortcut = settings.timedNoSleepLidCloseShortcut, let key = shortcut.menuKeyEquivalent {
+            button.keyboardShortcut(key, modifiers: shortcut.menuModifiers)
+        } else {
+            button
+        }
     }
 
     @ViewBuilder

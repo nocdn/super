@@ -16,6 +16,8 @@ nonisolated enum SuperPreferenceKey {
     static let miniBrowserShortcut = "super.shortcuts.mini-browser"
     static let brightScreenShortcut = "super.shortcuts.bright-screen"
     static let noSleepLidCloseShortcut = "super.shortcuts.no-sleep-lid-close"
+    static let timedNoSleepLidCloseShortcut = "super.shortcuts.timed-no-sleep-lid-close"
+    static let noSleepTimerLastDuration = "super.no-sleep.timer-last-duration"
     static let purePasteShortcut = "super.shortcuts.pure-paste"
     static let maxFanSpeedShortcut = "super.shortcuts.max-fan-speed"
     static let lowerFanSpeedShortcut = "super.shortcuts.lower-fan-speed"
@@ -172,6 +174,15 @@ final class SuperSettings: ObservableObject {
         }
     }
 
+    @Published var timedNoSleepLidCloseShortcut: SuperShortcut? {
+        didSet {
+            shortcutDidChange(
+                timedNoSleepLidCloseShortcut,
+                key: SuperPreferenceKey.timedNoSleepLidCloseShortcut
+            )
+        }
+    }
+
     @Published var purePasteShortcut: SuperShortcut? {
         didSet {
             shortcutDidChange(purePasteShortcut, key: SuperPreferenceKey.purePasteShortcut)
@@ -211,6 +222,7 @@ final class SuperSettings: ObservableObject {
             SuperPreferenceKey.miniBrowserShortcut: Self.encodedShortcut(.defaultMiniBrowser),
             SuperPreferenceKey.brightScreenShortcut: Self.encodedShortcut(.defaultBrightScreen),
             SuperPreferenceKey.noSleepLidCloseShortcut: Self.encodedShortcut(.defaultNoSleepLidClose),
+            SuperPreferenceKey.timedNoSleepLidCloseShortcut: Self.encodedShortcut(.defaultTimedNoSleepLidClose),
             SuperPreferenceKey.purePasteShortcut: Self.encodedShortcut(.defaultPurePaste),
             SuperPreferenceKey.maxFanSpeedShortcut: Self.encodedShortcut(.defaultMaxFanSpeed),
             SuperPreferenceKey.lowerFanSpeedShortcut: Self.encodedShortcut(.defaultLowerFanSpeed),
@@ -262,6 +274,11 @@ final class SuperSettings: ObservableObject {
             key: SuperPreferenceKey.noSleepLidCloseShortcut,
             fallback: .defaultNoSleepLidClose
         )
+        timedNoSleepLidCloseShortcut = Self.decodedShortcut(
+            from: defaults,
+            key: SuperPreferenceKey.timedNoSleepLidCloseShortcut,
+            fallback: .defaultTimedNoSleepLidClose
+        )
         purePasteShortcut = Self.decodedShortcut(
             from: defaults,
             key: SuperPreferenceKey.purePasteShortcut,
@@ -283,6 +300,7 @@ final class SuperSettings: ObservableObject {
                 miniBrowserShortcut,
                 brightScreenShortcut,
                 noSleepLidCloseShortcut,
+                timedNoSleepLidCloseShortcut,
                 purePasteShortcut,
                 maxFanSpeedShortcut,
                 DictateShortcutPreferences.shared.shortcut.sharedShortcut,
@@ -304,6 +322,7 @@ final class SuperSettings: ObservableObject {
         case .toggleMiniBrowser: return miniBrowserShortcut
         case .toggleBrightScreen: return brightScreenShortcut
         case .toggleNoSleepLidClose: return noSleepLidCloseShortcut
+        case .timedNoSleepLidClose: return timedNoSleepLidCloseShortcut
         case .toggleMaxFanSpeed: return maxFanSpeedShortcut
         case .toggleLowerFanSpeed: return lowerFanSpeedShortcut
         case .pastePlainText: return purePasteShortcut
@@ -315,6 +334,7 @@ final class SuperSettings: ObservableObject {
         case .toggleMiniBrowser: miniBrowserShortcut = shortcut
         case .toggleBrightScreen: brightScreenShortcut = shortcut
         case .toggleNoSleepLidClose: noSleepLidCloseShortcut = shortcut
+        case .timedNoSleepLidClose: timedNoSleepLidCloseShortcut = shortcut
         case .toggleMaxFanSpeed: maxFanSpeedShortcut = shortcut
         case .toggleLowerFanSpeed: lowerFanSpeedShortcut = shortcut
         case .pastePlainText: purePasteShortcut = shortcut
@@ -349,8 +369,8 @@ final class SuperSettings: ObservableObject {
         switch action {
         case .pastePlainText:
             return !purePasteAutomaticallyPurify
-        case .toggleMiniBrowser, .toggleBrightScreen, .toggleNoSleepLidClose, .toggleMaxFanSpeed,
-             .toggleLowerFanSpeed:
+        case .toggleMiniBrowser, .toggleBrightScreen, .toggleNoSleepLidClose, .timedNoSleepLidClose,
+             .toggleMaxFanSpeed, .toggleLowerFanSpeed:
             return true
         }
     }

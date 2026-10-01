@@ -18,8 +18,20 @@ final class SuperAppState: ObservableObject {
     @Published private(set) var windowManagementEnabled: Bool
     @Published private(set) var brightScreenEnabled: Bool
     /// Reflects the live kernel flag after launch has restored normal lid-close sleep.
-    @Published private(set) var noSleepLidCloseEnabled: Bool
+    @Published private(set) var noSleepLidCloseEnabled: Bool {
+        didSet {
+            if !noSleepLidCloseEnabled {
+                noSleepLidCloseDeadline = nil
+            }
+        }
+    }
     @Published private(set) var noSleepLidCloseIsBusy: Bool
+    /// When set, No Sleep turns itself off at this time (timed sessions from ⌃⌥⌘S).
+    @Published private(set) var noSleepLidCloseDeadline: Date? {
+        didSet {
+            noSleepLidCloseDeadlineDidChange(from: oldValue)
+        }
+    }
     @Published private(set) var fanSpeedProfile: SMCFanProfile?
     @Published private(set) var maxFanSpeedIsBusy: Bool
     @Published private(set) var clipboardJSEnabled: Bool
@@ -54,6 +66,7 @@ final class SuperAppState: ObservableObject {
     private var permissionRefreshTimer: Timer?
     private var noSleepLidCloseRefreshTimer: Timer?
     private var noSleepLidCloseRefreshInFlight = false
+    private var noSleepLidCloseDeadlineTimer: Timer?
     private var fanSpeedTask: Task<Void, Never>?
     private var settingsCancellables = Set<AnyCancellable>()
     private var noSleepLidCloseEnabledBySuper = false
@@ -631,7 +644,32 @@ final class SuperAppState: ObservableObject {
         return SuperPrivilegedHelperClient.registrationStatus == .requiresApproval
     }
 
-    func setNoSleepLidCloseEnabled(_ isEnabled: Bool) {
+    /// Turns No Sleep on for a picked duration, or indefinitely for `∞`.
+    /// Picking again while it is on replaces the current timer.
+    func startNoSleepLidCloseTimer(_ duration: NoSleepTimerDuration) {
+        guard !noSleepLidCloseIsBusy else {
+            SuperLog.info("no sleep lid close timer ignored because a change is already in progress")
+            NSSound.beep()
+            return
+        }
+
+        SuperLog.info("no sleep lid close timer requested; duration=\(duration.shortLabel)")
+        let detail: String?
+        if let interval = duration.timeInterval {
+            noSleepLidCloseDeadline = Date().addingTimeInterval(interval)
+            detail = "for \(duration.shortLabel)"
+        } else {
+            noSleepLidCloseDeadline = nil
+            detail = nil
+        }
+        setNoSleepLidCloseEnabled(true, confirmationDetail: detail, confirmWhenUnchanged: true)
+    }
+
+    func setNoSleepLidCloseEnabled(
+        _ isEnabled: Bool,
+        confirmationDetail: String? = nil,
+        confirmWhenUnchanged: Bool = false
+    ) {
         guard !noSleepLidCloseIsBusy else {
             SuperLog.info("no sleep lid close toggle ignored because a change is already in progress")
             refreshNoSleepLidCloseFromSystem(reason: "busy toggle ignored")
@@ -659,6 +697,13 @@ final class SuperAppState: ObservableObject {
                     self.noSleepLidCloseEnabled = isEnabled
                     self.noSleepLidCloseReminderController.setNoSleepEnabled(isEnabled)
                     self.noSleepLidCloseIsBusy = false
+                    if confirmWhenUnchanged {
+                        MenuBarConfirmationPopover.shared.show(
+                            feature: "No sleep on lid close",
+                            isEnabled: isEnabled,
+                            detail: confirmationDetail
+                        )
+                    }
                 }
                 return
             }
@@ -699,7 +744,8 @@ final class SuperAppState: ObservableObject {
                 } else {
                     MenuBarConfirmationPopover.shared.show(
                         feature: "No sleep on lid close",
-                        isEnabled: isEnabled
+                        isEnabled: isEnabled,
+                        detail: isEnabled ? confirmationDetail : nil
                     )
                 }
                 self.noSleepLidCloseIsBusy = false
@@ -1068,8 +1114,49 @@ final class SuperAppState: ObservableObject {
         // pmset reads take ~100ms: run them off the main thread so the periodic
         // refresh never hitches UI; state is applied back on the main thread.
         noSleepLidCloseRefreshTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            self?.disableNoSleepLidCloseIfTimerExpired()
             self?.refreshNoSleepLidCloseFromSystemInBackground(reason: "periodic refresh")
         }
+    }
+
+    private func noSleepLidCloseDeadlineDidChange(from oldValue: Date?) {
+        guard noSleepLidCloseDeadline != oldValue else { return }
+        noSleepLidCloseDeadlineTimer?.invalidate()
+        noSleepLidCloseDeadlineTimer = nil
+        // A picked end time replaces the "still enabled" reminder.
+        noSleepLidCloseReminderController.setTimerActive(noSleepLidCloseDeadline != nil)
+
+        guard let deadline = noSleepLidCloseDeadline else {
+            if oldValue != nil {
+                SuperLog.info("no sleep lid close timer cleared")
+            }
+            return
+        }
+        SuperLog.info("no sleep lid close timer set; deadline=\(deadline)")
+        // The periodic refresh also checks the deadline, which covers run-loop
+        // timers drifting while the Mac is asleep.
+        let timer = Timer(fire: deadline, interval: 0, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.disableNoSleepLidCloseIfTimerExpired()
+            }
+        }
+        timer.tolerance = 1
+        RunLoop.main.add(timer, forMode: .common)
+        noSleepLidCloseDeadlineTimer = timer
+    }
+
+    private func disableNoSleepLidCloseIfTimerExpired() {
+        guard let deadline = noSleepLidCloseDeadline, Date() >= deadline else { return }
+        // Retry from the periodic refresh once the in-flight change settles.
+        guard !noSleepLidCloseIsBusy else { return }
+
+        SuperLog.info("no sleep lid close timer expired; currentlyEnabled=\(noSleepLidCloseEnabled)")
+        if noSleepLidCloseEnabled {
+            setNoSleepLidCloseEnabled(false)
+        }
+        // Clear after starting the change so a failed disable alerts once
+        // instead of retrying every refresh.
+        noSleepLidCloseDeadline = nil
     }
 
     /// Background variant of `refreshNoSleepLidCloseFromSystem` for the periodic
@@ -1400,6 +1487,11 @@ extension SuperAppState: SuperGlobalHotKeyControllerDelegate {
     func toggleNoSleepLidCloseFromShortcut() {
         SuperLog.info("no sleep lid close shortcut requested toggle; currentlyEnabled=\(noSleepLidCloseEnabled)")
         setNoSleepLidCloseEnabled(!noSleepLidCloseEnabled)
+    }
+
+    func showNoSleepLidCloseTimerFromShortcut() {
+        SuperLog.info("timed no sleep shortcut requested picker; currentlyEnabled=\(noSleepLidCloseEnabled)")
+        NoSleepTimerPopover.shared.toggle()
     }
 
     func toggleMaxFanSpeedFromShortcut() {

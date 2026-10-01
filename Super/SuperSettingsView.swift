@@ -1046,6 +1046,8 @@ private struct NoSleepSettingsView: View {
             )
 
             SuperKeyboardShortcutSettingRow(action: .toggleNoSleepLidClose)
+
+            SuperKeyboardShortcutSettingRow(action: .timedNoSleepLidClose)
         }
     }
 }

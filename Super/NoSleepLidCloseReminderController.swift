@@ -8,6 +8,7 @@ final class NoSleepLidCloseReminderController: NSObject {
     private let notificationCenter: UNUserNotificationCenter
     private let userDefaults: UserDefaults
     private var noSleepEnabled: Bool?
+    private var timerActive = false
     private var stateGeneration = 0
     private var scheduleGeneration = 0
     private var authorizationRequestInFlight = false
@@ -54,7 +55,7 @@ final class NoSleepLidCloseReminderController: NSObject {
         guard initialReminderDelay != delay else { return }
 
         initialReminderDelay = delay
-        guard noSleepEnabled == true else { return }
+        guard noSleepEnabled == true, !timerActive else { return }
 
         SuperLog.info("no sleep lid close reminder delay changed; delaySeconds=\(Int(delay))")
         clearReminder()
@@ -74,11 +75,24 @@ final class NoSleepLidCloseReminderController: NSObject {
             return
         }
 
-        guard !userDefaults.bool(forKey: Self.reminderScheduledDefaultsKey) else {
+        guard !timerActive, !userDefaults.bool(forKey: Self.reminderScheduledDefaultsKey) else {
             return
         }
 
         requestAuthorizationAndScheduleInitialReminder()
+    }
+
+    /// Timed sessions end on their own, so they skip the "still enabled" reminder.
+    func setTimerActive(_ isActive: Bool) {
+        guard timerActive != isActive else { return }
+        timerActive = isActive
+        stateGeneration += 1
+
+        if isActive {
+            clearReminder()
+        } else if noSleepEnabled == true {
+            requestAuthorizationAndScheduleInitialReminder()
+        }
     }
 
     func snooze() {
