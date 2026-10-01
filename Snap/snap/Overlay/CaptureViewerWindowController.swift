@@ -1633,7 +1633,24 @@ private final class CaptureViewerContentView: NSView {
     /// The photo as edited, at its full size: cropped, with its markup
     /// drawn by the same renderer that shows it.
     private func renderedPhoto() -> CGImage? {
+        guard let full = rendered(annotationView.annotations, over: sourceImage) else { return nil }
         let image = sourceImage
+        let size = CGSize(width: image.width, height: image.height)
+        let bounds = CGRect(origin: .zero, size: size)
+        let crop = appliedCrop
+        guard crop != CaptureViewerCropGeometry.full else { return full }
+        let pixels = CGRect(
+            x: crop.minX * size.width,
+            y: (1 - crop.maxY) * size.height,
+            width: crop.width * size.width,
+            height: crop.height * size.height
+        ).integral.intersection(bounds)
+        return full.cropping(to: pixels)
+    }
+
+    /// `markup` drawn over `image` at its full size, by the same renderer
+    /// that shows it on screen, each at its own opacity.
+    private func rendered(_ markup: [CaptureViewerAnnotation], over image: CGImage) -> CGImage? {
         let size = CGSize(width: image.width, height: image.height)
         let bounds = CGRect(origin: .zero, size: size)
         let root = CALayer()
@@ -1642,9 +1659,10 @@ private final class CaptureViewerContentView: NSView {
         let renderer = CaptureViewerMarkupRenderer(contentFrame: bounds, naturalMediaSize: fullMediaSize, backingScale: 1)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        for annotation in annotationView.annotations {
+        for annotation in markup {
             let markupLayer = CaptureViewerMarkupRenderer.makeLayer(for: annotation.kind, scale: 1)
             renderer.render(annotation, into: markupLayer, layerBounds: bounds)
+            markupLayer.opacity = Float(annotation.opacity)
             root.addSublayer(markupLayer)
         }
         CATransaction.commit()
@@ -1658,16 +1676,33 @@ private final class CaptureViewerContentView: NSView {
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else { return nil }
         root.render(in: context)
-        guard let full = context.makeImage() else { return nil }
-        let crop = appliedCrop
-        guard crop != CaptureViewerCropGeometry.full else { return full }
-        let pixels = CGRect(
-            x: crop.minX * size.width,
-            y: (1 - crop.maxY) * size.height,
-            width: crop.width * size.width,
-            height: crop.height * size.height
-        ).integral.intersection(bounds)
-        return full.cropping(to: pixels)
+        return context.makeImage()
+    }
+
+    /// Snapshot (S): the frame under the playhead, at full size with the
+    /// markup showing then drawn in, as a fresh capture (the flash, the
+    /// flight into a corner preview, copied), as ⌘C on a crop does.
+    private func takeSnapshot() {
+        guard let videoEditor, let window else { return }
+        let time = videoEditor.currentTime
+        let url = videoEditor.url
+        let markup = annotationView.annotations.compactMap { $0.shown(at: time) }
+        let onScreen = window.convertToScreen(mediaClipView.convert(imageFrame, to: nil))
+        let title = window.title
+        Task { @MainActor [weak self] in
+            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+            generator.appliesPreferredTrackTransform = true
+            generator.requestedTimeToleranceBefore = .zero
+            generator.requestedTimeToleranceAfter = .zero
+            guard let frame = try? await generator.image(at: CMTime(seconds: time, preferredTimescale: 600)).image else {
+                SnapLog.error(.capture, "snapshot: no frame at \(time)s")
+                NSSound.beep()
+                return
+            }
+            guard let self else { return }
+            let image = markup.isEmpty ? frame : (self.rendered(markup, over: frame) ?? frame)
+            CaptureViewerWindowController.onCapture?(image, onScreen, title)
+        }
     }
 
     /// A photo with markup or a crop that its file doesn't have yet.
@@ -1729,6 +1764,7 @@ private final class CaptureViewerContentView: NSView {
             case .playPause: self?.videoEditor?.togglePlay()
             case .cut: self?.cutAtPlayhead()
             case .keyframe: self?.toggleKeyframeAtPlayhead()
+            case .snapshot: self?.takeSnapshot()
             case .markup: self?.setMarkingUp(true)
             case .markupDone: self?.setMarkingUp(false)
             default: break

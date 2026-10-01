@@ -27,8 +27,8 @@ enum CaptureViewerTool: CaseIterable {
     case text
     case shape
     case highlight
-    // Video editing. Play/Pause, Cut and Keyframe act on the spot; the rest
-    // can be chosen, by click or shortcut, ahead of what they will do.
+    // Video editing. Play/Pause, Cut, Keyframe and Snapshot act on the spot;
+    // the rest can be chosen, by click or shortcut, ahead of what they do.
     case playPause
     case cut
     case keyframe
@@ -48,7 +48,7 @@ enum CaptureViewerTool: CaseIterable {
     static let mostTools = max(photoTools.count, videoTools.count, videoMarkupTools.count)
 
     /// Presses do something on the spot instead of choosing a tool.
-    var isAction: Bool { [.playPause, .cut, .keyframe, .markup, .markupDone].contains(self) }
+    var isAction: Bool { [.playPause, .cut, .keyframe, .snapshot, .markup, .markupDone].contains(self) }
 
     var symbolName: String {
         switch self {
@@ -525,8 +525,10 @@ final class CaptureViewerToolKeyLayer: CALayer {
         }
         let startBounds = CGRect(origin: .zero, size: startFrame.size)
         let endBounds = CGRect(origin: .zero, size: endFrame.size)
-        let group = CAAnimationGroup()
-        group.animations = [
+        // The group carries the curve; its parts run straight through it,
+        // as the window's own flight does. (Easing them as well would ease
+        // twice, racing the keys out past the window's edge.)
+        let frameParts = [
             animation(
                 #keyPath(CALayer.bounds),
                 NSValue(rect: startBounds),
@@ -538,6 +540,9 @@ final class CaptureViewerToolKeyLayer: CALayer {
                 NSValue(point: CGPoint(x: endFrame.midX, y: endFrame.midY))
             ),
         ]
+        frameParts.forEach { $0.timingFunction = nil }
+        let group = CAAnimationGroup()
+        group.animations = frameParts
         group.duration = duration
         group.timingFunction = timing
         add(group, forKey: "tool-key-frame")
