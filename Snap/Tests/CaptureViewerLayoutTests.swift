@@ -348,6 +348,16 @@ private enum CaptureViewerLayoutTests {
         precondition(near.x && !near.y && near.rect.minX == 0.25 && near.rect.minY == 0.1)
         precondition(!CaptureViewerCropGeometry.snappedToMiddle(near.rect.offsetBy(dx: 0.01, dy: 0), reach: CGSize(width: 0.03, height: 0.03), axes: (false, true)).x)
 
+        // ⌥-move: about the middle, at least the measured size, inside the image.
+        let grown = CaptureViewerCropGeometry.expanded(center: CGPoint(x: 0.5, y: 0.5), baseHalf: CGSize(width: 0.1, height: 0.1), by: CGSize(width: 0.05, height: -0.2), minimumHalf: CGSize(width: 0.1, height: 0.08), ratio: nil, mediaSize: CGSize(width: 100, height: 100))
+        precondition(abs(grown.width - 0.3) < 1e-9 && abs(grown.height - 0.16) < 1e-9 && abs(grown.midX - 0.5) < 1e-9 && abs(grown.midY - 0.5) < 1e-9)
+        let edge = CaptureViewerCropGeometry.expanded(center: CGPoint(x: 0.2, y: 0.5), baseHalf: CGSize(width: 0.1, height: 0.1), by: CGSize(width: 0.5, height: 0), minimumHalf: .zero, ratio: nil, mediaSize: CGSize(width: 100, height: 100))
+        precondition(abs(edge.minX) < 1e-9 && abs(edge.width - 0.4) < 1e-9)
+        let held: CGRect = CaptureViewerCropGeometry.expanded(center: CGPoint(x: 0.5, y: 0.5), baseHalf: CGSize(width: 0.1, height: 0.2), by: CGSize(width: 0.1, height: 0), minimumHalf: .zero, ratio: 1, mediaSize: CGSize(width: 200, height: 100))
+        let heldWidth: CGFloat = held.width * 200
+        let heldHeight: CGFloat = held.height * 100
+        precondition(abs(heldWidth - heldHeight) < 1e-9)
+
         print("Capture viewer layout tests passed")
     }
 }

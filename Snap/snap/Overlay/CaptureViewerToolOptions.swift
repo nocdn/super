@@ -591,13 +591,16 @@ extension CaptureViewerOptionsController {
         ] + fadeRow(fades))
     }
 
-    /// Aspect ratio, then Last (the frame of the last crop saved, to crop
-    /// several images alike; faded out without one, or when it's already
-    /// there), then Reset (back to the whole image; faded out when there is
-    /// nothing to reset) and Done (applies the crop).
+    /// Aspect ratio, then Measure (drags draw crops that tighten around what
+    /// they hold, as in measure mode) beside Last (the frame of the last crop
+    /// saved, to crop several images alike; faded out without one, or when
+    /// it's already there), then Reset (back to the whole image; faded out
+    /// when there is nothing to reset) and Done (applies the crop).
     static func crop(
         aspect: @escaping () -> CaptureViewerCropAspect,
         setAspect: @escaping (CaptureViewerCropAspect) -> Void,
+        isMeasuring: @escaping () -> Bool,
+        toggleMeasuring: @escaping () -> Void,
         canUseLast: @escaping () -> Bool,
         useLast: @escaping () -> Void,
         canReset: @escaping () -> Bool,
@@ -614,6 +617,14 @@ extension CaptureViewerOptionsController {
                 )
             }),
             .tiles([
+                CaptureViewerOptionItem(
+                    label: "Measure",
+                    glyph: { CaptureViewerOptionGlyphs.label("Measure", symbol: "ruler", color: $0, scale: $1) },
+                    isSelected: isMeasuring,
+                    select: toggleMeasuring,
+                    explanation: "Drag around something to crop tight to it",
+                    shortcut: "M"
+                ),
                 CaptureViewerOptionItem(
                     label: "Last",
                     glyph: { CaptureViewerOptionGlyphs.label("Last", symbol: "clock.arrow.circlepath", color: $0, scale: $1) },

@@ -56,6 +56,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 #endif
 
+        // The viewer's Measure crop tightens as a measure-mode selection does,
+        // at the tolerance measuring starts with.
+        CaptureViewerWindowController.measureCrop = { image, unitRect in
+            let tolerance = AppSettings.shared.initialMeasurementTolerance
+            return await CropEdgeDetection.shared.shrinkWrap(unitRect, in: image, tolerance: tolerance)
+        }
+
         // ⌘C on a crop in the viewer delivers it as a fresh capture: the
         // flash, the corner preview and the clipboard, as any capture does.
         CaptureViewerWindowController.onCapture = { image, sourceFrame, title in

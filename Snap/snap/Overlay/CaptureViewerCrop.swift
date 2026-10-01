@@ -272,6 +272,30 @@ nonisolated enum CaptureViewerCropGeometry {
         return result
     }
 
+    /// ⌥ held while cropping, as in measure mode (the same expansion): the
+    /// pointer's move across grows (or shrinks) its half-width, up and down
+    /// its half-height, about `center`, never below `minimumHalf` nor past
+    /// the image's edges (unit sizes). A set shape holds, led by the width.
+    static func expanded(
+        center: CGPoint,
+        baseHalf: CGSize,
+        by delta: CGSize,
+        minimumHalf: CGSize,
+        ratio: CGFloat?,
+        mediaSize: CGSize
+    ) -> CGRect {
+        let limit = CGSize(width: min(center.x, 1 - center.x), height: min(center.y, 1 - center.y))
+        var half = SymmetricExpansion.halfSize(base: baseHalf, delta: delta, minimum: minimumHalf)
+        half = CGSize(width: min(half.width, limit.width), height: min(half.height, limit.height))
+        if let ratio, ratio > 0, mediaSize.width > 0, mediaSize.height > 0 {
+            // Width over height in unit terms.
+            let unitRatio = ratio * mediaSize.height / mediaSize.width
+            half.width = min(half.width, limit.height * unitRatio)
+            half.height = half.width / unitRatio
+        }
+        return CGRect(x: center.x - half.width, y: center.y - half.height, width: half.width * 2, height: half.height * 2)
+    }
+
     /// `delta` kept to one way, once it has gone `distance` (else none).
     /// `axis` is the way already picked, if any: true across, false up/down.
     static func axisLocked(_ delta: CGPoint, axis: Bool?, distance: CGFloat) -> (delta: CGPoint, axis: Bool?) {

@@ -12,6 +12,7 @@ xcrun swiftc \
   "${ROOT}/snap/Overlay/CaptureViewerAnnotation.swift" \
   "${ROOT}/snap/Overlay/CaptureViewerMarkupTiming.swift" \
   "${ROOT}/snap/Overlay/CaptureViewerCrop.swift" \
+  "${ROOT}/snap/Models/SymmetricExpansion.swift" \
   "${ROOT}/snap/Overlay/CaptureViewerTrim.swift" \
   "${ROOT}/Tests/CaptureViewerLayoutTests.swift" \
   -o "${OUTPUT}/tests"

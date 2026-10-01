@@ -13,6 +13,13 @@
 //  rule-of-thirds grid shows while it changes. Double-clicking inside
 //  applies it.
 //
+//  Measure (red, as in measure mode): the next drag draws a new crop, as ⌘
+//  does, which then glides in around what's inside it, as a measure-mode
+//  selection does, and Measure ends. Holding ⌥ and moving the pointer grows
+//  or shrinks the crop about its middle, again as in measure mode (read
+//  every frame, the same way; a measured crop never smaller than what was
+//  found). The handles fade out while a crop is drawn, tightened or grown.
+//
 
 import AppKit
 import QuartzCore
@@ -66,6 +73,53 @@ final class CaptureViewerCropView: NSView {
     private var reportsFreeDrawing = false
     /// A double-click inside the crop: apply it.
     var onCommit: (() -> Void)?
+    /// A crop drawn while measuring, for tightening around what's inside.
+    var onMeasureDrawn: ((CGRect) -> Void)?
+    /// Drags draw crops that tighten around what they hold, in red.
+    var isMeasuring = false {
+        didSet {
+            guard isMeasuring != oldValue else { return }
+            updateColors()
+            refreshCursor()
+        }
+    }
+
+    /// What the pointer and keys are doing right now, read every frame as
+    /// measure mode reads them (stood in for by tests).
+    struct LiveInput {
+        var modifierFlags: () -> NSEvent.ModifierFlags
+        /// Screen coordinates.
+        var mouseLocation: () -> CGPoint
+        /// Whether `window` is the one taking the keys.
+        var isFront: (NSWindow) -> Bool
+    }
+    static var liveInput = LiveInput(
+        modifierFlags: { NSEvent.modifierFlags },
+        mouseLocation: { NSEvent.mouseLocation },
+        isFront: { $0.isKeyWindow && NSApp.isActive }
+    )
+
+    /// ⌥ held: the crop grows about its middle as the pointer moves.
+    private struct Expansion {
+        var center: CGPoint
+        var baseHalf: CGSize
+        var minimumHalf: CGSize
+        /// Where the pointer was (view points) as ⌥ went down.
+        var origin: CGPoint
+        var before: CGRect
+    }
+    private var expansion: Expansion?
+    /// The crop as measured: ⌥ never takes it smaller, until it's changed
+    /// some other way.
+    private var measuredMinimum: CGRect?
+    /// A drawn crop waiting to be measured, then gliding in.
+    private var isAwaitingMeasure = false
+    private var measureGlide: (animation: RectDisplayAnimation, completion: () -> Void)?
+    /// A new crop being drawn (past the drag threshold).
+    private var isDrawingCrop = false
+    private var handlesShown = true
+    private var displayLink: CADisplayLink?
+    private var focusObservers: [NSObjectProtocol] = []
 
     private(set) var cropRect = CaptureViewerCropGeometry.full
     private var drag: Drag?
@@ -102,12 +156,17 @@ final class CaptureViewerCropView: NSView {
         guideLayer.shadowRadius = 1
         guideLayer.shadowOffset = .zero
         clipLayer.addSublayer(guideLayer)
-        handlesLayer.fillColor = NSColor.white.cgColor
+        // Pills drawn along the crop's edge, half outside it, round at both ends.
+        handlesLayer.fillColor = nil
+        handlesLayer.lineWidth = Self.handleThickness
+        handlesLayer.lineCap = .round
+        handlesLayer.lineJoin = .round
         handlesLayer.shadowColor = NSColor.black.cgColor
         handlesLayer.shadowOpacity = 0.35
         handlesLayer.shadowRadius = 2
         handlesLayer.shadowOffset = CGSize(width: 0, height: -0.5)
         layer?.addSublayer(handlesLayer)
+        updateColors()
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
         setAccessibilityLabel("Crop")
@@ -137,18 +196,166 @@ final class CaptureViewerCropView: NSView {
             NSEvent.removeMonitor(flagsMonitor)
             self.flagsMonitor = nil
         }
-        guard window != nil else { return }
+        focusObservers.forEach(NotificationCenter.default.removeObserver)
+        focusObservers = []
+        guard let window else {
+            stopDisplayLink()
+            return
+        }
         flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
             self?.flagsDidChange(event)
             return event
         }
+        // Back in the window with ⌥ already down: it works straight away,
+        // as if focus had never gone.
+        let center = NotificationCenter.default
+        focusObservers = [
+            center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.followOptionIfHeld() }
+            },
+            center.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.followOptionIfHeld() }
+            },
+        ]
     }
 
-    /// Cropping starts afresh: nothing held, nothing being drawn.
+    /// Cropping starts afresh: nothing held, drawn, measured or gliding.
     func resetFreeDrawing() {
         isCommandHeld = false
         isFreeDrawing = false
         reportsFreeDrawing = false
+        expansion = nil
+        measuredMinimum = nil
+        isAwaitingMeasure = false
+        measureGlide = nil
+        isDrawingCrop = false
+        updateHandlesShown()
+    }
+
+    /// The measured crop for the one just drawn (`nil` if nothing was
+    /// found): it glides there as a measure-mode selection does, then
+    /// `completion` runs and the handles come back.
+    func finishMeasuring(with measured: CGRect?, completion: @escaping () -> Void) {
+        isAwaitingMeasure = false
+        guard let measured, measured != cropRect else {
+            updateHandlesShown()
+            completion()
+            return
+        }
+        measuredMinimum = measured
+        measureGlide = (
+            RectDisplayAnimation(source: cropRect, destination: measured, startedAt: CACurrentMediaTime(), duration: MotionSpec.selectionSnap),
+            completion
+        )
+        startDisplayLink()
+    }
+
+    // MARK: Every frame, as measure mode
+
+    private func startDisplayLink() {
+        guard displayLink == nil, isCropping else { return }
+        let link = displayLink(target: self, selector: #selector(displayLinkDidFire(_:)))
+        DisplayLinkSetup.install(link)
+        displayLink = link
+    }
+
+    private func stopDisplayLink() {
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    /// ⌥ might be down: follow the pointer while it is.
+    private func followOptionIfHeld() {
+        guard Self.liveInput.modifierFlags().contains(.option) else { return }
+        startDisplayLink()
+    }
+
+    @objc private func displayLinkDidFire(_ link: CADisplayLink) {
+        var running = false
+        if let glide = measureGlide {
+            let sample = glide.animation.sample(at: link.targetTimestamp)
+            cropRect = sample.rect
+            updateLayers(animated: false)
+            if sample.finished {
+                measureGlide = nil
+                updateHandlesShown()
+                onChange?(cropRect)
+                glide.completion()
+            } else {
+                running = true
+            }
+        }
+        if measureGlide == nil, followOption() {
+            running = true
+        }
+        if !running {
+            stopDisplayLink()
+        }
+    }
+
+    /// While ⌥ is held (and nothing else is going on), the pointer's move
+    /// from where ⌥ went down grows the crop (right and up) or shrinks it
+    /// (left and down) about its middle. Letting go is one undoable step.
+    /// Returns whether it's still following.
+    private func followOption() -> Bool {
+        guard drag == nil, !isAwaitingMeasure, isCropping, let window,
+              Self.liveInput.isFront(window),
+              Self.liveInput.modifierFlags().contains(.option) else {
+            endExpansionGesture()
+            return false
+        }
+        let frame = imageFrame
+        guard frame.width > 0, frame.height > 0 else { return true }
+        let point = convert(window.convertPoint(fromScreen: Self.liveInput.mouseLocation()), from: nil)
+        if expansion == nil {
+            let half = CGSize(width: cropRect.width / 2, height: cropRect.height / 2)
+            let smallest = CGSize(
+                width: Self.minimumViewSize / frame.width / 2,
+                height: Self.minimumViewSize / frame.height / 2
+            )
+            let floor = measuredMinimum.map { CGSize(width: $0.width / 2, height: $0.height / 2) } ?? smallest
+            expansion = Expansion(
+                center: CGPoint(x: cropRect.midX, y: cropRect.midY),
+                baseHalf: half,
+                minimumHalf: CGSize(width: min(floor.width, half.width), height: min(floor.height, half.height)),
+                origin: point,
+                before: cropRect
+            )
+            updateHandlesShown()
+        }
+        guard let current = expansion else { return false }
+        cropRect = CaptureViewerCropGeometry.expanded(
+            center: current.center,
+            baseHalf: current.baseHalf,
+            by: CGSize(width: (point.x - current.origin.x) / frame.width, height: (point.y - current.origin.y) / frame.height),
+            minimumHalf: current.minimumHalf,
+            ratio: aspectRatio,
+            mediaSize: mediaSize
+        )
+        updateLayers(animated: false)
+        return true
+    }
+
+    private func endExpansionGesture() {
+        guard let current = expansion else { return }
+        expansion = nil
+        updateHandlesShown()
+        if current.before != cropRect {
+            onEdit?(current.before)
+            onChange?(cropRect)
+        }
+    }
+
+    /// The handles stand back (a swift fade) while a crop is drawn, being
+    /// measured, gliding in, or growing with ⌥, and come back after.
+    private func updateHandlesShown() {
+        let shown = !isDrawingCrop && !isAwaitingMeasure && measureGlide == nil && expansion == nil
+        guard shown != handlesShown else { return }
+        handlesShown = shown
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : MotionSpec.chromeFade)
+        handlesLayer.opacity = shown ? 1 : 0
+        CATransaction.commit()
     }
 
     /// Where the crop is, in this view's coordinates.
@@ -176,6 +383,9 @@ final class CaptureViewerCropView: NSView {
         }
         guard drag == nil, !isHidden, alphaValue > 0, let window, event.window === window else { return }
         let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        if event.modifierFlags.contains(.option) {
+            startDisplayLink()
+        }
         guard bounds.contains(point) else { return }
         cursor(at: point, modifiers: event.modifierFlags).set()
     }
@@ -192,7 +402,13 @@ final class CaptureViewerCropView: NSView {
     }
 
     /// Sets the crop, gliding to it when `animated` (Reset, aspect presets).
+    /// One set from outside is no longer the crop measured.
     func setCropRect(_ rect: CGRect, animated: Bool) {
+        endExpansionGesture()
+        measuredMinimum = nil
+        isAwaitingMeasure = false
+        measureGlide = nil
+        updateHandlesShown()
         cropRect = rect
         updateLayers(animated: animated)
     }
@@ -212,11 +428,25 @@ final class CaptureViewerCropView: NSView {
 
     override func mouseMoved(with event: NSEvent) {
         guard drag == nil else { return }
-        cursor(at: convert(event.locationInWindow, from: nil), modifiers: event.modifierFlags).set()
+        let point = convert(event.locationInWindow, from: nil)
+        if event.modifierFlags.contains(.option) {
+            startDisplayLink()
+        }
+        cursor(at: point, modifiers: event.modifierFlags).set()
     }
 
+    /// While measuring, or holding ⌘, every press draws: the crosshair.
+    private var drawsAnywhere: Bool { isMeasuring }
+
     private func cursor(at point: CGPoint, modifiers: NSEvent.ModifierFlags) -> NSCursor {
-        modifiers.contains(.command) ? .crosshair : cursor(for: handle(at: point))
+        modifiers.contains(.command) || drawsAnywhere ? .crosshair : cursor(for: handle(at: point))
+    }
+
+    private func refreshCursor() {
+        guard drag == nil, isCropping, let window else { return }
+        let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        guard bounds.contains(point) else { return }
+        cursor(at: point, modifiers: NSEvent.modifierFlags).set()
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -226,12 +456,19 @@ final class CaptureViewerCropView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
-        // ⌘ draws a new crop wherever the press lands.
-        let grabbed = event.modifierFlags.contains(.command) ? nil : handle(at: point)
-        if event.clickCount == 2, grabbed == CaptureViewerCropHandle(x: 0, y: 0) {
+        endExpansionGesture()
+        measuredMinimum = nil
+        isAwaitingMeasure = false
+        measureGlide = nil
+        updateHandlesShown()
+        // ⌘ (or measuring) draws a new crop wherever the press lands.
+        let freeDraws = event.modifierFlags.contains(.command) || drawsAnywhere
+        let underPointer = handle(at: point)
+        if event.clickCount == 2, underPointer == CaptureViewerCropHandle(x: 0, y: 0) {
             onCommit?()
             return
         }
+        let grabbed = freeDraws ? nil : underPointer
         lockedAxis = nil
         if let grabbed {
             drag = .handle(grabbed, original: cropRect, startPoint: point)
@@ -241,7 +478,7 @@ final class CaptureViewerCropView: NSView {
         } else {
             drag = .draw(anchor: unitPoint(for: point), startPoint: point, original: cropRect)
             NSCursor.crosshair.set()
-            if event.modifierFlags.contains(.command) {
+            if freeDraws {
                 isFreeDrawing = true
                 updateFreeDrawing()
             }
@@ -290,6 +527,10 @@ final class CaptureViewerCropView: NSView {
         case .draw(let anchor, let startPoint, _):
             guard hypot(point.x - startPoint.x, point.y - startPoint.y) >= Self.dragThreshold else { return }
             NSCursor.crosshair.set()
+            if !isDrawingCrop {
+                isDrawingCrop = true
+                updateHandlesShown()
+            }
             let target = unitPoint(for: point)
             let from = CGPoint(x: anchor.x * mediaSize.width, y: anchor.y * mediaSize.height)
             let to = CGPoint(x: target.x * mediaSize.width, y: target.y * mediaSize.height)
@@ -334,8 +575,17 @@ final class CaptureViewerCropView: NSView {
         if original != cropRect {
             onEdit?(original)
             onChange?(cropRect)
+            if case .draw = drag, isMeasuring, let onMeasureDrawn {
+                // Handles stay away until it has glided in.
+                isAwaitingMeasure = true
+                onMeasureDrawn(cropRect)
+            }
         }
+        isDrawingCrop = false
+        updateHandlesShown()
         mouseMoved(with: event)
+        // ⌥ still down from before the press: carry on following it.
+        followOptionIfHeld()
     }
 
     // MARK: Hit testing
@@ -427,24 +677,31 @@ final class CaptureViewerCropView: NSView {
         CATransaction.commit()
     }
 
-    /// L-shaped brackets inside each corner and short bars on each edge,
-    /// shrinking with a small crop so they never cross.
+    /// An L at each corner and a short bar in the middle of each edge, as
+    /// lines on the crop's edge itself (stroked, so half sits outside), with
+    /// round ends, shrinking with a small crop so they never cross.
     private func handlesPath(around rect: CGRect) -> CGPath {
-        let thickness = Self.handleThickness
-        let length = min(Self.handleLength, rect.width / 3, rect.height / 3)
+        // The round ends reach half the thickness past each line's end.
+        let cap = Self.handleThickness / 2
+        let length = max(0, min(Self.handleLength, rect.width / 3, rect.height / 3) - cap)
         let path = CGMutablePath()
         for (x, y) in [(rect.minX, rect.minY), (rect.maxX, rect.minY), (rect.minX, rect.maxY), (rect.maxX, rect.maxY)] {
             let dx: CGFloat = x == rect.minX ? 1 : -1
             let dy: CGFloat = y == rect.minY ? 1 : -1
-            path.addRect(CGRect(x: x, y: y, width: dx * length, height: dy * thickness).standardized)
-            path.addRect(CGRect(x: x, y: y, width: dx * thickness, height: dy * length).standardized)
+            path.move(to: CGPoint(x: x + dx * length, y: y))
+            path.addLine(to: CGPoint(x: x, y: y))
+            path.addLine(to: CGPoint(x: x, y: y + dy * length))
         }
-        let bar = min(Self.handleLength, rect.width / 3)
-        let barHeight = min(Self.handleLength, rect.height / 3)
-        path.addRect(CGRect(x: rect.midX - bar / 2, y: rect.minY, width: bar, height: thickness))
-        path.addRect(CGRect(x: rect.midX - bar / 2, y: rect.maxY - thickness, width: bar, height: thickness))
-        path.addRect(CGRect(x: rect.minX, y: rect.midY - barHeight / 2, width: thickness, height: barHeight))
-        path.addRect(CGRect(x: rect.maxX - thickness, y: rect.midY - barHeight / 2, width: thickness, height: barHeight))
+        let bar = max(0, min(Self.handleLength, rect.width / 3) / 2 - cap)
+        let barHeight = max(0, min(Self.handleLength, rect.height / 3) / 2 - cap)
+        for y in [rect.minY, rect.maxY] {
+            path.move(to: CGPoint(x: rect.midX - bar, y: y))
+            path.addLine(to: CGPoint(x: rect.midX + bar, y: y))
+        }
+        for x in [rect.minX, rect.maxX] {
+            path.move(to: CGPoint(x: x, y: rect.midY - barHeight))
+            path.addLine(to: CGPoint(x: x, y: rect.midY + barHeight))
+        }
         return path
     }
 
@@ -464,6 +721,16 @@ final class CaptureViewerCropView: NSView {
         CATransaction.setDisableActions(true)
         guideLayer.frame = bounds
         guideLayer.path = path.isEmpty ? nil : path
+        CATransaction.commit()
+    }
+
+    /// White, or measure mode's red while measuring.
+    private func updateColors() {
+        let color = isMeasuring ? SnapColors.accent : NSColor.white
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.15)
+        borderLayer.strokeColor = (isMeasuring ? color : color.withAlphaComponent(0.9)).cgColor
+        handlesLayer.strokeColor = color.cgColor
         CATransaction.commit()
     }
 

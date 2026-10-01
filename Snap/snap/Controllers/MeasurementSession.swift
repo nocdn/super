@@ -2178,8 +2178,13 @@ final class MeasurementSession: NSObject, ObservableObject {
         let dx = cursor.x - optionExpandOrigin.x
         let dy = cursor.y - optionExpandOrigin.y
         // AppKit: +Y is up. Moving right/up grows; left/down shrinks (clamped).
-        let halfW = max(expandMinHalfWidth, expandBaseHalfWidth + dx)
-        let halfH = max(expandMinHalfHeight, expandBaseHalfHeight + dy)
+        let half = SymmetricExpansion.halfSize(
+            base: CGSize(width: expandBaseHalfWidth, height: expandBaseHalfHeight),
+            delta: CGSize(width: dx, height: dy),
+            minimum: CGSize(width: expandMinHalfWidth, height: expandMinHalfHeight)
+        )
+        let halfW = half.width
+        let halfH = half.height
 
         let expanded = constrainedSelectionRect(
             CGRect(

@@ -302,6 +302,10 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
     /// Keeps a clipboard that holds a capture's file pointing at it once
     /// the viewer renames it.
     static var onFileMoved: ((_ from: URL, _ to: URL) -> Void)?
+    /// Measure mode's tightening for a crop drawn while measuring: the unit
+    /// rect (y up) drawn on `image`, closed in around the edges inside it,
+    /// or `nil` if there are none.
+    static var measureCrop: ((_ image: CGImage, _ unitRect: CGRect) async -> CGRect?)?
 
     private init(media: CaptureViewerMedia, screen: NSScreen) {
         self.screen = screen
@@ -1208,6 +1212,7 @@ private final class CaptureViewerContentView: NSView {
     /// of the image the well shows right now (all of it while cropping).
     private var appliedCrop = CaptureViewerCropGeometry.full
     private var cropAtToolStart = CaptureViewerCropGeometry.full
+    private var measureTask: Task<Void, Never>?
     private var shownRect = CaptureViewerCropGeometry.full
     private var cropAspect = CaptureViewerCropAspect.free
     /// Owns the undo steps made while cropping (each drag, aspect and
@@ -1308,6 +1313,8 @@ private final class CaptureViewerContentView: NSView {
         .crop: .crop(
             aspect: { [weak self] in self?.cropAspect ?? .free },
             setAspect: { [weak self] in self?.setCropAspect($0) },
+            isMeasuring: { [weak self] in self?.cropView.isMeasuring ?? false },
+            toggleMeasuring: { [weak self] in self?.setCropMeasuring(!(self?.cropView.isMeasuring ?? true)) },
             canUseLast: { [weak self] in
                 guard let self, let last = CaptureViewerLastCrop.load() else { return false }
                 return self.cropView.cropRect != last.rect
@@ -1477,6 +1484,7 @@ private final class CaptureViewerContentView: NSView {
             self.registerCropStep(restoring: before, aspect: self.cropAspect, actionName: "Crop")
         }
         cropView.onCommit = { [weak self] in self?.toolbarView.selectTool(.select) }
+        cropView.onMeasureDrawn = { [weak self] drawn in self?.measureCrop(drawn) }
         annotationView.onSelectionChange = { [weak self] tools in
             self?.selectionFocusDidChange(tools)
         }
@@ -2317,10 +2325,43 @@ private final class CaptureViewerContentView: NSView {
         undoManager?.removeAllActions(withTarget: cropStepUndoTarget)
     }
 
+    /// Measure: drags draw crops that close in around what's inside them.
+    /// Any shape, so a set aspect goes back to Free.
+    private func setCropMeasuring(_ measuring: Bool) {
+        cropView.isMeasuring = measuring
+        if measuring, cropAspect != .free {
+            setCropAspect(.free)
+        }
+        toolOptions[.crop]?.refresh()
+    }
+
+    /// A crop drawn while measuring tightens around the edges inside it,
+    /// gliding in as a measure-mode selection does (unless it has moved on
+    /// meanwhile), and Measure ends so its handles can take over.
+    private func measureCrop(_ drawn: CGRect) {
+        measureTask?.cancel()
+        let finished: () -> Void = { [weak self] in
+            self?.setCropMeasuring(false)
+        }
+        guard let measure = CaptureViewerWindowController.measureCrop else {
+            cropView.finishMeasuring(with: nil, completion: finished)
+            return
+        }
+        let image = sourceImage
+        measureTask = Task { @MainActor [weak self] in
+            let measured = await measure(image, drawn)
+            guard let self, !Task.isCancelled,
+                  self.annotationView.activeTool == .crop,
+                  self.cropView.cropRect == drawn else { return }
+            self.cropView.finishMeasuring(with: measured, completion: finished)
+        }
+    }
+
     /// Shows the whole image under the crop frame.
     private func beginCropping() {
         clearCropSteps()
         cropView.resetFreeDrawing()
+        cropView.isMeasuring = false
         cropAtToolStart = appliedCrop
         cropView.setCropRect(appliedCrop, animated: false)
         cropView.aspectRatio = cropAspect.ratio(mediaSize: fullMediaSize, current: appliedCrop)
@@ -2379,6 +2420,10 @@ private final class CaptureViewerContentView: NSView {
             }
         }
         cropAspect = aspect
+        // A set shape and a measured one don't go together.
+        if aspect != .free {
+            cropView.isMeasuring = false
+        }
         let ratio = aspect.ratio(mediaSize: fullMediaSize, current: cropView.cropRect)
         cropView.aspectRatio = ratio
         if let ratio {
@@ -2612,6 +2657,13 @@ private final class CaptureViewerContentView: NSView {
                 return true
             }
             let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            // M: Measure on (or off), as its tile does.
+            if modifiers.isEmpty, event.charactersIgnoringModifiers?.lowercased() == "m" {
+                if !event.isARepeat {
+                    setCropMeasuring(!cropView.isMeasuring)
+                }
+                return true
+            }
             if modifiers.isEmpty, event.charactersIgnoringModifiers?.lowercased() == "l" {
                 if !event.isARepeat {
                     if CaptureViewerLastCrop.load() == nil {
