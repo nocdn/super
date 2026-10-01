@@ -66,6 +66,7 @@ private struct GeneralSettingsView: View {
             )
 
             SnapKeyboardShortcutSettingRow(action: .renamePreview)
+            SnapKeyboardShortcutSettingRow(action: .openPreviewsInEditor)
 
             SwitchSettingRow(
                 isOn: $settings.dismissPreviewAfterRename,

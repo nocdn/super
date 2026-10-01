@@ -25,6 +25,9 @@ final class HotkeyManager {
     private var escapeHotKey: EventHotKeyRef?
     private var previewQuickLookHotKey: EventHotKeyRef?
     private var previewRenameHotKey: EventHotKeyRef?
+    /// Opens the corner previews in the editor; registered only while
+    /// there are previews, so it isn't taken from other apps otherwise.
+    private var previewEditorHotKey: EventHotKeyRef?
     private var toleranceUpHotKey: EventHotKeyRef?
     private var toleranceDownHotKey: EventHotKeyRef?
     private var postSelectionHotKeys: [UInt32: EventHotKeyRef] = [:]
@@ -132,6 +135,7 @@ final class HotkeyManager {
         postSelectionShortcutsEnabled = false
         updateEscapeRegistration()
         updatePreviewQuickLookRegistration()
+        updatePreviewEditorRegistration()
         updateToleranceRegistration()
         updatePostSelectionShortcutRegistration()
         updateAlternateRecordingFormatRegistration()
@@ -178,6 +182,7 @@ final class HotkeyManager {
     func setPreviewEscapeEnabled(_ enabled: Bool) {
         previewNeedsEscape = enabled
         updateEscapeRegistration()
+        updatePreviewEditorRegistration()
     }
 
     func setPreviewQuickLookEnabled(_ enabled: Bool) {
@@ -190,6 +195,7 @@ final class HotkeyManager {
         guard previewRenaming != active else { return }
         previewRenaming = active
         updatePreviewQuickLookRegistration()
+        updatePreviewEditorRegistration()
         updateEscapeRegistration()
         updateToleranceRegistration()
         updatePostSelectionShortcutRegistration()
@@ -254,11 +260,14 @@ final class HotkeyManager {
         unregisterConfiguredHotKeys()
         if let previewRenameHotKey { UnregisterEventHotKey(previewRenameHotKey) }
         previewRenameHotKey = nil
+        if let previewEditorHotKey { UnregisterEventHotKey(previewEditorHotKey) }
+        previewEditorHotKey = nil
         if !isRecordingShortcut {
             registerConfiguredHotKeys()
         }
         updateAlternateRecordingFormatRegistration()
         updatePreviewQuickLookRegistration()
+        updatePreviewEditorRegistration()
     }
 
     func recordingStateDidChange() {
@@ -278,6 +287,7 @@ final class HotkeyManager {
             updateAlternateRecordingFormatRegistration()
         }
         updatePreviewQuickLookRegistration()
+        updatePreviewEditorRegistration()
     }
 
     private func updateToleranceRegistration() {
@@ -331,6 +341,23 @@ final class HotkeyManager {
             if let previewRenameHotKey { UnregisterEventHotKey(previewRenameHotKey) }
             previewQuickLookHotKey = nil
             previewRenameHotKey = nil
+        }
+    }
+
+    /// While any corner preview is up (and not being renamed).
+    private func updatePreviewEditorRegistration() {
+        if isStarted && previewNeedsEscape && !previewRenaming && !isRecordingShortcut {
+            guard previewEditorHotKey == nil,
+                  let shortcut = AppSettings.shared.openPreviewsInEditorShortcut else { return }
+            installCarbonEventHandler()
+            previewEditorHotKey = registerCarbonHotKey(
+                keyCode: shortcut.keyCode, modifiers: shortcut.carbonModifiers,
+                id: AppShortcutAction.openPreviewsInEditor.hotKeyID,
+                label: "\(shortcut.displayString) open previews in editor"
+            )
+        } else if let previewEditorHotKey {
+            UnregisterEventHotKey(previewEditorHotKey)
+            self.previewEditorHotKey = nil
         }
     }
 
@@ -558,15 +585,14 @@ final class HotkeyManager {
     private func registerConfiguredHotKeys() {
         guard configuredHotKeys.isEmpty, !isRecordingShortcut else { return }
         installCarbonEventHandler()
-        for action in AppShortcutAction.allCases where action != .alternateRecordingFormat && action != .renamePreview {
+        for action in AppShortcutAction.allCases where !action.isRegisteredOnDemand {
             registerConfiguredHotKey(action)
         }
         registerAreaRecaptureHotKey()
     }
 
     private func registerConfiguredHotKey(_ action: AppShortcutAction) {
-        guard action != .alternateRecordingFormat,
-              action != .renamePreview,
+        guard !action.isRegisteredOnDemand,
               configuredHotKeys[action] == nil,
               let shortcut = AppSettings.shared.shortcut(for: action) else { return }
         guard !Self.isReservedMeasurementHistoryShortcut(shortcut) else {
@@ -782,6 +808,8 @@ final class HotkeyManager {
             ColorSamplerService.shared.pickColor()
         case .renamePreview:
             _ = ScreenshotPreviewController.shared.renameInteractedPreview()
+        case .openPreviewsInEditor:
+            _ = ScreenshotPreviewController.shared.openAllInViewer()
         }
     }
 

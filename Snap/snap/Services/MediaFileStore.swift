@@ -5,6 +5,8 @@
 
 import AppKit
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 enum MediaFileStore {
     private nonisolated static let writeLock = NSLock()
@@ -276,6 +278,69 @@ enum MediaFileStore {
             try FileManager.default.moveItem(at: source, to: destination)
             return destination
         }
+    }
+
+    /// Writes an edited photo over its file (`stem` renames it, keeping its
+    /// kind), in the file's own format when that can be written, else as a
+    /// PNG. With `trashingOriginal` the file as it was goes to the Trash
+    /// first, so the very first edit of someone's file can be got back;
+    /// later saves of the same edit just overwrite it.
+    nonisolated static func replaceImage(
+        at url: URL,
+        with image: CGImage,
+        stem: String? = nil,
+        trashingOriginal: Bool
+    ) throws -> URL {
+        try withWriteLock {
+            let source = url.standardizedFileURL
+            let folder = source.deletingLastPathComponent()
+            let writable = (CGImageDestinationCopyTypeIdentifiers() as? [String]) ?? []
+            var type = UTType(filenameExtension: source.pathExtension)
+            var pathExtension = source.pathExtension
+            if type.map({ !writable.contains($0.identifier) }) ?? true {
+                type = .png
+                pathExtension = "png"
+            }
+            var destination = folder
+                .appendingPathComponent(stem ?? source.deletingPathExtension().lastPathComponent)
+                .appendingPathExtension(pathExtension)
+            if destination != source, FileManager.default.fileExists(atPath: destination.path) {
+                destination = availableURL(for: destination)
+            }
+            let data = try encoded(image, as: type ?? .png)
+            let staging = folder.appendingPathComponent(".\(destination.lastPathComponent).\(UUID().uuidString).saving")
+            try data.write(to: staging, options: .atomic)
+            do {
+                if trashingOriginal, FileManager.default.fileExists(atPath: source.path) {
+                    var trashed: NSURL?
+                    try FileManager.default.trashItem(at: source, resultingItemURL: &trashed)
+                } else if destination != source {
+                    try? FileManager.default.removeItem(at: source)
+                }
+                if FileManager.default.fileExists(atPath: destination.path) {
+                    _ = try FileManager.default.replaceItemAt(destination, withItemAt: staging)
+                } else {
+                    try FileManager.default.moveItem(at: staging, to: destination)
+                }
+            } catch {
+                try? FileManager.default.removeItem(at: staging)
+                throw error
+            }
+            return destination
+        }
+    }
+
+    /// `image` in the format of `type` (JPEGs at high quality).
+    private nonisolated static func encoded(_ image: CGImage, as type: UTType) throws -> Data {
+        guard type != .png else { return try pngData(image) }
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(data as CFMutableData, type.identifier as CFString, 1, nil) else {
+            return try pngData(image)
+        }
+        let options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.92]
+        CGImageDestinationAddImage(destination, image, options as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { throw StoreError.imageEncodingFailed }
+        return data as Data
     }
 
     /// A copy of a recording that isn't saved yet, in Downloads under `stem`.

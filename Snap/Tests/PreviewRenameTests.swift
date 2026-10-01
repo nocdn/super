@@ -56,11 +56,12 @@ private enum PreviewRenameTests {
             name: "capture.jgp", supportedExtensions: formats,
             onSubmit: { submittedName = $0 }, onCancel: { cancelled = true }
         )
-        let fieldFrame = CGRect(x: 36, y: 100, width: 180, height: 22)
-        view.position(in: fieldFrame)
-        precondition(view.textField.font?.pointSize == 12)
-        precondition(view.textField.frame.height == view.textField.intrinsicContentSize.height)
-        precondition(view.frame.minY + view.textField.frame.midY == fieldFrame.midY)
+        // Bare text, with only the popover's padding around it.
+        view.layout()
+        let textHeight = view.textField.intrinsicContentSize.height
+        precondition(view.bounds.size == CGSize(width: 284, height: textHeight + 24))
+        precondition(view.textField.font?.pointSize == NSFont.systemFontSize)
+        precondition(view.textField.frame == CGRect(x: 12, y: 12, width: 260, height: textHeight))
         let editor = NSTextView()
         editor.string = "chosen.jpg"
         _ = view.control(view.textField, textView: editor, doCommandBy: NSSelectorFromString("insertNewline:"))
@@ -79,6 +80,13 @@ private enum PreviewRenameTests {
         precondition(extensionIsRed())
         view.showError("Invalid file extension", highlightExtension: true)
         precondition(view.subviews.compactMap { $0 as? NSTextField }.filter { $0 !== view.textField }.allSatisfy(\.isHidden))
+        // A failed save shows a line beneath, growing the popover.
+        var sizes: [CGSize] = []
+        view.onSizeChange = { sizes.append($0) }
+        view.showError("Couldn't save capture", highlightExtension: false)
+        precondition(sizes.last.map { $0.height > textHeight + 24 } == true)
+        view.clearError()
+        precondition(sizes.last?.height == textHeight + 24)
         try await Task.sleep(for: .milliseconds(1_100))
         precondition(extensionIsRed())
         view.textField.stringValue = "capture.JPG"

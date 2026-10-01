@@ -13,6 +13,8 @@
 
 import AppKit
 import QuartzCore
+import Combine
+import SwiftUI
 
 // MARK: - Settings
 
@@ -269,6 +271,8 @@ struct CaptureViewerOptionItem {
     var isEnabled: (() -> Bool)? = nil
     /// Said in a small popover after a moment's hover.
     var explanation: String? = nil
+    /// Its key, shown quieter after the explanation.
+    var shortcut: String? = nil
 }
 
 enum CaptureViewerOptionRow {
@@ -352,7 +356,7 @@ final class CaptureViewerOptionsController: NSViewController {
                         tile.setAccessibilityHelp(explanation)
                         tile.onHoverChange = { [weak self, weak tile] hovered in
                             guard let self, let tile else { return }
-                            self.hint.hover(hovered ? (explanation, tile) : nil)
+                            self.hint.hover(hovered ? (explanation, item.shortcut, tile) : nil)
                         }
                     } else {
                         tile.toolTip = item.label
@@ -476,8 +480,9 @@ private final class CaptureViewerOptionHint {
         popover.animates = true
     }
 
-    /// The text and tile under the pointer, or `nil` once it leaves.
-    func hover(_ target: (text: String, tile: NSView)?) {
+    /// The text (and key) for the tile under the pointer, or `nil` once
+    /// it leaves. The key is quieter, as on the tool keys' names.
+    func hover(_ target: (text: String, shortcut: String?, tile: NSView)?) {
         pending?.cancel()
         pending = nil
         guard let target else {
@@ -487,7 +492,12 @@ private final class CaptureViewerOptionHint {
         let show = DispatchWorkItem { [weak self, weak tile = target.tile] in
             guard let self, let tile, tile.window != nil else { return }
             self.pending = nil
-            self.label.stringValue = target.text
+            let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+            let text = NSMutableAttributedString(string: target.text, attributes: [.font: font, .foregroundColor: NSColor.labelColor])
+            if let shortcut = target.shortcut {
+                text.append(NSAttributedString(string: "  " + shortcut, attributes: [.font: font, .foregroundColor: NSColor.secondaryLabelColor]))
+            }
+            self.label.attributedStringValue = text
             self.popover.contentViewController?.preferredContentSize = self.popover.contentViewController?.view.fittingSize ?? .zero
             self.popover.show(relativeTo: tile.bounds, of: tile, preferredEdge: .maxY)
         }
@@ -610,7 +620,8 @@ extension CaptureViewerOptionsController {
                     isSelected: { false },
                     select: useLast,
                     isEnabled: canUseLast,
-                    explanation: "Applies the last crop you saved"
+                    explanation: "Applies the last crop you saved",
+                    shortcut: "L"
                 ),
             ]),
             .tiles([
@@ -810,7 +821,13 @@ final class CaptureViewerOptionTile: NSView {
     var onPress: (() -> Void)?
     /// The pointer came onto the tile or left it, enabled or not.
     var onHoverChange: ((Bool) -> Void)?
+    /// A live label in place of the glyph (text or an icon that animates
+    /// as it changes), coloured, pressed in and faded with the tile.
+    private var label: CaptureViewerTileLabel?
     private let cornerRadius: CGFloat
+    /// Different rounding at its leading and trailing ends, for tiles
+    /// joined side by side; `nil` rounds all four corners alike.
+    private let cornerRadii: (leading: CGFloat, trailing: CGFloat)?
     private var makeGlyph: (NSColor, CGFloat) -> CGImage?
     /// Holds the fill and glyph so the press-in scales about the centre
     /// without touching the view's own backing layer.
@@ -828,10 +845,12 @@ final class CaptureViewerOptionTile: NSView {
     init(
         accessibilityLabel: String,
         cornerRadius: CGFloat = 8,
+        cornerRadii: (leading: CGFloat, trailing: CGFloat)? = nil,
         makeGlyph: @escaping (NSColor, CGFloat) -> CGImage?
     ) {
         self.makeGlyph = makeGlyph
         self.cornerRadius = cornerRadius
+        self.cornerRadii = cornerRadii
         super.init(frame: .zero)
         wantsLayer = true
         contentLayer.addSublayer(fillLayer)
@@ -851,19 +870,40 @@ final class CaptureViewerOptionTile: NSView {
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    /// Shows `content` (SwiftUI, reading `model`) instead of a glyph.
+    func setLabel<Content: View>(_ model: CaptureViewerTileLabelModel, @ViewBuilder content: () -> Content) {
+        let label = CaptureViewerTileLabel(model: model, content: content())
+        self.label?.view.removeFromSuperview()
+        self.label = label
+        addSubview(label.view)
+        makeGlyph = { _, _ in nil }
+        needsLayout = true
+        refreshAppearance()
+    }
+
     override func layout() {
         super.layout()
+        label?.view.frame = bounds
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         contentLayer.bounds = bounds
         contentLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
         fillLayer.frame = bounds
-        fillLayer.path = CGPath(
-            roundedRect: bounds,
-            cornerWidth: min(cornerRadius, bounds.height / 2),
-            cornerHeight: min(cornerRadius, bounds.height / 2),
-            transform: nil
-        )
+        if let cornerRadii {
+            fillLayer.path = captureViewerRoundedPath(bounds, radii: CaptureViewerLayout.CornerRadii(
+                topLeft: cornerRadii.leading,
+                topRight: cornerRadii.trailing,
+                bottomRight: cornerRadii.trailing,
+                bottomLeft: cornerRadii.leading
+            ))
+        } else {
+            fillLayer.path = CGPath(
+                roundedRect: bounds,
+                cornerWidth: min(cornerRadius, bounds.height / 2),
+                cornerHeight: min(cornerRadius, bounds.height / 2),
+                transform: nil
+            )
+        }
         glyphLayer.frame = bounds
         CATransaction.commit()
     }
@@ -941,6 +981,15 @@ final class CaptureViewerOptionTile: NSView {
         applyState(duration: animated ? 0.2 : nil)
     }
 
+    /// Hovered only if the pointer really is on it now (after the tile
+    /// moved under, or out from under, a still pointer).
+    func refreshHover() {
+        guard let window else { return }
+        let inside = bounds.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil))
+        setHovered(inside)
+        if !inside { setHeld(false) }
+    }
+
     private func setHovered(_ hovered: Bool) {
         guard isHovered != hovered, isEnabled || !hovered else { return }
         isHovered = hovered
@@ -979,6 +1028,16 @@ final class CaptureViewerOptionTile: NSView {
         contentLayer.transform = CATransform3DMakeScale(scale, scale, 1)
         contentLayer.opacity = isEnabled ? 1 : 0.3
         CATransaction.commit()
+        if let label {
+            let model = label.model
+            let color = Color(nsColor: isSelected ? palette.selectedGlyph : palette.glyph)
+            let pressed = isHeld && !reduceMotion
+            withAnimation(.easeOut(duration: duration ?? 0)) {
+                model.color = color
+                model.scale = pressed ? Self.heldScale : 1
+                model.opacity = isEnabled ? 1 : 0.3
+            }
+        }
     }
 }
 
@@ -1239,5 +1298,106 @@ enum CaptureViewerOptionGlyphs {
         draw()
         NSGraphicsContext.restoreGraphicsState()
         return rep.cgImage
+    }
+}
+
+// MARK: - Live tile labels
+
+/// What a tile's live label reads to look like the tile around it.
+@MainActor
+final class CaptureViewerTileLabelModel: ObservableObject {
+    @Published var color = Color.accentColor
+    @Published var scale: CGFloat = 1
+    @Published var opacity: Double = 1
+    /// What it says, or which of its states it shows.
+    @Published var text: String
+    @Published var isOn = false
+
+    init(text: String = "") {
+        self.text = text
+    }
+}
+
+@MainActor
+private final class CaptureViewerTileLabel {
+    let model: CaptureViewerTileLabelModel
+    let view: NSView
+
+    init<Content: View>(model: CaptureViewerTileLabelModel, content: Content) {
+        self.model = model
+        let hosting = CaptureViewerPassThroughHostingView(rootView: CaptureViewerTileLabelBody(model: model, content: content))
+        hosting.safeAreaRegions = []
+        view = hosting
+    }
+}
+
+private struct CaptureViewerTileLabelBody<Content: View>: View {
+    @ObservedObject var model: CaptureViewerTileLabelModel
+    let content: Content
+
+    var body: some View {
+        content
+            .foregroundStyle(model.color)
+            .scaleEffect(model.scale)
+            .opacity(model.opacity)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // The tiles sit in the top bar, whose height SwiftUI would
+            // otherwise keep clear, pushing the label out below its tile.
+            .ignoresSafeArea()
+    }
+}
+
+/// Clicks go to the tile underneath.
+private final class CaptureViewerPassThroughHostingView<Content: View>: NSHostingView<Content> {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// Save's words, rolling from one to the next like changing numbers.
+struct CaptureViewerSaveLabel: View {
+    @ObservedObject var model: CaptureViewerTileLabelModel
+
+    var body: some View {
+        Text(model.text)
+            .font(.system(size: NSFont.systemFontSize))
+            .contentTransition(.numericText())
+            .animation(.snappy(duration: 0.3), value: model.text)
+    }
+}
+
+/// The copy icon, swapping to a tick (and back) the way the corner
+/// preview's play and pause icons swap: shrinking away blurred as the
+/// other grows in.
+struct CaptureViewerCopyLabel: View {
+    @ObservedObject var model: CaptureViewerTileLabelModel
+
+    var body: some View {
+        ZStack {
+            if model.isOn {
+                Image(systemName: "checkmark")
+                    .transition(.captureViewerIconSwap)
+            } else {
+                Image(systemName: "doc.on.doc")
+                    .transition(.captureViewerIconSwap)
+            }
+        }
+        .font(.system(size: 11, weight: .medium))
+        .animation(.spring(duration: MotionSpec.videoPlaybackIcon, bounce: 0), value: model.isOn)
+    }
+}
+
+private struct CaptureViewerIconSwap: ViewModifier {
+    let isVisible: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(isVisible ? 1 : 0)
+            .scaleEffect(isVisible ? 1 : 0.25)
+            .blur(radius: isVisible ? 0 : 4)
+    }
+}
+
+private extension AnyTransition {
+    static var captureViewerIconSwap: AnyTransition {
+        .modifier(active: CaptureViewerIconSwap(isVisible: false), identity: CaptureViewerIconSwap(isVisible: true))
     }
 }

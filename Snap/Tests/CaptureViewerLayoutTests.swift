@@ -340,6 +340,14 @@ private enum CaptureViewerLayoutTests {
         precondition(track.x(for: 4, in: 1) == 73 && track.time(for: 103, in: 1) == 7)
         precondition(track.segmentIndex(at: 60) == 0 && track.segmentIndex(at: 65) == 1)
 
+        let locked = CaptureViewerCropGeometry.axisLocked(CGPoint(x: 2, y: -6), axis: nil, distance: 4)
+        precondition(locked.axis == false && locked.delta == CGPoint(x: 0, y: -6))
+        precondition(CaptureViewerCropGeometry.axisLocked(CGPoint(x: 30, y: 1), axis: false, distance: 4).delta == CGPoint(x: 0, y: 1))
+        precondition(CaptureViewerCropGeometry.axisLocked(CGPoint(x: 1, y: 1), axis: nil, distance: 4).axis == nil)
+        let near = CaptureViewerCropGeometry.snappedToMiddle(CGRect(x: 0.27, y: 0.1, width: 0.5, height: 0.2), reach: CGSize(width: 0.03, height: 0.03), axes: (true, true))
+        precondition(near.x && !near.y && near.rect.minX == 0.25 && near.rect.minY == 0.1)
+        precondition(!CaptureViewerCropGeometry.snappedToMiddle(near.rect.offsetBy(dx: 0.01, dy: 0), reach: CGSize(width: 0.03, height: 0.03), axes: (false, true)).x)
+
         print("Capture viewer layout tests passed")
     }
 }

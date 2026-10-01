@@ -1,16 +1,26 @@
 import AppKit
 import QuartzCore
 
-/// A native field editor above the thumbnail's interaction surface.
+/// The name field in the rename popover that comes out of a preview's save
+/// button: bare text, the popover's padding its only frame, with a quiet
+/// line beneath for a save that went wrong. Return saves; Escape dismisses.
 @MainActor
 final class PreviewRenameView: NSView, NSTextFieldDelegate {
+    static let padding: CGFloat = 12
+    static let fieldWidth: CGFloat = 260
+    private static let errorGap: CGFloat = 6
+    private static let errorHeight: CGFloat = 14
+
     let textField = NSTextField(string: "")
     private let errorLabel = NSTextField(labelWithString: "")
     private var errorTask: Task<Void, Never>?
     private let supportedExtensions: Set<String>
     private let onSubmit: (String) -> Void
     private let onCancel: () -> Void
-    private let errorHeight: CGFloat = 18
+    /// Whether the name has been changed since the field opened.
+    private(set) var hasEdited = false
+    /// The popover's size changed (the error line shows or goes).
+    var onSizeChange: ((CGSize) -> Void)?
 
     init(
         name: String,
@@ -22,7 +32,6 @@ final class PreviewRenameView: NSView, NSTextFieldDelegate {
         self.onSubmit = onSubmit
         self.onCancel = onCancel
         super.init(frame: .zero)
-        wantsLayer = true
         textField.stringValue = name
         textField.delegate = self
         textField.isEditable = true
@@ -31,43 +40,40 @@ final class PreviewRenameView: NSView, NSTextFieldDelegate {
         textField.isBezeled = false
         textField.drawsBackground = false
         textField.focusRingType = .none
-        textField.font = .systemFont(ofSize: 12)
-        textField.textColor = MeasurementPillLayout.labelColor
+        textField.font = .systemFont(ofSize: NSFont.systemFontSize)
+        textField.textColor = .labelColor
         textField.allowsEditingTextAttributes = true
         textField.usesSingleLineMode = true
         textField.lineBreakMode = .byTruncatingTail
         textField.cell?.isScrollable = true
-        textField.wantsLayer = true
-        textField.layer?.masksToBounds = true
         textField.setAccessibilityLabel("Capture file name")
         addSubview(textField)
-        errorLabel.font = .systemFont(ofSize: 10)
+        errorLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         errorLabel.textColor = .systemRed
         errorLabel.lineBreakMode = .byTruncatingTail
         errorLabel.isHidden = true
         addSubview(errorLabel)
         applyTextColor()
+        setFrameSize(size(showingError: false))
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func position(in fieldFrame: CGRect) {
-        frame = CGRect(x: fieldFrame.minX, y: fieldFrame.minY - errorHeight,
-                       width: fieldFrame.width, height: fieldFrame.height + errorHeight)
-        // Use the native cell height so its line box is centered, rather than
-        // top-aligned inside an oversized, hard-coded text field.
-        let textHeight = textField.intrinsicContentSize.height
-        textField.frame = CGRect(x: 7, y: errorHeight + (fieldFrame.height - textHeight) / 2,
-                                width: max(0, fieldFrame.width - 14), height: textHeight)
-        errorLabel.frame = CGRect(x: 0, y: 0, width: fieldFrame.width, height: 14)
-        needsDisplay = true
+    /// The field's own line height, padded, and the error line if shown.
+    private func size(showingError: Bool) -> CGSize {
+        CGSize(
+            width: Self.fieldWidth + Self.padding * 2,
+            height: textField.intrinsicContentSize.height + Self.padding * 2
+                + (showingError ? Self.errorGap + Self.errorHeight : 0)
+        )
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        PillChrome.drawPreviewChrome(in: CGRect(
-            x: 0, y: errorHeight, width: bounds.width, height: bounds.height - errorHeight
-        ))
+    override func layout() {
+        super.layout()
+        let textHeight = textField.intrinsicContentSize.height
+        textField.frame = CGRect(x: Self.padding, y: bounds.height - Self.padding - textHeight, width: Self.fieldWidth, height: textHeight)
+        errorLabel.frame = CGRect(x: Self.padding, y: Self.padding - 2, width: Self.fieldWidth, height: Self.errorHeight + 2)
     }
 
     func focus() {
@@ -82,14 +88,6 @@ final class PreviewRenameView: NSView, NSTextFieldDelegate {
         editor.scrollRangeToVisible(editor.selectedRange())
     }
 
-    func setVisible(_ visible: Bool, completion: (() -> Void)? = nil) {
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = ScreenshotFeedbackStyle.previewControlFadeDuration
-            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            animator().alphaValue = visible ? 1 : 0
-        } completionHandler: { completion?() }
-    }
-
     func setSaving(_ saving: Bool) {
         if saving {
             // End the scrolling field editor before switching to display mode.
@@ -101,6 +99,7 @@ final class PreviewRenameView: NSView, NSTextFieldDelegate {
         }
         textField.cell?.isScrollable = !saving
         textField.isEditable = !saving
+        textField.alphaValue = saving ? 0.5 : 1
         applyTextColor()
         textField.needsDisplay = true
     }
@@ -110,12 +109,12 @@ final class PreviewRenameView: NSView, NSTextFieldDelegate {
         NSAccessibility.post(element: textField, notification: .announcementRequested,
                              userInfo: [.announcement: message, .priority: NSAccessibilityPriorityLevel.high.rawValue])
         // Extension validity is shown only in the text itself, continuously.
-        // Keep the caption for unrelated failures such as a failed save.
+        // Keep the line beneath for other failures such as a failed save.
         guard !highlightExtension else { return }
         errorLabel.stringValue = message
-        errorLabel.isHidden = false
+        setErrorVisible(true)
         errorTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.sleep(for: .seconds(2))
             guard !Task.isCancelled else { return }
             self?.clearError()
         }
@@ -124,11 +123,20 @@ final class PreviewRenameView: NSView, NSTextFieldDelegate {
     func clearError() {
         errorTask?.cancel()
         errorTask = nil
-        errorLabel.isHidden = true
+        setErrorVisible(false)
         applyTextColor()
     }
 
-    func controlTextDidChange(_ notification: Notification) { clearError() }
+    private func setErrorVisible(_ visible: Bool) {
+        guard errorLabel.isHidden == visible else { return }
+        errorLabel.isHidden = !visible
+        onSizeChange?(size(showingError: visible))
+    }
+
+    func controlTextDidChange(_ notification: Notification) {
+        hasEdited = true
+        clearError()
+    }
 
     func controlTextDidBeginEditing(_ notification: Notification) { applyTextColor() }
 
@@ -150,7 +158,7 @@ final class PreviewRenameView: NSView, NSTextFieldDelegate {
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = textField.isEditable ? .byClipping : .byTruncatingTail
         let attributes: [NSAttributedString.Key: Any] = [
-            .font: textField.font!, .foregroundColor: MeasurementPillLayout.labelColor,
+            .font: textField.font!, .foregroundColor: NSColor.labelColor,
             .paragraphStyle: paragraph,
         ]
         let attributed = NSMutableAttributedString(string: string, attributes: attributes)

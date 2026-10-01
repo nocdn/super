@@ -180,6 +180,18 @@ final class ScreenshotPreviewController {
         refreshQuickLookHotKey()
     }
 
+    /// Every capture in the corner previews, opened in the editor as tabs
+    /// of one window in the order they were taken, the newest showing.
+    @discardableResult
+    func openAllInViewer() -> Bool {
+        guard !isRenamingPreview else { return false }
+        let openings = items.compactMap { $0.controller.viewerOpening() }
+        guard !openings.isEmpty else { return false }
+        CaptureViewerWindowController.open(openings)
+        SnapLog.info(.capture, "\(openings.count) preview item(s) opened in viewer")
+        return true
+    }
+
     func captureFileMoved(from source: URL, to destination: URL) {
         // Update only a clipboard that still points at this exact capture.
         let pasteboard = NSPasteboard.general
@@ -1209,6 +1221,8 @@ private final class ScreenshotPreviewItemController {
     private var fileDragImage: CGImage?
     private var cachedFileDragURL: URL?
     private var isFileDragVisualActive = false
+    /// On its way into the editor: frozen, and not to be opened again.
+    private var isOpeningInViewer = false
     private(set) var isRenaming = false
     private var isSavingRename = false
     private var renameSaveTask: Task<Void, Never>?
@@ -3059,16 +3073,41 @@ private final class ScreenshotPreviewItemController {
         previewWindow: ScreenshotPreviewWindow,
         presentationID: Int
     ) {
+        guard let opening = viewerOpening(action, previewWindow: previewWindow, presentationID: presentationID) else { return }
+        CaptureViewerWindowController.open(
+            opening.media,
+            from: opening.sourceFrame,
+            sourceCornerRadius: opening.sourceCornerRadius,
+            sourceTintOpacity: opening.sourceTintOpacity,
+            on: opening.screen,
+            hideSource: opening.hideSource
+        )
+        SnapLog.info(.capture, "preview item opened in viewer")
+    }
+
+    /// The capture on show, ready to open in the editor (its thumbnail
+    /// frozen for the flight), or `nil` if there's nothing to open yet.
+    func viewerOpening() -> CaptureViewerWindowController.Opening? {
+        guard let window, let previewAction else { return nil }
+        return viewerOpening(previewAction, previewWindow: window, presentationID: presentationID)
+    }
+
+    private func viewerOpening(
+        _ action: PreviewAction,
+        previewWindow: ScreenshotPreviewWindow,
+        presentationID: Int
+    ) -> CaptureViewerWindowController.Opening? {
         guard self.presentationID == presentationID,
               window === previewWindow,
-              !isFileDragVisualActive else { return }
+              !isOpeningInViewer,
+              !isFileDragVisualActive else { return nil }
 
         let media: CaptureViewerMedia
         switch action {
         case .image(let image, let fileNameStem):
             media = .image(image, title: fileNameStem, fileURL: savedFileURL)
         case .video(let videoURL):
-            guard let firstFrame = fileDragImage else { return }
+            guard let firstFrame = fileDragImage else { return nil }
             media = videoURL.pathExtension.lowercased() == RecordingFormat.gif.rawValue
                 ? .animatedImage(videoURL, firstFrame: firstFrame)
                 : .video(videoURL, firstFrame: firstFrame)
@@ -3078,9 +3117,10 @@ private final class ScreenshotPreviewItemController {
         guard let screen = previewMotionScreen
             ?? previewWindow.screen
             ?? ScreenGeometry.screen(for: sourceFrame)
-            ?? NSScreen.main else { return }
+            ?? NSScreen.main else { return nil }
 
         // Freeze the thumbnail where it is; the viewer flies out of this frame.
+        isOpeningInViewer = true
         dismissalTask?.cancel()
         dismissalTask = nil
         stopPreviewMotion()
@@ -3091,19 +3131,18 @@ private final class ScreenshotPreviewItemController {
         CaptureViewerWindowController.onFileMoved = { source, destination in
             ScreenshotPreviewController.shared.captureFileMoved(from: source, to: destination)
         }
-        CaptureViewerWindowController.open(
-            media,
-            from: sourceFrame,
+        return CaptureViewerWindowController.Opening(
+            media: media,
+            sourceFrame: sourceFrame,
             sourceCornerRadius: ScreenshotFeedbackStyle.cornerRadius(for: sourceFrame.size),
             sourceTintOpacity: isHoveringPreview
                 ? ScreenshotFeedbackStyle.previewHoverTintOpacity
                 : 0,
-            on: screen
+            screen: screen
         ) { [weak self, weak previewWindow] in
             guard let self, let previewWindow else { return }
             self.dismiss(previewWindow, presentationID: presentationID)
         }
-        SnapLog.info(.capture, "preview item opened in viewer")
     }
 
     /// Always opens the capture in Apple Preview (menu: "Open in Preview").
@@ -3377,13 +3416,18 @@ private enum PreviewDismissalEdge {
 }
 
 @MainActor
-private final class ScreenshotThumbnailInteractionWindow: NSPanel {
+private final class ScreenshotThumbnailInteractionWindow: NSPanel, NSPopoverDelegate {
     private var renameView: PreviewRenameView?
-    private var renameLayout: CGRect?
-    private weak var previousKeyWindow: NSWindow?
+    private var renamePopover: NSPopover?
+    /// Where the rename popover comes out of: the save button, or the
+    /// thumbnail's top edge when it's too small for its buttons.
+    private var renameAnchor = CGRect.zero
+    private var renameObservers: [NSObjectProtocol] = []
+    /// Snap is active for typing the name, and gives focus back after.
+    private var renameFocusRestoration: ApplicationFocusRestoration?
     private var onRenameCancel: (() -> Void)?
 
-    var canShowRename: Bool { renameLayout != nil }
+    var canShowRename: Bool { contentView != nil }
 
     init(
         frame: CGRect,
@@ -3411,7 +3455,6 @@ private final class ScreenshotThumbnailInteractionWindow: NSPanel {
             defer: false
         )
 
-        renameLayout = chromeLayout.renameField
         contentView = ScreenshotThumbnailClickView(
             frame: CGRect(origin: .zero, size: frame.size),
             chromeLayout: chromeLayout,
@@ -3436,47 +3479,98 @@ private final class ScreenshotThumbnailInteractionWindow: NSPanel {
         policy.floatingPanel = true
         policy.acceptsMouseMovedEvents = true
         WindowConfiguration.apply(policy, to: self)
+        renameAnchor = Self.renameAnchor(in: chromeLayout, size: frame.size)
     }
 
-    override var canBecomeKey: Bool { renameView != nil }
+    // The rename popover's own window takes the keys, not this panel.
+    override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
+    private static func renameAnchor(in layout: PreviewChromeLayout, size: CGSize) -> CGRect {
+        layout.downloadButton ?? CGRect(x: size.width / 2 - 1, y: size.height - 2, width: 2, height: 2)
+    }
+
+    /// A native popover with the name field comes out of the save button,
+    /// like the viewer's tool options. Snap becomes active while it's up so
+    /// the field gets the keys; clicking away to another app dismisses it.
     func beginRename(
         name: String,
         supportedExtensions: Set<String>,
         onSubmit: @escaping (String) -> Void,
         onCancel: @escaping () -> Void
     ) {
-        guard let renameLayout, let contentView else { return }
+        guard renameView == nil, let contentView else { return }
         let view = PreviewRenameView(
             name: name, supportedExtensions: supportedExtensions,
             onSubmit: onSubmit, onCancel: onCancel
         )
-        view.position(in: renameLayout)
-        view.alphaValue = 0
+        let controller = NSViewController()
+        controller.view = view
+        let popover = NSPopover()
+        popover.contentViewController = controller
+        popover.contentSize = view.frame.size
+        popover.behavior = .applicationDefined
+        popover.animates = true
+        popover.delegate = self
+        view.onSizeChange = { [weak popover] size in popover?.contentSize = size }
         renameView = view
+        renamePopover = popover
         onRenameCancel = onCancel
-        contentView.addSubview(view)
         (contentView as? ScreenshotThumbnailClickView)?.isRenaming = true
-        previousKeyWindow = NSApp.keyWindow
-        makeKey()
-        view.focus()
-        view.setVisible(true)
+
+        renameFocusRestoration = ApplicationFocusRestoration.capture()
+        popover.show(relativeTo: renameAnchor, of: contentView, preferredEdge: .maxY)
+        if let popoverWindow = view.window {
+            // Above the previews, and kept out of captures as they are.
+            popoverWindow.level = level
+            popoverWindow.sharingType = .none
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        focusRename()
+        let center = NotificationCenter.default
+        renameObservers = [
+            // Activation can hand the keys to another window; take them back.
+            center.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.focusRename() }
+            },
+            // Off to another app: the name isn't wanted after all.
+            center.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.onRenameCancel?() }
+            },
+        ]
+    }
+
+    /// The field takes the keys with the name (not its extension) chosen,
+    /// ready to type over. Its showing and Snap's activation can each reset
+    /// the choice, so it's made again after both, until typing starts.
+    private func focusRename() {
+        guard let view = renameView, let popoverWindow = view.window else { return }
+        popoverWindow.makeKey()
+        if !view.hasEdited || (popoverWindow.firstResponder as? NSTextView)?.delegate !== view.textField {
+            view.focus()
+        }
+    }
+
+    func popoverDidShow(_ notification: Notification) {
+        guard (notification.object as? NSPopover) === renamePopover else { return }
+        focusRename()
     }
 
     func endRename() {
         guard let view = renameView else { return }
+        renameObservers.forEach(NotificationCenter.default.removeObserver)
+        renameObservers = []
         view.clearError()
-        makeFirstResponder(nil)
+        view.onSizeChange = nil
         renameView = nil
         onRenameCancel = nil
         (contentView as? ScreenshotThumbnailClickView)?.isRenaming = false
-        view.setVisible(false) { [weak view] in view?.removeFromSuperview() }
-        if isKeyWindow {
-            resignKey()
-            previousKeyWindow?.makeKey()
-        }
-        previousKeyWindow = nil
+        view.window?.makeFirstResponder(nil)
+        renamePopover?.close()
+        renamePopover = nil
+        // Back to the app that was in front before R.
+        renameFocusRestoration?.restore()
+        renameFocusRestoration = nil
     }
 
     func showRenameError(_ message: String, highlightExtension: Bool) {
@@ -3486,11 +3580,6 @@ private final class ScreenshotThumbnailInteractionWindow: NSPanel {
     func setRenameSaving(_ saving: Bool) { renameView?.setSaving(saving) }
 
     override func cancelOperation(_ sender: Any?) { onRenameCancel?() }
-
-    override func resignKey() {
-        super.resignKey()
-        onRenameCancel?()
-    }
 
     func setDownloadEnabled(_ enabled: Bool) {
         (contentView as? ScreenshotThumbnailClickView)?.setDownloadEnabled(enabled)
@@ -3505,8 +3594,8 @@ private final class ScreenshotThumbnailInteractionWindow: NSPanel {
     }
 
     func updateChromeLayout(_ layout: PreviewChromeLayout) {
-        renameLayout = layout.renameField
-        if let renameLayout { renameView?.position(in: renameLayout) }
+        renameAnchor = Self.renameAnchor(in: layout, size: frame.size)
+        renamePopover?.positioningRect = renameAnchor
         (contentView as? ScreenshotThumbnailClickView)?.updateChromeLayout(layout)
     }
 

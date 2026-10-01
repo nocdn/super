@@ -980,6 +980,7 @@ final class CaptureViewerToolbarView: NSView {
         optionsPopover = nil
     }
 
+
     /// Closes the options and hover popovers at once, with no fade. A
     /// popover is a child of the viewer window, and while one is fading out
     /// the window server holds the viewer at its old frame, so this has to

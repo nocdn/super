@@ -14,6 +14,7 @@ import AVFoundation
 import AVKit
 import ImageIO
 import QuartzCore
+import SwiftUI
 import UniformTypeIdentifiers
 
 enum CaptureViewerMedia {
@@ -125,6 +126,31 @@ enum CaptureViewerMedia {
     }
 }
 
+/// One capture in a viewer window: its editor, and what the top bar says
+/// about it.
+@MainActor
+private final class CaptureViewerTab {
+    let id = UUID()
+    let media: CaptureViewerMedia
+    let tools: [CaptureViewerTool]
+    let viewerView: CaptureViewerContentView
+    var cropRect = CaptureViewerCropGeometry.full
+    var duration: TimeInterval?
+    /// Where its file is now: a rename or a saved trim can move it.
+    var currentFileURL: URL?
+    /// How big its media showed when it was last in front.
+    var mediaAreaSize: CGSize?
+
+    init(media: CaptureViewerMedia, tools: [CaptureViewerTool], viewerView: CaptureViewerContentView) {
+        self.media = media
+        self.tools = tools
+        self.viewerView = viewerView
+    }
+
+    var title: String { currentFileURL?.deletingPathExtension().lastPathComponent ?? media.title }
+    var fileURL: URL? { currentFileURL ?? media.fileURL }
+}
+
 @MainActor
 final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
     private static var openControllers: [CaptureViewerWindowController] = []
@@ -140,6 +166,11 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
         on screen: NSScreen,
         hideSource: @escaping () -> Void
     ) {
+        // A viewer already open takes it as a new tab, flying in there.
+        if let open = frontmostController {
+            open.addTab(media, flyingFrom: (sourceFrame, sourceCornerRadius, sourceTintOpacity, hideSource))
+            return
+        }
         let controller = CaptureViewerWindowController(media: media, screen: screen)
         openControllers.append(controller)
         controller.present(
@@ -150,33 +181,99 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
         )
     }
 
+    /// A capture to open from its corner preview: what it is, where its
+    /// thumbnail is (global coordinates), and how to hide the thumbnail
+    /// once the flight covers it.
+    struct Opening {
+        let media: CaptureViewerMedia
+        let sourceFrame: CGRect
+        let sourceCornerRadius: CGFloat
+        let sourceTintOpacity: Float
+        let screen: NSScreen
+        let hideSource: () -> Void
+    }
+
+    /// Several captures at once (oldest first), each in its own tab of one
+    /// window: the newest flies in from its thumbnail and shows, the others
+    /// wait in the tabs before it. Every thumbnail goes as the flight starts.
+    static func open(_ openings: [Opening]) {
+        guard let newest = openings.last else { return }
+        let others = openings.dropLast()
+        let hideAll = {
+            others.forEach { $0.hideSource() }
+            newest.hideSource()
+        }
+        if let open = frontmostController {
+            for opening in others {
+                open.addTab(opening.media, flyingFrom: nil)
+            }
+            open.addTab(newest.media, flyingFrom: (newest.sourceFrame, newest.sourceCornerRadius, newest.sourceTintOpacity, hideAll))
+            return
+        }
+        let controller = CaptureViewerWindowController(media: newest.media, screen: newest.screen)
+        openControllers.append(controller)
+        controller.insertTabsBeforeFirst(others.map(\.media))
+        controller.present(
+            from: newest.sourceFrame,
+            sourceCornerRadius: newest.sourceCornerRadius,
+            sourceTintOpacity: newest.sourceTintOpacity,
+            hideSource: hideAll
+        )
+    }
+
     /// Opens a photo or video file (from Finder's Markup item) in a plain
     /// window, as other apps open documents; one already open comes forward.
     static func open(file url: URL) async {
         let url = url.standardizedFileURL
-        if let open = openControllers.first(where: { $0.currentFileURL?.standardizedFileURL == url || ($0.currentFileURL == nil && $0.media.fileURL?.standardizedFileURL == url) }) {
-            open.window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            return
+        for controller in openControllers {
+            if let tab = controller.tabs.first(where: { $0.fileURL?.standardizedFileURL == url }) {
+                controller.select(tab, animated: true)
+                controller.window.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+                return
+            }
         }
         guard let media = await CaptureViewerMedia(file: url) else {
             SnapLog.error(.capture, "markup: couldn't open \(url.lastPathComponent)")
             NSSound.beep()
             return
         }
+        if let open = frontmostController {
+            open.addTab(media, flyingFrom: nil, isFile: true)
+            return
+        }
         let mouse = NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main else { return }
         let controller = CaptureViewerWindowController(media: media, screen: screen)
         openControllers.append(controller)
+        controller.selectedTab.viewerView.markNeverCopied()
         controller.presentPlainly()
     }
 
-    private let media: CaptureViewerMedia
-    private let tools: [CaptureViewerTool]
+    /// The viewer most recently in front, which new captures join as tabs.
+    private static var frontmostController: CaptureViewerWindowController? {
+        let visible = openControllers.filter { $0.window.isVisible && !$0.isClosing }
+        let ordered = NSApp.orderedWindows
+        return visible.min { a, b in
+            (ordered.firstIndex(of: a.window) ?? .max) < (ordered.firstIndex(of: b.window) ?? .max)
+        }
+    }
+
+    /// Something a viewer shows: a capture with its own editor, file and
+    /// undo history. A window holds one or more, as tabs.
+    private var tabs: [CaptureViewerTab]
+    private var selectedTab: CaptureViewerTab
+    private let tabBar = CaptureViewerTabBarView()
+    private var isClosing = false
+    private let scale: CGFloat
+    private var media: CaptureViewerMedia { selectedTab.media }
+    private var tools: [CaptureViewerTool] { selectedTab.tools }
+    private var viewerView: CaptureViewerContentView { selectedTab.viewerView }
+    private var layout: CaptureViewerLayout { selectedTab.viewerView.viewerLayout }
     private let screen: NSScreen
     private let window: CaptureViewerWindow
-    private let viewerView: CaptureViewerContentView
-    private let layout: CaptureViewerLayout
+    /// The capture flying into a new tab, and the media it lands on.
+    private var tabFlight: (window: NSWindow, tab: CaptureViewerTab)?
     private var transitionWindow: CaptureViewerTransitionWindow?
     private var pendingHideSource: (() -> Void)?
     private var focusRestoration: ApplicationFocusRestoration?
@@ -184,21 +281,30 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
     private var handoffLink: CADisplayLink?
     private var handoffStart: CFTimeInterval = 0
     private var handoffDuration: CFTimeInterval = 0
-    /// The applied crop and the media's length, for the top bar's details.
-    private var cropRect = CaptureViewerCropGeometry.full
-    private var duration: TimeInterval?
-    /// Where the file is now: a rename or a saved trim can move it (to
-    /// Downloads, when it wasn't saved yet).
-    private var currentFileURL: URL?
+    /// The showing tab's applied crop and length, for the top bar's
+    /// details, and where its file is now.
+    private var cropRect: CGRect {
+        get { selectedTab.cropRect }
+        set { selectedTab.cropRect = newValue }
+    }
+    private var duration: TimeInterval? {
+        get { selectedTab.duration }
+        set { selectedTab.duration = newValue }
+    }
+    private var currentFileURL: URL? {
+        get { selectedTab.currentFileURL }
+        set { selectedTab.currentFileURL = newValue }
+    }
+    /// Copies a cropped part of a capture as a new capture: the flash and
+    /// the flight into a corner preview, as if that area had been captured.
+    /// `sourceFrame` is where it is on screen; `title` names what it's from.
+    static var onCapture: ((_ image: CGImage, _ sourceFrame: CGRect, _ title: String) -> Void)?
     /// Keeps a clipboard that holds a capture's file pointing at it once
     /// the viewer renames it.
     static var onFileMoved: ((_ from: URL, _ to: URL) -> Void)?
 
     private init(media: CaptureViewerMedia, screen: NSScreen) {
-        self.media = media
         self.screen = screen
-        let hasAudio = media.hasAudio
-        tools = media.tools(hasAudio: hasAudio)
 
         let window = CaptureViewerWindow(
             contentRect: CGRect(x: 0, y: 0, width: 400, height: 300),
@@ -219,23 +325,13 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
         window.toolbar = toolbar
         window.toolbarStyle = .unified
         let scale = max(1, screen.backingScaleFactor)
-        let poster = media.posterImage
-        let layout = CaptureViewerLayout(
-            windowCornerRadius: window.systemCornerRadius,
-            titlebarHeight: max(0, window.frame.height - window.contentLayoutRect.height),
-            naturalMediaSize: CGSize(
-                width: CGFloat(poster.width) / scale,
-                height: CGFloat(poster.height) / scale
-            ),
-            timelineHeight: media.isVideo
-                ? (hasAudio ? CaptureViewerLayout.timelineRowHeightWithAudio : CaptureViewerLayout.timelineRowHeight)
-                : 0,
-            // A video's rows swap, so the window fits the longest.
-            toolCount: media.isVideo ? CaptureViewerTool.mostTools : tools.count
-        )
+        self.scale = scale
         self.window = window
-        self.layout = layout
-        viewerView = CaptureViewerContentView(media: media, layout: layout, tools: tools, hasAudio: hasAudio, scale: scale)
+        let tab = Self.makeTab(media, in: window, scale: scale)
+        tabs = [tab]
+        selectedTab = tab
+        let layout = tab.viewerView.viewerLayout
+        let viewerView = tab.viewerView
         super.init()
 
         window.title = media.title
@@ -248,46 +344,43 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
         window.collectionBehavior.insert(.fullScreenPrimary)
         window.minSize = layout.minimumWindowSize
         window.delegate = self
-        window.onToolShortcut = { [weak viewerView] event in
-            viewerView?.handleToolShortcut(event) ?? false
+        // The keys go to whichever tab is showing.
+        window.onToolShortcut = { [weak self] event in
+            self?.viewerView.handleToolShortcut(event) ?? false
         }
-        window.onSpace = { [weak viewerView] isDown in
-            viewerView?.setPanOverride(isDown) ?? false
+        window.onSpace = { [weak self] isDown in
+            self?.viewerView.setPanOverride(isDown) ?? false
         }
-        viewerView.onVideoChange = { [weak self] url, length in
-            guard let self else { return }
-            self.currentFileURL = url
-            self.showInfo(duration: length)
+        window.onSave = { [weak self] in self?.viewerView.save() ?? false }
+        window.onCopy = { [weak self] in self?.viewerView.copy() ?? false }
+        // Copy what's there (or the crop being drawn) and go, without saving:
+        // the tab closes, or the window with its last.
+        window.onCopyAndClose = { [weak self] in
+            guard let self, self.viewerView.copy() else { return false }
+            if !self.closeSelectedTab() {
+                self.window.performClose(nil)
+            }
+            return true
         }
-        viewerView.onFileChange = { [weak self] url in
-            guard let self else { return }
-            self.currentFileURL = url
-            self.showInfo(duration: self.duration)
-        }
-        window.onSave = { [weak viewerView] in viewerView?.save() ?? false }
-        viewerView.onCropChange = { [weak self] rect in
-            guard let self else { return }
-            self.cropRect = rect
-            self.showInfo(duration: self.duration)
-        }
-        window.onEscape = { [weak viewerView, weak window] in
-            guard viewerView?.clearToolSelection() != true else { return }
+        window.onEscape = { [weak self, weak window] in
+            guard self?.viewerView.clearToolSelection() != true else { return }
             window?.performClose(nil)
         }
+        window.onCloseTab = { [weak self] in self?.closeSelectedTab() ?? false }
+        window.onOpenFile = { [weak self] in self?.chooseFiles() }
+        window.onSwitchTab = { [weak self] step in self?.selectTab(offsetBy: step) ?? false }
+        tabBar.onSelect = { [weak self] id in
+            guard let self, let tab = self.tabs.first(where: { $0.id == id }) else { return }
+            self.select(tab, animated: true)
+        }
+        tabBar.onClose = { [weak self] id in
+            guard let self, let tab = self.tabs.first(where: { $0.id == id }) else { return }
+            self.close(tab)
+        }
+        tabBar.onAdd = { [weak self] in self?.chooseFiles() }
         window.contentView = viewerView
         window.initialFirstResponder = viewerView.preferredFirstResponder
-        if let zoomButton = window.standardWindowButton(.zoomButton) {
-            viewerView.setTitlebarLeadingInset(
-                zoomButton.convert(zoomButton.bounds, to: nil).maxX
-            )
-        }
-        showInfo(duration: media.animatedImageDuration)
-        if case .video(let url, _) = media {
-            Task { @MainActor [weak self] in
-                guard let duration = try? await AVURLAsset(url: url).load(.duration) else { return }
-                self?.showInfo(duration: CMTimeGetSeconds(duration))
-            }
-        }
+        configure(tab)
 
         let visibleFrame = screen.visibleFrame
         let size = layout.initialWindowSize(fitting: visibleFrame.size)
@@ -487,26 +580,333 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
     }
 
     private func showInfo(duration: TimeInterval?) {
-        self.duration = duration
+        showInfo(for: selectedTab, duration: duration)
+    }
+
+    /// A tab's name and details in its top bar (and on its tab).
+    private func showInfo(for tab: CaptureViewerTab, duration: TimeInterval?) {
+        tab.duration = duration
+        let media = tab.media
         let pixelSize = CGSize(
-            width: (media.pixelSize.width * cropRect.width).rounded(),
-            height: (media.pixelSize.height * cropRect.height).rounded()
+            width: (media.pixelSize.width * tab.cropRect.width).rounded(),
+            height: (media.pixelSize.height * tab.cropRect.height).rounded()
         )
-        let fileURL = currentFileURL ?? media.fileURL
-        let title = currentFileURL?.deletingPathExtension().lastPathComponent ?? media.title
-        window.title = title
-        viewerView.setInfo(
-            title: title,
+        tab.viewerView.setInfo(
+            title: tab.title,
             details: CaptureViewerInfo.details(
                 pixelSize: pixelSize,
                 duration: duration,
-                format: fileURL?.pathExtension,
-                byteCount: currentFileURL.flatMap { url in
+                format: tab.fileURL?.pathExtension,
+                byteCount: tab.currentFileURL.flatMap { url in
                     (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
                 } ?? media.byteCount
             )
         )
-        refreshTransitionTrafficLights()
+        if tab === selectedTab {
+            window.title = tab.title
+            refreshTransitionTrafficLights()
+        }
+        updateTabBar(animated: false)
+    }
+
+    // MARK: - Tabs
+
+    /// A capture's editor, sized for the window's chrome.
+    private static func makeTab(_ media: CaptureViewerMedia, in window: CaptureViewerWindow, scale: CGFloat) -> CaptureViewerTab {
+        let hasAudio = media.hasAudio
+        let tools = media.tools(hasAudio: hasAudio)
+        let poster = media.posterImage
+        let layout = CaptureViewerLayout(
+            windowCornerRadius: window.systemCornerRadius,
+            titlebarHeight: max(0, window.frame.height - window.contentLayoutRect.height),
+            naturalMediaSize: CGSize(
+                width: CGFloat(poster.width) / scale,
+                height: CGFloat(poster.height) / scale
+            ),
+            timelineHeight: media.isVideo
+                ? (hasAudio ? CaptureViewerLayout.timelineRowHeightWithAudio : CaptureViewerLayout.timelineRowHeight)
+                : 0,
+            // A video's rows swap, so the window fits the longest.
+            toolCount: media.isVideo ? CaptureViewerTool.mostTools : tools.count
+        )
+        let view = CaptureViewerContentView(media: media, layout: layout, tools: tools, hasAudio: hasAudio, scale: scale)
+        return CaptureViewerTab(media: media, tools: tools, viewerView: view)
+    }
+
+    /// Hooks a tab's editor up to its top bar.
+    private func configure(_ tab: CaptureViewerTab) {
+        let view = tab.viewerView
+        view.onVideoChange = { [weak self, weak tab] url, length in
+            guard let self, let tab else { return }
+            tab.currentFileURL = url
+            self.showInfo(for: tab, duration: length)
+        }
+        view.onFileChange = { [weak self, weak tab] url in
+            guard let self, let tab else { return }
+            tab.currentFileURL = url
+            self.showInfo(for: tab, duration: tab.duration)
+        }
+        view.onCropChange = { [weak self, weak tab] rect in
+            guard let self, let tab else { return }
+            tab.cropRect = rect
+            self.showInfo(for: tab, duration: tab.duration)
+        }
+        if let zoomButton = window.standardWindowButton(.zoomButton) {
+            view.setTitlebarLeadingInset(zoomButton.convert(zoomButton.bounds, to: nil).maxX)
+        }
+        showInfo(for: tab, duration: tab.media.animatedImageDuration)
+        if case .video(let url, _) = tab.media {
+            Task { @MainActor [weak self, weak tab] in
+                guard let duration = try? await AVURLAsset(url: url).load(.duration), let tab else { return }
+                self?.showInfo(for: tab, duration: CMTimeGetSeconds(duration))
+            }
+        }
+    }
+
+    private var tabBarHeight: CGFloat { tabs.count > 1 ? CaptureViewerLayout.tabBarRowHeight : 0 }
+
+    private func updateTabBar(animated: Bool) {
+        tabBar.setTabs(
+            tabs.map { CaptureViewerTabBarView.Tab(id: $0.id, title: $0.title) },
+            selectedID: selectedTab.id,
+            animated: animated
+        )
+    }
+
+    /// Shows `tab`: its editor takes the window, which reshapes around it
+    /// (keeping its top edge and middle where they are), with the tabs
+    /// along its top while there are several.
+    private func select(_ tab: CaptureViewerTab, animated: Bool, deferringPlayback: Bool = false) {
+        let previous = selectedTab
+        let windowFrame = window.frame
+        if previous !== tab {
+            previous.mediaAreaSize = previous.viewerView.viewerLayout.mediaArea(inWindowOfSize: windowFrame.size).size
+            previous.viewerView.willHideTab()
+        }
+        selectedTab = tab
+        let view = tab.viewerView
+        view.setTabBarHeight(tabBarHeight)
+        view.tabBarView = tabs.count > 1 ? tabBar : nil
+        if window.contentView !== view {
+            window.contentView = view
+        }
+        let layout = view.viewerLayout
+        window.minSize = layout.minimumWindowSize
+        if !window.styleMask.contains(.fullScreen) {
+            let target = frame(for: tab, keepingTopOf: windowFrame)
+            if target != windowFrame {
+                if animated, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                    NSAnimationContext.runAnimationGroup { context in
+                        context.duration = 0.28
+                        context.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.3, 1)
+                        window.animator().setFrame(target, display: true)
+                    }
+                } else {
+                    window.setFrame(target, display: true)
+                }
+            }
+        }
+        window.title = tab.title
+        window.makeFirstResponder(view.preferredFirstResponder)
+        updateTabBar(animated: animated)
+        if previous !== tab, !deferringPlayback {
+            view.didShowTab()
+        }
+    }
+
+    /// Where the window goes to show `tab`: the size it last had (or its
+    /// opening size), its top edge and middle kept, within the screen.
+    private func frame(for tab: CaptureViewerTab, keepingTopOf current: CGRect) -> CGRect {
+        let layout = tab.viewerView.viewerLayout
+        let visible = (window.screen ?? screen).visibleFrame
+        let size = tab.mediaAreaSize.map { layout.constrainedWindowSize(from: .zero, proposed: layout.windowSize(forMediaAreaSize: $0)) }
+            ?? layout.initialWindowSize(fitting: visible.size)
+        var frame = CGRect(
+            x: (current.midX - size.width / 2).rounded(),
+            y: current.maxY - size.height,
+            width: size.width,
+            height: size.height
+        )
+        frame.origin.x = min(max(frame.minX, visible.minX), visible.maxX - frame.width)
+        frame.origin.y = min(max(frame.minY, visible.minY), visible.maxY - frame.height)
+        return frame
+    }
+
+    /// Before a new window first shows: captures waiting in tabs ahead of
+    /// its own, the window sized for the tab bar and centred again.
+    private func insertTabsBeforeFirst(_ media: [CaptureViewerMedia]) {
+        guard !media.isEmpty else { return }
+        for (index, item) in media.enumerated() {
+            let tab = Self.makeTab(item, in: window, scale: scale)
+            tabs.insert(tab, at: index)
+            configure(tab)
+        }
+        select(selectedTab, animated: false)
+        let visible = screen.visibleFrame
+        var frame = window.frame
+        frame.origin = CGPoint(x: (visible.midX - frame.width / 2).rounded(), y: (visible.midY - frame.height / 2).rounded())
+        window.setFrame(frame, display: false)
+    }
+
+    /// A new tab right after the showing one. From a corner preview it
+    /// flies in from the thumbnail, landing on the tab's media. A file
+    /// opened was never copied, so its Copy starts ready.
+    private func addTab(
+        _ media: CaptureViewerMedia,
+        flyingFrom source: (frame: CGRect, cornerRadius: CGFloat, tintOpacity: Float, hideSource: () -> Void)?,
+        isFile: Bool = false
+    ) {
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        let tab = Self.makeTab(media, in: window, scale: scale)
+        if isFile {
+            tab.viewerView.markNeverCopied()
+        }
+        let index = (tabs.firstIndex { $0 === selectedTab } ?? tabs.count - 1) + 1
+        tabs.insert(tab, at: index)
+        configure(tab)
+        let flies = source != nil && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        select(tab, animated: true, deferringPlayback: flies)
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        guard let source else { return }
+        guard flies else {
+            source.hideSource()
+            return
+        }
+        fly(media.posterImage, into: tab, from: source)
+    }
+
+    /// The thumbnail flies from the corner into the new tab's media, with
+    /// the curve and timing of the viewer's opening flight, and the media
+    /// shows through once it lands.
+    private func fly(
+        _ image: CGImage,
+        into tab: CaptureViewerTab,
+        from source: (frame: CGRect, cornerRadius: CGFloat, tintOpacity: Float, hideSource: () -> Void)
+    ) {
+        let view = tab.viewerView
+        let target = frame(for: tab, keepingTopOf: window.frame)
+        let layout = view.viewerLayout
+        let media = layout.mediaFrame(inWindowOfSize: target.size).offsetBy(dx: target.minX, dy: target.minY)
+        let screenFrame = (window.screen ?? screen).frame
+        let overlay = NSPanel(contentRect: screenFrame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        overlay.setFrame(screenFrame, display: false)
+        WindowConfiguration.apply(.passive, to: overlay, captureRole: .previewVisual)
+        overlay.isFloatingPanel = false
+        overlay.level = window.level
+        let root = NSView(frame: CGRect(origin: .zero, size: screenFrame.size))
+        root.wantsLayer = true
+        overlay.contentView = root
+        let imageLayer = CALayer()
+        imageLayer.contents = image
+        imageLayer.contentsGravity = .resize
+        imageLayer.masksToBounds = true
+        imageLayer.cornerCurve = .continuous
+        let tint = CALayer()
+        tint.backgroundColor = NSColor.black.cgColor
+        imageLayer.addSublayer(tint)
+        root.layer?.addSublayer(imageLayer)
+        func local(_ rect: CGRect) -> CGRect { rect.offsetBy(dx: -screenFrame.minX, dy: -screenFrame.minY) }
+        let start = local(source.frame)
+        let end = local(media)
+        let endRadius = layout.mediaCornerRadius(forMediaSize: media.size)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        imageLayer.frame = start
+        imageLayer.cornerRadius = source.cornerRadius
+        tint.frame = imageLayer.bounds
+        tint.opacity = source.tintOpacity
+        CATransaction.commit()
+        view.setMediaVisible(false)
+        overlay.order(.above, relativeTo: window.windowNumber)
+        tabFlight = (overlay, tab)
+        CATransaction.flush()
+        // Let the overlay show before the thumbnail goes, as the opening does.
+        DispatchQueue.main.asyncAfter(deadline: .now() + ScreenshotFeedbackStyle.flashLeadInDuration) { [weak self] in
+            source.hideSource()
+            guard let self, self.tabFlight?.window === overlay else { return }
+            let duration = ScreenshotFeedbackStyle.animationDuration
+            let timing = ScreenshotFeedbackStyle.animationTimingFunction()
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(duration)
+            CATransaction.setAnimationTimingFunction(timing)
+            CATransaction.setCompletionBlock { [weak self] in self?.landTabFlight(overlay) }
+            imageLayer.frame = end
+            imageLayer.cornerRadius = endRadius
+            tint.frame = CGRect(origin: .zero, size: end.size)
+            tint.opacity = 0
+            CATransaction.commit()
+        }
+    }
+
+    /// The flying capture has landed: the tab's own media takes over.
+    private func landTabFlight(_ overlay: NSWindow) {
+        guard let flight = tabFlight, flight.window === overlay else { return }
+        tabFlight = nil
+        flight.tab.viewerView.setMediaVisible(true)
+        flight.tab.viewerView.didShowTab()
+        DispatchQueue.main.async { overlay.orderOut(nil) }
+    }
+
+    /// ⌘W: closes the showing tab, or the window when it's the last.
+    private func closeSelectedTab() -> Bool {
+        guard tabs.count > 1 else { return false }
+        close(selectedTab)
+        return true
+    }
+
+    /// The ×: the tab's editor stops and goes; the one beside it shows.
+    private func close(_ tab: CaptureViewerTab) {
+        guard tabs.count > 1 else {
+            window.performClose(nil)
+            return
+        }
+        guard let index = tabs.firstIndex(where: { $0 === tab }) else { return }
+        if tabFlight?.tab === tab, let overlay = tabFlight?.window {
+            tabFlight = nil
+            overlay.orderOut(nil)
+        }
+        tabs.remove(at: index)
+        tab.viewerView.willHideTab()
+        tab.viewerView.stopPlayback()
+        if tab === selectedTab {
+            select(tabs[min(index, tabs.count - 1)], animated: true)
+        } else {
+            // The bar may go, now there's one.
+            select(selectedTab, animated: true)
+        }
+    }
+
+    /// ⌃Tab / ⌘⇧] and back: the next or previous tab, round the ends.
+    private func selectTab(offsetBy step: Int) -> Bool {
+        guard tabs.count > 1, let index = tabs.firstIndex(where: { $0 === selectedTab }) else { return false }
+        select(tabs[(index + step + tabs.count) % tabs.count], animated: true)
+        return true
+    }
+
+    /// + or ⌘O: photos and videos to open, each in a new tab.
+    private func chooseFiles() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image, .movie]
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.message = "Choose photos or videos to open in new tabs"
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK else { return }
+            let urls = panel.urls
+            Task { @MainActor [weak self] in
+                for url in urls {
+                    guard let self else { return }
+                    if let open = self.tabs.first(where: { $0.fileURL?.standardizedFileURL == url.standardizedFileURL }) {
+                        self.select(open, animated: true)
+                    } else if let media = await CaptureViewerMedia(file: url) {
+                        self.addTab(media, flyingFrom: nil, isFile: true)
+                    } else {
+                        NSSound.beep()
+                    }
+                }
+            }
+        }
     }
 
     private func runPendingHideSource() {
@@ -633,10 +1033,23 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
         _ = viewerView.setPanOverride(false)
     }
 
+    /// Each tab has its own undo history.
+    func windowWillReturnUndoManager(_ window: NSWindow) -> UndoManager? {
+        viewerView.tabUndoManager
+    }
+
     func windowWillClose(_ notification: Notification) {
+        isClosing = true
         HotkeyManager.shared.setCaptureViewerKey(false)
         runPendingHideSource()
         removeActivationObserver()
+        if let overlay = tabFlight?.window {
+            tabFlight = nil
+            overlay.orderOut(nil)
+        }
+        for tab in tabs where tab !== selectedTab {
+            tab.viewerView.stopPlayback()
+        }
         handoffLink?.invalidate()
         handoffLink = nil
         transitionWindow?.orderOut(nil)
@@ -690,8 +1103,27 @@ private final class CaptureViewerWindow: NSWindow {
     var onSpace: ((Bool) -> Bool)?
     /// ⌘S; returns whether there was anything to save.
     var onSave: (() -> Bool)?
+    /// ⌘C with a crop to copy; returns whether there was one.
+    var onCopy: (() -> Bool)?
+    /// ⌘⇧C: copies as ⌘C does, then closes; whether anything was copied.
+    var onCopyAndClose: (() -> Bool)?
+    /// ⌘W; returns whether a tab closed (otherwise the window does).
+    var onCloseTab: (() -> Bool)?
+    /// ⌘O and the tabs' +.
+    var onOpenFile: (() -> Void)?
+    /// ⌃Tab and ⌘⇧] (1), ⌃⇧Tab and ⌘⇧[ (-1); whether there was another tab.
+    var onSwitchTab: ((Int) -> Bool)?
 
     override func sendEvent(_ event: NSEvent) {
+        // ⌃Tab / ⌃⇧Tab cycle the tabs before anything else sees them (the
+        // key view loop, or a title being edited, would take them).
+        if event.type == .keyDown, event.keyCode == 48 {
+            let plain = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            if plain == .control || plain == [.control, .shift],
+               onSwitchTab?(plain.contains(.shift) ? -1 : 1) == true {
+                return
+            }
+        }
         if event.type == .keyDown, !(firstResponder is NSTextView) {
             let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
             if event.keyCode == 53, modifiers.isEmpty, let onEscape {
@@ -729,11 +1161,24 @@ private final class CaptureViewerWindow: NSWindow {
             }
             return true
         }
+        let plain = modifiers.subtracting([.capsLock, .numericPad, .function])
+        if plain == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "c", let onCopyAndClose {
+            if !onCopyAndClose() { NSSound.beep() }
+            return true
+        }
+        if plain == [.command, .shift], let key = event.charactersIgnoringModifiers, ["[", "]", "{", "}"].contains(key) {
+            if onSwitchTab?(key == "[" || key == "{" ? -1 : 1) == true { return true }
+        }
         if modifiers == .command {
             switch event.charactersIgnoringModifiers?.lowercased() {
             case "w":
-                performClose(nil)
+                if onCloseTab?() != true { performClose(nil) }
                 return true
+            case "o":
+                onOpenFile?()
+                return true
+            case "c":
+                if onCopy?() == true { return true }
             case "m":
                 performMiniaturize(nil)
                 return true
@@ -768,6 +1213,8 @@ private final class CaptureViewerContentView: NSView {
     /// Owns the undo steps made while cropping (each drag, aspect and
     /// Reset), so they can all go once the crop is applied or abandoned.
     private let cropStepUndoTarget = NSObject()
+    /// The crop options closed for a ⌘-drawn crop, to open again after.
+    private var cropOptionsCollapsed = false
     private var shownRectTransition: (
         link: CADisplayLink,
         startTime: CFTimeInterval?,
@@ -786,12 +1233,30 @@ private final class CaptureViewerContentView: NSView {
     private let videoEditor: CaptureViewerVideoEditor?
     private let timelineView: CaptureViewerTimelineView?
     private let saveButton: CaptureViewerOptionTile
+    /// Joined to Save's trailing side: copies the capture as edited.
+    private let copyButton: CaptureViewerOptionTile
+    private let saveControls = NSView()
+    private var copyFeedbackReset: DispatchWorkItem?
+    /// The photo's markup and crop as last saved (nothing, until it is),
+    /// and whether Snap wrote its file (so saves overwrite it, rather than
+    /// sending someone's own file to the Trash first).
+    private var savedAnnotations: [CaptureViewerAnnotation] = []
+    /// What the clipboard was last given from here: to begin with the
+    /// capture as it came, as it was copied when taken. `nil` for a file
+    /// opened from Finder or ⌘O, which was never copied.
+    private var copiedContent: CopiedContent? = CopiedContent()
+    /// Saves that changed a video's frames, which a copy (its file) carries.
+    private var videoSaveCount = 0
+    private var savedCrop = CaptureViewerCropGeometry.full
+    private var savedFileIsOwn = false
     private var saveState = SaveState.idle
-    private var saveStateReset: DispatchWorkItem?
-    /// The capture's file, if it has one yet, and the image to save when
-    /// it doesn't (a screenshot that was never saved).
+    /// What the joined buttons say and show.
+    private let saveLabel = CaptureViewerTileLabelModel(text: SaveState.idle.title)
+    private let copyLabel = CaptureViewerTileLabelModel()
+    /// Saving shows for at least this long, so its words can be read.
+    private static let minimumSavingTime: TimeInterval = 0.6
+    /// The capture's file, if it has one yet.
     private var fileURL: URL?
-    private let unsavedImage: CGImage?
     /// The file shown and the length to show for it (the kept range while
     /// trimming), for the top bar.
     var onVideoChange: ((URL, TimeInterval) -> Void)?
@@ -873,11 +1338,32 @@ private final class CaptureViewerContentView: NSView {
 
     var preferredFirstResponder: NSView { mediaView }
 
+    /// Its own history, so undo in one tab never reaches into another.
+    let tabUndoManager = UndoManager()
+    override var undoManager: UndoManager? { tabUndoManager }
+    /// The window's tabs, under the top bar while this tab shows.
+    /// It moves between tabs' views, so it's taken back each time.
+    var tabBarView: NSView? {
+        didSet {
+            if let oldValue, oldValue !== tabBarView, oldValue.superview === self {
+                oldValue.removeFromSuperview()
+            }
+            if let tabBarView, tabBarView.superview !== self {
+                addSubview(tabBarView)
+            }
+            needsLayout = true
+        }
+    }
+    /// The capture's own pixels, for copying a crop of it.
+    private let sourceImage: CGImage
+    private var hasPresented = false
+
     init(media: CaptureViewerMedia, layout: CaptureViewerLayout, tools: [CaptureViewerTool], hasAudio: Bool, scale: CGFloat) {
         self.viewerLayout = layout
         videoRowTools = tools
         baseTimelineHeight = layout.timelineHeight
         fullMediaSize = layout.naturalMediaSize
+        sourceImage = media.posterImage
         toolbarView = CaptureViewerToolbarView(layout: layout, tools: tools, scale: scale)
         annotationView = CaptureViewerAnnotationView(naturalMediaSize: layout.naturalMediaSize)
         switch media {
@@ -925,17 +1411,18 @@ private final class CaptureViewerContentView: NSView {
             videoEditor = nil
             timelineView = nil
         }
+        // Round at their outer ends, only slightly where they meet.
         saveButton = CaptureViewerOptionTile(
             accessibilityLabel: SaveState.idle.title,
-            cornerRadius: .greatestFiniteMagnitude,
-            makeGlyph: Self.saveGlyph(for: .idle)
+            cornerRadii: (Self.saveControlsHeight / 2, Self.joinedCornerRadius),
+            makeGlyph: { _, _ in nil }
+        )
+        copyButton = CaptureViewerOptionTile(
+            accessibilityLabel: "Copy",
+            cornerRadii: (Self.joinedCornerRadius, Self.saveControlsHeight / 2),
+            makeGlyph: { _, _ in nil }
         )
         fileURL = media.fileURL
-        if case .image(let image, _, nil) = media {
-            unsavedImage = image
-        } else {
-            unsavedImage = nil
-        }
         super.init(frame: .zero)
 
         mediaView.wantsLayer = true
@@ -969,6 +1456,22 @@ private final class CaptureViewerContentView: NSView {
         cropView.mediaSize = fullMediaSize
         cropView.imageFrameProvider = { [weak self] in self?.imageFrame ?? .zero }
         cropView.onChange = { [weak self] _ in self?.toolOptions[.crop]?.refresh() }
+        // Drawing a crop freely (⌘) has no use for its options: they close
+        // back into the Crop key, and open again once ⌘ and the mouse are
+        // both let go.
+        cropView.onFreeDrawingChange = { [weak self] drawing in
+            guard let self else { return }
+            if drawing {
+                guard self.toolbarView.isShowingOptions(for: .crop) else { return }
+                self.cropOptionsCollapsed = true
+                self.toolbarView.closeOptions()
+            } else if self.cropOptionsCollapsed {
+                self.cropOptionsCollapsed = false
+                if self.annotationView.activeTool == .crop {
+                    self.showOptions(for: .crop)
+                }
+            }
+        }
         cropView.onEdit = { [weak self] before in
             guard let self else { return }
             self.registerCropStep(restoring: before, aspect: self.cropAspect, actionName: "Crop")
@@ -1012,11 +1515,165 @@ private final class CaptureViewerContentView: NSView {
     private func configureSaving() {
         saveButton.setSelected(true, animated: false)
         saveButton.onPress = { [weak self] in self?.save() }
+        saveButton.setLabel(saveLabel) { CaptureViewerSaveLabel(model: saveLabel) }
+        copyButton.setLabel(copyLabel) { CaptureViewerCopyLabel(model: copyLabel) }
+        copyButton.setSelected(true, animated: false)
+        copyButton.toolTip = "Copy  ⌘C"
+        // The button is strict: the capture as edited, only once it differs
+        // from what was copied last (⌘C also copies a crop being drawn).
+        copyButton.onPress = { [weak self] in _ = self?.copyEdited() }
+        saveControls.addSubview(saveButton)
+        saveControls.addSubview(copyButton)
         sizeSaveButton()
-        titlebarDragView.accessoryView = saveButton
+        titlebarDragView.accessoryView = saveControls
         titlebarDragView.focusAfterEditing = mediaView
         titlebarDragView.onTitleEdit = { [weak self] in self?.updateSaveButton() }
+        // Photos: new markup counts as something to save. (Videos follow
+        // their markup in configureVideoEditing, which updates Save too.)
+        annotationView.onMarkupChange = { [weak self] in self?.updateSaveButton() }
         updateSaveButton()
+    }
+
+    private static let saveControlsHeight: CGFloat = 28
+    private static let joinedCornerRadius: CGFloat = 4
+    private static let joinedGap: CGFloat = 2
+    private static let copyButtonWidth: CGFloat = 44
+
+    /// ⌘C or the copy button: while cropping, the crop as a new capture;
+    /// otherwise the capture as edited (crop and markup drawn in) goes to
+    /// the clipboard, ready to paste. The button shows a tick a moment.
+    @discardableResult
+    func copy() -> Bool {
+        if copyCrop() {
+            showCopied()
+            return true
+        }
+        return copyEdited()
+    }
+
+    /// The parts of the capture a copy carries: a photo's markup and
+    /// crop, or how many edits of a video's frames have been saved.
+    private struct CopiedContent: Equatable {
+        var annotations: [CaptureViewerAnnotation] = []
+        var crop = CaptureViewerCropGeometry.full
+        var videoSaves = 0
+    }
+
+    private var currentContent: CopiedContent {
+        if mediaView is CaptureViewerImageView {
+            return CopiedContent(annotations: annotationView.annotations, crop: appliedCrop)
+        }
+        return CopiedContent(videoSaves: videoSaveCount)
+    }
+
+    /// Something new to copy since the last copy.
+    private var hasChangesToCopy: Bool { currentContent != copiedContent }
+
+    /// A file opened here, not a capture: Copy has it ready to copy as is.
+    func markNeverCopied() {
+        copiedContent = nil
+        updateCopyButton()
+    }
+
+    /// Copy is pressable once there's something new to copy (and not
+    /// while it shows the tick).
+    private func updateCopyButton() {
+        guard copyFeedbackReset == nil else { return }
+        copyButton.setEnabled(hasChangesToCopy, animated: true)
+    }
+
+    /// The capture as edited onto the clipboard.
+    @discardableResult
+    private func copyEdited() -> Bool {
+        let pasteboard = NSPasteboard.general
+        if mediaView is CaptureViewerImageView {
+            guard let image = renderedPhoto(),
+                  let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { return false }
+            pasteboard.clearContents()
+            pasteboard.setData(png, forType: .png)
+            if let tiff = NSImage(cgImage: image, size: .zero).tiffRepresentation {
+                pasteboard.setData(tiff, forType: .tiff)
+            }
+        } else if let url = videoEditor?.url ?? fileURL {
+            // A video (or GIF) goes as its file, as it's saved.
+            pasteboard.clearContents()
+            pasteboard.writeObjects([url as NSURL])
+        } else {
+            return false
+        }
+        copiedContent = currentContent
+        showCopied()
+        return true
+    }
+
+    private func showCopied() {
+        copyFeedbackReset?.cancel()
+        copyLabel.isOn = true
+        copyButton.setAccessibilityLabel("Copied")
+        copyButton.setEnabled(false, animated: true)
+        let reset = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.copyFeedbackReset = nil
+            self.copyLabel.isOn = false
+            self.copyButton.setAccessibilityLabel("Copy")
+            self.updateCopyButton()
+        }
+        copyFeedbackReset = reset
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: reset)
+    }
+
+    /// The photo as edited, at its full size: cropped, with its markup
+    /// drawn by the same renderer that shows it.
+    private func renderedPhoto() -> CGImage? {
+        let image = sourceImage
+        let size = CGSize(width: image.width, height: image.height)
+        let bounds = CGRect(origin: .zero, size: size)
+        let root = CALayer()
+        root.frame = bounds
+        root.contents = image
+        let renderer = CaptureViewerMarkupRenderer(contentFrame: bounds, naturalMediaSize: fullMediaSize, backingScale: 1)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for annotation in annotationView.annotations {
+            let markupLayer = CaptureViewerMarkupRenderer.makeLayer(for: annotation.kind, scale: 1)
+            renderer.render(annotation, into: markupLayer, layerBounds: bounds)
+            root.addSublayer(markupLayer)
+        }
+        CATransaction.commit()
+        guard let context = CGContext(
+            data: nil,
+            width: image.width,
+            height: image.height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        root.render(in: context)
+        guard let full = context.makeImage() else { return nil }
+        let crop = appliedCrop
+        guard crop != CaptureViewerCropGeometry.full else { return full }
+        let pixels = CGRect(
+            x: crop.minX * size.width,
+            y: (1 - crop.maxY) * size.height,
+            width: crop.width * size.width,
+            height: crop.height * size.height
+        ).integral.intersection(bounds)
+        return full.cropping(to: pixels)
+    }
+
+    /// A photo with markup or a crop that its file doesn't have yet.
+    private var hasPhotoEdits: Bool {
+        mediaView is CaptureViewerImageView
+            && (annotationView.annotations != savedAnnotations || appliedCrop != savedCrop)
+    }
+
+    /// A capture that's nowhere on disk yet (or only in Snap's own
+    /// temporary folders), which Save puts in Downloads.
+    private var isUnsavedCapture: Bool {
+        if mediaView is CaptureViewerImageView { return fileURL == nil }
+        guard let url = videoEditor?.url ?? fileURL else { return false }
+        return MediaFileStore.isUnsavedRecording(url)
     }
 
     private func configureVideoEditing() {
@@ -1437,15 +2094,22 @@ private final class CaptureViewerContentView: NSView {
         let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
         let widest = [SaveState.idle, .saving, .saved].map { state in
             NSAttributedString(string: state.title, attributes: [.font: font]).size().width
-                + (state == .saved ? 20 : 0)
         }.max() ?? 40
-        saveButton.frame.size = CGSize(width: ceil(widest) + 28, height: 28)
+        let height = Self.saveControlsHeight
+        saveButton.frame = CGRect(x: 0, y: 0, width: ceil(widest) + 22, height: height)
+        copyButton.frame = CGRect(x: saveButton.frame.maxX + Self.joinedGap, y: 0, width: Self.copyButtonWidth, height: height)
+        saveControls.frame.size = CGSize(width: copyButton.frame.maxX, height: height)
     }
 
-    /// Anything Save would write: a new name, or edits to the video
-    /// (markup drawn on it included).
+    /// Anything Save would write: a capture not saved yet, a new name,
+    /// markup or a crop on a photo, or edits to the video (markup drawn
+    /// on it included).
     private var hasChangesToSave: Bool {
-        titlebarDragView.pendingTitle != nil || videoEditor?.edit.isEdited == true || hasVideoMarkup
+        titlebarDragView.pendingTitle != nil
+            || videoEditor?.edit.isEdited == true
+            || hasVideoMarkup
+            || hasPhotoEdits
+            || isUnsavedCapture
     }
 
     private var hasVideoMarkup: Bool {
@@ -1453,28 +2117,29 @@ private final class CaptureViewerContentView: NSView {
     }
 
     /// Save lights up once something changes, and while it saves.
+    /// Save says what it's doing. It's pressable once there's something to
+    /// save; "Saved" stays, faded, until something changes again.
     private func updateSaveButton() {
-        saveButton.setGlyph(accessibilityLabel: saveState.title, Self.saveGlyph(for: saveState))
-        saveButton.setEnabled(saveState == .saved || (saveState == .idle && hasChangesToSave), animated: true)
-    }
-
-    private static func saveGlyph(for state: SaveState) -> (NSColor, CGFloat) -> CGImage? {
-        switch state {
-        case .saved:
-            return { CaptureViewerOptionGlyphs.label(state.title, symbol: "checkmark", color: $0, scale: $1) }
-        case .idle, .saving:
-            return {
-                CaptureViewerOptionGlyphs.text(state.title, pointSize: NSFont.systemFontSize, bold: false, color: $0, scale: $1)
-            }
+        // Whatever changes what there is to save changes what there is to copy.
+        updateCopyButton()
+        if saveState == .saved, hasChangesToSave {
+            saveState = .idle
+        }
+        saveLabel.text = saveState.title
+        saveButton.setAccessibilityLabel(saveState.title)
+        switch saveState {
+        case .idle: saveButton.setEnabled(hasChangesToSave, animated: true)
+        case .saving: saveButton.setEnabled(true, animated: true)
+        case .saved: saveButton.setEnabled(false, animated: true)
         }
     }
 
-    /// ⌘S or the Save button: saves the video's edits and a new name typed
-    /// into the title, showing Saving… then Saved, or explains what went
-    /// wrong. A saved file is renamed where it is; a capture not saved yet
-    /// goes to Downloads under the new name. Markup on a video is drawn into
-    /// it (and, being part of the frames now, no longer editable); a
-    /// photo's markup isn't part of the file.
+    /// ⌘S or the Save button: saves the capture with its edits and any new
+    /// name typed into the title, showing Saving… then Saved, or explains
+    /// what went wrong. A capture not saved yet goes to Downloads; a saved
+    /// one is updated where it is. A photo is saved cropped with its markup
+    /// drawn in, which stays editable (the next save draws it afresh).
+    /// Markup on a video is drawn into its frames, and so leaves the editor.
     @discardableResult
     func save() -> Bool {
         // A name still being typed counts, as if Return was pressed.
@@ -1486,8 +2151,14 @@ private final class CaptureViewerContentView: NSView {
         let isVideoEdit = videoEditor?.edit.isEdited == true || !markup.isEmpty
         let naturalMediaSize = fullMediaSize
         let source = videoEditor?.url ?? fileURL
-        let image = unsavedImage
-        saveStateReset?.cancel()
+        let isPhoto = mediaView is CaptureViewerImageView
+        let photo = isPhoto && (hasPhotoEdits || fileURL == nil) ? renderedPhoto() : nil
+        let photoName = stem ?? titlebarDragView.currentTitle
+        let trashesOriginal = !savedFileIsOwn
+        let isUnsaved = isUnsavedCapture
+        let editedAnnotations = annotationView.annotations
+        let editedCrop = appliedCrop
+        let startedSaving = Date()
         saveState = .saving
         updateSaveButton()
         Task { @MainActor [weak self] in
@@ -1495,45 +2166,62 @@ private final class CaptureViewerContentView: NSView {
                 let saved: URL
                 if isVideoEdit, let videoEditor = self?.videoEditor {
                     saved = try await videoEditor.save(renamingTo: stem, markup: markup, naturalMediaSize: naturalMediaSize)
-                } else if let stem {
+                } else if let photo {
                     saved = try await Task.detached(priority: .userInitiated) {
                         if let source {
-                            return MediaFileStore.isUnsavedRecording(source)
-                                ? try MediaFileStore.copyRecordingToDownloads(source, stem: stem)
-                                : try MediaFileStore.renameFile(source, toStem: stem)
+                            return try MediaFileStore.replaceImage(at: source, with: photo, stem: stem, trashingOriginal: trashesOriginal)
                         }
-                        guard let image else { throw CocoaError(.fileNoSuchFile) }
-                        return try MediaFileStore.writePNGToDownloads(image, fileNameStem: stem)
+                        return try MediaFileStore.writePNGToDownloads(photo, fileNameStem: photoName)
+                    }.value
+                } else if isUnsaved, let source {
+                    saved = try await Task.detached(priority: .userInitiated) {
+                        try MediaFileStore.copyRecordingToDownloads(source, stem: stem ?? photoName)
+                    }.value
+                } else if let stem {
+                    saved = try await Task.detached(priority: .userInitiated) {
+                        guard let source else { throw CocoaError(.fileNoSuchFile) }
+                        return try MediaFileStore.renameFile(source, toStem: stem)
                     }.value
                 } else {
+                    // Nothing to write after all: back to how it was.
+                    self?.saveState = .idle
+                    self?.updateSaveButton()
                     return
                 }
                 if let source, source != saved, !FileManager.default.fileExists(atPath: source.path) {
                     CaptureViewerWindowController.onFileMoved?(source, saved)
                 }
                 guard let self else { return }
+                if isVideoEdit {
+                    self.videoSaveCount += 1
+                }
                 if !markup.isEmpty {
                     self.annotationView.removeAllMarkup()
                     self.undoManager?.removeAllActions(withTarget: self.annotationView)
+                }
+                if photo != nil {
+                    self.savedAnnotations = editedAnnotations
+                    self.savedCrop = editedCrop
+                    self.savedFileIsOwn = true
                 }
                 self.fileURL = saved
                 self.videoEditor?.fileDidMove(to: saved)
                 self.titlebarDragView.clearPendingTitle(ifEqualTo: stem)
                 self.onFileChange?(saved)
+                // "Saving…" stays long enough to read before "Saved".
+                let wait = Self.minimumSavingTime - Date().timeIntervalSince(startedSaving)
+                if wait > 0 {
+                    try? await Task.sleep(for: .seconds(wait))
+                }
                 self.saveState = .saved
                 self.updateSaveButton()
-                let reset = DispatchWorkItem { [weak self] in
-                    self?.saveState = .idle
-                    self?.updateSaveButton()
-                }
-                self.saveStateReset = reset
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: reset)
             } catch {
                 guard let self else { return }
                 self.saveState = .idle
                 self.updateSaveButton()
                 let alert = NSAlert()
-                alert.messageText = isVideoEdit ? "Couldn't Save the Video" : "Couldn't Save the New Name"
+                alert.messageText = isVideoEdit ? "Couldn't Save the Video"
+                    : isPhoto ? "Couldn't Save the Image" : "Couldn't Save"
                 alert.informativeText = error.localizedDescription
                 if let window = self.window {
                     alert.beginSheetModal(for: window) { _ in }
@@ -1632,6 +2320,7 @@ private final class CaptureViewerContentView: NSView {
     /// Shows the whole image under the crop frame.
     private func beginCropping() {
         clearCropSteps()
+        cropView.resetFreeDrawing()
         cropAtToolStart = appliedCrop
         cropView.setCropRect(appliedCrop, animated: false)
         cropView.aspectRatio = cropAspect.ratio(mediaSize: fullMediaSize, current: appliedCrop)
@@ -1666,6 +2355,7 @@ private final class CaptureViewerContentView: NSView {
         undoManager?.registerUndo(withTarget: self) { $0.applyCrop(previous) }
         undoManager?.setActionName("Crop")
         onCropChange?(crop)
+        updateSaveButton()
         if annotationView.activeTool == .crop {
             cropView.setCropRect(crop, animated: true)
             toolOptions[.crop]?.refresh()
@@ -1834,7 +2524,7 @@ private final class CaptureViewerContentView: NSView {
         ))
         let maximumArea = CGSize(
             width: visible.width - layout.padding * 2,
-            height: visible.height - layout.titlebarHeight - layout.bottomBarHeight - layout.timelineHeight
+            height: visible.height - layout.topBarHeight - layout.bottomBarHeight - layout.timelineHeight
         )
         let fit = min(1, maximumArea.width / max(1, media.width), maximumArea.height / max(1, media.height))
         if fit < 1 {
@@ -1914,10 +2604,24 @@ private final class CaptureViewerContentView: NSView {
             }
             return toolbarView.handleToolShortcut(event)
         }
-        // Return applies the crop.
-        if annotationView.activeTool == .crop, event.keyCode == 36 || event.keyCode == 76 {
-            toolbarView.selectTool(.select)
-            return true
+        // Return applies the crop; L puts it where the last one was (as
+        // the Last tile does), in place of the Line tool's key.
+        if annotationView.activeTool == .crop {
+            if event.keyCode == 36 || event.keyCode == 76 {
+                toolbarView.selectTool(.select)
+                return true
+            }
+            let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            if modifiers.isEmpty, event.charactersIgnoringModifiers?.lowercased() == "l" {
+                if !event.isARepeat {
+                    if CaptureViewerLastCrop.load() == nil {
+                        NSSound.beep()
+                    } else {
+                        useLastCrop()
+                    }
+                }
+                return true
+            }
         }
         return annotationView.handleKeyDown(event) || toolbarView.handleToolShortcut(event)
     }
@@ -2031,6 +2735,12 @@ private final class CaptureViewerContentView: NSView {
             width: bounds.width,
             height: viewerLayout.titlebarHeight
         )
+        tabBarView?.frame = CGRect(
+            x: 0,
+            y: bounds.height - viewerLayout.topBarHeight,
+            width: bounds.width,
+            height: viewerLayout.tabBarHeight
+        )
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -2038,7 +2748,66 @@ private final class CaptureViewerContentView: NSView {
         updateMediaBorderColor()
     }
 
+    /// Makes room for (or gives back) the row of tabs under the top bar.
+    func setTabBarHeight(_ height: CGFloat) {
+        guard viewerLayout.tabBarHeight != height else { return }
+        viewerLayout = viewerLayout.withTabBarHeight(height)
+        needsLayout = true
+    }
+
+    /// Hidden while a capture flies in, shown as it lands.
+    func setMediaVisible(_ visible: Bool) {
+        let views: [NSView] = [mediaClipView, annotationView]
+        guard visible else {
+            views.forEach { $0.alphaValue = 0 }
+            return
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.12
+            views.forEach { $0.animator().alphaValue = 1 }
+        }
+    }
+
+    /// Another tab is taking the window: finish what's in hand and pause.
+    func willHideTab() {
+        titlebarDragView.endEditingTitle()
+        toolbarView.dismissPopoversImmediately()
+        _ = setPanOverride(false)
+        if let videoEditor {
+            videoEditor.pause()
+        } else {
+            player?.pause()
+        }
+    }
+
+    /// This tab is in front; the first time, it starts as a new viewer does.
+    func didShowTab() {
+        guard !hasPresented else { return }
+        didPresent()
+    }
+
+    /// ⌘C while cropping: the cropped part, as its own capture (the flash
+    /// and the flight into a corner preview, copied as captures are).
+    /// Photos only; returns whether there was a crop to copy.
+    func copyCrop() -> Bool {
+        guard annotationView.activeTool == .crop, mediaView is CaptureViewerImageView, let window else { return false }
+        let crop = cropView.cropRect
+        let width = CGFloat(sourceImage.width)
+        let height = CGFloat(sourceImage.height)
+        let pixels = CGRect(
+            x: crop.minX * width,
+            y: (1 - crop.maxY) * height,
+            width: crop.width * width,
+            height: crop.height * height
+        ).integral.intersection(CGRect(x: 0, y: 0, width: width, height: height))
+        guard pixels.width >= 1, pixels.height >= 1, let image = sourceImage.cropping(to: pixels) else { return false }
+        let onScreen = window.convertToScreen(cropView.convert(cropView.cropFrame, to: nil))
+        CaptureViewerWindowController.onCapture?(image, onScreen, window.title)
+        return true
+    }
+
     func didPresent() {
+        hasPresented = true
         if let videoEditor {
             videoEditor.play()
         } else {
@@ -2415,6 +3184,9 @@ private final class CaptureViewerTitlebarDragView: NSView, NSTextFieldDelegate {
         detailsLabel.stringValue = details
         needsLayout = true
     }
+
+    /// What the title shows: a new name typed in, or the file's own.
+    var currentTitle: String { pendingTitle ?? fileTitle }
 
     /// Once `stem` is saved it's the file's own name (a suffix may have
     /// been added to it); a newer name typed meanwhile stays.

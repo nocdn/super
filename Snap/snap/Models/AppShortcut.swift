@@ -27,8 +27,18 @@ nonisolated enum AppShortcutAction: String, CaseIterable, Identifiable, Sendable
     case recognizeText
     case pickColor
     case renamePreview
+    case openPreviewsInEditor
 
     var id: String { rawValue }
+
+    /// Registered only while it applies (recording, previews showing),
+    /// not all the time like the capture shortcuts.
+    var isRegisteredOnDemand: Bool {
+        switch self {
+        case .alternateRecordingFormat, .renamePreview, .openPreviewsInEditor: return true
+        default: return false
+        }
+    }
 
     var canRunWhilePickingColor: Bool {
         switch self {
@@ -58,6 +68,7 @@ nonisolated enum AppShortcutAction: String, CaseIterable, Identifiable, Sendable
         case .recognizeText: return "Recognize text selection"
         case .pickColor: return "Pick color"
         case .renamePreview: return "Rename preview"
+        case .openPreviewsInEditor: return "Open previews in editor"
         }
     }
 
@@ -89,6 +100,8 @@ nonisolated enum AppShortcutAction: String, CaseIterable, Identifiable, Sendable
             return "Keyboard shortcut to sample an onscreen color and copy it."
         case .renamePreview:
             return "Edits the capture filename while the pointer is over its preview."
+        case .openPreviewsInEditor:
+            return "Opens the captures in the corner previews in the editor, one tab each, while they're on screen."
         }
     }
 
@@ -107,6 +120,7 @@ nonisolated enum AppShortcutAction: String, CaseIterable, Identifiable, Sendable
         case .selectionRecording: return 19
         case .pickColor: return 20
         case .renamePreview: return 23
+        case .openPreviewsInEditor: return 24
         }
     }
 }
@@ -114,6 +128,10 @@ nonisolated enum AppShortcutAction: String, CaseIterable, Identifiable, Sendable
 extension AppShortcut {
     static let defaultRenamePreview = AppShortcut(
         keyCode: UInt32(kVK_ANSI_R), modifiers: [], keyLabel: "R"
+    )
+    /// E for edit; only taken from other apps while previews are showing.
+    static let defaultOpenPreviewsInEditor = AppShortcut(
+        keyCode: UInt32(kVK_ANSI_E), modifiers: [.command, .shift], keyLabel: "E"
     )
 
     var isMeasurementHistoryShortcut: Bool {

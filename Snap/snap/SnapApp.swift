@@ -56,6 +56,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 #endif
 
+        // ⌘C on a crop in the viewer delivers it as a fresh capture: the
+        // flash, the corner preview and the clipboard, as any capture does.
+        CaptureViewerWindowController.onCapture = { image, sourceFrame, title in
+            Task { @MainActor in
+                do {
+                    try await ScreenshotDeliveryService.deliver(
+                        image,
+                        from: sourceFrame,
+                        capturedContent: CapturedContentInfo(appName: nil, windowTitle: title),
+                        forceCopyToClipboard: true
+                    )
+                    SnapLog.info(.capture, "viewer crop copied \(image.width)×\(image.height)")
+                } catch {
+                    SnapLog.error(.capture, "viewer crop copy failed: \(error.localizedDescription)")
+                }
+            }
+        }
+
         // Agent / accessory app — no Dock icon, no main window.
         NSApp.setActivationPolicy(.accessory)
         _ = AppSettings.shared

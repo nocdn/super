@@ -419,6 +419,8 @@ final class CaptureViewerVideoEditor {
         // Keyframes follow the video into the saved file, back at 1× now
         // that their speeds are part of it.
         carriedKeyframeTimes = edit.keyframesAfterSaving()
+        // Nothing left unsaved, even before the saved file finishes loading.
+        self.edit = CaptureViewerVideoEdit(duration: edit.length)
         let item = AVPlayerItem(url: saved)
         item.audioTimePitchAlgorithm = .spectral
         audioTrack = nil

@@ -6,7 +6,9 @@
 //  is dimmed, and bracket handles at the corners and bars on the edges
 //  resize it (a set aspect ratio holds; ⇧ takes as much off the opposite
 //  side, symmetric about the middle; ⌥ on a corner keeps the current
-//  shape). Dragging inside moves it, dragging outside draws a new one (⌘:
+//  shape). Dragging inside moves it (⇧ keeps to the way it first went,
+//  across or up and down; near the middle of the image it snaps there, a
+//  guide line showing), dragging outside draws a new one (⌘:
 //  anywhere, even over the crop; ⇧ draws it out from its middle), and a
 //  rule-of-thirds grid shows while it changes. Double-clicking inside
 //  applies it.
@@ -24,6 +26,16 @@ final class CaptureViewerCropView: NSView {
     /// Smallest crop, in view points at the current zoom.
     private static let minimumViewSize: CGFloat = 24
     private static let dragThreshold: CGFloat = 3
+    /// How near (view points) the crop's middle snaps to the image's.
+    private static let centerSnapReach: CGFloat = 6
+    /// How far a ⇧-drag goes before it picks the way it keeps to.
+    private static let axisLockDistance: CGFloat = 4
+
+    /// The way a ⇧-drag of the whole crop keeps to, once it's clear:
+    /// true across, false up and down.
+    private var lockedAxis: Bool?
+    /// The image's middle lines, while the crop sits snapped to them.
+    private let guideLayer = CAShapeLayer()
 
     private enum Drag {
         case handle(CaptureViewerCropHandle, original: CGRect, startPoint: CGPoint)
@@ -46,6 +58,12 @@ final class CaptureViewerCropView: NSView {
     var onChange: ((CGRect) -> Void)?
     /// A drag changed the crop from `before` (one undo step).
     var onEdit: ((_ before: CGRect) -> Void)?
+    /// ⌘ held or a ⌘-drawn crop in progress (the moment either starts),
+    /// and when both are over.
+    var onFreeDrawingChange: ((Bool) -> Void)?
+    private var isCommandHeld = false
+    private var isFreeDrawing = false
+    private var reportsFreeDrawing = false
     /// A double-click inside the crop: apply it.
     var onCommit: (() -> Void)?
 
@@ -75,6 +93,15 @@ final class CaptureViewerCropView: NSView {
         borderLayer.strokeColor = NSColor.white.withAlphaComponent(0.9).cgColor
         borderLayer.lineWidth = 1
         layer?.addSublayer(borderLayer)
+        guideLayer.fillColor = nil
+        guideLayer.strokeColor = NSColor.white.withAlphaComponent(0.8).cgColor
+        guideLayer.lineWidth = 1
+        guideLayer.lineDashPattern = [4, 3]
+        guideLayer.shadowColor = NSColor.black.cgColor
+        guideLayer.shadowOpacity = 0.3
+        guideLayer.shadowRadius = 1
+        guideLayer.shadowOffset = .zero
+        clipLayer.addSublayer(guideLayer)
         handlesLayer.fillColor = NSColor.white.cgColor
         handlesLayer.shadowColor = NSColor.black.cgColor
         handlesLayer.shadowOpacity = 0.35
@@ -117,9 +144,36 @@ final class CaptureViewerCropView: NSView {
         }
     }
 
+    /// Cropping starts afresh: nothing held, nothing being drawn.
+    func resetFreeDrawing() {
+        isCommandHeld = false
+        isFreeDrawing = false
+        reportsFreeDrawing = false
+    }
+
+    /// Where the crop is, in this view's coordinates.
+    var cropFrame: CGRect { viewRect }
+
+    private var isCropping: Bool { !isHidden && alphaValue > 0 && window != nil }
+
+    private func commandHoldDidChange(_ held: Bool) {
+        isCommandHeld = held && isCropping
+        updateFreeDrawing()
+    }
+
+    private func updateFreeDrawing() {
+        let drawing = (isCommandHeld || isFreeDrawing) && isCropping
+        guard drawing != reportsFreeDrawing else { return }
+        reportsFreeDrawing = drawing
+        onFreeDrawingChange?(drawing)
+    }
+
     /// Pressing or letting go of ⌘ over the crop swaps in (or out) the
     /// crosshair that draws a new one.
     private func flagsDidChange(_ event: NSEvent) {
+        if event.window === window {
+            commandHoldDidChange(event.modifierFlags.contains(.command))
+        }
         guard drag == nil, !isHidden, alphaValue > 0, let window, event.window === window else { return }
         let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
         guard bounds.contains(point) else { return }
@@ -178,6 +232,7 @@ final class CaptureViewerCropView: NSView {
             onCommit?()
             return
         }
+        lockedAxis = nil
         if let grabbed {
             drag = .handle(grabbed, original: cropRect, startPoint: point)
             if grabbed == CaptureViewerCropHandle(x: 0, y: 0) {
@@ -186,6 +241,10 @@ final class CaptureViewerCropView: NSView {
         } else {
             drag = .draw(anchor: unitPoint(for: point), startPoint: point, original: cropRect)
             NSCursor.crosshair.set()
+            if event.modifierFlags.contains(.command) {
+                isFreeDrawing = true
+                updateFreeDrawing()
+            }
         }
         setGridVisible(true)
     }
@@ -199,10 +258,24 @@ final class CaptureViewerCropView: NSView {
         switch drag {
         case .handle(let handle, let original, let startPoint):
             if handle == CaptureViewerCropHandle(x: 0, y: 0) {
-                cropRect = CaptureViewerCropGeometry.moved(original, by: CGPoint(
-                    x: (point.x - startPoint.x) / frame.width,
-                    y: (point.y - startPoint.y) / frame.height
-                ))
+                var delta = CGPoint(x: point.x - startPoint.x, y: point.y - startPoint.y)
+                // ⇧: only the way it first went.
+                if event.modifierFlags.contains(.shift) {
+                    (delta, lockedAxis) = CaptureViewerCropGeometry.axisLocked(delta, axis: lockedAxis, distance: Self.axisLockDistance)
+                } else {
+                    lockedAxis = nil
+                }
+                let moved = CaptureViewerCropGeometry.moved(original, by: CGPoint(x: delta.x / frame.width, y: delta.y / frame.height))
+                // Its middle lands on the image's middle when close (⌃: free).
+                // Along a locked way only, so ⇧ never shifts it sideways.
+                let snaps = !event.modifierFlags.contains(.control)
+                let snapped = CaptureViewerCropGeometry.snappedToMiddle(
+                    moved,
+                    reach: CGSize(width: Self.centerSnapReach / frame.width, height: Self.centerSnapReach / frame.height),
+                    axes: (snaps && lockedAxis != false, snaps && lockedAxis != true)
+                )
+                cropRect = snapped.rect
+                showGuides((snapped.x, snapped.y))
             } else {
                 let keepsShape = handle.isCorner && event.modifierFlags.contains(.option)
                 let ratio = aspectRatio ?? (keepsShape
@@ -244,6 +317,13 @@ final class CaptureViewerCropView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        showGuides((false, false))
+        lockedAxis = nil
+        if isFreeDrawing {
+            isFreeDrawing = false
+            isCommandHeld = event.modifierFlags.contains(.command) && isCommandHeld
+            updateFreeDrawing()
+        }
         guard let drag else { return }
         self.drag = nil
         setGridVisible(false)
@@ -326,7 +406,7 @@ final class CaptureViewerCropView: NSView {
         } else {
             CATransaction.setDisableActions(true)
         }
-        for sublayer in [clipLayer, dimLayer, gridLayer, borderLayer, handlesLayer] {
+        for sublayer in [clipLayer, dimLayer, gridLayer, borderLayer, handlesLayer, guideLayer] {
             sublayer.frame = bounds
         }
         let rect = viewRect
@@ -366,6 +446,25 @@ final class CaptureViewerCropView: NSView {
         path.addRect(CGRect(x: rect.minX, y: rect.midY - barHeight / 2, width: thickness, height: barHeight))
         path.addRect(CGRect(x: rect.maxX - thickness, y: rect.midY - barHeight / 2, width: thickness, height: barHeight))
         return path
+    }
+
+    /// Dashed lines through the image's middle, for the crop snapped there.
+    private func showGuides(_ guides: (vertical: Bool, horizontal: Bool)) {
+        let frame = imageFrame
+        let path = CGMutablePath()
+        if guides.vertical {
+            path.move(to: CGPoint(x: frame.midX.rounded() + 0.5, y: frame.minY))
+            path.addLine(to: CGPoint(x: frame.midX.rounded() + 0.5, y: frame.maxY))
+        }
+        if guides.horizontal {
+            path.move(to: CGPoint(x: frame.minX, y: frame.midY.rounded() + 0.5))
+            path.addLine(to: CGPoint(x: frame.maxX, y: frame.midY.rounded() + 0.5))
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        guideLayer.frame = bounds
+        guideLayer.path = path.isEmpty ? nil : path
+        CATransaction.commit()
     }
 
     private func setGridVisible(_ visible: Bool) {

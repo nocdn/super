@@ -66,6 +66,11 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
     static let timelineRowHeightWithAudio: CGFloat = 98
     /// The most keys the bottom bar holds, which sets the narrowest window.
     let toolCount: Int
+    /// A row of tabs under the top bar, while the window holds several.
+    let tabBarHeight: CGFloat
+    static let tabBarRowHeight: CGFloat = 36
+    /// The top bar and the tabs under it, if any.
+    var topBarHeight: CGFloat { titlebarHeight + tabBarHeight }
 
     /// Room for `rows` rows of markup above a video's frames.
     static func markupLaneHeight(rows: Int) -> CGFloat {
@@ -81,7 +86,8 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
         naturalMediaSize: CGSize,
         padding: CGFloat = CaptureViewerLayout.contentPadding,
         timelineHeight: CGFloat = 0,
-        toolCount: Int = CaptureViewerLayout.toolButtonCount
+        toolCount: Int = CaptureViewerLayout.toolButtonCount,
+        tabBarHeight: CGFloat = 0
     ) {
         self.windowCornerRadius = windowCornerRadius
         self.titlebarHeight = titlebarHeight
@@ -92,6 +98,7 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
         self.padding = padding
         self.timelineHeight = timelineHeight
         self.toolCount = toolCount
+        self.tabBarHeight = tabBarHeight
     }
 
     /// The same window chrome around media of another size, e.g. a crop.
@@ -102,7 +109,21 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
             naturalMediaSize: size,
             padding: padding,
             timelineHeight: timelineHeight,
-            toolCount: toolCount
+            toolCount: toolCount,
+            tabBarHeight: tabBarHeight
+        )
+    }
+
+    /// The same, with or without a row of tabs.
+    func withTabBarHeight(_ height: CGFloat) -> CaptureViewerLayout {
+        CaptureViewerLayout(
+            windowCornerRadius: windowCornerRadius,
+            titlebarHeight: titlebarHeight,
+            naturalMediaSize: naturalMediaSize,
+            padding: padding,
+            timelineHeight: timelineHeight,
+            toolCount: toolCount,
+            tabBarHeight: height
         )
     }
 
@@ -114,7 +135,8 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
             naturalMediaSize: naturalMediaSize,
             padding: padding,
             timelineHeight: height,
-            toolCount: toolCount
+            toolCount: toolCount,
+            tabBarHeight: tabBarHeight
         )
     }
 
@@ -146,7 +168,7 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
     func windowSize(forMediaAreaSize areaSize: CGSize) -> CGSize {
         CGSize(
             width: areaSize.width + padding * 2,
-            height: areaSize.height + titlebarHeight + bottomBarHeight + timelineHeight
+            height: areaSize.height + topBarHeight + bottomBarHeight + timelineHeight
         )
     }
 
@@ -155,7 +177,7 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
             x: padding,
             y: bottomBarHeight + timelineHeight,
             width: max(0, size.width - padding * 2),
-            height: max(0, size.height - titlebarHeight - bottomBarHeight - timelineHeight)
+            height: max(0, size.height - topBarHeight - bottomBarHeight - timelineHeight)
         )
     }
 
@@ -168,7 +190,7 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
             ),
             height: max(
                 minimumAreaSize.height,
-                visibleSize.height - Self.screenMargin * 2 - titlebarHeight - bottomBarHeight - timelineHeight
+                visibleSize.height - Self.screenMargin * 2 - topBarHeight - bottomBarHeight - timelineHeight
             )
         )
         let scale = min(

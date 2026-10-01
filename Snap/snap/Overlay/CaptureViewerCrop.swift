@@ -272,6 +272,31 @@ nonisolated enum CaptureViewerCropGeometry {
         return result
     }
 
+    /// `delta` kept to one way, once it has gone `distance` (else none).
+    /// `axis` is the way already picked, if any: true across, false up/down.
+    static func axisLocked(_ delta: CGPoint, axis: Bool?, distance: CGFloat) -> (delta: CGPoint, axis: Bool?) {
+        var axis = axis
+        if axis == nil, hypot(delta.x, delta.y) >= distance {
+            axis = abs(delta.x) >= abs(delta.y)
+        }
+        switch axis {
+        case true?: return (CGPoint(x: delta.x, y: 0), axis)
+        case false?: return (CGPoint(x: 0, y: delta.y), axis)
+        case nil: return (.zero, nil)
+        }
+    }
+
+    /// `rect` with its middle on the image's along each axis it's within
+    /// `reach` (unit) of it, and which axes snapped.
+    static func snappedToMiddle(_ rect: CGRect, reach: CGSize, axes: (x: Bool, y: Bool)) -> (rect: CGRect, x: Bool, y: Bool) {
+        var result = rect
+        let x = axes.x && abs(rect.midX - 0.5) <= reach.width
+        let y = axes.y && abs(rect.midY - 0.5) <= reach.height
+        if x { result.origin.x = 0.5 - rect.width / 2 }
+        if y { result.origin.y = 0.5 - rect.height / 2 }
+        return (result, x, y)
+    }
+
     private static func toPoints(_ rect: CGRect, _ size: CGSize) -> CGRect {
         CGRect(x: rect.minX * size.width, y: rect.minY * size.height, width: rect.width * size.width, height: rect.height * size.height)
     }
