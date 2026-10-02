@@ -266,7 +266,7 @@ enum SystemScreenshotService {
             // Skip QR when Control-sum is held so the user’s sum intent wins.
             let recognizeQRCodes = AppSettings.shared.ocrRecognizeQRCodes
                 && !selection.sumsRecognizedNumbers
-            let recognitionMode = AppSettings.shared.ocrRecognitionMode
+            let recognitionMode = AppSettings.shared.captureOptions.ocrRecognitionMode
             var qrResult: QRCodeRecognitionService.DecodeResult?
             let text: String
 
@@ -744,7 +744,7 @@ enum SystemScreenshotService {
         let config = makeStreamConfiguration(
             width: Int((screen.frame.width * scale).rounded()),
             height: Int((screen.frame.height * scale).rounded()),
-            showsCursor: AppSettings.shared.pictureIncludesCursor && pickerLease.showsSystemCursor
+            showsCursor: AppSettings.shared.captureOptions.pictureIncludesCursor && pickerLease.showsSystemCursor
         )
         return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
     }
@@ -1238,7 +1238,7 @@ enum SystemScreenshotService {
     private static var showsSystemCursor: Bool {
         CapturePointerPolicy.showsSystemCursor(
             colorPickerIsVisible: ColorPickerSession.shared.isMagnifierVisible,
-            includeCursor: AppSettings.shared.pictureIncludesCursor
+            includeCursor: AppSettings.shared.captureOptions.pictureIncludesCursor
         )
     }
 

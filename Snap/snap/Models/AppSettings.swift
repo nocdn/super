@@ -17,6 +17,7 @@ nonisolated enum SnapPreferenceKey {
     static let keepOriginalOnPreviewConversion = "snap.general.keep-original-on-preview-conversion"
     static let renamePreviewShortcut = "snap.shortcuts.rename-preview"
     static let openPreviewsInEditorShortcut = "snap.shortcuts.open-previews-in-editor"
+    static let toggleCaptureToolbarShortcut = "snap.shortcuts.capture-toolbar"
     static let restorePreviousApplicationFocus = "snap.general.restore-previous-application-focus"
     static let lenientTolerance = "snap.measuring.tolerance.lenient"
     static let mediumTolerance = "snap.measuring.tolerance.medium"
@@ -245,6 +246,12 @@ final class AppSettings: ObservableObject {
     @Published var openPreviewsInEditorShortcut: AppShortcut? {
         didSet {
             shortcutDidChange(openPreviewsInEditorShortcut, key: SnapPreferenceKey.openPreviewsInEditorShortcut)
+        }
+    }
+
+    @Published var toggleCaptureToolbarShortcut: AppShortcut? {
+        didSet {
+            shortcutDidChange(toggleCaptureToolbarShortcut, key: SnapPreferenceKey.toggleCaptureToolbarShortcut)
         }
     }
 
@@ -669,6 +676,7 @@ final class AppSettings: ObservableObject {
             SnapPreferenceKey.keepOriginalOnPreviewConversion: false,
             SnapPreferenceKey.renamePreviewShortcut: Self.encodedShortcut(.defaultRenamePreview),
             SnapPreferenceKey.openPreviewsInEditorShortcut: Self.encodedShortcut(.defaultOpenPreviewsInEditor),
+            SnapPreferenceKey.toggleCaptureToolbarShortcut: Self.encodedShortcut(.defaultToggleCaptureToolbar),
             SnapPreferenceKey.restorePreviousApplicationFocus: true,
             SnapPreferenceKey.lenientTolerance: 12,
             SnapPreferenceKey.mediumTolerance: 18,
@@ -738,6 +746,9 @@ final class AppSettings: ObservableObject {
         )
         openPreviewsInEditorShortcut = Self.decodedShortcut(
             from: defaults, key: SnapPreferenceKey.openPreviewsInEditorShortcut, fallback: .defaultOpenPreviewsInEditor
+        )
+        toggleCaptureToolbarShortcut = Self.decodedShortcut(
+            from: defaults, key: SnapPreferenceKey.toggleCaptureToolbarShortcut, fallback: .defaultToggleCaptureToolbar
         )
         restorePreviousApplicationFocus = defaults.bool(
             forKey: SnapPreferenceKey.restorePreviousApplicationFocus
@@ -940,6 +951,7 @@ final class AppSettings: ObservableObject {
         case .pickColor: return pickColorShortcut
         case .renamePreview: return renamePreviewShortcut
         case .openPreviewsInEditor: return openPreviewsInEditorShortcut
+        case .toggleCaptureToolbar: return toggleCaptureToolbarShortcut
         }
     }
 
@@ -959,6 +971,7 @@ final class AppSettings: ObservableObject {
         case .pickColor: pickColorShortcut = shortcut
         case .renamePreview: renamePreviewShortcut = shortcut
         case .openPreviewsInEditor: openPreviewsInEditorShortcut = shortcut
+        case .toggleCaptureToolbar: toggleCaptureToolbarShortcut = shortcut
         }
     }
 
@@ -1053,6 +1066,7 @@ final class AppSettings: ObservableObject {
             SnapPreferenceKey.pickColorShortcut,
             SnapPreferenceKey.renamePreviewShortcut,
             SnapPreferenceKey.openPreviewsInEditorShortcut,
+            SnapPreferenceKey.toggleCaptureToolbarShortcut,
         ]
         for key in keys {
             guard let data = defaults.data(forKey: key),

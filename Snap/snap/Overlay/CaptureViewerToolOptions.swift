@@ -297,6 +297,8 @@ enum CaptureViewerOptionRow {
 final class CaptureViewerOptionsController: NSViewController {
     private static let padding: CGFloat = 12
     private static let rowGap: CGFloat = 10
+    /// Between a section's title and its options.
+    private static let labelGap: CGFloat = 4
     private static let tileGap: CGFloat = 6
     private static let tileHeight: CGFloat = 32
     private static let swatchSize: CGFloat = 26
@@ -329,12 +331,16 @@ final class CaptureViewerOptionsController: NSViewController {
             case .colors, .optionalColors: return Self.swatchSize
             }
         }
-        let height = Self.padding * 2 + rowHeights.reduce(0, +)
-            + Self.rowGap * CGFloat(max(0, rows.count - 1))
+        // A section's title sits close to the options it names.
+        let gaps = rows.dropLast().map { row -> CGFloat in
+            if case .label = row { return Self.labelGap }
+            return Self.rowGap
+        }
+        let height = Self.padding * 2 + rowHeights.reduce(0, +) + gaps.reduce(0, +)
         let view = NSView(frame: CGRect(x: 0, y: 0, width: rowWidth + Self.padding * 2, height: height))
 
         var top = height - Self.padding
-        for (row, rowHeight) in zip(rows, rowHeights) {
+        for (index, (row, rowHeight)) in zip(rows, rowHeights).enumerated() {
             let y = top - rowHeight
             switch row {
             case .tiles(let items, let isEnabled):
@@ -394,7 +400,7 @@ final class CaptureViewerOptionsController: NSViewController {
                 view.addSubview(label)
                 refreshers.append { _ in label.stringValue = text() }
             }
-            top = y - Self.rowGap
+            top = y - (gaps.indices.contains(index) ? gaps[index] : Self.rowGap)
         }
 
         self.view = view
@@ -453,9 +459,10 @@ final class CaptureViewerOptionsController: NSViewController {
 }
 
 /// A small popover above an option tile explaining it, shown after the
-/// pointer rests on it a moment, like the tool keys' names.
+/// pointer rests on it a moment, like the tool keys' names. (The capture
+/// toolbar names its keys with it too.)
 @MainActor
-private final class CaptureViewerOptionHint {
+final class CaptureViewerOptionHint {
     private static let showDelay: TimeInterval = 0.5
 
     private let popover = NSPopover()
@@ -952,7 +959,23 @@ final class CaptureViewerOptionTile: NSView {
 
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }
+        // ⌃-click is a right-click.
+        if event.modifierFlags.contains(.control), let onSecondaryPress {
+            onSecondaryPress()
+            return
+        }
         setHeld(true)
+    }
+
+    /// A right-click (or ⌃-click), for tiles that have more to offer.
+    var onSecondaryPress: (() -> Void)?
+
+    override func rightMouseDown(with event: NSEvent) {
+        guard isEnabled, let onSecondaryPress else {
+            super.rightMouseDown(with: event)
+            return
+        }
+        onSecondaryPress()
     }
 
     override func mouseDragged(with event: NSEvent) {

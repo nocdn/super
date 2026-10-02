@@ -9,7 +9,7 @@ import UniformTypeIdentifiers
 
 enum ClipboardService {
     /// JPEG quality for clipboard image copies (0…1).
-    private static let jpegQuality: CGFloat = 0.92
+    nonisolated private static let jpegQuality: CGFloat = 0.92
     private static let jpegPasteboardType = NSPasteboard.PasteboardType(UTType.jpeg.identifier)
 
     /// Copies plain text to the general pasteboard. Returns whether a string
@@ -45,6 +45,19 @@ enum ClipboardService {
         }
         // Fallback if JPEG encoding fails.
         pb.writeObjects([image])
+    }
+
+    /// `copyJPEG`, encoding in the background so a huge image (a full page)
+    /// doesn't hold up the main thread.
+    @discardableResult
+    static func copyJPEGInBackground(_ image: CGImage) async -> Bool {
+        let jpeg = await Task.detached(priority: .userInitiated) {
+            jpegData(from: image)
+        }.value
+        guard let jpeg else { return copyJPEG(image) }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        return pb.setData(jpeg, forType: jpegPasteboardType)
     }
 
     /// Copies a CGImage as JPEG on the general pasteboard.
@@ -102,7 +115,7 @@ enum ClipboardService {
         )
     }
 
-    static func jpegData(from image: CGImage, quality: CGFloat = jpegQuality) -> Data? {
+    nonisolated static func jpegData(from image: CGImage, quality: CGFloat = jpegQuality) -> Data? {
         let rep = NSBitmapImageRep(cgImage: image)
         return rep.representation(
             using: .jpeg,

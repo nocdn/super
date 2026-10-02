@@ -28,6 +28,7 @@ nonisolated enum AppShortcutAction: String, CaseIterable, Identifiable, Sendable
     case pickColor
     case renamePreview
     case openPreviewsInEditor
+    case toggleCaptureToolbar
 
     var id: String { rawValue }
 
@@ -69,6 +70,7 @@ nonisolated enum AppShortcutAction: String, CaseIterable, Identifiable, Sendable
         case .pickColor: return "Pick color"
         case .renamePreview: return "Rename preview"
         case .openPreviewsInEditor: return "Open previews in editor"
+        case .toggleCaptureToolbar: return "Capture toolbar"
         }
     }
 
@@ -102,6 +104,8 @@ nonisolated enum AppShortcutAction: String, CaseIterable, Identifiable, Sendable
             return "Edits the capture filename while the pointer is over its preview."
         case .openPreviewsInEditor:
             return "Opens the captures in the corner previews in the editor, one tab each, while they're on screen."
+        case .toggleCaptureToolbar:
+            return "Shows a toolbar along the bottom of the screen with every way to capture, record and measure."
         }
     }
 
@@ -121,6 +125,7 @@ nonisolated enum AppShortcutAction: String, CaseIterable, Identifiable, Sendable
         case .pickColor: return 20
         case .renamePreview: return 23
         case .openPreviewsInEditor: return 24
+        case .toggleCaptureToolbar: return 25
         }
     }
 }
@@ -128,6 +133,9 @@ nonisolated enum AppShortcutAction: String, CaseIterable, Identifiable, Sendable
 extension AppShortcut {
     static let defaultRenamePreview = AppShortcut(
         keyCode: UInt32(kVK_ANSI_R), modifiers: [], keyLabel: "R"
+    )
+    static let defaultToggleCaptureToolbar = AppShortcut(
+        keyCode: UInt32(kVK_ANSI_8), modifiers: [.command, .shift], keyLabel: "8"
     )
     /// E for edit; only taken from other apps while previews are showing.
     static let defaultOpenPreviewsInEditor = AppShortcut(

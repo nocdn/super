@@ -376,8 +376,9 @@ final class AreaScreenshotController: NSObject {
         let flags = modifierFlags.intersection(.deviceIndependentFlagsMask)
         let optionHeld = flags.contains(.option)
         let controlHeld = flags.contains(.control)
-        let stripsLineBreaks = AppSettings.shared.ocrRecognitionMode == .llm
-            ? false : AppSettings.shared.automaticallyStripOCRLineBreaks
+        let options = AppSettings.shared.captureOptions
+        let stripsLineBreaks = options.ocrRecognitionMode == .llm
+            ? false : options.automaticallyStripOCRLineBreaks
         let preservesLineBreaks = activePurpose == .textRecognition
             && (stripsLineBreaks == optionHeld)
         let sumsRecognizedNumbers = activePurpose == .textRecognition
@@ -497,7 +498,7 @@ final class AreaScreenshotController: NSObject {
             cursor: cursor,
             screenFrame: screen.frame,
             decoration: decoration,
-            isRecognizing: AppSettings.shared.ocrRecognitionMode == .llm
+            isRecognizing: AppSettings.shared.captureOptions.ocrRecognitionMode == .llm
         )
         self.statusWindow = statusWindow
         statusWindow.fadeIn { }
@@ -611,7 +612,7 @@ final class AreaScreenshotController: NSObject {
               cropRect.width >= 1,
               cropRect.height >= 1 else { return nil }
         guard let cropped = frozen.image.cropping(to: cropRect) else { return nil }
-        guard AppSettings.shared.pictureIncludesCursor else { return cropped }
+        guard AppSettings.shared.captureOptions.pictureIncludesCursor else { return cropped }
         return compositingCurrentCursor(
             over: cropped,
             cursorAt: cursorPoint,

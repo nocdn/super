@@ -139,12 +139,14 @@ final class RegionRecorder: NSObject, ObservableObject {
         guard sourceRect.width >= 2, sourceRect.height >= 2 else {
             throw RecorderError.invalidRegion
         }
-        let settings = AppSettings.shared
-        let frameRate = settings.recordingFrameRate
-        let resolvedRecordingFormat = recordingFormat ?? settings.recordingFormat
-        let audioSource = settings.recordingAudioEnabled
-            ? settings.recordingAudioSource
+        // As they are now, a one-time choice from the capture toolbar included.
+        let options = AppSettings.shared.captureOptions
+        let frameRate = options.recordingFrameRate
+        let resolvedRecordingFormat = recordingFormat ?? options.recordingFormat
+        let audioSource = options.recordingAudioEnabled
+            ? options.recordingAudioSource
             : nil
+        let recordingScale = options.recordingScale
 
         startingOperationID = operationID
         cancelledStartingOperationID = nil
@@ -190,7 +192,6 @@ final class RegionRecorder: NSObject, ObservableObject {
 
             // Output size is points × recording scale (default 2× = full res on most Macs).
             // Never exceed the display’s backing scale so we don’t invent pixels.
-            let recordingScale = AppSettings.shared.recordingScale
             let outputSize = recordingScale.outputPixelSize(
                 pointWidth: Double(sourceRect.width),
                 pointHeight: Double(sourceRect.height),

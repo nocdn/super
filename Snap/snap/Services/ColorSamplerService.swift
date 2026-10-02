@@ -28,6 +28,8 @@ final class ColorSamplerService {
             return
         }
         SnapLog.info(.capture, "color picker startup requested")
+        // As it is now, a one-time choice from the capture toolbar included.
+        let copyFormat = AppSettings.shared.captureOptions.colorCopyFormat
 
         sampleTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -82,14 +84,14 @@ final class ColorSamplerService {
                 }
             guard !Task.isCancelled, let color else { return }
 
-            let copyValue = color.copyString(for: AppSettings.shared.colorCopyFormat)
+            let copyValue = color.copyString(for: copyFormat)
             guard ClipboardService.copy(copyValue) else {
                 SnapLog.error(.capture, "could not copy sampled color")
                 return
             }
             // Feedback remains canonical HEX regardless of the clipboard format.
             CursorStatusPillPresenter.shared.show(text: color.hexString)
-            SnapLog.info(.capture, "sampled color copied as \(AppSettings.shared.colorCopyFormat.displayName)")
+            SnapLog.info(.capture, "sampled color copied as \(copyFormat.displayName)")
         }
     }
 

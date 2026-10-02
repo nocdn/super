@@ -27,7 +27,7 @@ enum ScreenshotService {
                   forceRefresh: true,
                   includeCursor: CapturePointerPolicy.showsSystemCursor(
                     colorPickerIsVisible: ColorPickerSession.shared.isMagnifierVisible,
-                    includeCursor: AppSettings.shared.pictureIncludesCursor
+                    includeCursor: AppSettings.shared.captureOptions.pictureIncludesCursor
                   )
               ),
               let full = buffer.cgImageSnapshot() else { return nil }

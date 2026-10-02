@@ -10,19 +10,41 @@
 import CoreGraphics
 import Foundation
 
-enum VerticalImageStitcher {
+nonisolated enum VerticalImageStitcher {
     /// Maximum vertical search window for overlap, in pixels.
     private static let absoluteMaxOverlap = 900
     /// Reject matches whose mean absolute channel error exceeds this (0…255).
     private static let maxAcceptableMeanError: Double = 18
     /// Fallback overlap when matching fails (assumes ~75% scroll step).
     private static let fallbackOverlapFraction = 0.28
-    /// Subsample columns for speed.
-    private static let columnStride = 6
-    /// Subsample rows when scoring.
-    private static let rowStride = 2
+    /// Sampling for the final score: every 6th column, every 2nd row.
+    private static let fine = Stride(columns: 6, rows: 2)
+    /// A quick first look at every candidate overlap.
+    private static let coarse = Stride(columns: 12, rows: 8)
+    /// Candidates from the quick look that get the full score.
+    private static let refinedCandidates = 4
+
+    private struct Stride {
+        let columns: Int
+        let rows: Int
+    }
 
     // MARK: - Public
+
+    /// Stitches top→bottom strips in the background, keeping the main
+    /// thread free (a long page is millions of comparisons).
+    static func stitchInBackground(_ images: [CGImage], maxHeight: Int = 20_000) async -> CGImage? {
+        await Task.detached(priority: .userInitiated) {
+            stitch(images, maxHeight: maxHeight)
+        }.value
+    }
+
+    /// `nearlyIdentical`, in the background.
+    static func nearlyIdenticalInBackground(_ a: CGImage, _ b: CGImage) async -> Bool {
+        await Task.detached(priority: .userInitiated) {
+            nearlyIdentical(a, b)
+        }.value
+    }
 
     /// Stitches top→bottom strips that share a vertical overlap.
     /// - Parameter maxHeight: Hard cap on output height (pixels).
@@ -36,12 +58,20 @@ enum VerticalImageStitcher {
         var width = first.width
         var segments: [(image: CGImage, skipTop: Int)] = [(first, 0)]
         var totalHeight = first.height
+        // Each strip is read once, then compared with the one after.
+        var previousBitmap = Bitmap(cgImage: first)
 
         for index in 1..<images.count {
             let next = images[index]
             width = min(width, next.width)
-            let previous = images[index - 1]
-            let skipTop = overlapRows(previous: previous, next: next)
+            let nextBitmap = Bitmap(cgImage: next)
+            let skipTop: Int
+            if let previousBitmap, let nextBitmap {
+                skipTop = overlapRows(previous: previousBitmap, next: nextBitmap)
+            } else {
+                skipTop = Int(Double(next.height) * fallbackOverlapFraction)
+            }
+            previousBitmap = nextBitmap
             let newRows = next.height - skipTop
             guard newRows > 0 else { continue }
 
@@ -80,7 +110,8 @@ enum VerticalImageStitcher {
             right: bb,
             rightY: 0,
             rows: ba.height,
-            width: ba.width
+            width: ba.width,
+            stride: fine
         )
         return error < 3.5
     }
@@ -93,7 +124,10 @@ enum VerticalImageStitcher {
               let nxt = Bitmap(cgImage: next) else {
             return Int(Double(next.height) * fallbackOverlapFraction)
         }
+        return overlapRows(previous: prev, next: nxt)
+    }
 
+    private static func overlapRows(previous prev: Bitmap, next nxt: Bitmap) -> Int {
         let maxOverlap = min(
             absoluteMaxOverlap,
             prev.height - 4,
@@ -102,31 +136,43 @@ enum VerticalImageStitcher {
         )
         let minOverlap = min(20, maxOverlap)
         guard maxOverlap >= minOverlap else {
-            return Int(Double(next.height) * fallbackOverlapFraction)
+            return Int(Double(nxt.height) * fallbackOverlapFraction)
         }
-
-        var bestH = Int(Double(nxt.height) * fallbackOverlapFraction)
-        bestH = min(max(bestH, minOverlap), maxOverlap)
-        var bestError = Double.greatestFiniteMagnitude
-
-        // Prefer larger overlaps when scores are close (more shared content).
-        var h = maxOverlap
-        while h >= minOverlap {
+        let width = min(prev.width, nxt.width)
+        func score(_ h: Int, _ stride: Stride) -> Double {
             let error = meanAbsoluteError(
                 left: prev,
                 leftY: prev.height - h,
                 right: nxt,
                 rightY: 0,
                 rows: h,
-                width: min(prev.width, nxt.width)
+                width: width,
+                stride: stride
             )
             // Slight preference for larger h when errors are similar.
-            let adjusted = error - Double(h) * 0.001
-            if adjusted < bestError {
-                bestError = adjusted
-                bestH = h
-            }
+            return error - Double(h) * 0.001
+        }
+
+        // A quick look at every third candidate, then the full score for
+        // the closest few and the rows either side of them.
+        var candidates: [(h: Int, error: Double)] = []
+        var h = maxOverlap
+        while h >= minOverlap {
+            candidates.append((h, score(h, coarse)))
             h -= 3
+        }
+        candidates.sort { $0.error < $1.error }
+        var bestH = min(max(Int(Double(nxt.height) * fallbackOverlapFraction), minOverlap), maxOverlap)
+        var bestError = Double.greatestFiniteMagnitude
+        var scored = Set<Int>()
+        for candidate in candidates.prefix(refinedCandidates) {
+            for h in max(minOverlap, candidate.h - 2)...min(maxOverlap, candidate.h + 2) where scored.insert(h).inserted {
+                let error = score(h, fine)
+                if error < bestError || (error == bestError && h > bestH) {
+                    bestError = error
+                    bestH = h
+                }
+            }
         }
 
         if bestError > maxAcceptableMeanError {
@@ -186,17 +232,19 @@ enum VerticalImageStitcher {
 
     // MARK: - Bitmap scoring
 
+    /// BGRA bytes, top row first.
     private struct Bitmap {
         let width: Int
         let height: Int
         let bytesPerRow: Int
-        let data: Data
+        let bytes: [UInt8]
 
         init?(cgImage: CGImage) {
             let w = cgImage.width
             let h = cgImage.height
+            guard w > 0, h > 0 else { return nil }
             let bpr = w * 4
-            var buffer = Data(count: bpr * h)
+            var buffer = [UInt8](repeating: 0, count: bpr * h)
             let filled = buffer.withUnsafeMutableBytes { raw -> Bool in
                 guard let base = raw.baseAddress else { return false }
                 guard let ctx = CGContext(
@@ -218,49 +266,50 @@ enum VerticalImageStitcher {
             width = w
             height = h
             bytesPerRow = bpr
-            data = buffer
-        }
-
-        func sample(x: Int, y: Int) -> (UInt8, UInt8, UInt8) {
-            let safeX = min(max(0, x), width - 1)
-            let safeY = min(max(0, y), height - 1)
-            let offset = safeY * bytesPerRow + safeX * 4
-            // BGRA (byteOrder32Little + premultipliedFirst)
-            let b = data[offset]
-            let g = data[offset + 1]
-            let r = data[offset + 2]
-            return (r, g, b)
+            bytes = buffer
         }
     }
 
+    /// Mean absolute difference of the colour channels over `rows` rows,
+    /// sampled at `stride`, reading the pixels directly.
     private static func meanAbsoluteError(
         left: Bitmap,
         leftY: Int,
         right: Bitmap,
         rightY: Int,
         rows: Int,
-        width: Int
+        width: Int,
+        stride: Stride
     ) -> Double {
         guard rows > 0, width > 0 else { return Double.greatestFiniteMagnitude }
-        var sum = 0.0
-        var count = 0.0
-        var row = 0
-        while row < rows {
-            let ly = leftY + row
-            let ry = rightY + row
-            var x = 0
-            while x < width {
-                let (lr, lg, lb) = left.sample(x: x, y: ly)
-                let (rr, rg, rb) = right.sample(x: x, y: ry)
-                sum += Double(abs(Int(lr) - Int(rr)))
-                sum += Double(abs(Int(lg) - Int(rg)))
-                sum += Double(abs(Int(lb) - Int(rb)))
-                count += 3
-                x += columnStride
+        let width = min(width, left.width, right.width)
+        var sum = 0
+        var count = 0
+        left.bytes.withUnsafeBufferPointer { l in
+            right.bytes.withUnsafeBufferPointer { r in
+                var row = 0
+                while row < rows {
+                    let ly = min(max(0, leftY + row), left.height - 1)
+                    let ry = min(max(0, rightY + row), right.height - 1)
+                    var lo = ly * left.bytesPerRow
+                    var ro = ry * right.bytesPerRow
+                    let step = stride.columns * 4
+                    var x = 0
+                    while x < width {
+                        // B, G, R (alpha ignored).
+                        sum &+= abs(Int(l[lo]) - Int(r[ro]))
+                        sum &+= abs(Int(l[lo + 1]) - Int(r[ro + 1]))
+                        sum &+= abs(Int(l[lo + 2]) - Int(r[ro + 2]))
+                        count &+= 3
+                        lo += step
+                        ro += step
+                        x += stride.columns
+                    }
+                    row += stride.rows
+                }
             }
-            row += rowStride
         }
         guard count > 0 else { return Double.greatestFiniteMagnitude }
-        return sum / count
+        return Double(sum) / Double(count)
     }
 }

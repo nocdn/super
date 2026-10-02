@@ -19,6 +19,13 @@ struct MenuBarContent: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            Button("Capture Toolbar") {
+                CaptureToolbarController.shared.toggle()
+            }
+            .keyboardShortcut(settings.toggleCaptureToolbarShortcut?.swiftUIShortcut)
+
+            Divider()
+
             Button(state.isMeasuring ? "Stop Measuring" : "Start Measuring") {
                 state.toggleMeasuring()
             }

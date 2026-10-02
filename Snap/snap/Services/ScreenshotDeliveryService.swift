@@ -11,6 +11,10 @@ import Foundation
 
 @MainActor
 enum ScreenshotDeliveryService {
+    /// Past this many pixels (about two 5K screens), clipboard encoding
+    /// leaves the main thread.
+    static let largeImagePixels = 30_000_000
+
     static func deliver(
         _ image: CGImage,
         from sourceFrame: CGRect,
@@ -22,13 +26,17 @@ enum ScreenshotDeliveryService {
     ) async throws {
         try Task.checkCancellation()
         let settings = AppSettings.shared
-        let shouldCopy = forceCopyToClipboard || settings.pictureAutomaticallyCopies
+        let options = settings.captureOptions
+        let shouldCopy = forceCopyToClipboard || options.pictureAutomaticallyCopies
         var didSave = false
         var savedFileURL: URL?
         var didCopy = false
         var deliveryError: DeliveryError?
         if shouldCopy {
-            didCopy = ClipboardService.copyJPEG(image)
+            // A huge capture (a full page) encodes in the background.
+            didCopy = image.width * image.height > Self.largeImagePixels
+                ? await ClipboardService.copyJPEGInBackground(image)
+                : ClipboardService.copyJPEG(image)
             if !didCopy {
                 deliveryError = .clipboardWriteFailed
             }
@@ -44,7 +52,7 @@ enum ScreenshotDeliveryService {
             height: image.height,
             lowercaseAppName: settings.pictureLowercaseAppName
         )
-        if allowsAutomaticSave, settings.pictureAutomaticallySaves {
+        if allowsAutomaticSave, options.pictureAutomaticallySaves {
             do {
                 let folder = URL(
                     fileURLWithPath: settings.pictureSaveFolderPath,

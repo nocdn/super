@@ -215,7 +215,9 @@ final class ScreenshotPreviewController {
         dismissOnPaste: Bool = false
     ) {
         guard let corner = placement.stackCorner else { return }
-        let aspectRatio = CGFloat(image.width) / CGFloat(max(1, image.height))
+        // A long page shows (and flies in as) its top, as it was on screen.
+        let shown = PreviewThumbnail.topOfPage(image, viewedThrough: sourceFrame) ?? image
+        let aspectRatio = CGFloat(shown.width) / CGFloat(max(1, shown.height))
         guard let transition = ScreenshotFeedbackStyle.transition(
             from: sourceFrame,
             aspectRatio: aspectRatio,
@@ -230,6 +232,7 @@ final class ScreenshotPreviewController {
         ) { item, destinationFrame in
             item.present(
                 image,
+                showing: shown,
                 fileNameStem: fileNameStem,
                 from: sourceFrame,
                 on: transition.screen,
@@ -1477,8 +1480,11 @@ private final class ScreenshotPreviewItemController {
         startPreviewMotionDisplayLink(for: previewWindow)
     }
 
+    /// `shown` is what the thumbnail draws (the top of a long page); the
+    /// whole `image` is what it opens, saves and drags.
     func present(
         _ image: CGImage,
+        showing shown: CGImage? = nil,
         fileNameStem: String,
         from sourceFrame: CGRect,
         on preferredScreen: NSScreen? = nil,
@@ -1488,7 +1494,7 @@ private final class ScreenshotPreviewItemController {
         feedbackTrace: ScreenshotFeedbackTrace? = nil
     ) {
         presentContent(
-            image,
+            shown ?? image,
             action: .image(image, fileNameStem: fileNameStem),
             playbackURL: nil,
             videoDuration: nil,

@@ -481,6 +481,16 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
         )
         self.transitionWindow = transitionWindow
         refreshTransitionTrafficLights()
+        // Save and Copy fly in with the top bar, not after it.
+        if let controls = viewerView.saveControlsForFlight() {
+            let size = window.frame.size
+            transitionWindow.setTrailingAccessory(controls.view, frameFromTopRight: CGRect(
+                x: controls.frameInWindow.minX - size.width,
+                y: size.height - controls.frameInWindow.maxY,
+                width: controls.frameInWindow.width,
+                height: controls.frameInWindow.height
+            ))
+        }
         transitionWindow.order(.below, relativeTo: window.windowNumber)
         CATransaction.flush()
 
@@ -1418,17 +1428,8 @@ private final class CaptureViewerContentView: NSView {
             videoEditor = nil
             timelineView = nil
         }
-        // Round at their outer ends, only slightly where they meet.
-        saveButton = CaptureViewerOptionTile(
-            accessibilityLabel: SaveState.idle.title,
-            cornerRadii: (Self.saveControlsHeight / 2, Self.joinedCornerRadius),
-            makeGlyph: { _, _ in nil }
-        )
-        copyButton = CaptureViewerOptionTile(
-            accessibilityLabel: "Copy",
-            cornerRadii: (Self.joinedCornerRadius, Self.saveControlsHeight / 2),
-            makeGlyph: { _, _ in nil }
-        )
+        saveButton = Self.makeSaveTile()
+        copyButton = Self.makeCopyTile()
         fileURL = media.fileURL
         super.init(frame: .zero)
 
@@ -1543,6 +1544,45 @@ private final class CaptureViewerContentView: NSView {
     }
 
     private static let saveControlsHeight: CGFloat = 28
+
+    // Round at their outer ends, only slightly where they meet.
+    private static func makeSaveTile() -> CaptureViewerOptionTile {
+        CaptureViewerOptionTile(
+            accessibilityLabel: SaveState.idle.title,
+            cornerRadii: (saveControlsHeight / 2, joinedCornerRadius),
+            makeGlyph: { _, _ in nil }
+        )
+    }
+
+    private static func makeCopyTile() -> CaptureViewerOptionTile {
+        CaptureViewerOptionTile(
+            accessibilityLabel: "Copy",
+            cornerRadii: (joinedCornerRadius, saveControlsHeight / 2),
+            makeGlyph: { _, _ in nil }
+        )
+    }
+
+    /// Save and Copy as they are now, for the opening flight to carry in
+    /// the top bar (made alike, sharing their labels), and where they sit
+    /// in the window.
+    func saveControlsForFlight() -> (view: NSView, frameInWindow: CGRect)? {
+        layoutSubtreeIfNeeded()
+        guard saveControls.window != nil, !saveControls.isHidden, saveControls.frame.width > 0 else { return nil }
+        let container = NSView(frame: CGRect(origin: .zero, size: saveControls.frame.size))
+        let save = Self.makeSaveTile()
+        save.setSelected(true, animated: false)
+        save.setLabel(saveLabel) { CaptureViewerSaveLabel(model: self.saveLabel) }
+        save.setEnabled(saveButton.isAccessibilityEnabled(), animated: false)
+        save.frame = saveButton.frame
+        let copy = Self.makeCopyTile()
+        copy.setSelected(true, animated: false)
+        copy.setLabel(copyLabel) { CaptureViewerCopyLabel(model: self.copyLabel) }
+        copy.setEnabled(copyButton.isAccessibilityEnabled(), animated: false)
+        copy.frame = copyButton.frame
+        container.addSubview(save)
+        container.addSubview(copy)
+        return (container, saveControls.convert(saveControls.bounds, to: nil))
+    }
     private static let joinedCornerRadius: CGFloat = 4
     private static let joinedGap: CGFloat = 2
     private static let copyButtonWidth: CGFloat = 44
@@ -3474,8 +3514,9 @@ private struct CaptureViewerTrafficLight {
     let frameFromTopLeft: CGRect
 }
 
+/// The viewer window's look, shared with the capture toolbar.
 @MainActor
-private enum CaptureViewerStyle {
+enum CaptureViewerStyle {
     static func isDark(_ appearance: NSAppearance) -> Bool {
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
     }
@@ -3488,7 +3529,7 @@ private enum CaptureViewerStyle {
 
     /// Fitted to screenshots of an active macOS 26 window with a unified
     /// toolbar, so the overlay's shadow lands on the system's own.
-    static func windowShadow(for appearance: NSAppearance) -> CaptureViewerShadow {
+    fileprivate static func windowShadow(for appearance: NSAppearance) -> CaptureViewerShadow {
         CaptureViewerShadow(
             opacity: isDark(appearance) ? 0.71 : 0.395,
             radius: 20,
@@ -3608,6 +3649,12 @@ private final class CaptureViewerTransitionWindow: NSPanel {
         transitionView.setShadowWeight(weight)
     }
 
+    /// A live view pinned to the window's top-right corner (Save and Copy).
+    /// `frameFromTopRight` is measured from that corner, x negative.
+    func setTrailingAccessory(_ view: NSView, frameFromTopRight: CGRect) {
+        transitionView.setTrailingAccessory(view, frameFromTopRight: frameFromTopRight)
+    }
+
     private func local(_ geometry: CaptureViewerTransitionGeometry) -> CaptureViewerTransitionGeometry {
         geometry.offsetBy(dx: -frame.minX, dy: -frame.minY)
     }
@@ -3621,6 +3668,9 @@ private final class CaptureViewerTransitionView: NSView {
     private let trafficLightsLayer = CALayer()
     /// Pinned to the window's top-right corner, for the details line.
     private let trailingTopBarLayer = CALayer()
+    /// Save and Copy, live, pinned there too.
+    private var trailingAccessory: (view: NSView, frameFromTopRight: CGRect)?
+    private var appliedGeometry: CaptureViewerTransitionGeometry?
     private let toolbarLayer: CaptureViewerToolbarLayer
     private let timelineLayer = CALayer()
     private let timelineHeight: CGFloat
@@ -3744,9 +3794,33 @@ private final class CaptureViewerTransitionView: NSView {
         CATransaction.commit()
     }
 
+    func setTrailingAccessory(_ view: NSView, frameFromTopRight: CGRect) {
+        trailingAccessory?.view.removeFromSuperview()
+        view.wantsLayer = true
+        addSubview(view)
+        trailingAccessory = (view, frameFromTopRight)
+        if let appliedGeometry {
+            placeTrailingAccessory(for: appliedGeometry)
+        }
+    }
+
+    private func placeTrailingAccessory(for geometry: CaptureViewerTransitionGeometry) {
+        guard let (view, frame) = trailingAccessory else { return }
+        let corner = topRight(of: geometry.backdropFrame)
+        view.frame = CGRect(
+            x: corner.x + frame.minX,
+            y: corner.y - frame.minY - frame.height,
+            width: frame.width,
+            height: frame.height
+        )
+        view.layer?.opacity = geometry.backdropOpacity
+    }
+
     func apply(_ geometry: CaptureViewerTransitionGeometry) {
+        appliedGeometry = geometry
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        placeTrailingAccessory(for: geometry)
         backdropLayer.frame = geometry.backdropFrame
         backdropLayer.cornerRadius = geometry.backdropCornerRadius
         backdropLayer.opacity = geometry.backdropOpacity
@@ -3834,6 +3908,20 @@ private final class CaptureViewerTransitionView: NSView {
         trailing.duration = duration
         trailing.timingFunction = timing
         trailingTopBarLayer.add(trailing, forKey: "viewer-top-bar-trailing")
+        // Save and Copy move with that corner, from where it starts.
+        if let accessoryLayer = trailingAccessory?.view.layer {
+            let from = topRight(of: start.backdropFrame)
+            let to = topRight(of: end.backdropFrame)
+            let move = CABasicAnimation(keyPath: #keyPath(CALayer.position))
+            move.isAdditive = true
+            move.fromValue = NSValue(point: CGPoint(x: from.x - to.x, y: from.y - to.y))
+            move.toValue = NSValue(point: .zero)
+            let accessory = CAAnimationGroup()
+            accessory.animations = [move, lightsOpacity]
+            accessory.duration = duration
+            accessory.timingFunction = timing
+            accessoryLayer.add(accessory, forKey: "viewer-top-bar-accessory")
+        }
 
         let toolbarPosition = CABasicAnimation(keyPath: #keyPath(CALayer.position))
         toolbarPosition.fromValue = NSValue(point: start.backdropFrame.origin)

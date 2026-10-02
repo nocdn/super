@@ -150,13 +150,13 @@ enum ScrollingPageCaptureService {
                 windowAppKitFrame: target.appKitFrame,
                 contentAppKitFrame: bounds,
                 // When enabled, include the pointer only in the first strip.
-                showsCursor: AppSettings.shared.pictureIncludesCursor && frames.isEmpty
+                showsCursor: AppSettings.shared.captureOptions.pictureIncludesCursor && frames.isEmpty
             ) else {
                 SnapLog.warning(.capture, "full page: strip capture failed at \(frameIndex)")
                 break
             }
 
-            if let lastFrame, VerticalImageStitcher.nearlyIdentical(lastFrame, strip) {
+            if let lastFrame, await VerticalImageStitcher.nearlyIdenticalInBackground(lastFrame, strip) {
                 unchangedStreak += 1
                 SnapLog.debug(
                     .capture,
@@ -215,7 +215,7 @@ enum ScrollingPageCaptureService {
             try await Task.sleep(nanoseconds: settleNanoseconds)
         }
 
-        guard let stitched = VerticalImageStitcher.stitch(
+        guard let stitched = await VerticalImageStitcher.stitchInBackground(
             frames,
             maxHeight: maxOutputHeightPixels
         ) else {
@@ -298,7 +298,7 @@ enum ScrollingPageCaptureService {
                 continue
             }
 
-            if let previous, VerticalImageStitcher.nearlyIdentical(previous, strip) {
+            if let previous, await VerticalImageStitcher.nearlyIdenticalInBackground(previous, strip) {
                 stable += 1
                 if stable >= 2 { break }
             } else {

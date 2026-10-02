@@ -177,7 +177,17 @@ final class HotkeyManager {
         updateEscapeRegistration()
     }
 
-    private var previewClaimsEscape: Bool { previewNeedsEscape && !captureViewerIsKey }
+    private var previewClaimsEscape: Bool {
+        (previewNeedsEscape && !captureViewerIsKey) || captureToolbarShown
+    }
+    /// The capture toolbar is up; Escape closes it.
+    private var captureToolbarShown = false
+
+    func setCaptureToolbarShown(_ shown: Bool) {
+        guard captureToolbarShown != shown else { return }
+        captureToolbarShown = shown
+        updateEscapeRegistration()
+    }
 
     func setPreviewEscapeEnabled(_ enabled: Bool) {
         previewNeedsEscape = enabled
@@ -562,6 +572,11 @@ final class HotkeyManager {
             return true
         }
 
+        if CaptureToolbarController.shared.handleEscape() {
+            lastHandledEscapeTime = now
+            SnapLog.info(.hotkey, "Escape closed the capture toolbar")
+            return true
+        }
         if AppState.shared.isShowingRestoredSelection {
             lastHandledEscapeTime = now
             MeasurementSession.shared.handleEscape()
@@ -810,6 +825,8 @@ final class HotkeyManager {
             _ = ScreenshotPreviewController.shared.renameInteractedPreview()
         case .openPreviewsInEditor:
             _ = ScreenshotPreviewController.shared.openAllInViewer()
+        case .toggleCaptureToolbar:
+            CaptureToolbarController.shared.toggle()
         }
     }
 

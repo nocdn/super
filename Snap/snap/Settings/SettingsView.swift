@@ -228,6 +228,7 @@ private struct PicturesSettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
+            SnapKeyboardShortcutSettingRow(action: .toggleCaptureToolbar)
             SnapKeyboardShortcutSettingRow(action: .screenshotScreen)
             SnapKeyboardShortcutSettingRow(action: .screenshotSelection)
             SnapKeyboardShortcutSettingRow(action: .screenshotWindow)
