@@ -471,7 +471,8 @@ enum SystemScreenshotService {
         return true
     }
 
-    /// Frontmost (non–Snap Snap) window, entire frame → clipboard + preview.
+    /// Frontmost window, entire frame → clipboard + preview: Snap's editor
+    /// when it's what's in front, otherwise the frontmost other app's.
     static func captureActiveWindowToClipboard() async {
         let pickerLease = ColorPickerSession.shared.beginCaptureLease()
         defer { ColorPickerSession.shared.endCaptureLease(pickerLease) }
@@ -479,7 +480,11 @@ enum SystemScreenshotService {
         defer { focusRestoration?.restore() }
         guard await ensurePermission() else { return }
         do {
-            guard let target = try await frontmostCapturableWindow() else {
+            var target = try await frontmostEditorWindow()
+            if target == nil {
+                target = try await frontmostCapturableWindow()
+            }
+            guard let target else {
                 SnapLog.warning(.capture, "window capture: no target window")
                 return
             }
@@ -1271,6 +1276,20 @@ enum SystemScreenshotService {
         )
         guard crop.width >= 1, crop.height >= 1 else { return nil }
         return image.cropping(to: crop)
+    }
+
+    /// Snap's editor window, when Snap is the app in front and an editor is
+    /// its main window.
+    private static func frontmostEditorWindow() async throws -> WindowCaptureTarget? {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == ownPID,
+              let window = NSApp.mainWindow ?? NSApp.keyWindow,
+              CaptureViewerWindowController.editorWindowNumbers.contains(window.windowNumber),
+              let windowID = CGWindowID(exactly: window.windowNumber) else { return nil }
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard let shareable = content.windows.first(where: { $0.windowID == windowID }) else { return nil }
+        SnapLog.debug(.capture, "window target: the editor id=\(windowID)")
+        return WindowCaptureTarget(window: shareable, appKitFrame: window.frame)
     }
 
     private static func frontmostCapturableWindow() async throws -> WindowCaptureTarget? {

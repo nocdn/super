@@ -28,6 +28,25 @@ actor ScreenCaptureService {
 
     /// Window numbers (NSWindow.windowNumber) that must never appear in captures.
     private(set) var excludedWindowNumbers: Set<Int> = []
+    /// Snap's editor windows, which the colour picker sees as it sees any
+    /// app's windows (the rest of Snap stays out of what it samples).
+    private(set) var includedWindowNumbers: Set<Int> = []
+
+    func setIncludedWindowNumbers(_ numbers: Set<Int>) {
+        guard numbers != includedWindowNumbers else { return }
+        includedWindowNumbers = numbers
+        invalidateColorPickerFilters()
+    }
+
+    /// Snap as a whole is left out, save its editor windows.
+    private func colorPickerFilter(display: SCDisplay, ownApplication: SCRunningApplication, content: SCShareableContent) -> SCContentFilter {
+        let included = Set(includedWindowNumbers.compactMap { CGWindowID(exactly: $0) })
+        return SCContentFilter(
+            display: display,
+            excludingApplications: [ownApplication],
+            exceptingWindows: content.windows.filter { included.contains($0.windowID) }
+        )
+    }
 
     private init() {}
 
@@ -73,10 +92,10 @@ actor ScreenCaptureService {
                 return
             }
             for display in content.displays {
-                colorPickerFilters[display.displayID] = SCContentFilter(
+                colorPickerFilters[display.displayID] = colorPickerFilter(
                     display: display,
-                    excludingApplications: [ownApplication],
-                    exceptingWindows: []
+                    ownApplication: ownApplication,
+                    content: content
                 )
             }
             let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
@@ -95,8 +114,8 @@ actor ScreenCaptureService {
     }
 
     /// Captures one display for the custom color picker. The current process is
-    /// excluded as a whole so its transparent input windows and glass loupe can
-    /// never feed back into the sampled pixels.
+    /// excluded as a whole (bar its editor windows) so its transparent input
+    /// windows and glass loupe can never feed back into the sampled pixels.
     func colorPickerBuffer(
         for target: DisplayCaptureTarget,
         centeredAt point: CGPoint,
@@ -134,10 +153,10 @@ actor ScreenCaptureService {
                     SnapLog.warning(.capture, "color picker: Snap is not shareable yet")
                     return nil
                 }
-                let created = SCContentFilter(
+                let created = colorPickerFilter(
                     display: display,
-                    excludingApplications: [ownApplication],
-                    exceptingWindows: []
+                    ownApplication: ownApplication,
+                    content: content
                 )
                 colorPickerFilters[target.displayID] = created
                 filter = created

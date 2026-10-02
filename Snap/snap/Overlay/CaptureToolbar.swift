@@ -112,20 +112,32 @@ private final class CaptureToolbarPanel: NSPanel {
             height: size.height
         )
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        if !isVisible || alphaValue < 1 {
-            setFrame(reduceMotion ? target : target.offsetBy(dx: 0, dy: -12), display: false)
+        let isAppearing = !isVisible || alphaValue < 1
+        if isAppearing {
+            setFrame(reduceMotion ? target : target.offsetBy(dx: 0, dy: -Self.entranceRise), display: false)
             alphaValue = 0
         }
         orderFrontRegardless()
         makeKey()
         invalidateShadow()
+        let duration: CFTimeInterval = reduceMotion ? 0.15 : 0.24
+        let timing = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.3, 1)
+        if isAppearing, !reduceMotion {
+            barView.growIn(from: Self.entranceScale, duration: duration, timing: timing)
+        }
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = reduceMotion ? 0.15 : 0.24
-            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.3, 1)
+            context.duration = duration
+            context.timingFunction = timing
             animator().setFrame(target, display: true)
             animator().alphaValue = 1
+        } completionHandler: { [weak self] in
+            MainActor.assumeIsolated { self?.invalidateShadow() }
         }
     }
+
+    /// How far it rises, and how small it starts, as it comes in.
+    private static let entranceRise: CGFloat = 6
+    private static let entranceScale: CGFloat = 0.95
 
     func dismiss(completion: (() -> Void)?) {
         barView.dismissPopovers()
@@ -293,6 +305,8 @@ private final class CaptureToolbarView: NSView {
                         guard let self, let tile else { return }
                         self.showSettings(kind, from: tile)
                     }
+                    // A right-click opens them too, as on the other keys.
+                    tile.onSecondaryPress = tile.onPress
                     settingsTiles.append((tile, kind))
                     tiles.append((tile, nil))
                 case .close:
@@ -349,6 +363,22 @@ private final class CaptureToolbarView: NSView {
         appearance.performAsCurrentDrawingAppearance { separator = NSColor.separatorColor.cgColor }
         separators.forEach { $0.backgroundColor = separator }
         CATransaction.commit()
+    }
+
+    /// Grows from `scale` to full size about its middle, as it comes in.
+    func growIn(from scale: CGFloat, duration: CFTimeInterval, timing: CAMediaTimingFunction) {
+        guard let layer else { return }
+        // A view's layer turns about its corner; turn this one about the middle.
+        let middle = CGPoint(x: bounds.midX, y: bounds.midY)
+        var start = CATransform3DMakeTranslation(middle.x, middle.y, 0)
+        start = CATransform3DScale(start, scale, scale, 1)
+        start = CATransform3DTranslate(start, -middle.x, -middle.y, 0)
+        let grow = CABasicAnimation(keyPath: #keyPath(CALayer.transform))
+        grow.fromValue = NSValue(caTransform3D: start)
+        grow.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+        grow.duration = duration
+        grow.timingFunction = timing
+        layer.add(grow, forKey: "capture-toolbar-entrance")
     }
 
     /// Before showing: recording keys (and their settings) only when
@@ -426,12 +456,13 @@ private final class CaptureToolbarView: NSView {
             CaptureViewerOptionItem(
                 label: key.title,
                 glyph: { CaptureViewerOptionGlyphs.label(key.title, symbol: key.symbol, color: $0, scale: $1) },
-                isSelected: { true },
+                isSelected: { false },
                 select: { [weak self] in
                     guard let self else { return }
                     self.closeOptions()
                     self.perform(key, with: choice.options)
-                }
+                },
+                highlightsOnHover: true
             ),
         ]))
         showPopover(rows, from: tile)

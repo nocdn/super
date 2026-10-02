@@ -56,6 +56,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 #endif
 
+        // The editor's windows are there to pick colours from, like any app's.
+        CaptureViewerWindowController.onEditorWindowsChange = { numbers in
+            Task {
+                await ScreenCaptureService.shared.setIncludedWindowNumbers(numbers)
+                if AppState.shared.hasScreenPermission {
+                    await ScreenCaptureService.shared.prepareColorPickerFilters()
+                }
+            }
+        }
+
         // The viewer's Measure crop tightens as a measure-mode selection does,
         // at the tolerance measuring starts with.
         CaptureViewerWindowController.measureCrop = { image, unitRect in

@@ -591,6 +591,20 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
         window.ignoresMouseEvents = false
         window.animationBehavior = .default
         viewerView.didPresent()
+        Self.publishEditorWindows()
+    }
+
+    /// The editor windows on screen. To captures they're like any app's
+    /// windows (picked colours, Capture Window), unlike Snap's overlays.
+    static var editorWindowNumbers: Set<Int> {
+        Set(openControllers.filter { !$0.isClosing && $0.window.isVisible && $0.window.windowNumber > 0 }.map(\.window.windowNumber))
+    }
+
+    /// Told when editor windows open or close.
+    static var onEditorWindowsChange: ((Set<Int>) -> Void)?
+
+    private static func publishEditorWindows() {
+        onEditorWindowsChange?(editorWindowNumbers)
     }
 
     private func showInfo(duration: TimeInterval?) {
@@ -1077,6 +1091,7 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
         self.focusRestoration = nil
         DispatchQueue.main.async { [self] in
             Self.openControllers.removeAll { $0 === self }
+            Self.publishEditorWindows()
             guard Self.openControllers.isEmpty else { return }
             focusRestoration?.restore()
         }

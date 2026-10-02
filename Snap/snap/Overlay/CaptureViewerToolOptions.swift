@@ -273,6 +273,8 @@ struct CaptureViewerOptionItem {
     var explanation: String? = nil
     /// Its key, shown quieter after the explanation.
     var shortcut: String? = nil
+    /// Grey at rest, blue under the pointer (an action, not a choice).
+    var highlightsOnHover = false
 }
 
 enum CaptureViewerOptionRow {
@@ -348,6 +350,7 @@ final class CaptureViewerOptionsController: NSViewController {
                 let width = (rowWidth - Self.tileGap * (count - 1)) / count
                 for (index, item) in items.enumerated() {
                     let tile = CaptureViewerOptionTile(accessibilityLabel: item.label, makeGlyph: item.glyph)
+                    tile.highlightsOnHover = item.highlightsOnHover
                     tile.frame = CGRect(
                         x: Self.padding + CGFloat(index) * (width + Self.tileGap),
                         y: y,
@@ -859,6 +862,13 @@ final class CaptureViewerOptionTile: NSView {
     private var isHovered = false
     private var isHeld = false
     private var isEnabled = true
+    /// Draws as selected while the pointer is over it, for a tile that
+    /// does something (rather than one that's chosen).
+    var highlightsOnHover = false {
+        didSet { applyState(duration: nil) }
+    }
+    /// How it's drawn: chosen, or lit up by the pointer.
+    private var looksSelected: Bool { isSelected || (highlightsOnHover && isHovered && isEnabled) }
 
     init(
         accessibilityLabel: String,
@@ -1055,8 +1065,8 @@ final class CaptureViewerOptionTile: NSView {
         } else {
             CATransaction.setDisableActions(true)
         }
-        fillLayer.fillColor = palette.fill(selected: isSelected, hovered: isHovered, held: isHeld)
-        glyphLayer.contents = isSelected ? selectedGlyph : glyph
+        fillLayer.fillColor = palette.fill(selected: looksSelected, hovered: isHovered, held: isHeld)
+        glyphLayer.contents = looksSelected ? selectedGlyph : glyph
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let scale = isHeld && !reduceMotion ? Self.heldScale : 1
         contentLayer.transform = CATransform3DMakeScale(scale, scale, 1)
@@ -1064,7 +1074,7 @@ final class CaptureViewerOptionTile: NSView {
         CATransaction.commit()
         if let label {
             let model = label.model
-            let color = Color(nsColor: isSelected ? palette.selectedGlyph : palette.glyph)
+            let color = Color(nsColor: looksSelected ? palette.selectedGlyph : palette.glyph)
             let pressed = isHeld && !reduceMotion
             withAnimation(.easeOut(duration: duration ?? 0)) {
                 model.color = color
