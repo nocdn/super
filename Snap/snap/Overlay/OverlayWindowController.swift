@@ -95,6 +95,7 @@ final class OverlayWindowController: NSObject {
         contextWindow = nil
         selectionInteractionWindow?.orderOut(nil)
         selectionInteractionWindow = nil
+        SelectionActionBarController.shared.hide()
         overlaysAreClickThrough = false
         SnapLog.info(.overlay, "overlays hidden")
     }
@@ -203,14 +204,23 @@ final class OverlayWindowController: NSObject {
         interactionWindow.orderFrontRegardless()
         orderHeldMeasurementInteractionsFront()
         applyOverlayInvisibilityIfNeeded()
+        // What can be done with the area, underneath it.
+        SelectionActionBarController.shared.show(below: selection.standardized)
         if focus {
             SnapApplicationActivation.activateForTransientUI()
             interactionWindow.makeKey()
         }
     }
 
-    func hideSelectionInteraction() {
+    /// `keepingActionBar`: the area is starting to record, and its bar
+    /// stays to show that and stop it.
+    func hideSelectionInteraction(keepingActionBar: Bool = false) {
         selectionInteractionWindow?.orderOut(nil)
+        if keepingActionBar {
+            SelectionActionBarController.shared.recordingDidStart()
+        } else {
+            SelectionActionBarController.shared.hide()
+        }
     }
 
     /// One native menu shared by the committed selection overlay and its size pill.

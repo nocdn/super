@@ -465,14 +465,7 @@ final class CaptureViewerToolKeyLayer: CALayer {
         guard animated,
               !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
 
-        func spring(_ keyPath: String, _ from: Any?, _ to: Any?) -> CASpringAnimation {
-            let spring = CASpringAnimation(perceptualDuration: 0.25, bounce: 0.38)
-            spring.keyPath = keyPath
-            spring.fromValue = from
-            spring.toValue = to
-            spring.duration = spring.settlingDuration
-            return spring
-        }
+        let spring = captureViewerKeySpring
         add(
             spring(#keyPath(CALayer.bounds), NSValue(rect: fromBounds), NSValue(rect: bounds)),
             forKey: "tool-key-spring-bounds"
@@ -699,6 +692,17 @@ struct CaptureViewerToolKeyPalette {
             ? accent.withAlphaComponent(selectedAlpha + lift).cgColor
             : neutral.withAlphaComponent(restAlpha + lift).cgColor
     }
+}
+
+/// The spring a tool key moves and resizes with as it's chosen; anything
+/// that should feel like one of those keys uses it.
+func captureViewerKeySpring(_ keyPath: String, from: Any?, to: Any?) -> CASpringAnimation {
+    let spring = CASpringAnimation(perceptualDuration: 0.25, bounce: 0.38)
+    spring.keyPath = keyPath
+    spring.fromValue = from
+    spring.toValue = to
+    spring.duration = spring.settlingDuration
+    return spring
 }
 
 /// Rounded rectangle with independent corner radii, in a y-up space.

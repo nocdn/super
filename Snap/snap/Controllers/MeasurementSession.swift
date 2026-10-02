@@ -560,8 +560,9 @@ final class MeasurementSession: NSObject, ObservableObject {
         HotkeyManager.shared.setToleranceAdjustmentEnabled(false)
         do {
             // Click-through so the user can use the rest of the Mac while recording.
+            // The selection's bar stays, as the way to see and stop it.
             overlayController.setClickThrough(true)
-            overlayController.hideSelectionInteraction()
+            overlayController.hideSelectionInteraction(keepingActionBar: true)
             let recordingFocusRestoration = takeFocusRestoration()
             defer { recordingFocusRestoration?.restore() }
             state.selectionPillLabelOverride = nil

@@ -12,6 +12,10 @@ final class PreviewRenameView: NSView, NSTextFieldDelegate {
     private static let errorHeight: CGFloat = 14
 
     let textField = NSTextField(string: "")
+    /// At the field's right end while a save (say, a conversion) runs.
+    private let spinner = NSProgressIndicator()
+    private static let spinnerSize: CGFloat = 16
+    private static let spinnerGap: CGFloat = 8
     private let errorLabel = NSTextField(labelWithString: "")
     private var errorTask: Task<Void, Never>?
     private let supportedExtensions: Set<String>
@@ -53,6 +57,11 @@ final class PreviewRenameView: NSView, NSTextFieldDelegate {
         errorLabel.lineBreakMode = .byTruncatingTail
         errorLabel.isHidden = true
         addSubview(errorLabel)
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isDisplayedWhenStopped = false
+        spinner.setAccessibilityLabel("Saving")
+        addSubview(spinner)
         applyTextColor()
         setFrameSize(size(showingError: false))
     }
@@ -72,7 +81,16 @@ final class PreviewRenameView: NSView, NSTextFieldDelegate {
     override func layout() {
         super.layout()
         let textHeight = textField.intrinsicContentSize.height
-        textField.frame = CGRect(x: Self.padding, y: bounds.height - Self.padding - textHeight, width: Self.fieldWidth, height: textHeight)
+        let textY = bounds.height - Self.padding - textHeight
+        // The name gives way to the spinner while it shows.
+        let spinnerRoom = isLoading ? Self.spinnerSize + Self.spinnerGap : 0
+        textField.frame = CGRect(x: Self.padding, y: textY, width: Self.fieldWidth - spinnerRoom, height: textHeight)
+        spinner.frame = CGRect(
+            x: Self.padding + Self.fieldWidth - Self.spinnerSize,
+            y: (textY + (textHeight - Self.spinnerSize) / 2).rounded(),
+            width: Self.spinnerSize,
+            height: Self.spinnerSize
+        )
         errorLabel.frame = CGRect(x: Self.padding, y: Self.padding - 2, width: Self.fieldWidth, height: Self.errorHeight + 2)
     }
 
@@ -86,6 +104,16 @@ final class PreviewRenameView: NSView, NSTextFieldDelegate {
         editor.isContinuousSpellCheckingEnabled = false
         editor.setSelectedRange(PreviewSaveRequest.stemRange(in: textField.stringValue))
         editor.scrollRangeToVisible(editor.selectedRange())
+    }
+
+    private var isLoading = false
+
+    /// Shows (or hides) the spinner; nothing else about the popover changes.
+    func setLoading(_ loading: Bool) {
+        guard loading != isLoading else { return }
+        isLoading = loading
+        loading ? spinner.startAnimation(nil) : spinner.stopAnimation(nil)
+        needsLayout = true
     }
 
     func setSaving(_ saving: Bool) {

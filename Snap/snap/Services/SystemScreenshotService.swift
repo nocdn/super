@@ -223,6 +223,36 @@ enum SystemScreenshotService {
         await task.value
     }
 
+    /// The text in `rect` (an area already chosen, such as a measure-mode
+    /// selection) onto the clipboard, with the "Copied" pill. Whether it
+    /// copied anything.
+    static func recognizeTextToClipboard(in rect: CGRect) async -> Bool {
+        guard await ensurePermission(),
+              let screen = ScreenGeometry.screen(for: rect) else { return false }
+        do {
+            // Pixels for reading, so the cursor stays out.
+            let image = try await captureGlobalRect(rect, displayID: screen.displayID, showsCursor: false)
+            let options = AppSettings.shared.captureOptions
+            let text = try await TextRecognitionService.recognizeText(
+                in: image,
+                preservesLineBreaks: options.ocrRecognitionMode == .llm || !options.automaticallyStripOCRLineBreaks,
+                recognitionMode: options.ocrRecognitionMode
+            )
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                CursorStatusPillPresenter.shared.show(text: "No text found")
+                return false
+            }
+            guard ClipboardService.copy(text) else { return false }
+            CursorStatusPillPresenter.shared.show(text: "Copied")
+            SnapLog.info(.capture, "selection text copied (\(text.count) characters)")
+            return true
+        } catch {
+            SnapLog.error(.capture, "selection text failed: \(error.localizedDescription)")
+            CursorStatusPillPresenter.shared.show(text: "Couldn't read text")
+            return false
+        }
+    }
+
     private static func performRecognizeSelectionToClipboard() async {
         let focusRestoration = prepareMeasurementSession()
         defer { focusRestoration?.restore() }

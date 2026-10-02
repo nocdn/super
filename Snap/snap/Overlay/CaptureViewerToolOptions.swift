@@ -461,12 +461,28 @@ final class CaptureViewerOptionsController: NSViewController {
     }
 }
 
+extension NSPopover {
+    /// Gives its window the keys, without making Snap the app in front. A
+    /// popover whose window doesn't have them is drawn dimmed, with a dark
+    /// band, until it's clicked into. Call once it's shown.
+    func takeKeys() {
+        guard let window = contentViewController?.view.window as? NSPanel else { return }
+        window.styleMask.insert(.nonactivatingPanel)
+        window.makeKey()
+    }
+}
+
 /// A small popover above an option tile explaining it, shown after the
 /// pointer rests on it a moment, like the tool keys' names. (The capture
 /// toolbar names its keys with it too.)
 @MainActor
 final class CaptureViewerOptionHint {
     private static let showDelay: TimeInterval = 0.5
+    /// Which side of the tile it opens on (above, unless a bar says not).
+    var preferredEdge: NSRectEdge = .maxY
+    /// Takes the keys as it shows, so it draws as active from a bar that
+    /// doesn't have them (the editor's hints leave the keys with it).
+    var takesKeys = false
 
     private let popover = NSPopover()
     private let label = NSTextField(labelWithString: "")
@@ -509,7 +525,10 @@ final class CaptureViewerOptionHint {
             }
             self.label.attributedStringValue = text
             self.popover.contentViewController?.preferredContentSize = self.popover.contentViewController?.view.fittingSize ?? .zero
-            self.popover.show(relativeTo: tile.bounds, of: tile, preferredEdge: .maxY)
+            self.popover.show(relativeTo: tile.bounds, of: tile, preferredEdge: self.preferredEdge)
+            if self.takesKeys {
+                self.popover.takeKeys()
+            }
         }
         pending = show
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.showDelay, execute: show)
@@ -897,6 +916,27 @@ final class CaptureViewerOptionTile: NSView {
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    /// Moves (and resizes) to `newFrame`, springing there as a tool key does
+    /// when it's chosen when `springs`: its fill, glyph and label with it.
+    func setFrame(_ newFrame: CGRect, springs: Bool) {
+        guard springs, window != nil, frame != newFrame,
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              let layer else {
+            frame = newFrame
+            return
+        }
+        let moving = [layer, contentLayer, fillLayer, glyphLayer] + [label?.view.layer].compactMap { $0 }
+        let before = moving.map { ($0.presentation()?.bounds ?? $0.bounds, $0.presentation()?.position ?? $0.position) }
+        let fromPath = fillLayer.presentation()?.path ?? fillLayer.path
+        frame = newFrame
+        layoutSubtreeIfNeeded()
+        for (moved, (bounds, position)) in zip(moving, before) {
+            moved.add(captureViewerKeySpring(#keyPath(CALayer.bounds), from: NSValue(rect: bounds), to: NSValue(rect: moved.bounds)), forKey: "tile-spring-bounds")
+            moved.add(captureViewerKeySpring(#keyPath(CALayer.position), from: NSValue(point: position), to: NSValue(point: moved.position)), forKey: "tile-spring-position")
+        }
+        fillLayer.add(captureViewerKeySpring("path", from: fromPath, to: fillLayer.path), forKey: "tile-spring-path")
+    }
 
     /// Shows `content` (SwiftUI, reading `model`) instead of a glyph.
     func setLabel<Content: View>(_ model: CaptureViewerTileLabelModel, @ViewBuilder content: () -> Content) {
@@ -1440,7 +1480,8 @@ private struct CaptureViewerIconSwap: ViewModifier {
     }
 }
 
-private extension AnyTransition {
+extension AnyTransition {
+    /// One icon shrinking away blurred as the next grows in.
     static var captureViewerIconSwap: AnyTransition {
         .modifier(active: CaptureViewerIconSwap(isVisible: false), identity: CaptureViewerIconSwap(isVisible: true))
     }

@@ -2956,7 +2956,8 @@ private final class ScreenshotPreviewItemController {
         isSavingRename = true
         interactionWindow?.setRenameSaving(true)
         renameSaveProgress.begin { [weak self] visible in
-            self?.window?.setRenameSaveLoading(visible)
+            // In the name's popover, at its right end.
+            self?.interactionWindow?.setRenameLoading(visible)
         }
         let source = action.saveSource
         let fps = AppSettings.shared.recordingFrameRate.rawValue
@@ -3485,15 +3486,30 @@ private final class ScreenshotThumbnailInteractionWindow: NSPanel, NSPopoverDele
         policy.floatingPanel = true
         policy.acceptsMouseMovedEvents = true
         WindowConfiguration.apply(policy, to: self)
-        renameAnchor = Self.renameAnchor(in: chromeLayout, size: frame.size)
+        lastChromeLayout = chromeLayout
+        updateRenameAnchor()
+    }
+
+    /// The layout last given, and whether its save button is there to
+    /// come out of.
+    private var lastChromeLayout: PreviewChromeLayout?
+    private var hasSaveButton = true
+
+    private func updateRenameAnchor() {
+        guard let lastChromeLayout else { return }
+        renameAnchor = Self.renameAnchor(in: lastChromeLayout, size: frame.size, hasSaveButton: hasSaveButton)
+        renamePopover?.positioningRect = renameAnchor
     }
 
     // The rename popover's own window takes the keys, not this panel.
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
-    private static func renameAnchor(in layout: PreviewChromeLayout, size: CGSize) -> CGRect {
-        layout.downloadButton ?? CGRect(x: size.width / 2 - 1, y: size.height - 2, width: 2, height: 2)
+    /// The save button, or with none showing (saved already, or no room
+    /// for buttons) the middle of the thumbnail's top edge.
+    private static func renameAnchor(in layout: PreviewChromeLayout, size: CGSize, hasSaveButton: Bool) -> CGRect {
+        if hasSaveButton, let downloadButton = layout.downloadButton { return downloadButton }
+        return CGRect(x: size.width / 2 - 1, y: size.height - 2, width: 2, height: 2)
     }
 
     /// A native popover with the name field comes out of the save button,
@@ -3585,10 +3601,15 @@ private final class ScreenshotThumbnailInteractionWindow: NSPanel, NSPopoverDele
 
     func setRenameSaving(_ saving: Bool) { renameView?.setSaving(saving) }
 
+    /// The spinner at the field's right end, while a save takes a moment.
+    func setRenameLoading(_ loading: Bool) { renameView?.setLoading(loading) }
+
     override func cancelOperation(_ sender: Any?) { onRenameCancel?() }
 
     func setDownloadEnabled(_ enabled: Bool) {
         (contentView as? ScreenshotThumbnailClickView)?.setDownloadEnabled(enabled)
+        hasSaveButton = enabled
+        updateRenameAnchor()
     }
 
     func refreshHoverState() {
@@ -3600,8 +3621,8 @@ private final class ScreenshotThumbnailInteractionWindow: NSPanel, NSPopoverDele
     }
 
     func updateChromeLayout(_ layout: PreviewChromeLayout) {
-        renameAnchor = Self.renameAnchor(in: layout, size: frame.size)
-        renamePopover?.positioningRect = renameAnchor
+        lastChromeLayout = layout
+        updateRenameAnchor()
         (contentView as? ScreenshotThumbnailClickView)?.updateChromeLayout(layout)
     }
 
@@ -4401,9 +4422,6 @@ private final class ScreenshotPreviewWindow: NSPanel {
         previewView.fadeInDownloadButton()
     }
 
-    func setRenameSaveLoading(_ loading: Bool) {
-        previewView.setRenameSaveLoading(loading)
-    }
 
     func togglePlayback() {
         previewView.togglePlayback()
@@ -4525,8 +4543,7 @@ private final class ScreenshotPreviewView: NSView {
         closeButtonView = PreviewControlButtonView(
             systemSymbolName: "xmark",
             accessibilityDescription: "Close preview",
-            size: ScreenshotFeedbackStyle.previewControlSize,
-            supportsLoading: true
+            size: ScreenshotFeedbackStyle.previewControlSize
         )
         super.init(frame: frameRect)
 
@@ -5074,10 +5091,6 @@ private final class ScreenshotPreviewView: NSView {
         downloadButtonAvailable = false
         guard hoverControlsFit else { return }
         animateDownloadButton(to: 0)
-    }
-
-    func setRenameSaveLoading(_ loading: Bool) {
-        closeButtonView.setLoading(loading)
     }
 
     func fadeInDownloadButton() {
