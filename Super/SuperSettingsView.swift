@@ -222,6 +222,25 @@ private struct SettingsAPIKeyRow: View {
     }
 }
 
+private struct SettingsTextFieldRow: View {
+    let title: String
+    let subtitle: String
+    let placeholder: String
+    @Binding var text: String
+
+    var body: some View {
+        HStack {
+            SettingLabel(title: title, subtitle: subtitle)
+            Spacer()
+            TextField(placeholder, text: $text)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 220)
+                .settingsResignsFocusOnCommit()
+                .accessibilityLabel(title)
+        }
+    }
+}
+
 private struct SettingsModelAvailabilityRow: View {
     let title: String
     let subtitle: String
@@ -597,12 +616,35 @@ private struct DictateSettingsView: View {
             return "Pulse Pro is the only Smallest.ai transcription model. English only."
         case .deepgram:
             return "Nova-3 and Nova-2 batch models. Nova-3 is recommended."
+        case .cartesia:
+            return "Ink 2 and Ink Preview stream while you speak, so the text is ready when you let go. Ink 2 is recommended."
+        case .microsoftMAI:
+            return "MAI-Transcribe-2-Streaming streams while you speak through your Microsoft Foundry resource, so the text is ready when you let go."
         case .assemblyAI:
             return "Dictation API on Universal-3.5 Pro. Returns cleaned dictation ready to send."
         case .assemblyAISync:
             return "Sync transcription plus an on-device rewrite. Fast, private, English only."
         case .localParakeet:
             return "Parakeet TDT 0.6B v3 runs fully on-device. No internet or API key needed."
+        }
+    }
+
+    private var dictionarySubtitle: String {
+        guard preferences.dictionaryEnabled else {
+            return "Off: no dictionary is sent. Your words are kept for when you turn it back on."
+        }
+        let base = "Comma-separated words and names to recognize. One dictionary, shared by every provider that supports it."
+        switch preferences.provider {
+        case .cartesia:
+            return base + " Cartesia uses the first 100 terms, up to 1,200 characters."
+        case .assemblyAI, .assemblyAISync:
+            return base + " AssemblyAI uses the first 100 terms."
+        case .deepgram:
+            guard preferences.currentModelID == DictateProviderCatalog.nova3.id else {
+                return base + " Deepgram only uses it with Nova-3."
+            }
+            return base + " Deepgram uses the first 100 terms, up to about 500 tokens."
+            return base
         }
     }
 
@@ -741,6 +783,37 @@ private struct DictateSettingsView: View {
                 }
             }
 
+            if preferences.provider == .microsoftMAI {
+                SettingsTextFieldRow(
+                    title: "Foundry resource",
+                    subtitle: "Resource name or endpoint, e.g. my-resource or my-resource.services.ai.azure.com.",
+                    placeholder: "my-resource",
+                    text: $preferences.microsoftMAIResource
+                )
+                SettingsTextFieldRow(
+                    title: "Deployment",
+                    subtitle: "The name you gave the MAI-Transcribe-2-Streaming deployment in Foundry.",
+                    placeholder: DictateMicrosoftMAI.defaultDeployment,
+                    text: $preferences.microsoftMAIDeployment
+                )
+                if preferences.microsoftMAITarget == nil {
+                    inlineError("Enter a valid Foundry resource and deployment name to use Microsoft MAI.")
+                }
+            }
+
+            if preferences.provider == .cartesia {
+                SettingsMenuRow(
+                    title: "Language",
+                    subtitle: "The language you dictate in.",
+                    selection: $preferences.cartesiaLanguage,
+                    menuWidth: 160
+                ) {
+                    ForEach(DictateCartesiaLanguage.allCases) { language in
+                        Text(language.displayName).tag(language)
+                    }
+                }
+            }
+
                 HStack {
                     SettingLabel(
                         title: "Languages",
@@ -763,25 +836,52 @@ private struct DictateSettingsView: View {
                     .fixedSize()
                 }
 
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        SettingLabel(
-                            title: "Dictionary",
-                        )
-                    }
-                    SettingsPlaceholderTextEditor(
-                        style: .plain,
-                    )
-                }
-
                 SwitchSettingRow(
                     title: "Share window context",
                 )
+            }
+
+            if DictateDictionary.limits(for: preferences.provider) != nil {
+                VStack(alignment: .leading, spacing: 6) {
+                    SwitchSettingRow(
+                        isOn: $preferences.dictionaryEnabled,
+                        title: "Dictionary",
+                        subtitle: dictionarySubtitle
+                    )
+                    SettingsPlaceholderTextEditor(
+                        text: $preferences.dictionaryInput,
+                        accessibilityLabel: "Dictate dictionary",
+                        style: .plain,
+                        invalidText: !preferences.dictionaryIsValid
+                    )
+                    .settingsTextArea(accessibilityLabel: "Dictate dictionary")
+                    .disabled(!preferences.dictionaryEnabled)
+                }
             }
             }
 
             if let error = preferences.runtimeError {
                 inlineError(error)
+            }
+
+            if preferences.provider == .cartesia {
+                SwitchSettingRow(
+                    isOn: $preferences.cartesiaLocalRewriteEnabled,
+                    title: "Clean up with S1-mini",
+                    subtitle: "Runs S1-mini by Superwhisper on this Mac after Cartesia finishes, before pasting. Off pastes Cartesia's text as is."
+                )
+
+                if preferences.cartesiaLocalRewriteEnabled {
+                    HStack {
+                        SettingLabel(
+                            title: "Local rewrite status",
+                            subtitle: "S1-mini runs on this Mac; transcripts never leave it for cleanup."
+                        )
+                        Spacer()
+                        Text(preferences.s1MiniStatusText)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
 
             if preferences.provider == .assemblyAISync

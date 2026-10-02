@@ -135,6 +135,188 @@ nonisolated enum DictateTranscriptionTiming {
     }
 }
 
+/// Cartesia Ink speech-to-text. Dictation streams to the realtime manual
+/// (push-to-talk) endpoint while the key is held (see `DictateCartesiaRealtimeAdapter`); batch
+/// `/stt` only serves the `ink-whisper` family, so it is the fallback when
+/// the stream fails and a finished WAV is all that is left.
+nonisolated enum DictateCartesia {
+    static let apiVersion = "2026-08-14"
+    static let realtimeEndpoint = URL(
+        string: "wss://api.cartesia.ai/stt/websocket"
+    )!
+    static let batchEndpoint = URL(string: "https://api.cartesia.ai/stt")!
+    static let warmEndpoint = URL(string: "https://api.cartesia.ai/")!
+    static let batchModelID = "ink-whisper"
+    static let sampleRate = 16_000
+    static let requestTimeout: TimeInterval = 60
+
+    /// Realtime manual-finalize socket in the picked language, mono 16 kHz
+    /// PCM16 to match Dictate's converter. Dictate sends `finalize` itself
+    /// on key-up, which is what keeps release-to-text latency low.
+    static func realtimeRequest(
+        modelID: String,
+        language: DictateCartesiaLanguage,
+        keyterms: [String] = [],
+        apiKey: String
+    ) -> URLRequest {
+        var components = URLComponents(
+            url: realtimeEndpoint,
+            resolvingAgainstBaseURL: false
+        )!
+        components.queryItems = [
+            URLQueryItem(name: "model", value: modelID),
+            URLQueryItem(name: "encoding", value: "pcm_s16le"),
+            URLQueryItem(name: "sample_rate", value: String(sampleRate)),
+            URLQueryItem(name: "cartesia_version", value: apiVersion),
+            URLQueryItem(name: "language", value: language.code),
+        ] + keyterms.map { URLQueryItem(name: "keyterm", value: $0) }
+        var request = URLRequest(
+            url: components.url!,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: requestTimeout
+        )
+        request.setValue(apiKey, forHTTPHeaderField: "X-API-Key")
+        request.setValue(apiVersion, forHTTPHeaderField: "Cartesia-Version")
+        return request
+    }
+}
+
+/// A Microsoft Foundry resource plus the MAI-Transcribe-2-Streaming
+/// deployment on it. Accepts the bare resource name or any of its host
+/// names or endpoint URLs.
+nonisolated struct DictateMicrosoftMAITarget: Equatable, Sendable {
+    let resourceName: String
+    let deployment: String
+
+    init?(resource: String, deployment: String) {
+        var host = resource.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let scheme = host.range(of: "://") {
+            host = String(host[scheme.upperBound...])
+        }
+        host = host.split(separator: "/", maxSplits: 1).first.map(String.init) ?? ""
+        for suffix in [".services.ai.azure.com", ".cognitiveservices.azure.com", ".openai.azure.com"]
+            where host.hasSuffix(suffix) {
+            host.removeLast(suffix.count)
+            break
+        }
+        let deployment = deployment.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty, host.count <= 64,
+              host.unicodeScalars.allSatisfy({
+                  ("a"..."z").contains($0) || ("0"..."9").contains($0) || $0 == "-"
+              }),
+              !deployment.isEmpty, deployment.count <= 256,
+              deployment.unicodeScalars.allSatisfy({ (32...126).contains($0.value) })
+        else { return nil }
+        resourceName = host
+        self.deployment = deployment
+    }
+
+    /// Foundry host serving the realtime transcription socket.
+    var realtimeHost: String { "\(resourceName).services.ai.azure.com" }
+    /// Speech host of the same resource, serving fast (batch) transcription.
+    var speechHost: String { "\(resourceName).cognitiveservices.azure.com" }
+}
+
+/// Microsoft AI's MAI-Transcribe-2-Streaming via Foundry. Dictation streams
+/// on the realtime socket (see `DictateMicrosoftMAIRealtimeAdapter`); when
+/// the stream fails, the finished WAV goes to MAI-Transcribe-2 through the
+/// same resource's fast transcription API.
+nonisolated enum DictateMicrosoftMAI {
+    static let defaultDeployment = "MAI-Transcribe-2-Streaming"
+    static let batchModel = "MAI-Transcribe-2"
+    static let batchAPIVersion = "2025-10-15"
+    static let requestTimeout: TimeInterval = 60
+
+    static func realtimeRequest(target: DictateMicrosoftMAITarget, apiKey: String) -> URLRequest {
+        var components = URLComponents()
+        components.scheme = "wss"
+        components.host = target.realtimeHost
+        components.path = "/mai/v1/realtime"
+        components.queryItems = [URLQueryItem(name: "intent", value: "transcription")]
+        var request = URLRequest(
+            url: components.url!,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: requestTimeout
+        )
+        request.setValue(apiKey, forHTTPHeaderField: "api-key")
+        return request
+    }
+
+    /// Transcription-only session: 16 kHz PCM16, automatic language, and no
+    /// server turn detection or noise reduction (the only supported values).
+    static func sessionUpdateJSON(deployment: String) -> String {
+        let message: [String: Any] = [
+            "type": "session.update",
+            "session": [
+                "type": "transcription",
+                "audio": [
+                    "input": [
+                        "format": ["type": "audio/pcm", "rate": DictateRealtimeStream.sampleRate],
+                        "transcription": ["model": deployment, "language": NSNull()],
+                        "turn_detection": NSNull(),
+                        "noise_reduction": NSNull(),
+                    ] as [String: Any],
+                ],
+            ] as [String: Any],
+        ]
+        let data = (try? JSONSerialization.data(withJSONObject: message, options: [.sortedKeys])) ?? Data()
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    static func batchRequest(
+        audioData: Data,
+        mimeType: String,
+        target: DictateMicrosoftMAITarget,
+        apiKey: String,
+        boundary: String
+    ) -> URLRequest {
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = target.speechHost
+        components.path = "/speechtotext/transcriptions:transcribe"
+        components.queryItems = [URLQueryItem(name: "api-version", value: batchAPIVersion)]
+        let definition = #"{"enhancedMode":{"enabled":true,"model":""# + batchModel + #""}}"#
+        let prefix = [
+            "--\(boundary)\r\n",
+            "Content-Disposition: form-data; name=\"definition\"\r\n",
+            "Content-Type: application/json\r\n",
+            "\r\n",
+            "\(definition)\r\n",
+            "--\(boundary)\r\n",
+            "Content-Disposition: form-data; name=\"audio\"; filename=\"audio.wav\"\r\n",
+            "Content-Type: \(mimeType)\r\n",
+            "\r\n",
+        ].joined()
+        var body = Data(prefix.utf8)
+        body.append(audioData)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+
+        var request = URLRequest(
+            url: components.url!,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: requestTimeout
+        )
+        request.httpMethod = "POST"
+        request.httpBody = body
+        request.setValue(apiKey, forHTTPHeaderField: "Ocp-Apim-Subscription-Key")
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        request.setValue(String(body.count), forHTTPHeaderField: "Content-Length")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        return request
+    }
+
+    static func batchTranscript(from data: Data) throws -> String {
+        struct Response: Decodable {
+            struct Phrase: Decodable { let text: String }
+            let combinedPhrases: [Phrase]
+        }
+        guard let response = try? JSONDecoder().decode(Response.self, from: data) else {
+            throw DictateTranscriptionError.malformedResponse(.microsoftMAI)
+        }
+        return response.combinedPhrases.map(\.text).joined(separator: " ")
+    }
+}
+
 nonisolated enum DictateAssemblyAISync {
     static let endpoint = URL(
         string: "https://sync.assemblyai.com/transcribe"
@@ -187,12 +369,19 @@ nonisolated enum DictateTranscriptionClient {
 
     static func warmupRequest(
         provider: DictateProvider,
+        microsoftMAITarget: DictateMicrosoftMAITarget? = nil,
             .shared.currentSession()?.accessToken
     ) -> URLRequest {
         let url: URL
         switch provider {
         case .smallestAI:
             url = URL(string: "https://api.smallest.ai/health")!
+        case .cartesia:
+            // Credential-free hit that resolves DNS before the socket opens.
+            url = DictateCartesia.warmEndpoint
+        case .microsoftMAI:
+            // Same idea for the user's Foundry resource host.
+            url = URL(string: "https://\(microsoftMAITarget?.realtimeHost ?? "ai.azure.com")/")!
         case .deepgram:
             // Public single-model metadata avoids downloading the full catalog.
             url = URL(string: "https://api.deepgram.com/v1/models/bf05427e-a1f1-4ced-a976-38b2f3533d8d")!
@@ -236,19 +425,23 @@ nonisolated enum DictateTranscriptionClient {
 
     /// Flow sends a credential, because its app warms with one.
     /// Neither failure nor its five-second deadline delays transcription.
-    static func warmConnection(provider: DictateProvider) async -> Bool {
+    static func warmConnection(
+        provider: DictateProvider,
+        microsoftMAITarget: DictateMicrosoftMAITarget? = nil
+    ) async -> Bool {
         guard !Task.isCancelled else { return false }
         return await withTaskGroup(of: Bool.self) { group in
             group.addTask {
                 do {
                     let (bytes, response) = try await session.bytes(
-                        for: warmupRequest(provider: provider),
+                        for: warmupRequest(provider: provider, microsoftMAITarget: microsoftMAITarget),
                         delegate: DictateRequestMetricsDelegate(provider: provider, phase: "warmup")
                     )
                     var completed = false
                     defer { if !completed { bytes.task.cancel() } }
                     guard let http = response as? HTTPURLResponse,
-                          (200...299).contains(http.statusCode) else { return false }
+                          (200...299).contains(http.statusCode)
+                            || provider == .microsoftMAI else { return false }
                     _ = try await boundedData(from: bytes, maximumBytes: 16 * 1_024, provider: provider)
                     completed = true
                     return true
@@ -344,8 +537,42 @@ nonisolated enum DictateTranscriptionClient {
                     audioData: audioData,
                     mimeType: mimeType,
                     modelID: modelID,
+                    keyterms: configuration.dictionary,
                     apiKey: apiKey
                 )
+            case .cartesia:
+                guard DictateProviderCatalog.models(for: .cartesia).contains(
+                    where: { $0.id == modelID }
+                ) else {
+                    throw DictateTranscriptionError.invalidModel(.cartesia)
+                }
+                guard format.caseInsensitiveCompare("wav") == .orderedSame,
+                      ["audio/wav", "audio/x-wav"].contains(mimeType) else {
+                    throw DictateTranscriptionError.unsupportedAudioFormat(.cartesia)
+                }
+                transcript = try await transcribeWithCartesiaBatch(
+                    audioData: audioData,
+                    mimeType: mimeType,
+                    language: configuration.cartesiaLanguage,
+                    apiKey: apiKey
+                )
+            case .microsoftMAI:
+                guard let target = configuration.microsoftMAITarget else {
+                    throw DictateTranscriptionError.missingModel(.microsoftMAI)
+                }
+                guard format.caseInsensitiveCompare("wav") == .orderedSame,
+                      ["audio/wav", "audio/x-wav"].contains(mimeType) else {
+                    throw DictateTranscriptionError.unsupportedAudioFormat(.microsoftMAI)
+                }
+                let request = DictateMicrosoftMAI.batchRequest(
+                    audioData: audioData,
+                    mimeType: mimeType,
+                    target: target,
+                    apiKey: apiKey,
+                    boundary: "Super-Dictate-\(UUID().uuidString)"
+                )
+                let data = try await perform(request, provider: .microsoftMAI)
+                transcript = try DictateMicrosoftMAI.batchTranscript(from: data)
             case .assemblyAI:
                 guard modelID == DictateProviderCatalog.assemblyDictation.id else {
                     throw DictateTranscriptionError.invalidModel(.assemblyAI)
@@ -361,6 +588,7 @@ nonisolated enum DictateTranscriptionClient {
                     audioData: audioData,
                     format: format,
                     mimeType: mimeType,
+                    keyterms: configuration.dictionary,
                     apiKey: apiKey
                 )
             case .assemblyAISync:
@@ -381,6 +609,7 @@ nonisolated enum DictateTranscriptionClient {
                     audioData: audioData,
                     format: format,
                     mimeType: mimeType,
+                    keyterms: configuration.dictionary,
                     apiKey: apiKey
                 )
                     where: { $0.id == modelID }
@@ -475,22 +704,91 @@ nonisolated enum DictateTranscriptionClient {
         audioData: Data,
         mimeType: String,
         modelID: String,
+        keyterms: [String],
         apiKey: String
     ) async throws -> String {
         let request = deepgramRequest(
             audioData: audioData,
             mimeType: mimeType,
             modelID: modelID,
+            keyterms: keyterms,
             apiKey: apiKey
         )
         let data = try await perform(request, provider: .deepgram)
         return try deepgramTranscript(from: data)
     }
 
+    private static func transcribeWithCartesiaBatch(
+        audioData: Data,
+        mimeType: String,
+        language: DictateCartesiaLanguage,
+        apiKey: String
+    ) async throws -> String {
+        let request = cartesiaBatchRequest(
+            audioData: audioData,
+            mimeType: mimeType,
+            language: language,
+            apiKey: apiKey,
+            boundary: "Super-Dictate-\(UUID().uuidString)"
+        )
+        let data = try await perform(request, provider: .cartesia)
+        do {
+            return try JSONDecoder().decode(CartesiaBatchResponse.self, from: data).text
+        } catch {
+            throw DictateTranscriptionError.malformedResponse(.cartesia)
+        }
+    }
+
+    /// Batch `/stt` with the finished WAV. Only `ink-whisper` is served
+    /// here, so the picked Ink model applies to the realtime path alone.
+    static func cartesiaBatchRequest(
+        audioData: Data,
+        mimeType: String,
+        language: DictateCartesiaLanguage,
+        apiKey: String,
+        boundary: String
+    ) -> URLRequest {
+        let prefix = [
+            "--\(boundary)\r\n",
+            "Content-Disposition: form-data; name=\"model\"\r\n",
+            "\r\n",
+            "\(DictateCartesia.batchModelID)\r\n",
+            "--\(boundary)\r\n",
+            "Content-Disposition: form-data; name=\"language\"\r\n",
+            "\r\n",
+            "\(language.code)\r\n",
+            "--\(boundary)\r\n",
+            "Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n",
+            "Content-Type: \(mimeType)\r\n",
+            "\r\n",
+        ].joined()
+        var body = Data(prefix.utf8)
+        body.append(audioData)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+
+        var request = URLRequest(
+            url: DictateCartesia.batchEndpoint,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: DictateCartesia.requestTimeout
+        )
+        request.httpMethod = "POST"
+        request.httpBody = body
+        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue(DictateCartesia.apiVersion, forHTTPHeaderField: "Cartesia-Version")
+        request.setValue(
+            "multipart/form-data; boundary=\(boundary)",
+            forHTTPHeaderField: "Content-Type"
+        )
+        request.setValue(String(body.count), forHTTPHeaderField: "Content-Length")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        return request
+    }
+
     private static func transcribeWithAssemblyAI(
         audioData: Data,
         format: String,
         mimeType: String,
+        keyterms: [String],
         apiKey: String
     ) async throws -> String {
         let boundary = "Super-Dictate-\(UUID().uuidString)"
@@ -498,6 +796,7 @@ nonisolated enum DictateTranscriptionClient {
             audioData: audioData,
             format: format,
             mimeType: mimeType,
+            keyterms: keyterms,
             apiKey: apiKey,
             boundary: boundary
         )
@@ -510,6 +809,7 @@ nonisolated enum DictateTranscriptionClient {
         audioData: Data,
         format: String,
         mimeType: String,
+        keyterms: [String],
         apiKey: String
     ) async throws -> String {
         let boundary = "Super-Dictate-\(UUID().uuidString)"
@@ -517,6 +817,7 @@ nonisolated enum DictateTranscriptionClient {
             audioData: audioData,
             format: format,
             mimeType: mimeType,
+            keyterms: keyterms,
             apiKey: apiKey,
             boundary: boundary
         )
@@ -771,6 +1072,7 @@ nonisolated enum DictateTranscriptionClient {
         audioData: Data,
         mimeType: String,
         modelID: String,
+        keyterms: [String] = [],
         apiKey: String
     ) -> URLRequest {
         var components = URLComponents(
@@ -783,7 +1085,7 @@ nonisolated enum DictateTranscriptionClient {
             URLQueryItem(name: "diarize", value: "false"),
             URLQueryItem(name: "utterances", value: "false"),
             URLQueryItem(name: "multichannel", value: "false"),
-        ]
+        ] + keyterms.map { URLQueryItem(name: "keyterm", value: $0) }
         var request = URLRequest(
             url: components.url!,
             cachePolicy: .reloadIgnoringLocalCacheData,
@@ -819,6 +1121,7 @@ nonisolated enum DictateTranscriptionClient {
         audioData: Data,
         format: String,
         mimeType: String,
+        keyterms: [String] = [],
         apiKey: String,
         boundary: String
     ) -> URLRequest {
@@ -826,6 +1129,7 @@ nonisolated enum DictateTranscriptionClient {
             audioData: audioData,
             format: format,
             mimeType: mimeType,
+            configJSON: assemblyAIConfigJSON(keyterms: keyterms),
             boundary: boundary
         )
         var request = URLRequest(
@@ -882,6 +1186,7 @@ nonisolated enum DictateTranscriptionClient {
         audioData: Data,
         format: String,
         mimeType: String,
+        keyterms: [String] = [],
         apiKey: String,
         boundary: String
     ) -> URLRequest {
@@ -889,6 +1194,7 @@ nonisolated enum DictateTranscriptionClient {
             audioData: audioData,
             format: format,
             mimeType: mimeType,
+            keyterms: keyterms,
             boundary: boundary
         )
         var request = URLRequest(
@@ -912,18 +1218,28 @@ nonisolated enum DictateTranscriptionClient {
         return request
     }
 
+    /// Audio only, unless there is a dictionary: then a `config` part with
+    /// `keyterms_prompt` goes first, the same order the live stream uses.
     private static func assemblyAISyncMultipartBody(
         audioData: Data,
         format: String,
         mimeType: String,
+        keyterms: [String],
         boundary: String
     ) -> Data {
-        let prefix = [
+        let config = keyterms.isEmpty ? [] : [
+            "--\(boundary)\r\n",
+            "Content-Disposition: form-data; name=\"config\"\r\n",
+            "Content-Type: application/json\r\n",
+            "\r\n",
+            "\(assemblyAIConfigJSON(keyterms: keyterms))\r\n",
+        ]
+        let prefix = (config + [
             "--\(boundary)\r\n",
             "Content-Disposition: form-data; name=\"audio\"; filename=\"audio.\(format)\"\r\n",
             "Content-Type: \(mimeType)\r\n",
             "\r\n",
-        ].joined()
+        ]).joined()
         let suffix = "\r\n--\(boundary)--\r\n"
         let prefixData = Data(prefix.utf8)
         let suffixData = Data(suffix.utf8)
@@ -954,10 +1270,28 @@ nonisolated enum DictateTranscriptionClient {
         Task { @MainActor in SuperLog.info(message) }
     }
 
+    /// AssemblyAI config JSON (Dictation and Sync share the field): `{}`
+    /// without a dictionary, else `keyterms_prompt`, after any `leading`
+    /// fields such as the live stream's audio format.
+    static func assemblyAIConfigJSON(
+        leading: String = "",
+        keyterms: [String]
+    ) -> String {
+        var fields = leading.isEmpty ? [] : [leading]
+        if !keyterms.isEmpty {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .withoutEscapingSlashes
+            let array = (try? encoder.encode(keyterms)).map { String(decoding: $0, as: UTF8.self) } ?? "[]"
+            fields.append(#""keyterms_prompt":"# + array)
+        }
+        return "{" + fields.joined(separator: ",") + "}"
+    }
+
     private static func assemblyAIMultipartBody(
         audioData: Data,
         format: String,
         mimeType: String,
+        configJSON: String,
         boundary: String
     ) -> Data {
         let prefix = [
@@ -965,7 +1299,7 @@ nonisolated enum DictateTranscriptionClient {
             "Content-Disposition: form-data; name=\"config\"\r\n",
             "Content-Type: application/json\r\n",
             "\r\n",
-            "{}\r\n",
+            "\(configJSON)\r\n",
             "--\(boundary)\r\n",
             "Content-Disposition: form-data; name=\"audio\"; filename=\"audio.\(format)\"\r\n",
             "Content-Type: \(mimeType)\r\n",
@@ -1153,6 +1487,10 @@ nonisolated enum DictateTranscriptionClient {
     }
 
     private struct OpenRouterResponse: Decodable {
+        let text: String
+    }
+
+    private struct CartesiaBatchResponse: Decodable {
         let text: String
     }
 

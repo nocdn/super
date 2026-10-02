@@ -52,6 +52,7 @@ public struct SettingsFolderPickerRow: View {
 }
 
 public struct SettingsTextAreaStyle: ViewModifier {
+    @Environment(\.isEnabled) private var isEnabled
     let accessibilityLabel: String
 
     public init(accessibilityLabel: String) {
@@ -62,7 +63,8 @@ public struct SettingsTextAreaStyle: ViewModifier {
         content
             .frame(minHeight: 130)
             .padding(4)
-            .background(.background)
+            // Disabled areas recede to the window fill, like a disabled field.
+            .background(isEnabled ? AnyShapeStyle(.background) : AnyShapeStyle(.quinary))
             .clipShape(RoundedRectangle(cornerRadius: 5))
             .overlay {
                 RoundedRectangle(cornerRadius: 5)

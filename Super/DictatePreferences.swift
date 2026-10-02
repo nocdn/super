@@ -4,7 +4,72 @@ import SQLite3
 import Security
 import SwiftUI
 
-/// Comma-separated dictionary input: parsing, validation, and the
+/// The one Dictate dictionary, shared by every provider that can bias
+/// recognition toward custom terms: comma-separated input parsing,
+/// validation, per-provider limits, and the one-time copy-over from the
+nonisolated enum DictateDictionary {
+    /// What a provider accepts. `nil` limits mean the provider has none.
+    struct Limits: Equatable, Sendable {
+        let maximumTerms: Int
+        let maximumTotalCharacters: Int?
+        /// Deepgram caps tokens, not characters; estimated conservatively.
+        let maximumEstimatedTokens: Int?
+    }
+
+    /// Providers whose API takes a dictionary, with their documented caps.
+    /// Smallest.ai only documents keyword boosting for Pulse (not Pulse Pro),
+    /// OpenRouter only forwards it through provider-specific JSON options,
+    /// and Parakeet and Cartesia's batch fallback have no such input.
+    static func limits(for provider: DictateProvider) -> Limits? {
+        switch provider {
+            return Limits(maximumTerms: maximumPhraseCount, maximumTotalCharacters: nil, maximumEstimatedTokens: nil)
+        case .cartesia:
+            return Limits(maximumTerms: 100, maximumTotalCharacters: 1_200, maximumEstimatedTokens: nil)
+        case .assemblyAI, .assemblyAISync:
+            return Limits(maximumTerms: 100, maximumTotalCharacters: 8_000, maximumEstimatedTokens: nil)
+        case .deepgram:
+            return Limits(maximumTerms: 100, maximumTotalCharacters: nil, maximumEstimatedTokens: 500)
+        case .openRouter, .smallestAI, .localParakeet, .microsoftMAI:
+            // MAI's realtime socket has no phrase-list input.
+            return nil
+        }
+    }
+
+    /// Deepgram's keyterm prompting is a Nova-3 feature.
+    static func isSupported(provider: DictateProvider, modelID: String) -> Bool {
+        guard limits(for: provider) != nil else { return false }
+        if provider == .deepgram {
+            return modelID == DictateProviderCatalog.nova3.id
+        }
+        return true
+    }
+
+    /// The leading terms that fit the provider's caps, in dictionary order,
+    /// so an oversized dictionary degrades instead of failing the request.
+    static func terms(_ words: [String], for provider: DictateProvider) -> [String] {
+        guard let limits = limits(for: provider) else { return [] }
+        var selected: [String] = []
+        var characters = 0
+        var tokens = 0
+        for word in words {
+            guard selected.count < limits.maximumTerms else { break }
+            let nextCharacters = characters + word.count
+            let nextTokens = tokens + estimatedTokens(word)
+            if let cap = limits.maximumTotalCharacters, nextCharacters > cap { break }
+            if let cap = limits.maximumEstimatedTokens, nextTokens > cap { break }
+            selected.append(word)
+            characters = nextCharacters
+            tokens = nextTokens
+        }
+        return selected
+    }
+
+    /// Roughly one token per three characters, at least one per word.
+    static func estimatedTokens(_ term: String) -> Int {
+        let words = term.split(whereSeparator: \.isWhitespace).count
+        return max(words, (term.count + 2) / 3)
+    }
+
     static let maximumPhraseLength = 255
     static let maximumPhraseCount = 500
 
@@ -90,6 +155,8 @@ nonisolated enum DictateProvider: String, CaseIterable, Identifiable, Sendable {
     case openRouter = "openrouter"
     case smallestAI = "smallest-ai"
     case deepgram
+    case cartesia
+    case microsoftMAI = "microsoft-mai"
     case assemblyAI = "assemblyai"
     case assemblyAISync = "assemblyai-sync"
     case localParakeet = "local-parakeet"
@@ -101,6 +168,8 @@ nonisolated enum DictateProvider: String, CaseIterable, Identifiable, Sendable {
         case .openRouter: return "OpenRouter"
         case .smallestAI: return "Smallest.ai"
         case .deepgram: return "Deepgram"
+        case .cartesia: return "Cartesia"
+        case .microsoftMAI: return "Microsoft MAI"
         case .assemblyAI: return "AssemblyAI"
         case .assemblyAISync: return "AssemblyAI Sync"
         case .localParakeet: return "Parakeet (on-device)"
@@ -179,6 +248,29 @@ nonisolated enum DictateOnlineMode {
 /// toggle can never contradict each other. Dictation cleans up in the
 /// cloud (flag untouched); Sync is verbatim; Sync + Local applies the
 /// on-device rewrite.
+/// Spoken language for Cartesia Ink, sent as `language` on the realtime
+/// socket and the batch fallback. Ink 2 and Ink Preview support these five.
+nonisolated enum DictateCartesiaLanguage: String, CaseIterable, Identifiable, Sendable {
+    case english = "en"
+    case french = "fr"
+    case hindi = "hi"
+    case japanese = "ja"
+    case spanish = "es"
+
+    var id: String { rawValue }
+    var code: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .english: return "English"
+        case .french: return "French"
+        case .hindi: return "Hindi"
+        case .japanese: return "Japanese"
+        case .spanish: return "Spanish"
+        }
+    }
+}
+
 nonisolated enum DictateAssemblyAIMode: String, CaseIterable, Identifiable, Sendable {
     case dictation
     case sync
@@ -291,6 +383,12 @@ nonisolated enum DictateProviderCatalog {
         id: "dictation-verbatim",
         displayName: "Dictation (verbatim)"
     )
+    static let cartesiaInk2 = DictateModel(id: "ink-2", displayName: "Ink 2")
+    static let cartesiaInkPreview = DictateModel(id: "ink-preview", displayName: "Ink Preview")
+    static let maiTranscribe2Streaming = DictateModel(
+        id: "MAI-Transcribe-2-Streaming",
+        displayName: "MAI-Transcribe-2-Streaming"
+    )
     static let parakeetLocal = DictateModel(
         id: "parakeet-tdt-0.6b-v3",
         displayName: "Parakeet TDT 0.6B v3 (on-device)"
@@ -300,7 +398,9 @@ nonisolated enum DictateProviderCatalog {
         switch provider {
         case .openRouter: return [maiTranscribe]
         case .smallestAI: return [pulsePro]
+        case .microsoftMAI: return [maiTranscribe2Streaming]
         case .deepgram: return [nova3, nova2]
+        case .cartesia: return [cartesiaInk2, cartesiaInkPreview]
         case .assemblyAI: return [assemblyDictation]
         case .assemblyAISync: return [assemblySyncLocal]
         case .localParakeet: return [parakeetLocal]
@@ -405,6 +505,11 @@ nonisolated struct DictateProviderConfiguration: Sendable {
     let modelID: String
     let apiKey: String
     /// user opted into "Share window context" at key-release time.
+    /// The shared dictionary, already trimmed to this provider's limits.
+    var dictionary: [String] = []
+    /// Foundry resource and deployment for Microsoft MAI.
+    var microsoftMAITarget: DictateMicrosoftMAITarget?
+    var cartesiaLanguage: DictateCartesiaLanguage = .english
 
     init(provider: DictateProvider, modelID: String, apiKey: String) {
         self.provider = provider
@@ -430,7 +535,8 @@ final class DictatePreferences: ObservableObject {
             } else {
                 cancelOpenRouterModelDiscovery()
             }
-            if provider == .assemblyAISync {
+            if provider == .assemblyAISync
+                || (provider == .cartesia && cartesiaLocalRewriteEnabled) {
                 // Start the model fetch now so it isn't first paid for
                 // mid-dictation: downloads in the background, rewrite
                 // falls back to verbatim until ready.
@@ -462,6 +568,28 @@ final class DictatePreferences: ObservableObject {
             )
         }
     }
+    /// Runs S1-mini over Cartesia transcripts before pasting. Separate from
+    /// `localRewriteEnabled`, which also picks the AssemblyAI Sync mode.
+    @Published var cartesiaLocalRewriteEnabled: Bool {
+        didSet {
+            defaults.set(
+                cartesiaLocalRewriteEnabled,
+                forKey: PreferenceKey.cartesiaLocalRewriteEnabled
+            )
+            if cartesiaLocalRewriteEnabled, provider == .cartesia {
+                // Fetch and load the model now, not mid-dictation.
+                Task {
+                    await DictateS1MiniServer.shared.ensureReady()
+                }
+            }
+        }
+    }
+    /// Off keeps the words but sends no dictionary to any provider.
+    @Published var dictionaryEnabled: Bool {
+        didSet {
+            defaults.set(dictionaryEnabled, forKey: PreferenceKey.dictionaryEnabled)
+        }
+    }
     @Published var parakeetOfflineFallback: Bool {
         didSet {
             defaults.set(
@@ -478,23 +606,51 @@ final class DictatePreferences: ObservableObject {
         }
     }
 
+    @Published var cartesiaLanguage: DictateCartesiaLanguage {
+        didSet {
+            defaults.set(cartesiaLanguage.rawValue, forKey: PreferenceKey.cartesiaLanguage)
+        }
+    }
+
     @Published private(set) var openRouterModels: [DictateModel]
     @Published private(set) var openRouterModelID: String
     @Published private(set) var smallestAIModelID: String
     @Published private(set) var deepgramModelID: String
+    @Published private(set) var cartesiaModelID: String
     @Published private(set) var assemblyAIModelID: String
     @Published private(set) var assemblyAISyncModelID: String
+    @Published private(set) var dictionaryWords: [String]
+    @Published var dictionaryInput: String {
         didSet {
+            let parsed = DictateDictionary.parse(
+                dictionaryInput
             )
             guard parsed.isValid,
+                  parsed.words != dictionaryWords else {
                 return
             }
+            dictionaryWords = parsed.words
+            defaults.set(parsed.words, forKey: PreferenceKey.dictionary)
         }
     }
     @Published private(set) var parakeetModelID: String
     @Published private(set) var openRouterAPIKey: String
     @Published private(set) var smallestAIAPIKey: String
+    @Published private(set) var microsoftMAIAPIKey: String
+    /// Foundry resource name or endpoint hosting the streaming deployment.
+    @Published var microsoftMAIResource: String {
+        didSet {
+            defaults.set(microsoftMAIResource, forKey: PreferenceKey.microsoftMAIResource)
+        }
+    }
+    /// Deployment name of MAI-Transcribe-2-Streaming in that resource.
+    @Published var microsoftMAIDeployment: String {
+        didSet {
+            defaults.set(microsoftMAIDeployment, forKey: PreferenceKey.microsoftMAIDeployment)
+        }
+    }
     @Published private(set) var deepgramAPIKey: String
+    @Published private(set) var cartesiaAPIKey: String
     @Published private(set) var assemblyAIAPIKey: String
     @Published private(set) var s1MiniStatusText: String
     @Published private(set) var parakeetStatusText: String
@@ -522,6 +678,9 @@ final class DictatePreferences: ObservableObject {
         let storedDeepgramModelID = Self.storedDeepgramModelID(
             defaults.string(forKey: PreferenceKey.deepgramModel)
         )
+        let storedCartesiaModelID = Self.storedCartesiaModelID(
+            defaults.string(forKey: PreferenceKey.cartesiaModel)
+        )
         let storedAssemblyAIModelID = Self.storedAssemblyAIModelID(
             defaults.string(forKey: PreferenceKey.assemblyAIModel)
         )
@@ -531,6 +690,7 @@ final class DictatePreferences: ObservableObject {
         )
             .normalizedCodes(
             )
+            forKey: PreferenceKey.dictionary
         let storedParakeetModelID = Self.storedParakeetModelID(
             defaults.string(forKey: PreferenceKey.parakeetModel)
         )
@@ -538,6 +698,7 @@ final class DictatePreferences: ObservableObject {
         var loadedOpenRouterAPIKey = ""
         var loadedSmallestAIAPIKey = ""
         var loadedDeepgramAPIKey = ""
+        var loadedCartesiaAPIKey = ""
         var loadedAssemblyAIAPIKey = ""
         var keyStoreErrors: [DictateProvider: String] = [:]
         do {
@@ -550,10 +711,21 @@ final class DictatePreferences: ObservableObject {
         } catch {
             keyStoreErrors[.smallestAI] = error.localizedDescription
         }
+        var loadedMicrosoftMAIAPIKey = ""
+        do {
+            loadedMicrosoftMAIAPIKey = try keyStore.apiKey(for: .microsoftMAI)
+        } catch {
+            keyStoreErrors[.microsoftMAI] = error.localizedDescription
+        }
         do {
             loadedDeepgramAPIKey = try keyStore.apiKey(for: .deepgram)
         } catch {
             keyStoreErrors[.deepgram] = error.localizedDescription
+        }
+        do {
+            loadedCartesiaAPIKey = try keyStore.apiKey(for: .cartesia)
+        } catch {
+            keyStoreErrors[.cartesia] = error.localizedDescription
         }
         do {
             loadedAssemblyAIAPIKey = try keyStore.apiKey(for: .assemblyAI)
@@ -575,6 +747,12 @@ final class DictatePreferences: ObservableObject {
         localRewriteEnabled = defaults.object(
             forKey: PreferenceKey.localRewriteEnabled
         ) as? Bool ?? false
+        dictionaryEnabled = defaults.object(
+            forKey: PreferenceKey.dictionaryEnabled
+        ) as? Bool ?? true
+        cartesiaLocalRewriteEnabled = defaults.object(
+            forKey: PreferenceKey.cartesiaLocalRewriteEnabled
+        ) as? Bool ?? false
         parakeetOfflineFallback = defaults.object(
             forKey: PreferenceKey.parakeetOfflineFallback
         ) as? Bool ?? true
@@ -590,6 +768,10 @@ final class DictatePreferences: ObservableObject {
         openRouterModelID = storedOpenRouterModelID
         smallestAIModelID = DictateProviderCatalog.pulsePro.id
         deepgramModelID = storedDeepgramModelID
+        cartesiaModelID = storedCartesiaModelID
+        cartesiaLanguage = DictateCartesiaLanguage(
+            rawValue: defaults.string(forKey: PreferenceKey.cartesiaLanguage) ?? ""
+        ) ?? .english
         assemblyAIModelID = storedAssemblyAIModelID
         assemblyAISyncModelID = storedAssemblyAISyncModelID
             .joined(separator: ", ")
@@ -599,7 +781,12 @@ final class DictatePreferences: ObservableObject {
         )
         openRouterAPIKey = loadedOpenRouterAPIKey
         smallestAIAPIKey = loadedSmallestAIAPIKey
+        microsoftMAIAPIKey = loadedMicrosoftMAIAPIKey
+        microsoftMAIResource = defaults.string(forKey: PreferenceKey.microsoftMAIResource) ?? ""
+        microsoftMAIDeployment = defaults.string(forKey: PreferenceKey.microsoftMAIDeployment)
+            ?? DictateMicrosoftMAI.defaultDeployment
         deepgramAPIKey = loadedDeepgramAPIKey
+        cartesiaAPIKey = loadedCartesiaAPIKey
         assemblyAIAPIKey = loadedAssemblyAIAPIKey
         apiKeyStorageErrors = keyStoreErrors
         s1MiniStatusText = "Local rewrite is not running."
@@ -627,6 +814,13 @@ final class DictatePreferences: ObservableObject {
                 forKey: PreferenceKey.deepgramModel
             )
         }
+        if defaults.string(forKey: PreferenceKey.cartesiaModel)
+            != storedCartesiaModelID {
+            defaults.set(
+                storedCartesiaModelID,
+                forKey: PreferenceKey.cartesiaModel
+            )
+        }
         if defaults.string(forKey: PreferenceKey.assemblyAIModel)
             != storedAssemblyAIModelID {
             defaults.set(
@@ -647,8 +841,10 @@ final class DictatePreferences: ObservableObject {
             defaults.set(
             )
         }
+        if defaults.stringArray(forKey: PreferenceKey.dictionary)
             == nil {
             defaults.set(
+                forKey: PreferenceKey.dictionary
             )
         }
         if defaults.string(forKey: PreferenceKey.parakeetModel)
@@ -709,7 +905,9 @@ final class DictatePreferences: ObservableObject {
         switch provider {
         case .openRouter: return openRouterModels
         case .smallestAI: return [DictateProviderCatalog.pulsePro]
+        case .microsoftMAI: return [DictateProviderCatalog.maiTranscribe2Streaming]
         case .deepgram: return DictateProviderCatalog.models(for: .deepgram)
+        case .cartesia: return DictateProviderCatalog.models(for: .cartesia)
         case .assemblyAI: return [DictateProviderCatalog.assemblyDictation]
         case .assemblyAISync: return [DictateProviderCatalog.assemblySyncLocal]
         case .localParakeet: return [DictateProviderCatalog.parakeetLocal]
@@ -720,7 +918,9 @@ final class DictatePreferences: ObservableObject {
         switch provider {
         case .openRouter: return openRouterModelID
         case .smallestAI: return smallestAIModelID
+        case .microsoftMAI: return DictateProviderCatalog.maiTranscribe2Streaming.id
         case .deepgram: return deepgramModelID
+        case .cartesia: return cartesiaModelID
         case .assemblyAI: return assemblyAIModelID
         case .assemblyAISync: return assemblyAISyncModelID
         case .localParakeet: return parakeetModelID
@@ -742,10 +942,16 @@ final class DictatePreferences: ObservableObject {
             guard smallestAIModelID != modelID else { return }
             smallestAIModelID = modelID
             defaults.set(modelID, forKey: PreferenceKey.smallestAIModel)
+        case .microsoftMAI:
+            break // One model; the deployment name is set separately.
         case .deepgram:
             guard deepgramModelID != modelID else { return }
             deepgramModelID = modelID
             defaults.set(modelID, forKey: PreferenceKey.deepgramModel)
+        case .cartesia:
+            guard cartesiaModelID != modelID else { return }
+            cartesiaModelID = modelID
+            defaults.set(modelID, forKey: PreferenceKey.cartesiaModel)
         case .assemblyAI:
             guard assemblyAIModelID != modelID else { return }
             assemblyAIModelID = modelID
@@ -768,7 +974,9 @@ final class DictatePreferences: ObservableObject {
         switch provider {
         case .openRouter: return openRouterAPIKey
         case .smallestAI: return smallestAIAPIKey
+        case .microsoftMAI: return microsoftMAIAPIKey
         case .deepgram: return deepgramAPIKey
+        case .cartesia: return cartesiaAPIKey
         case .assemblyAI, .assemblyAISync: return assemblyAIAPIKey
         }
     }
@@ -788,8 +996,12 @@ final class DictatePreferences: ObservableObject {
                 cancelOpenRouterModelDiscovery()
             case .smallestAI:
                 smallestAIAPIKey = apiKey
+            case .microsoftMAI:
+                microsoftMAIAPIKey = apiKey
             case .deepgram:
                 deepgramAPIKey = apiKey
+            case .cartesia:
+                cartesiaAPIKey = apiKey
             case .assemblyAI, .assemblyAISync:
                 assemblyAIAPIKey = apiKey
                 break // Unreachable: guarded above, kept for exhaustiveness.
@@ -863,19 +1075,33 @@ final class DictatePreferences: ObservableObject {
     }
 
     func configuration(for provider: DictateProvider) -> DictateProviderConfiguration {
-        DictateProviderConfiguration(
+        var configuration = DictateProviderConfiguration(
             provider: provider,
             modelID: modelID(for: provider),
             apiKey: apiKey(for: provider)
         )
+        configuration.cartesiaLanguage = cartesiaLanguage
+        configuration.dictionary = dictionaryTerms(for: provider)
+        configuration.microsoftMAITarget = microsoftMAITarget
+        return configuration
+    }
+
+    /// The configured Foundry resource and deployment, or nil until both
+    /// are filled in validly.
+    var microsoftMAITarget: DictateMicrosoftMAITarget? {
+        DictateMicrosoftMAITarget(resource: microsoftMAIResource, deployment: microsoftMAIDeployment)
     }
 
     func modelStatusText(for provider: DictateProvider) -> String {
         switch provider {
         case .smallestAI:
             return "Pulse Pro is the only Smallest.ai transcription model."
+        case .microsoftMAI:
+            return "MAI-Transcribe-2-Streaming streams while you speak, so the text is ready when you let go."
         case .deepgram:
             return "Nova-3 and Nova-2 batch transcription models are available."
+        case .cartesia:
+            return "Ink 2 and Ink Preview stream audio while you speak, so the transcript is ready the moment you let go."
         case .assemblyAI:
             return "Dictation API on Universal-3.5 Pro. Returns cleaned dictation ready to send."
         case .assemblyAISync:
@@ -975,6 +1201,13 @@ final class DictatePreferences: ObservableObject {
         }) ? modelID : DictateProviderCatalog.nova3.id
     }
 
+    private static func storedCartesiaModelID(_ value: String?) -> String {
+        let modelID = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return DictateProviderCatalog.models(for: .cartesia).contains(where: {
+            $0.id == modelID
+        }) ? modelID : DictateProviderCatalog.cartesiaInk2.id
+    }
+
     private static func storedAssemblyAIModelID(_ value: String?) -> String {
         let modelID = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return DictateProviderCatalog.models(for: .assemblyAI).contains(where: {
@@ -1040,6 +1273,19 @@ final class DictatePreferences: ObservableObject {
 
     }
 
+    /// Dictionary terms to send to a provider; empty when the dictionary is
+    /// switched off, the provider has no dictionary input, or (for
+    /// Deepgram) the model is not Nova-3.
+    func dictionaryTerms(for provider: DictateProvider) -> [String] {
+        guard dictionaryEnabled, DictateDictionary.isSupported(
+            provider: provider,
+            modelID: modelID(for: provider)
+        ) else { return [] }
+        return DictateDictionary.terms(dictionaryWords, for: provider)
+    }
+
+    var dictionaryIsValid: Bool {
+        DictateDictionary.parse(dictionaryInput).isValid
     }
 
     func setParakeetStatusText(_ text: String) {
@@ -1082,7 +1328,9 @@ final class DictatePreferences: ObservableObject {
                 key: "languages",
             ),
                 key: "dictionary",
+                value: dictionaryWords.isEmpty
                     ? "empty"
+                    : "\(dictionaryWords.count) words"
             ),
                 key: "fallback",
                 value: "HTTP POST /llm/dictation"
@@ -1107,10 +1355,17 @@ final class DictatePreferences: ObservableObject {
         static let provider = "super.dictate.provider"
         static let openRouterModel = "super.dictate.openrouter.model"
         static let smallestAIModel = "super.dictate.smallest-ai.model"
+        static let microsoftMAIResource = "super.dictate.microsoft-mai.resource"
+        static let microsoftMAIDeployment = "super.dictate.microsoft-mai.deployment"
         static let deepgramModel = "super.dictate.deepgram.model"
+        static let cartesiaModel = "super.dictate.cartesia.model"
+        static let cartesiaLanguage = "super.dictate.cartesia.language"
         static let assemblyAIModel = "super.dictate.assemblyai.model"
         static let assemblyAISyncModel = "super.dictate.assemblyai-sync.model"
+        /// Shared by every provider; the key predates that, so words saved
         static let localRewriteEnabled = "super.dictate.local-rewrite.enabled"
+        static let cartesiaLocalRewriteEnabled = "super.dictate.cartesia.local-rewrite.enabled"
+        static let dictionaryEnabled = "super.dictate.dictionary.enabled"
         static let lastOnlineProvider = "super.dictate.last-online-provider"
         static let parakeetModel = "super.dictate.parakeet.model"
         static let parakeetOfflineFallback = "super.dictate.parakeet.offline-fallback"

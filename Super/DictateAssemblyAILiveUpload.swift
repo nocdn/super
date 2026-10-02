@@ -70,7 +70,8 @@ nonisolated final class DictateAssemblyAILiveUpload: @unchecked Sendable {
     /// which falls back to single POST.
     static func start(
         apiKey: String,
-        target: DictateLiveUploadTarget = .assemblyAIDictation
+        target: DictateLiveUploadTarget = .assemblyAIDictation,
+        keyterms: [String] = []
     ) -> DictateAssemblyAILiveUpload? {
         guard !apiKey.isEmpty,
               apiKey.unicodeScalars.allSatisfy({ (33...126).contains($0.value) }),
@@ -80,6 +81,7 @@ nonisolated final class DictateAssemblyAILiveUpload: @unchecked Sendable {
         return DictateAssemblyAILiveUpload(
             apiKey: apiKey,
             target: target,
+            keyterms: keyterms,
             boundary: "Super-Dictate-Live-\(UUID().uuidString)"
         )
     }
@@ -93,9 +95,13 @@ nonisolated final class DictateAssemblyAILiveUpload: @unchecked Sendable {
             )
     }
 
-    /// `{"sample_rate":16000,"channels":1}` — no spaces, byte-exact on wire.
-    static func configJSONData() -> Data {
-        Data(#"{"sample_rate":16000,"channels":1}"#.utf8)
+    /// `{"sample_rate":16000,"channels":1}` — no spaces, byte-exact on wire —
+    /// plus `keyterms_prompt` when the dictionary has terms.
+    static func configJSONData(keyterms: [String] = []) -> Data {
+        Data(DictateTranscriptionClient.assemblyAIConfigJSON(
+            leading: #""sample_rate":16000,"channels":1"#,
+            keyterms: keyterms
+        ).utf8)
     }
 
     static func multipartPrefix(
@@ -171,6 +177,7 @@ nonisolated final class DictateAssemblyAILiveUpload: @unchecked Sendable {
     private init?(
         apiKey: String,
         target: DictateLiveUploadTarget,
+        keyterms: [String],
         boundary: String
     ) {
         var input: InputStream?
@@ -227,7 +234,7 @@ nonisolated final class DictateAssemblyAILiveUpload: @unchecked Sendable {
         session.uploadTask(withStreamedRequest: request).resume()
         worker.async { [weak self] in
             self?.writeData(Self.multipartPrefix(
-                configJSON: Self.configJSONData(),
+                configJSON: Self.configJSONData(keyterms: keyterms),
                 boundary: boundary
             ))
         }

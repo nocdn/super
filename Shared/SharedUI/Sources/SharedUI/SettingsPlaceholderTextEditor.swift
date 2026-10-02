@@ -1,6 +1,9 @@
 import AppKit
 import SwiftUI
 
+/// Multi-line settings text field with placeholder highlighting. Honors
+/// SwiftUI's `.disabled(_:)`: a disabled editor greys its text and stops
+/// accepting edits, focus, and selection.
 public struct SettingsPlaceholderTextEditor: NSViewRepresentable {
     @Binding var text: String
     var accessibilityLabel: String
@@ -48,6 +51,7 @@ public struct SettingsPlaceholderTextEditor: NSViewRepresentable {
         textView.textContainerInset = NSSize(width: 1, height: 3)
         textView.setAccessibilityLabel(accessibilityLabel)
         disableAutomaticTextSubstitutionsIfNeeded(in: textView)
+        applyEnabledState(context.environment.isEnabled, to: textView, coordinator: context.coordinator)
         context.coordinator.applyHighlight(to: textView)
         return scrollView
     }
@@ -63,7 +67,22 @@ public struct SettingsPlaceholderTextEditor: NSViewRepresentable {
         if textView.string != text {
             textView.string = text
         }
+        applyEnabledState(context.environment.isEnabled, to: textView, coordinator: context.coordinator)
         context.coordinator.applyHighlight(to: textView)
+    }
+
+    private func applyEnabledState(
+        _ isEnabled: Bool,
+        to textView: NSTextView,
+        coordinator: Coordinator
+    ) {
+        coordinator.isEnabled = isEnabled
+        textView.isEditable = isEnabled
+        textView.isSelectable = isEnabled
+        if !isEnabled, textView.window?.firstResponder === textView {
+            coordinator.text.wrappedValue = textView.string
+            textView.window?.makeFirstResponder(nil)
+        }
     }
 
     private func disableAutomaticTextSubstitutionsIfNeeded(in textView: NSTextView) {
@@ -80,6 +99,7 @@ public struct SettingsPlaceholderTextEditor: NSViewRepresentable {
         var style: PlaceholderHighlightStyle
         var font: NSFont
         var invalidText: Bool
+        var isEnabled = true
         private var isApplyingHighlight = false
 
         init(text: Binding<String>, style: PlaceholderHighlightStyle, font: NSFont, invalidText: Bool) {
@@ -120,10 +140,10 @@ public struct SettingsPlaceholderTextEditor: NSViewRepresentable {
             defer { isApplyingHighlight = false }
             storage.beginEditing()
             PlaceholderHighlighting.apply(to: storage, style: style, font: font)
-            if invalidText, storage.length > 0 {
+            if storage.length > 0, !isEnabled || invalidText {
                 storage.addAttribute(
                     .foregroundColor,
-                    value: NSColor.systemRed,
+                    value: isEnabled ? NSColor.systemRed : NSColor.disabledControlTextColor,
                     range: NSRange(location: 0, length: storage.length)
                 )
             }
@@ -134,7 +154,9 @@ public struct SettingsPlaceholderTextEditor: NSViewRepresentable {
         private func updateTypingAttributes(in textView: NSTextView) {
             var attributes = textView.typingAttributes
             attributes[.font] = font
-            attributes[.foregroundColor] = invalidText
+            attributes[.foregroundColor] = !isEnabled
+                ? NSColor.disabledControlTextColor
+                : invalidText
                 ? NSColor.systemRed
                 : PlaceholderHighlighting.typingColor(
                     in: textView.string,

@@ -9,6 +9,9 @@ private enum DictateNetworkingTests {
         warmupRequestsAreCredentialFreeAndSameOrigin()
         deepgramCatalogContainsOnlyCurrentBatchModels()
         deepgramResponsesDecodeTheFirstTranscript()
+        cartesiaRequestsUseTheRealtimeAndBatchSchemas()
+        cartesiaDeltasAssembleIntoOneTranscript()
+        microsoftMAIRealtimeSpeaksTheFoundryProtocol()
         assemblyAICatalogContainsOnlyDictation()
         assemblyAIResponsesPreferTheRewrite()
         assemblyAILiveFramingIsConfigFirst()
@@ -32,7 +35,137 @@ private enum DictateNetworkingTests {
         realTimeFactorCalculations()
         successfulDiscoveryReconcilesModels()
         discoveryFallbackPreservesTheStoredSelection()
+        sharedDictionaryReachesEveryKeytermProvider()
         print("Dictate networking tests passed")
+    }
+
+    private static func cartesiaRequestsUseTheRealtimeAndBatchSchemas() {
+        expect(
+            DictateProviderCatalog.models(for: .cartesia).map(\.id) == ["ink-2", "ink-preview"],
+            "Cartesia should offer Ink 2 first, then Ink Preview"
+        )
+        let realtime = DictateCartesia.realtimeRequest(
+            modelID: "ink-2",
+            language: .japanese,
+            apiKey: "sk_car_test"
+        )
+        let query = URLComponents(url: realtime.url!, resolvingAgainstBaseURL: false)!.queryItems ?? []
+        expect(realtime.url?.scheme == "wss", "Cartesia realtime should use a WebSocket")
+        expect(realtime.url?.path == "/stt/websocket", "Cartesia realtime should use the manual-finalize endpoint")
+        expect(
+            Dictionary(uniqueKeysWithValues: query.map { ($0.name, $0.value ?? "") }) == [
+                "model": "ink-2",
+                "encoding": "pcm_s16le",
+                "sample_rate": "16000",
+                "cartesia_version": "2026-08-14",
+                "language": "ja",
+            ],
+            "Cartesia realtime should send the required parameters plus the picked language"
+        )
+        expect(realtime.value(forHTTPHeaderField: "X-API-Key") == "sk_car_test", "Cartesia realtime should authenticate with X-API-Key")
+
+        let batch = DictateTranscriptionClient.cartesiaBatchRequest(
+            audioData: Data([1, 2, 3]),
+            mimeType: "audio/wav",
+            language: .french,
+            apiKey: "sk_car_test",
+            boundary: "B"
+        )
+        let body = String(decoding: batch.httpBody ?? Data(), as: UTF8.self)
+        expect(batch.url?.absoluteString == "https://api.cartesia.ai/stt", "Cartesia batch should post to /stt")
+        expect(batch.value(forHTTPHeaderField: "Authorization") == "Bearer sk_car_test", "Cartesia batch should use bearer auth")
+        expect(batch.value(forHTTPHeaderField: "Cartesia-Version") == "2026-08-14", "Cartesia batch should pin the API version")
+        expect(body.contains("name=\"model\"\r\n\r\nink-whisper\r\n"), "Cartesia batch only serves ink-whisper")
+        expect(body.contains("filename=\"audio.wav\""), "Cartesia batch should upload the WAV")
+        expect(body.contains("name=\"language\"\r\n\r\nfr\r\n"), "Cartesia batch should send the picked language")
+    }
+
+    private static func cartesiaDeltasAssembleIntoOneTranscript() {
+        var transcript = DictateRealtimeTranscript()
+        transcript.apply(text: "Ignore this", isFinal: false)
+        transcript.apply(text: "This is a", isFinal: true)
+        transcript.apply(text: " sing", isFinal: false)
+        expect(transcript.text == "This is a sing", "Cartesia should expose the interim tail for timeouts")
+        transcript.apply(text: " single sentence.", isFinal: true)
+        transcript.apply(text: "Insert", isFinal: true)
+        transcript.apply(text: "ing spaces is not safe", isFinal: true)
+        expect(
+            transcript.text == "This is a single sentence.Inserting spaces is not safe",
+            "Cartesia finals should be joined verbatim, dropping superseded interims"
+        )
+    }
+
+    private static func microsoftMAIRealtimeSpeaksTheFoundryProtocol() {
+        for input in ["My-Resource", "https://my-resource.services.ai.azure.com/", "my-resource.cognitiveservices.azure.com"] {
+            expect(
+                DictateMicrosoftMAITarget(resource: input, deployment: "dep")?.resourceName == "my-resource",
+                "'\(input)' should normalize to the resource name"
+            )
+        }
+        expect(DictateMicrosoftMAITarget(resource: "bad host!", deployment: "dep") == nil, "invalid resources are rejected")
+        expect(DictateMicrosoftMAITarget(resource: "r", deployment: "  ") == nil, "a deployment is required")
+
+        let target = DictateMicrosoftMAITarget(resource: "my-resource", deployment: "MAI-Transcribe-2-Streaming")!
+        let adapter = DictateMicrosoftMAIRealtimeAdapter(target: target, apiKey: "key")
+        expect(
+            adapter.request.url?.absoluteString == "wss://my-resource.services.ai.azure.com/mai/v1/realtime?intent=transcription",
+            "MAI realtime should use the Foundry transcription socket"
+        )
+        expect(adapter.request.value(forHTTPHeaderField: "api-key") == "key", "MAI authenticates with api-key")
+
+        guard case .text(let update)? = adapter.openingMessages.first,
+              let object = try? JSONSerialization.jsonObject(with: Data(update.utf8)) as? [String: Any],
+              let session = object["session"] as? [String: Any],
+              let audio = session["audio"] as? [String: Any],
+              let input = audio["input"] as? [String: Any],
+              let format = input["format"] as? [String: Any],
+              let transcription = input["transcription"] as? [String: Any] else {
+            preconditionFailure("MAI must configure the session first")
+        }
+        expect(object["type"] as? String == "session.update", "the first message updates the session")
+        expect(session["type"] as? String == "transcription", "the session is transcription-only")
+        expect(format["type"] as? String == "audio/pcm" && format["rate"] as? Int == 16_000, "audio is 16 kHz PCM16")
+        expect(transcription["model"] as? String == "MAI-Transcribe-2-Streaming", "the deployment is the model")
+        expect(input["turn_detection"] is NSNull, "server turn detection is off")
+        expect(adapter.waitsForReady, "audio waits for session.updated")
+
+        expect(
+            adapter.audioMessage(Data([1, 2])) == .text(#"{"type":"input_audio_buffer.append","audio":"AQI="}"#),
+            "audio goes as base64 appends"
+        )
+        expect(adapter.finishMessage == .text(#"{"type":"input_audio_buffer.commit"}"#), "key-up commits")
+
+        func event(_ json: String) -> DictateRealtimeEvent { adapter.parse(Data(json.utf8)).event }
+        expect(event(#"{"type":"session.updated","session":{"id":"s"}}"#) == .ready, "session.updated unlocks audio")
+        expect(
+            event(#"{"type":"conversation.item.input_audio_transcription.delta","delta":"Hello"}"#) == .text("Hello", isFinal: true),
+            "deltas are final text"
+        )
+        expect(
+            event(#"{"type":"conversation.item.input_audio_transcription.intermediate","intermediate":" wor"}"#) == .text(" wor", isFinal: false),
+            "intermediates replace the provisional tail"
+        )
+        expect(
+            event(#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"Hello world"}"#) == .completed("Hello world"),
+            "completed carries the full transcript"
+        )
+
+        let batch = DictateMicrosoftMAI.batchRequest(
+            audioData: Data([1]), mimeType: "audio/wav", target: target, apiKey: "key", boundary: "B"
+        )
+        expect(
+            batch.url?.absoluteString == "https://my-resource.cognitiveservices.azure.com/speechtotext/transcriptions:transcribe?api-version=2025-10-15",
+            "the batch fallback uses the resource's fast transcription API"
+        )
+        expect(batch.value(forHTTPHeaderField: "Ocp-Apim-Subscription-Key") == "key", "the batch fallback uses the resource key")
+        expect(
+            String(decoding: batch.httpBody ?? Data(), as: UTF8.self).contains(#"{"enhancedMode":{"enabled":true,"model":"MAI-Transcribe-2"}}"#),
+            "the batch fallback selects MAI-Transcribe-2"
+        )
+        expect(
+            (try? DictateMicrosoftMAI.batchTranscript(from: Data(#"{"combinedPhrases":[{"text":"Hi there."}]}"#.utf8))) == "Hi there.",
+            "the batch fallback reads combinedPhrases"
+        )
     }
 
     private static func sessionFactoryUsesIsolatedEphemeralConfiguration() {
@@ -1745,26 +1878,83 @@ private enum DictateNetworkingTests {
         )
     }
 
+    private static func sharedDictionaryReachesEveryKeytermProvider() {
+        let words = ["Bartek Bak", "Kumo/Kit"]
+        expect(DictateDictionary.limits(for: .openRouter) == nil, "OpenRouter takes no dictionary")
+        expect(DictateDictionary.limits(for: .localParakeet) == nil, "Parakeet takes no dictionary")
+        expect(!DictateDictionary.isSupported(provider: .deepgram, modelID: "nova-2"), "keyterms are Nova-3 only")
+        let many = (0..<150).map { "term\($0)" }
+        expect(DictateDictionary.terms(many, for: .cartesia).count == 100, "Cartesia caps at 100 keyterms")
+        expect(
+            DictateDictionary.terms([String(repeating: "a", count: 1_000), String(repeating: "b", count: 300)], for: .cartesia).count == 1,
+            "Cartesia caps keyterms at 1,200 characters total"
+        )
+
+        let cartesia = DictateCartesia.realtimeRequest(modelID: "ink-2", language: .english, keyterms: words, apiKey: "k")
+        expect(
+            cartesia.url?.absoluteString.hasSuffix("&keyterm=Bartek%20Bak&keyterm=Kumo/Kit") == true,
+            "Cartesia repeats keyterm per term"
+        )
+        let deepgram = DictateTranscriptionClient.deepgramRequest(
+            audioData: Data([1]), mimeType: "audio/wav", modelID: "nova-3", keyterms: words, apiKey: "k"
+        )
+        expect(
+            deepgram.url?.absoluteString.hasSuffix("&keyterm=Bartek%20Bak&keyterm=Kumo/Kit") == true,
+            "Deepgram repeats keyterm per term"
+        )
+        let assembly = DictateTranscriptionClient.assemblyAIRequest(
+            audioData: Data([1]), format: "wav", mimeType: "audio/wav", keyterms: words, apiKey: "k", boundary: "B"
+        )
+        expect(
+            String(decoding: assembly.httpBody ?? Data(), as: UTF8.self)
+                .contains(#"{"keyterms_prompt":["Bartek Bak","Kumo/Kit"]}"#),
+            "AssemblyAI Dictation sends keyterms_prompt in config"
+        )
+        let sync = DictateTranscriptionClient.assemblyAISyncRequest(
+            audioData: Data([1]), format: "wav", mimeType: "audio/wav", keyterms: words, apiKey: "k", boundary: "B"
+        )
+        let syncBody = String(decoding: sync.httpBody ?? Data(), as: UTF8.self)
+        expect(
+            syncBody.hasPrefix("--B\r\nContent-Disposition: form-data; name=\"config\"")
+                && syncBody.contains(#""keyterms_prompt":["Bartek Bak","Kumo/Kit"]"#),
+            "AssemblyAI Sync sends a config part with keyterms_prompt first"
+        )
+        expect(
+            String(decoding: DictateAssemblyAILiveUpload.configJSONData(keyterms: words), as: UTF8.self)
+                == #"{"sample_rate":16000,"channels":1,"keyterms_prompt":["Bartek Bak","Kumo/Kit"]}"#,
+            "the live upload config appends keyterms_prompt"
+        )
+    }
+
+        let clean = DictateDictionary.parse("Bartek Bak, Stremio,  qBittorrent ")
         expect(clean.words == ["Bartek Bak", "Stremio", "qBittorrent"], "phrases trim and keep order")
         expect(clean.isValid, "a well-formed list is valid")
 
+        let empty = DictateDictionary.parse("   ")
         expect(empty.words.isEmpty && empty.isValid, "blank input is a valid empty dictionary")
 
         expect(deduped.isValid, "duplicates are not a formatting error")
 
         for malformed in ["a,,b", "a, b,", ",a", "a , , b"] {
+            let parsed = DictateDictionary.parse(malformed)
             expect(!parsed.isValid, "'\(malformed)' must be flagged invalid")
         }
 
+        let multiline = DictateDictionary.parse("two\nwords, fine")
         expect(!multiline.isValid, "a phrase spanning lines must be flagged invalid")
 
+        let oversized = DictateDictionary.parse(
+            String(repeating: "a", count: DictateDictionary.maximumPhraseLength + 1)
         )
 
+        let tooMany = DictateDictionary.parse(
+            (0...DictateDictionary.maximumPhraseCount)
                 .map { "word\($0)" }
                 .joined(separator: ", ")
         )
         expect(!tooMany.isValid, "dictionaries past the entry limit must be flagged invalid")
         expect(
+            tooMany.words.count == DictateDictionary.maximumPhraseCount + 1,
             "oversized input parses fully but never persists while invalid"
         )
     }

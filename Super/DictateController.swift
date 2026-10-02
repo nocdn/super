@@ -24,6 +24,8 @@ final class DictateController {
     private var accessibilityWarmupTask: Task<Void, Never>?
     private var clipboardPreparationTask: Task<Void, Never>?
     private var assemblyAILiveUpload: DictateAssemblyAILiveUpload?
+    /// Cartesia or Microsoft MAI realtime socket for the current hold.
+    private var realtimeStream: DictateRealtimeStream?
 
     init() {
         textInserter = DictateTextInserter(pasteTargetChecker: DictateAccessibilityPasteTargetChecker(
@@ -208,12 +210,15 @@ final class DictateController {
                 return
             }
             var liveUpload: DictateAssemblyAILiveUpload?
+            var realtime: DictateRealtimeStream?
             do {
                 // Created before capture so the tap hook handed to start()
                 // sees every buffer from the first tap.
                 liveUpload = Self.makeLiveUploadIfSupported()
+                realtime = Self.makeRealtimeStreamIfSupported()
                 let tapHook: ((AVAudioPCMBuffer) -> Void)?
                         liveUpload?.appendTapBuffer(buffer)
+                        realtime?.appendTapBuffer(buffer)
                     }
                 } else {
                     tapHook = nil
@@ -221,12 +226,19 @@ final class DictateController {
                 let capture = try audioCapture.start(tapHook: tapHook)
                 guard activeHoldID == holdID else {
                     liveUpload?.cancel()
+                    realtime?.cancel()
                     audioCapture.stopAndDiscard()
                     return
                 }
                 capturingHoldID = holdID
                 pillPresenter.connect(levelSource: capture.levelSource)
                 assemblyAILiveUpload = liveUpload
+                realtimeStream = realtime
+                if let realtime {
+                    SuperLog.info(
+                        "Dictate realtime stream started; provider=\(realtime.provider.rawValue); audio streams while recording"
+                    )
+                }
                 if liveUpload != nil {
                     SuperLog.info("Dictate live upload started")
                 }
@@ -237,6 +249,7 @@ final class DictateController {
                 guard holdMonitor.reconcilePhysicalState() else { return }
             } catch {
                 liveUpload?.cancel()
+                realtime?.cancel()
                 let failure = DictateOperationFailure(error)
                 SuperLog.error(
                     "Dictate microphone capture could not start; error=\(failure.message)"
@@ -277,7 +290,11 @@ final class DictateController {
         }
         let apiKey = DictatePreferences.shared.apiKey(for: provider)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return DictateAssemblyAILiveUpload.start(apiKey: apiKey, target: target)
+        return DictateAssemblyAILiveUpload.start(
+            apiKey: apiKey,
+            target: target,
+            keyterms: DictatePreferences.shared.dictionaryTerms(for: provider)
+        )
     }
 
     /// user speaks, exactly like the app's fast path. Nil (HTTP single
@@ -295,16 +312,42 @@ final class DictateController {
         )
     }
 
+    /// Opens the provider's realtime socket so it transcribes while the
+    /// user speaks. Nil (batch fallback) without a usable key or, for
+    /// Microsoft MAI, a valid resource and deployment.
+    private static func makeRealtimeStreamIfSupported() -> DictateRealtimeStream? {
+        let preferences = DictatePreferences.shared
+        let apiKey = preferences.apiKey(for: preferences.provider)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        switch preferences.provider {
+        case .cartesia:
+            return DictateCartesiaRealtimeAdapter.stream(
+                apiKey: apiKey,
+                modelID: preferences.modelID(for: .cartesia),
+                language: preferences.cartesiaLanguage,
+                keyterms: preferences.dictionaryTerms(for: .cartesia)
+            )
+        case .microsoftMAI:
+            guard let target = preferences.microsoftMAITarget else { return nil }
+            return DictateMicrosoftMAIRealtimeAdapter.stream(apiKey: apiKey, target: target)
+        default:
+            return nil
+        }
+    }
+
     /// Starts (or reuses) the resident S1-mini server while recording runs,
     /// so the local rewrite is hot when a transcript arrives. Only when
     /// cleanup is enabled and a verbatim pipeline may need it (Sync,
     /// Parakeet, or the offline fallback); startup never blocks dictation.
     private static func ensureS1MiniIfNeeded() {
-        guard DictatePreferences.shared.localRewriteEnabled else { return }
-        let provider = DictatePreferences.shared.provider
-        guard provider == .assemblyAISync
-            || provider == .localParakeet
-            || DictatePreferences.shared.parakeetOfflineFallback else { return }
+        let preferences = DictatePreferences.shared
+        let provider = preferences.provider
+        let cartesiaNeedsIt = provider == .cartesia && preferences.cartesiaLocalRewriteEnabled
+        let verbatimPipelineNeedsIt = preferences.localRewriteEnabled
+            && (provider == .assemblyAISync
+                || provider == .localParakeet
+                || preferences.parakeetOfflineFallback)
+        guard cartesiaNeedsIt || verbatimPipelineNeedsIt else { return }
         Task {
             await DictateS1MiniServer.shared.ensureReady()
         }
@@ -341,8 +384,12 @@ final class DictateController {
            startedAt - lastConnectionWarmup.startedAt < 15 { return }
         connectionWarmupTask?.cancel()
         lastConnectionWarmup = (provider, startedAt)
+        let microsoftMAITarget = DictatePreferences.shared.microsoftMAITarget
         connectionWarmupTask = Task {
-            let succeeded = await DictateTranscriptionClient.warmConnection(provider: provider)
+            let succeeded = await DictateTranscriptionClient.warmConnection(
+                provider: provider,
+                microsoftMAITarget: microsoftMAITarget
+            )
             guard !Task.isCancelled else { return }
             SuperLog.info("Dictate connection warmup; provider=\(provider.rawValue); succeeded=\(succeeded); milliseconds=\(Self.millisecondsDescription(CACurrentMediaTime() - startedAt))")
         }
@@ -372,8 +419,11 @@ final class DictateController {
         // of orphaning an upload the server would wait on until timeout.
         let liveUpload = assemblyAILiveUpload
         assemblyAILiveUpload = nil
+        let realtime = realtimeStream
+        realtimeStream = nil
         guard shouldProcess, var configuration else {
             liveUpload?.cancel()
+            realtime?.cancel()
             audioCapture.stopAndDiscard()
             pillPresenter.dismiss()
             SuperLog.info("Dictate ended without a valid recording")
@@ -383,10 +433,15 @@ final class DictateController {
         guard let recording = audioCapture.stopAndTakeRecording(),
               !recording.isEmpty else {
             liveUpload?.cancel()
+            realtime?.cancel()
             pillPresenter.dismiss()
             SuperLog.info("Dictate ended without recorded samples")
             return
         }
+        // Capture has stopped, so the tap has delivered its last buffer:
+        // flush it and send the finish command now, so the tail transcribes
+        // while the WAV prepares instead of after.
+        realtime?.endAudio()
         accessibilityWarmupTask?.cancel()
         accessibilityWarmupTask = nil
         SuperLog.info(
@@ -394,6 +449,7 @@ final class DictateController {
         )
         guard recording.captureIsComplete, !recording.hasCaptureError else {
             liveUpload?.cancel()
+            realtime?.cancel()
             Self.discard(recording)
             reportCaptureFailure(DictateAudioCaptureError.captureStorageFailed)
             pillPresenter.dismiss()
@@ -401,6 +457,7 @@ final class DictateController {
         }
         guard !recording.limitReached else {
             liveUpload?.cancel()
+            realtime?.cancel()
             Self.discard(recording)
             reportCaptureFailure(DictateAudioCaptureError.durationLimitReached)
             pillPresenter.dismiss()
@@ -441,6 +498,7 @@ final class DictateController {
             keepInClipboard: keepInClipboard,
             offlineFallbackEnabled: offlineFallbackEnabled,
             liveUpload: streamableUpload,
+            realtimeStream: realtime
         )
     }
 
@@ -466,6 +524,8 @@ final class DictateController {
         cancelTranscription()
         assemblyAILiveUpload?.cancel()
         assemblyAILiveUpload = nil
+        realtimeStream?.cancel()
+        realtimeStream = nil
         accessibilityWarmupTask?.cancel()
         accessibilityWarmupTask = nil
         audioCapture.stopAndDiscard()
@@ -483,6 +543,7 @@ final class DictateController {
         keepInClipboard: Bool,
         offlineFallbackEnabled: Bool,
         liveUpload: DictateAssemblyAILiveUpload? = nil,
+        realtimeStream: DictateRealtimeStream? = nil
     ) {
         let processingStartedAt = CACurrentMediaTime()
         let operationID = UUID()
@@ -492,6 +553,8 @@ final class DictateController {
         switch configuration.provider {
         case .assemblyAI, .assemblyAISync:
             uploadMode = liveUpload != nil ? "live" : "single"
+        case .cartesia, .microsoftMAI:
+            uploadMode = realtimeStream != nil ? "websocket" : "single"
         default:
             uploadMode = "single"
         }
@@ -520,6 +583,7 @@ final class DictateController {
                 } catch {
                     prepareDuration = max(0, CACurrentMediaTime() - prepareStartedAt)
                     liveUpload?.cancel()
+                    realtimeStream?.cancel()
                     throw error
                 }
                 prepareDuration = max(0, CACurrentMediaTime() - prepareStartedAt)
@@ -545,6 +609,19 @@ final class DictateController {
                         transcript = try await Self.transcribeParakeetWithLocalRewrite(
                             preparedAudio: preparedAudio
                         )
+                    } else if configuration.provider == .cartesia {
+                        let verbatim = try await Self.transcribeRealtimeWithBatchFallback(
+                            preparedAudio: preparedAudio,
+                            configuration: configuration,
+                            liveStream: realtimeStream
+                        )
+                        transcript = await Self.rewriteCartesiaWithS1MiniIfEnabled(verbatim)
+                    } else if configuration.provider == .microsoftMAI {
+                        transcript = try await Self.transcribeRealtimeWithBatchFallback(
+                            preparedAudio: preparedAudio,
+                            configuration: configuration,
+                            liveStream: realtimeStream
+                        )
                     } else {
                         transcript = try await Self.transcribeWithLiveFallback(
                             preparedAudio: preparedAudio,
@@ -555,6 +632,7 @@ final class DictateController {
                 } catch {
                     networkDuration = max(0, CACurrentMediaTime() - networkStartedAt)
                     liveUpload?.cancel()
+                    realtimeStream?.cancel()
                     // Offline fallback: the cloud was unreachable and the
                     // user opted into on-device transcription. The prepared
                     // WAV is ready, so retry locally instead of failing.
@@ -610,6 +688,7 @@ final class DictateController {
                 )
             } catch is CancellationError {
                 liveUpload?.cancel()
+                realtimeStream?.cancel()
                 let metrics = DictateTranscriptionMetrics(
                     originalDuration: recording.duration,
                     trimmedDuration: preparedAudio?.processedDuration,
@@ -626,6 +705,7 @@ final class DictateController {
                 )
             } catch {
                 liveUpload?.cancel()
+                realtimeStream?.cancel()
                 let failure = DictateOperationFailure(
                     error,
                     redacting: configuration.apiKey
@@ -714,6 +794,70 @@ final class DictateController {
                 mimeType: preparedAudio.mimeType,
                 configuration: configuration
             )
+        }
+    }
+
+    /// Realtime fast path (Cartesia, Microsoft MAI): the socket has been
+    /// transcribing since key-down and `endAudio()` already sent the finish
+    /// command at key-up, so this only waits for the provider's answer. A
+    /// failed or blank stream falls back to the provider's batch API with
+    /// the finished WAV; a rejected key is surfaced instead.
+    private static func transcribeRealtimeWithBatchFallback(
+        preparedAudio: DictatePreparedAudio,
+        configuration: DictateProviderConfiguration,
+        liveStream: DictateRealtimeStream?
+    ) async throws -> String {
+        func batch() async throws -> String {
+            try await DictateTranscriptionClient.transcribe(
+                audioData: preparedAudio.data,
+                format: preparedAudio.format,
+                mimeType: preparedAudio.mimeType,
+                configuration: configuration
+            )
+        }
+        guard let liveStream else { return try await batch() }
+        do {
+            let transcript = try await liveStream.finish()
+            guard !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                SuperLog.warning("Dictate realtime stream returned an empty transcript; provider=\(configuration.provider.rawValue); falling back to batch")
+                return try await batch()
+            }
+            return transcript
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as DictateTranscriptionError where error.isUnauthorized {
+            throw error
+        } catch {
+            SuperLog.warning(
+                "Dictate realtime stream failed; provider=\(configuration.provider.rawValue); falling back to batch; error=\(DictateOperationFailure(error).message)"
+            )
+            return try await batch()
+        }
+    }
+
+    /// Optional on-device S1-mini cleanup of a Cartesia transcript. Any
+    /// problem (toggle off, model not loaded yet, rewrite error, empty
+    /// result) pastes the Cartesia text unchanged.
+    private static func rewriteCartesiaWithS1MiniIfEnabled(_ verbatim: String) async -> String {
+        guard DictatePreferences.shared.cartesiaLocalRewriteEnabled else { return verbatim }
+        let trimmed = verbatim.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return verbatim }
+        guard let s1BaseURL = DictateS1MiniServer.shared.baseURL else {
+            SuperLog.warning("Dictate Cartesia rewrite unavailable; S1-mini is not ready; using Cartesia text")
+            return verbatim
+        }
+        let rewriteStartedAt = CACurrentMediaTime()
+        do {
+            let result = try await DictateS1MiniRewriter(baseURL: s1BaseURL).rewrite(trimmed)
+            SuperLog.info(
+                "Dictate Cartesia rewrite finished; milliseconds=\(millisecondsDescription(max(0, CACurrentMediaTime() - rewriteStartedAt))); inputChars=\(trimmed.count); outputChars=\(result.text.count); completionTokens=\(result.completionTokens.map(String.init) ?? "unavailable"); tokensPerSecond=\(result.tokensPerSecond.map { String(format: "%.0f", $0) } ?? "unavailable")"
+            )
+            return result.text.isEmpty ? verbatim : result.text
+        } catch {
+            SuperLog.warning(
+                "Dictate Cartesia rewrite failed; using Cartesia text; error=\(DictateOperationFailure(error).message)"
+            )
+            return verbatim
         }
     }
 
@@ -973,11 +1117,12 @@ final class DictateController {
             SuperLog.warning(
                 "Dictate Sync request failed; retrying Dictation endpoint; error=\(DictateOperationFailure(error).message)"
             )
-            let fallback = DictateProviderConfiguration(
+            var fallback = DictateProviderConfiguration(
                 provider: .assemblyAI,
                 modelID: DictateProviderCatalog.assemblyDictation.id,
                 apiKey: configuration.apiKey
             )
+            fallback.dictionary = configuration.dictionary
             return try await DictateTranscriptionClient.transcribe(
                 audioData: preparedAudio.data,
                 format: preparedAudio.format,

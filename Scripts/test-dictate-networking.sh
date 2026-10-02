@@ -20,6 +20,7 @@ xcrun swiftc \
   "${ROOT}/Super/DictateTranscriptionClient.swift" \
   "${ROOT}/Super/DictateAudioProcessor.swift" \
   "${ROOT}/Super/DictateAssemblyAILiveUpload.swift" \
+  "${ROOT}/Super/DictateRealtimeStream.swift" \
   "${ROOT}/Super/DictateS1Mini.swift" \
   "${ROOT}/Super/DictateParakeet.swift" \
   "${ROOT}/Tests/DictateNetworkingTests.swift" \
