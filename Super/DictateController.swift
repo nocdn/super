@@ -839,6 +839,9 @@ final class DictateController {
     /// problem (toggle off, model not loaded yet, rewrite error, empty
     /// result) pastes the Cartesia text unchanged.
     private static func rewriteCartesiaWithS1MiniIfEnabled(_ verbatim: String) async -> String {
+        // Full text, quoted and escaped onto one line, so raw and cleaned
+        // dictations can be compared side by side in the log.
+        SuperLog.info("Dictate Cartesia raw transcript; chars=\(verbatim.count); text=\(String(reflecting: verbatim))")
         guard DictatePreferences.shared.cartesiaLocalRewriteEnabled else { return verbatim }
         let trimmed = verbatim.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return verbatim }
@@ -852,7 +855,11 @@ final class DictateController {
             SuperLog.info(
                 "Dictate Cartesia rewrite finished; milliseconds=\(millisecondsDescription(max(0, CACurrentMediaTime() - rewriteStartedAt))); inputChars=\(trimmed.count); outputChars=\(result.text.count); completionTokens=\(result.completionTokens.map(String.init) ?? "unavailable"); tokensPerSecond=\(result.tokensPerSecond.map { String(format: "%.0f", $0) } ?? "unavailable")"
             )
-            return result.text.isEmpty ? verbatim : result.text
+            let cleaned = result.text.isEmpty ? verbatim : result.text
+            SuperLog.info(
+                "Dictate Cartesia cleaned transcript; chars=\(cleaned.count); keptRaw=\(result.text.isEmpty); text=\(String(reflecting: cleaned))"
+            )
+            return cleaned
         } catch {
             SuperLog.warning(
                 "Dictate Cartesia rewrite failed; using Cartesia text; error=\(DictateOperationFailure(error).message)"
