@@ -358,6 +358,25 @@ private enum CaptureViewerLayoutTests {
         let heldHeight: CGFloat = held.height * 100
         precondition(abs(heldWidth - heldHeight) < 1e-9)
 
+        // Video crop: the video's own before the first keyframe, keyframes
+        // ease (or hold) between theirs, all in the video's shape.
+        var framed = CaptureViewerVideoEdit(duration: 10)
+        framed.setCrop(CGRect(x: 0, y: 0, width: 1, height: 0.5))
+        let zoomStart = framed.insertKeyframe(at: 2)!
+        let zoomEnd = framed.insertKeyframe(at: 4)!
+        precondition(framed.isCropped && !framed.hasCropKeyframes && framed.crop(at: 3) == framed.crop)
+        framed.setCrop(CGRect(x: 0.5, y: 0.5, width: 0.5, height: 0.5), keyframe: zoomEnd)
+        let zoomed = framed.keyframes[1].crop!
+        precondition(abs(zoomed.width / zoomed.height - 2) < 1e-9 && zoomed.maxX <= 1 && zoomed.maxY <= 1)
+        precondition(framed.crop(at: 1) == framed.crop && framed.crop(at: 9) == zoomed)
+        let midZoom = framed.crop(at: 3)
+        precondition(abs(midZoom.width - (1 + zoomed.width) / 2) < 1e-9)
+        framed.setRamps(false, keyframe: zoomStart)
+        precondition(framed.crop(at: 3.9) == framed.crop)
+        framed.setCrop(CaptureViewerCropGeometry.full)
+        precondition(abs(framed.keyframes[1].crop!.width / framed.keyframes[1].crop!.height - 1) < 1e-9)
+        precondition(framed.renderSize(forVideoOfSize: CGSize(width: 1001, height: 500)) == CGSize(width: 1002, height: 500))
+
         print("Capture viewer layout tests passed")
     }
 }

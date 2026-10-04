@@ -224,29 +224,50 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
     /// Opens a photo or video file (from Finder's Markup item) in a plain
     /// window, as other apps open documents; one already open comes forward.
     static func open(file url: URL) async {
-        let url = url.standardizedFileURL
-        for controller in openControllers {
-            if let tab = controller.tabs.first(where: { $0.fileURL?.standardizedFileURL == url }) {
-                controller.select(tab, animated: true)
-                controller.window.makeKeyAndOrderFront(nil)
-                NSApp.activate(ignoringOtherApps: true)
-                return
+        await open(files: [url])
+    }
+
+    /// Opens photo and video files (selected in Finder) as tabs, in order,
+    /// the last one showing: joining the viewer in front, or in a new plain
+    /// window, as other apps open documents. Ones already open come forward.
+    static func open(files urls: [URL]) async {
+        var seen: Set<URL> = []
+        let urls = urls.map(\.standardizedFileURL).filter { seen.insert($0).inserted }
+        var alreadyOpen: (CaptureViewerWindowController, CaptureViewerTab)?
+        var media: [CaptureViewerMedia] = []
+        for url in urls {
+            if let found = openControllers.lazy.compactMap({ controller in
+                controller.tabs.first { $0.fileURL?.standardizedFileURL == url }.map { (controller, $0) }
+            }).first {
+                alreadyOpen = found
+            } else if let item = await CaptureViewerMedia(file: url) {
+                media.append(item)
+            } else {
+                SnapLog.error(.capture, "markup: couldn't open \(url.lastPathComponent)")
             }
         }
-        guard let media = await CaptureViewerMedia(file: url) else {
-            SnapLog.error(.capture, "markup: couldn't open \(url.lastPathComponent)")
-            NSSound.beep()
+        guard let newest = media.last else {
+            guard let (controller, tab) = alreadyOpen else {
+                NSSound.beep()
+                return
+            }
+            controller.select(tab, animated: true)
+            controller.window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
             return
         }
         if let open = frontmostController {
-            open.addTab(media, flyingFrom: nil, isFile: true)
+            for item in media {
+                open.addTab(item, flyingFrom: nil, isFile: true)
+            }
             return
         }
         let mouse = NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main else { return }
-        let controller = CaptureViewerWindowController(media: media, screen: screen)
+        let controller = CaptureViewerWindowController(media: newest, screen: screen)
         openControllers.append(controller)
-        controller.selectedTab.viewerView.markNeverCopied()
+        controller.insertTabsBeforeFirst(Array(media.dropLast()))
+        controller.tabs.forEach { $0.viewerView.markNeverCopied() }
         controller.presentPlainly()
     }
 
@@ -1227,7 +1248,8 @@ private final class CaptureViewerWindow: NSWindow {
 private final class CaptureViewerContentView: NSView {
     /// Follows the crop: the window keeps the shape of what it shows.
     private(set) var viewerLayout: CaptureViewerLayout
-    private let fullMediaSize: CGSize
+    /// The whole frame's size in points (a video saved cropped shrinks it).
+    private var fullMediaSize: CGSize
     /// Clips the media to the rounded well, and to the crop for media that
     /// can't show part of itself (animated images).
     private let mediaClipView = NSView()
@@ -1239,7 +1261,26 @@ private final class CaptureViewerContentView: NSView {
     private var cropAtToolStart = CaptureViewerCropGeometry.full
     private var measureTask: Task<Void, Never>?
     private var shownRect = CaptureViewerCropGeometry.full
+    /// The part whose size the window is laid out for: what shows, except
+    /// a video's keyframes zoom within its own crop (the saved size).
+    private var layoutRect = CaptureViewerCropGeometry.full
     private var cropAspect = CaptureViewerCropAspect.free
+    /// The Crop tool is open (on a photo, or a video's own keys).
+    private var isCropping = false
+    /// What a video's crop changes: its own crop, a keyframe's, or one for
+    /// a keyframe the crop adds at the playhead (where keyframes already
+    /// crop, so it eases in from what's showing there).
+    private enum VideoCropTarget: Equatable {
+        case video
+        case keyframe(UUID)
+        case newKeyframe(Double)
+    }
+    private var videoCropTarget: VideoCropTarget?
+    /// While a video saves, the well keeps showing what it showed.
+    private var holdsVideoCrop = false
+    /// How much of the original frame each side keeps after saves that
+    /// cropped the video, for the top bar's size.
+    private var videoSavedScale = CGSize(width: 1, height: 1)
     /// Owns the undo steps made while cropping (each drag, aspect and
     /// Reset), so they can all go once the crop is applied or abandoned.
     private let cropStepUndoTarget = NSObject()
@@ -1250,6 +1291,8 @@ private final class CaptureViewerContentView: NSView {
         startTime: CFTimeInterval?,
         fromRect: CGRect,
         toRect: CGRect,
+        fromLayout: CGRect,
+        toLayout: CGRect,
         fromFrame: CGRect?,
         toFrame: CGRect?
     )?
@@ -1336,18 +1379,20 @@ private final class CaptureViewerContentView: NSView {
         .text: .text(fades: markupFades),
         .highlight: .highlight(fades: markupFades),
         .crop: .crop(
+            target: videoEditor == nil ? nil : { [weak self] in self?.videoCropTargetTitle ?? "" },
             aspect: { [weak self] in self?.cropAspect ?? .free },
             setAspect: { [weak self] in self?.setCropAspect($0) },
+            canChangeAspect: { [weak self] in self?.cropTargetChangesShape ?? true },
             isMeasuring: { [weak self] in self?.cropView.isMeasuring ?? false },
             toggleMeasuring: { [weak self] in self?.setCropMeasuring(!(self?.cropView.isMeasuring ?? true)) },
             canUseLast: { [weak self] in
-                guard let self, let last = CaptureViewerLastCrop.load() else { return false }
-                return self.cropView.cropRect != last.rect
+                guard let self, let last = self.lastCropRect else { return false }
+                return self.cropView.cropRect != last
             },
             useLast: { [weak self] in self?.useLastCrop() },
-            canReset: { [weak self] in self?.cropView.cropRect != CaptureViewerCropGeometry.full },
+            canReset: { [weak self] in self.map { $0.cropView.cropRect != $0.resetCropRect } ?? false },
             reset: { [weak self] in self?.resetCrop() },
-            done: { [weak self] in self?.toolbarView.selectTool(.select) }
+            done: { [weak self] in self?.closeCropTool() }
         ),
         .volume: .volume(
             target: { [weak self] in self?.speedTargetTitle ?? "Whole Video" },
@@ -1490,7 +1535,7 @@ private final class CaptureViewerContentView: NSView {
                 self.toolbarView.closeOptions()
             } else if self.cropOptionsCollapsed {
                 self.cropOptionsCollapsed = false
-                if self.annotationView.activeTool == .crop {
+                if self.isCropping {
                     self.showOptions(for: .crop)
                 }
             }
@@ -1499,7 +1544,7 @@ private final class CaptureViewerContentView: NSView {
             guard let self else { return }
             self.registerCropStep(restoring: before, aspect: self.cropAspect, actionName: "Crop")
         }
-        cropView.onCommit = { [weak self] in self?.toolbarView.selectTool(.select) }
+        cropView.onCommit = { [weak self] in self?.closeCropTool() }
         cropView.onMeasureDrawn = { [weak self] drawn in self?.measureCrop(drawn) }
         annotationView.onSelectionChange = { [weak self] tools in
             self?.selectionFocusDidChange(tools)
@@ -1528,7 +1573,7 @@ private final class CaptureViewerContentView: NSView {
         annotationView.onDismissOptions = { [weak toolbarView] in
             toolbarView?.closeOptions()
         }
-        toolbarView.toolsWithOptions = videoEditor == nil ? [.crop, .draw, .arrow, .shape, .text, .highlight] : [.speed, .volume]
+        toolbarView.toolsWithOptions = videoEditor == nil ? [.crop, .draw, .arrow, .shape, .text, .highlight] : Self.videoToolsWithOptions
         toolbarView.onSelectionChange = { [weak self] tool in
             self?.toolSelectionDidChange(tool)
         }
@@ -1689,18 +1734,24 @@ private final class CaptureViewerContentView: NSView {
     /// drawn by the same renderer that shows it.
     private func renderedPhoto() -> CGImage? {
         guard let full = rendered(annotationView.annotations, over: sourceImage) else { return nil }
-        let image = sourceImage
-        let size = CGSize(width: image.width, height: image.height)
-        let bounds = CGRect(origin: .zero, size: size)
-        let crop = appliedCrop
-        guard crop != CaptureViewerCropGeometry.full else { return full }
-        let pixels = CGRect(
-            x: crop.minX * size.width,
-            y: (1 - crop.maxY) * size.height,
-            width: crop.width * size.width,
-            height: crop.height * size.height
-        ).integral.intersection(bounds)
-        return full.cropping(to: pixels)
+        return Self.cropped(full, to: appliedCrop)
+    }
+
+    /// The part of `image` inside the unit `crop`, at full size.
+    private static func cropped(_ image: CGImage, to crop: CGRect) -> CGImage? {
+        guard crop != CaptureViewerCropGeometry.full else { return image }
+        let pixels = CaptureViewerCropGeometry.pixelRect(of: crop, width: image.width, height: image.height)
+        guard pixels.width >= 1, pixels.height >= 1 else { return nil }
+        return image.cropping(to: pixels)
+    }
+
+    /// The video's frame at `time`, at full size, turned upright.
+    private nonisolated static func frame(of url: URL, at time: Double) async -> CGImage? {
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        generator.appliesPreferredTrackTransform = true
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        return try? await generator.image(at: CMTime(seconds: time, preferredTimescale: 600)).image
     }
 
     /// `markup` drawn over `image` at its full size, by the same renderer
@@ -1735,27 +1786,27 @@ private final class CaptureViewerContentView: NSView {
     }
 
     /// Snapshot (S): the frame under the playhead, at full size with the
-    /// markup showing then drawn in, as a fresh capture (the flash, the
-    /// flight into a corner preview, copied), as ⌘C on a crop does.
+    /// markup showing then drawn in, cropped as it shows (or to the crop
+    /// being drawn), as a fresh capture (the flash, the flight into a
+    /// corner preview, copied), as ⌘C on a crop does.
     private func takeSnapshot() {
         guard let videoEditor, let window else { return }
         let time = videoEditor.currentTime
         let url = videoEditor.url
         let markup = annotationView.annotations.compactMap { $0.shown(at: time) }
-        let onScreen = window.convertToScreen(mediaClipView.convert(imageFrame, to: nil))
+        let crop = isCropping ? cropView.cropRect : videoEditor.edit.crop(at: time)
+        let shown = isCropping ? cropView.convert(cropView.cropFrame, to: nil) : mediaClipView.convert(mediaClipView.bounds, to: nil)
+        let onScreen = window.convertToScreen(shown)
         let title = window.title
         Task { @MainActor [weak self] in
-            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
-            generator.appliesPreferredTrackTransform = true
-            generator.requestedTimeToleranceBefore = .zero
-            generator.requestedTimeToleranceAfter = .zero
-            guard let frame = try? await generator.image(at: CMTime(seconds: time, preferredTimescale: 600)).image else {
+            guard let frame = await Self.frame(of: url, at: time) else {
                 SnapLog.error(.capture, "snapshot: no frame at \(time)s")
                 NSSound.beep()
                 return
             }
             guard let self else { return }
-            let image = markup.isEmpty ? frame : (self.rendered(markup, over: frame) ?? frame)
+            let drawn = markup.isEmpty ? frame : (self.rendered(markup, over: frame) ?? frame)
+            guard let image = Self.cropped(drawn, to: crop) else { return }
             CaptureViewerWindowController.onCapture?(image, onScreen, title)
         }
     }
@@ -1783,9 +1834,12 @@ private final class CaptureViewerContentView: NSView {
             self.showVideoEdit(edit)
             self.annotationView.setCurrentTime(self.videoEditor?.currentTime ?? 0)
         }
-        videoEditor.onTimeChange = { [weak timelineView, weak annotationView] time in
-            timelineView?.setPlayhead(time)
-            annotationView?.setCurrentTime(time)
+        videoEditor.onTimeChange = { [weak self] time in
+            guard let self else { return }
+            self.timelineView?.setPlayhead(time)
+            self.annotationView.setCurrentTime(time)
+            // The crop follows its keyframes as the video plays.
+            self.followVideoCrop()
         }
         annotationView.newMarkupTiming = { [weak self] in self?.newMarkupTiming() }
         // Drawing pauses the video, so markup lands on the frame it's drawn on.
@@ -1835,10 +1889,13 @@ private final class CaptureViewerContentView: NSView {
             self.reportVideo()
             self.toolOptions[.volume]?.refresh()
         }
-        timelineView.onScrub = { [weak videoEditor, weak annotationView] time in
-            videoEditor?.pause()
-            videoEditor?.seek(to: time)
-            annotationView?.setCurrentTime(time)
+        timelineView.onScrub = { [weak self] time in
+            guard let self else { return }
+            self.videoEditor?.pause()
+            self.videoEditor?.seek(to: time)
+            self.annotationView.setCurrentTime(time)
+            // Cropping, the crop goes with the playhead (a new keyframe's).
+            self.retargetVideoCrop(seeking: false)
         }
         // Trimming shows the handle's frame as it goes, and is one undo
         // step once let go.
@@ -1856,6 +1913,8 @@ private final class CaptureViewerContentView: NSView {
         timelineView.onSelectionChange = { [weak self] in
             self?.toolOptions[.speed]?.refresh()
             self?.toolOptions[.volume]?.refresh()
+            // Cropping, a keyframe picked takes the crop to it.
+            self?.retargetVideoCrop(seeking: true)
         }
     }
 
@@ -1866,6 +1925,9 @@ private final class CaptureViewerContentView: NSView {
     /// video's keys return and nothing is picked.
     private func setMarkingUp(_ on: Bool) {
         guard let videoEditor, on != isMarkingUp else { return }
+        if on, isCropping {
+            finishCropping()
+        }
         isMarkingUp = on
         if on {
             timelineView?.setSelectedKeyframe(nil)
@@ -1877,7 +1939,7 @@ private final class CaptureViewerContentView: NSView {
             annotationView.clearSelection()
             annotationView.activeTool = nil
             timelineView?.setSelectedMarkupKeyframe(nil)
-            toolbarView.toolsWithOptions = [.speed, .volume]
+            toolbarView.toolsWithOptions = Self.videoToolsWithOptions
             toolbarView.setTools(videoRowTools)
             toolbarView.setSymbolName(videoEditor.isPlaying ? "pause.fill" : "play.fill", for: .playPause)
         }
@@ -2181,6 +2243,11 @@ private final class CaptureViewerContentView: NSView {
         reportVideo()
         toolOptions[.speed]?.refresh()
         toolOptions[.volume]?.refresh()
+        followVideoCrop()
+        onCropChange?(CGRect(origin: .zero, size: CGSize(
+            width: videoSavedScale.width * edit.crop.width,
+            height: videoSavedScale.height * edit.crop.height
+        )))
     }
 
     private func reportVideo() {
@@ -2257,6 +2324,9 @@ private final class CaptureViewerContentView: NSView {
         let isUnsaved = isUnsavedCapture
         let editedAnnotations = annotationView.annotations
         let editedCrop = appliedCrop
+        // A video saved cropped comes back the size of its crop.
+        let savedVideoCrop = videoEditor.flatMap { $0.edit.isCropped ? $0.edit.crop : nil }
+        holdsVideoCrop = isVideoEdit
         let startedSaving = Date()
         saveState = .saving
         updateSaveButton()
@@ -2293,6 +2363,10 @@ private final class CaptureViewerContentView: NSView {
                 guard let self else { return }
                 if isVideoEdit {
                     self.videoSaveCount += 1
+                    self.holdsVideoCrop = false
+                    if let savedVideoCrop {
+                        self.adoptSavedVideoCrop(savedVideoCrop)
+                    }
                 }
                 if !markup.isEmpty {
                     self.annotationView.removeAllMarkup()
@@ -2316,6 +2390,8 @@ private final class CaptureViewerContentView: NSView {
                 self.updateSaveButton()
             } catch {
                 guard let self else { return }
+                self.holdsVideoCrop = false
+                self.followVideoCrop()
                 self.saveState = .idle
                 self.updateSaveButton()
                 let alert = NSAlert()
@@ -2361,6 +2437,11 @@ private final class CaptureViewerContentView: NSView {
         // Video tools with options show them; the rest are chosen ahead of
         // doing anything.
         guard videoEditor == nil || isMarkingUp else {
+            if tool == .crop, !isCropping {
+                beginCropping()
+            } else if tool != .crop, isCropping {
+                finishCropping()
+            }
             if let tool, CaptureViewerTool.videoTools.contains(tool), toolOptions[tool] != nil {
                 showOptions(for: tool)
             } else {
@@ -2368,11 +2449,10 @@ private final class CaptureViewerContentView: NSView {
             }
             return
         }
-        let wasCropping = annotationView.activeTool == .crop
         annotationView.activeTool = tool
-        if tool == .crop, !wasCropping {
+        if tool == .crop, !isCropping {
             beginCropping()
-        } else if tool != .crop, wasCropping {
+        } else if tool != .crop, isCropping {
             finishCropping()
         }
         if let tool, toolOptions[tool] != nil {
@@ -2403,10 +2483,10 @@ private final class CaptureViewerContentView: NSView {
     }
 
     private func restoreCropStep(_ rect: CGRect, aspect: CaptureViewerCropAspect, actionName: String) {
-        guard annotationView.activeTool == .crop else { return }
+        guard isCropping else { return }
         registerCropStep(restoring: cropView.cropRect, aspect: cropAspect, actionName: actionName)
         cropAspect = aspect
-        cropView.aspectRatio = aspect.ratio(mediaSize: fullMediaSize, current: rect)
+        cropView.aspectRatio = cropRatio(current: rect)
         cropView.setCropRect(rect, animated: true)
         toolOptions[.crop]?.refresh()
     }
@@ -2420,7 +2500,7 @@ private final class CaptureViewerContentView: NSView {
     /// Any shape, so a set aspect goes back to Free.
     private func setCropMeasuring(_ measuring: Bool) {
         cropView.isMeasuring = measuring
-        if measuring, cropAspect != .free {
+        if measuring, cropAspect != .free, cropTargetChangesShape {
             setCropAspect(.free)
         }
         toolOptions[.crop]?.refresh()
@@ -2438,35 +2518,79 @@ private final class CaptureViewerContentView: NSView {
             cropView.finishMeasuring(with: nil, completion: finished)
             return
         }
+        // A video's is measured on the frame showing.
         let image = sourceImage
+        let videoFrame = videoEditor.map { (url: $0.url, time: $0.currentTime) }
         measureTask = Task { @MainActor [weak self] in
-            let measured = await measure(image, drawn)
-            guard let self, !Task.isCancelled,
-                  self.annotationView.activeTool == .crop,
-                  self.cropView.cropRect == drawn else { return }
+            var source = image
+            if let videoFrame {
+                guard let frame = await Self.frame(of: videoFrame.url, at: videoFrame.time) else {
+                    self?.cropView.finishMeasuring(with: nil, completion: finished)
+                    return
+                }
+                source = frame
+            }
+            var measured = await measure(source, drawn)
+            guard let self, !Task.isCancelled, self.isCropping, self.cropView.cropRect == drawn else { return }
+            // A keyframe's crop keeps the video's shape, holding what was found.
+            if !self.cropTargetChangesShape, let found = measured, let edit = self.videoEditor?.edit {
+                measured = CaptureViewerCropGeometry.containing(found, like: edit.crop)
+            }
             self.cropView.finishMeasuring(with: measured, completion: finished)
         }
     }
 
-    /// Shows the whole image under the crop frame.
+    /// Shows the whole image under the crop frame. A video pauses, on the
+    /// keyframe it crops if one is picked.
     private func beginCropping() {
+        isCropping = true
         clearCropSteps()
         cropView.resetFreeDrawing()
         cropView.isMeasuring = false
-        cropAtToolStart = appliedCrop
-        cropView.setCropRect(appliedCrop, animated: false)
-        cropView.aspectRatio = cropAspect.ratio(mediaSize: fullMediaSize, current: appliedCrop)
+        var start = appliedCrop
+        if let videoEditor {
+            videoEditor.pause()
+            let target = currentVideoCropTarget()
+            videoCropTarget = target
+            seekToCropTarget()
+            start = videoCrop(for: target)
+        }
+        cropAtToolStart = start
+        cropView.setCropRect(start, animated: false)
+        cropView.aspectRatio = cropRatio(current: start)
         annotationView.unitBounds = CaptureViewerCropGeometry.full
         setCropViewVisible(true)
         transition(to: CaptureViewerCropGeometry.full)
         toolOptions[.crop]?.refresh()
     }
 
+    /// Done, Return or a double-click inside: the crop applies as the tool
+    /// closes (a video's keys have no Select to go back to).
+    private func closeCropTool() {
+        if videoEditor != nil {
+            _ = toolbarView.clearSelection()
+        } else {
+            toolbarView.selectTool(.select)
+        }
+    }
+
     /// Leaving the tool applies the crop.
     private func finishCropping() {
+        isCropping = false
         clearCropSteps()
         setCropViewVisible(false)
         let crop = cropView.cropRect
+        if let videoEditor {
+            if crop != cropAtToolStart {
+                if crop != CaptureViewerCropGeometry.full {
+                    CaptureViewerLastCrop(rect: crop, aspect: cropAspect).save()
+                }
+                commitVideoCrop(crop)
+            }
+            videoCropTarget = nil
+            transition(to: videoEditor.edit.crop(at: videoEditor.currentTime), layout: videoEditor.edit.crop)
+            return
+        }
         if crop != appliedCrop {
             // Remembered for the next image (not a crop back to the whole one).
             if crop != CaptureViewerCropGeometry.full {
@@ -2488,7 +2612,7 @@ private final class CaptureViewerContentView: NSView {
         undoManager?.setActionName("Crop")
         onCropChange?(crop)
         updateSaveButton()
-        if annotationView.activeTool == .crop {
+        if isCropping {
             cropView.setCropRect(crop, animated: true)
             toolOptions[.crop]?.refresh()
         } else {
@@ -2504,6 +2628,7 @@ private final class CaptureViewerContentView: NSView {
     }
 
     private func setCropAspect(_ aspect: CaptureViewerCropAspect) {
+        guard cropTargetChangesShape else { return }
         let before = (cropView.cropRect, cropAspect)
         defer {
             if before.0 != cropView.cropRect || before.1 != cropAspect {
@@ -2528,22 +2653,185 @@ private final class CaptureViewerContentView: NSView {
 
     /// Last Crop: the frame goes where the last applied crop was.
     private func useLastCrop() {
-        guard let last = CaptureViewerLastCrop.load(), cropView.cropRect != last.rect else { return }
+        guard let last = CaptureViewerLastCrop.load(), let rect = lastCropRect, cropView.cropRect != rect else { return }
         registerCropStep(restoring: cropView.cropRect, aspect: cropAspect, actionName: "Last Crop")
-        cropAspect = last.aspect(onMediaOfSize: fullMediaSize)
-        cropView.aspectRatio = cropAspect.ratio(mediaSize: fullMediaSize, current: last.rect)
-        cropView.setCropRect(last.rect, animated: true)
+        if cropTargetChangesShape {
+            cropAspect = last.aspect(onMediaOfSize: fullMediaSize)
+        }
+        cropView.aspectRatio = cropRatio(current: rect)
+        cropView.setCropRect(rect, animated: true)
         toolOptions[.crop]?.refresh()
     }
 
+    /// Where Last puts the crop: the last one applied (in the video's shape,
+    /// on a keyframe).
+    private var lastCropRect: CGRect? {
+        guard let last = CaptureViewerLastCrop.load() else { return nil }
+        guard !cropTargetChangesShape, let edit = videoEditor?.edit else { return last.rect }
+        return CaptureViewerCropGeometry.reshaped(last.rect, like: edit.crop)
+    }
+
+    /// Where Reset puts the crop: the whole frame (the most of it in the
+    /// video's shape, on a keyframe).
+    private var resetCropRect: CGRect {
+        guard !cropTargetChangesShape, let edit = videoEditor?.edit else { return CaptureViewerCropGeometry.full }
+        return CaptureViewerCropGeometry.reshaped(CaptureViewerCropGeometry.full, like: edit.crop)
+    }
+
     private func resetCrop() {
-        if cropView.cropRect != CaptureViewerCropGeometry.full || cropAspect != .free {
+        let target = resetCropRect
+        if cropView.cropRect != target || (cropTargetChangesShape && cropAspect != .free) {
             registerCropStep(restoring: cropView.cropRect, aspect: cropAspect, actionName: "Reset Crop")
         }
-        cropAspect = .free
-        cropView.aspectRatio = nil
-        cropView.setCropRect(CaptureViewerCropGeometry.full, animated: true)
+        if cropTargetChangesShape {
+            cropAspect = .free
+        }
+        cropView.aspectRatio = cropRatio(current: target)
+        cropView.setCropRect(target, animated: true)
         toolOptions[.crop]?.refresh()
+    }
+
+    // MARK: Crop on a video
+
+    private static let videoToolsWithOptions: Set<CaptureViewerTool> = [.speed, .volume, .crop]
+
+    /// Whether the crop being drawn sets the shape: a photo's, or a video's
+    /// own crop. A keyframe's keeps the video's shape.
+    private var cropTargetChangesShape: Bool {
+        videoCropTarget == nil || videoCropTarget == .video
+    }
+
+    /// The shape the crop frame keeps (width over height in points), if any.
+    private func cropRatio(current: CGRect) -> CGFloat? {
+        guard !cropTargetChangesShape, let crop = videoEditor?.edit.crop else {
+            return cropAspect.ratio(mediaSize: fullMediaSize, current: current)
+        }
+        return crop.width * fullMediaSize.width / max(.ulpOfOne, crop.height * fullMediaSize.height)
+    }
+
+    /// What cropping now changes: the picked keyframe, else the one under
+    /// the playhead, else (where keyframes crop, past the first) a new one
+    /// there, else the video's own crop.
+    private func currentVideoCropTarget() -> VideoCropTarget {
+        guard let videoEditor else { return .video }
+        let edit = videoEditor.edit
+        let visible = edit.visibleKeyframes.map(\.keyframe)
+        let now = videoEditor.currentTime
+        if let id = timelineView?.selectedKeyframeID, visible.contains(where: { $0.id == id }) {
+            return .keyframe(id)
+        }
+        if let under = visible.first(where: { abs($0.time - now) <= CaptureViewerVideoEdit.keyframeTolerance }) {
+            return .keyframe(under.id)
+        }
+        if edit.hasCropKeyframes, let first = visible.first, now >= first.time {
+            return .newKeyframe(now)
+        }
+        return .video
+    }
+
+    private func videoCrop(for target: VideoCropTarget) -> CGRect {
+        guard let edit = videoEditor?.edit else { return CaptureViewerCropGeometry.full }
+        switch target {
+        case .video:
+            return edit.crop
+        case .keyframe(let id):
+            return edit.keyframes.first { $0.id == id }.map { edit.crop(at: $0.time) } ?? edit.crop
+        case .newKeyframe(let time):
+            return edit.crop(at: time)
+        }
+    }
+
+    /// Said above the crop options on a video.
+    private var videoCropTargetTitle: String {
+        guard let videoEditor else { return "" }
+        let edit = videoEditor.edit
+        switch videoCropTarget ?? currentVideoCropTarget() {
+        case .video:
+            return edit.hasCropKeyframes ? "Before Keyframes" : "Whole Video"
+        case .keyframe(let id):
+            let time = edit.keyframes.first { $0.id == id }?.time ?? videoEditor.currentTime
+            return "Keyframe at " + CaptureViewerVideoEdit.timeText(time)
+        case .newKeyframe(let time):
+            return "New Keyframe at " + CaptureViewerVideoEdit.timeText(time)
+        }
+    }
+
+    /// A keyframe being cropped shows its own frame.
+    private func seekToCropTarget() {
+        guard let videoEditor, case .keyframe(let id)? = videoCropTarget,
+              let keyframe = videoEditor.edit.keyframes.first(where: { $0.id == id }),
+              abs(keyframe.time - videoEditor.currentTime) > CaptureViewerVideoEdit.keyframeTolerance else { return }
+        videoEditor.seek(to: keyframe.time)
+        timelineView?.setPlayhead(keyframe.time)
+        annotationView.setCurrentTime(keyframe.time)
+    }
+
+    /// The crop drawn goes where it was aimed, as one undoable step.
+    private func commitVideoCrop(_ rect: CGRect) {
+        guard let videoEditor, let target = videoCropTarget else { return }
+        var edit = videoEditor.edit
+        switch target {
+        case .video:
+            edit.setCrop(rect)
+        case .keyframe(let id):
+            edit.setCrop(rect, keyframe: id)
+        case .newKeyframe(let time):
+            // One may have been added there meanwhile (F while cropping).
+            let existing = edit.visibleKeyframes.first { abs($0.keyframe.time - time) <= CaptureViewerVideoEdit.keyframeTolerance }
+            guard let id = existing?.keyframe.id ?? edit.insertKeyframe(at: time) else { return }
+            edit.setCrop(rect, keyframe: id)
+        }
+        setVideoEdit(edit, actionName: "Crop")
+    }
+
+    /// Cropping, the playhead moved or a keyframe was picked: the crop so
+    /// far goes to what it was aimed at, and the frame takes up what's
+    /// aimed at now.
+    private func retargetVideoCrop(seeking: Bool) {
+        guard isCropping, videoEditor != nil, let current = videoCropTarget,
+              currentVideoCropTarget() != current else { return }
+        let rect = cropView.cropRect
+        if rect != cropAtToolStart {
+            commitVideoCrop(rect)
+        }
+        clearCropSteps()
+        let target = currentVideoCropTarget()
+        videoCropTarget = target
+        if seeking {
+            seekToCropTarget()
+        }
+        let start = videoCrop(for: target)
+        cropAtToolStart = start
+        cropView.aspectRatio = cropRatio(current: start)
+        cropView.setCropRect(start, animated: seeking)
+        toolOptions[.crop]?.refresh()
+    }
+
+    /// Not cropping, the well shows the part of the frame the crop (and its
+    /// keyframes) shows at the playhead: following it as it plays, or
+    /// reshaping the window, as for a photo, when its shape changes.
+    private func followVideoCrop() {
+        guard let videoEditor, !isCropping, !holdsVideoCrop, shownRectTransition == nil else { return }
+        let edit = videoEditor.edit
+        let target = edit.crop(at: videoEditor.currentTime)
+        guard target != shownRect || edit.crop != layoutRect else { return }
+        if CaptureViewerCropGeometry.hasSameShape(target, shownRect), CaptureViewerCropGeometry.hasSameShape(edit.crop, layoutRect) {
+            applyShownRect(target, layout: edit.crop, windowFrame: nil)
+        } else {
+            transition(to: target, layout: edit.crop)
+        }
+    }
+
+    /// The video was saved cropped: its file is now the crop, so the whole
+    /// of it is what was showing (the window stays as it is).
+    private func adoptSavedVideoCrop(_ crop: CGRect) {
+        fullMediaSize = CGSize(width: fullMediaSize.width * crop.width, height: fullMediaSize.height * crop.height)
+        videoSavedScale = CGSize(width: videoSavedScale.width * crop.width, height: videoSavedScale.height * crop.height)
+        cropView.mediaSize = fullMediaSize
+        annotationView.naturalMediaSize = fullMediaSize
+        stopTransition()
+        applyShownRect(CaptureViewerCropGeometry.full, windowFrame: nil)
+        onCropChange?(CGRect(origin: .zero, size: videoSavedScale))
     }
 
     private func setCropViewVisible(_ visible: Bool) {
@@ -2555,22 +2843,24 @@ private final class CaptureViewerContentView: NSView {
             context.duration = reduceMotion ? 0 : (visible ? 0.22 : 0.18)
             cropView.animator().alphaValue = visible ? 1 : 0
         } completionHandler: { [weak self] in
-            guard let self, !visible, self.annotationView.activeTool != .crop else { return }
+            guard let self, !visible, !self.isCropping else { return }
             self.cropView.isHidden = true
         }
     }
 
     /// Glides the well to show `target` (unit rect of the image). The window
-    /// reshapes to fit, placed so the image stays where it is on screen, as
-    /// far as the screen allows.
-    private func transition(to target: CGRect) {
+    /// reshapes to fit (`layout`, if given, for a video zoomed within its
+    /// crop: the window is sized for that), placed so the image stays where
+    /// it is on screen, as far as the screen allows.
+    private func transition(to target: CGRect, layout: CGRect? = nil) {
         stopTransition()
+        let targetLayout = layout ?? target
         // Nothing to reshape when the well already shows `target`.
-        guard target != shownRect else { return }
+        guard target != shownRect || targetLayout != layoutRect else { return }
         let fromFrame = window?.frame
-        let toFrame = targetWindowFrame(showing: target)
+        let toFrame = targetWindowFrame(showing: targetLayout)
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, window != nil else {
-            applyShownRect(target, windowFrame: toFrame)
+            applyShownRect(target, layout: targetLayout, windowFrame: toFrame)
             return
         }
         if let toFrame, toFrame != fromFrame {
@@ -2578,7 +2868,7 @@ private final class CaptureViewerContentView: NSView {
         }
         let link = displayLink(target: self, selector: #selector(transitionLinkDidFire(_:)))
         DisplayLinkSetup.install(link)
-        shownRectTransition = (link, nil, shownRect, target, fromFrame, toFrame)
+        shownRectTransition = (link, nil, shownRect, target, layoutRect, targetLayout, fromFrame, toFrame)
     }
 
     @objc private func transitionLinkDidFire(_ link: CADisplayLink) {
@@ -2602,11 +2892,12 @@ private final class CaptureViewerContentView: NSView {
         }
         applyShownRect(
             CaptureViewerCropGeometry.interpolate(transition.fromRect, transition.toRect, eased),
+            layout: CaptureViewerCropGeometry.interpolate(transition.fromLayout, transition.toLayout, eased),
             windowFrame: frame
         )
         if progress >= 1 {
             stopTransition()
-            applyShownRect(transition.toRect, windowFrame: transition.toFrame)
+            applyShownRect(transition.toRect, layout: transition.toLayout, windowFrame: transition.toFrame)
             if let tool = deferredOptionsTool {
                 deferredOptionsTool = nil
                 if tool == toolbarView.selectedTool || toolbarView.selectedTool == .select {
@@ -2621,13 +2912,18 @@ private final class CaptureViewerContentView: NSView {
         shownRectTransition = nil
     }
 
-    private func applyShownRect(_ rect: CGRect, windowFrame: CGRect?) {
+    private func applyShownRect(_ rect: CGRect, layout: CGRect? = nil, windowFrame: CGRect?) {
         shownRect = rect
+        layoutRect = layout ?? rect
         viewerLayout = viewerLayout.withNaturalMediaSize(CGSize(
-            width: fullMediaSize.width * rect.width,
-            height: fullMediaSize.height * rect.height
+            width: fullMediaSize.width * layoutRect.width,
+            height: fullMediaSize.height * layoutRect.height
         ))
         (mediaView as? CaptureViewerImageView)?.setShownRect(rect)
+        if videoEditor != nil {
+            // Markup stays within what shows.
+            annotationView.unitBounds = rect
+        }
         if let windowFrame, let window {
             window.setFrame(windowFrame, display: true)
         }
@@ -2731,6 +3027,9 @@ private final class CaptureViewerContentView: NSView {
                     }
                 }
             }
+            if handleCropShortcut(event) {
+                return true
+            }
             if isDelete {
                 return deleteSelection()
             }
@@ -2740,33 +3039,41 @@ private final class CaptureViewerContentView: NSView {
             }
             return toolbarView.handleToolShortcut(event)
         }
-        // Return applies the crop; L puts it where the last one was (as
-        // the Last tile does), in place of the Line tool's key.
-        if annotationView.activeTool == .crop {
-            if event.keyCode == 36 || event.keyCode == 76 {
-                toolbarView.selectTool(.select)
-                return true
-            }
-            let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
-            // M: Measure on (or off), as its tile does.
-            if modifiers.isEmpty, event.charactersIgnoringModifiers?.lowercased() == "m" {
-                if !event.isARepeat {
-                    setCropMeasuring(!cropView.isMeasuring)
-                }
-                return true
-            }
-            if modifiers.isEmpty, event.charactersIgnoringModifiers?.lowercased() == "l" {
-                if !event.isARepeat {
-                    if CaptureViewerLastCrop.load() == nil {
-                        NSSound.beep()
-                    } else {
-                        useLastCrop()
-                    }
-                }
-                return true
-            }
+        if handleCropShortcut(event) {
+            return true
         }
         return annotationView.handleKeyDown(event) || toolbarView.handleToolShortcut(event)
+    }
+
+    /// While cropping: Return applies the crop, M turns Measure on (or
+    /// off) and L puts it where the last one was, as their tiles do (on a
+    /// photo, in place of the Line tool's key and Markup's on a video).
+    private func handleCropShortcut(_ event: NSEvent) -> Bool {
+        guard isCropping else { return false }
+        if event.keyCode == 36 || event.keyCode == 76 {
+            closeCropTool()
+            return true
+        }
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        guard modifiers.isEmpty else { return false }
+        switch event.charactersIgnoringModifiers?.lowercased() {
+        case "m":
+            if !event.isARepeat {
+                setCropMeasuring(!cropView.isMeasuring)
+            }
+            return true
+        case "l":
+            if !event.isARepeat {
+                if lastCropRect == nil {
+                    NSSound.beep()
+                } else {
+                    useLastCrop()
+                }
+            }
+            return true
+        default:
+            return false
+        }
     }
 
     /// Holding Space lets a drag pan a zoomed image whatever tool is chosen.
@@ -2799,11 +3106,16 @@ private final class CaptureViewerContentView: NSView {
             return true
         }
         guard videoEditor == nil else {
+            // Cropping, Escape puts the crop back and closes the tool.
+            if isCropping {
+                cancelCropping()
+                return toolbarView.clearSelection()
+            }
             return timelineView?.setSelectedKeyframe(nil) == true
                 || timelineView?.setSelectedSegment(nil) == true
                 || toolbarView.clearSelection()
         }
-        if annotationView.activeTool == .crop {
+        if isCropping {
             cancelCropping()
         }
         return annotationView.deselect() || toolbarView.clearSelection()
@@ -2929,23 +3241,29 @@ private final class CaptureViewerContentView: NSView {
         didPresent()
     }
 
-    /// ⌘C while cropping: the cropped part, as its own capture (the flash
-    /// and the flight into a corner preview, copied as captures are).
-    /// Photos only; returns whether there was a crop to copy.
+    /// ⌘C while cropping: the cropped part at full size (of a video, its
+    /// frame under the playhead), as its own capture (the flash and the
+    /// flight into a corner preview, copied as captures are). Returns
+    /// whether there was a crop to copy.
     func copyCrop() -> Bool {
-        guard annotationView.activeTool == .crop, mediaView is CaptureViewerImageView, let window else { return false }
+        guard isCropping, let window else { return false }
         let crop = cropView.cropRect
-        let width = CGFloat(sourceImage.width)
-        let height = CGFloat(sourceImage.height)
-        let pixels = CGRect(
-            x: crop.minX * width,
-            y: (1 - crop.maxY) * height,
-            width: crop.width * width,
-            height: crop.height * height
-        ).integral.intersection(CGRect(x: 0, y: 0, width: width, height: height))
-        guard pixels.width >= 1, pixels.height >= 1, let image = sourceImage.cropping(to: pixels) else { return false }
         let onScreen = window.convertToScreen(cropView.convert(cropView.cropFrame, to: nil))
-        CaptureViewerWindowController.onCapture?(image, onScreen, window.title)
+        let title = window.title
+        if let videoEditor {
+            let url = videoEditor.url
+            let time = videoEditor.currentTime
+            Task { @MainActor in
+                guard let frame = await Self.frame(of: url, at: time), let image = Self.cropped(frame, to: crop) else {
+                    NSSound.beep()
+                    return
+                }
+                CaptureViewerWindowController.onCapture?(image, onScreen, title)
+            }
+            return true
+        }
+        guard mediaView is CaptureViewerImageView, let image = Self.cropped(sourceImage, to: crop) else { return false }
+        CaptureViewerWindowController.onCapture?(image, onScreen, title)
         return true
     }
 

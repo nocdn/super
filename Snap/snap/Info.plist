@@ -39,6 +39,8 @@
 	<true/>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>Snap Snap asks Finder which photos and videos are selected, to open them in the editor.</string>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>Snap Snap records system audio when you choose Internal audio for a screen recording.</string>
 	<key>NSMicrophoneUsageDescription</key>

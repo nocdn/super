@@ -34,14 +34,13 @@ enum CaptureViewerTool: CaseIterable {
     case keyframe
     case speed
     case volume
-    case videoCrop
     case snapshot
     /// Swaps a video's keys for the markup tools, and back.
     case markup
     case markupDone
 
     static let photoTools: [CaptureViewerTool] = [.select, .crop, .draw, .arrow, .text, .shape, .highlight]
-    static let videoTools: [CaptureViewerTool] = [.playPause, .cut, .keyframe, .speed, .volume, .markup, .videoCrop, .snapshot]
+    static let videoTools: [CaptureViewerTool] = [.playPause, .cut, .keyframe, .speed, .volume, .markup, .crop, .snapshot]
     /// Drawing on a video: the photo's markup tools, less Crop.
     static let videoMarkupTools: [CaptureViewerTool] = [.markupDone, .select, .draw, .arrow, .text, .shape, .highlight]
     /// The most keys a row has, for the narrowest window.
@@ -64,7 +63,6 @@ enum CaptureViewerTool: CaseIterable {
         case .keyframe: return "diamond"
         case .speed: return "gauge.with.dots.needle.67percent"
         case .volume: return "speaker.wave.2"
-        case .videoCrop: return "crop"
         case .snapshot: return "camera"
         case .markup: return "pencil.and.scribble"
         case .markupDone: return "chevron.backward"
@@ -129,7 +127,6 @@ enum CaptureViewerTool: CaseIterable {
         case .keyframe: return "F"
         case .speed: return "R"
         case .volume: return "V"
-        case .videoCrop: return "C"
         case .snapshot: return "S"
         case .markup, .markupDone: return "M"
         }
@@ -149,7 +146,6 @@ enum CaptureViewerTool: CaseIterable {
         case .keyframe: return "Keyframe"
         case .speed: return "Speed"
         case .volume: return "Volume"
-        case .videoCrop: return "Crop"
         case .snapshot: return "Snapshot"
         case .markup: return "Markup"
         case .markupDone: return "Video Tools"

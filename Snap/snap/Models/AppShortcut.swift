@@ -69,7 +69,7 @@ nonisolated enum AppShortcutAction: String, CaseIterable, Identifiable, Sendable
         case .recognizeText: return "Recognize text selection"
         case .pickColor: return "Pick color"
         case .renamePreview: return "Rename preview"
-        case .openPreviewsInEditor: return "Open previews in editor"
+        case .openPreviewsInEditor: return "Open in editor"
         case .toggleCaptureToolbar: return "Capture toolbar"
         }
     }
@@ -103,7 +103,7 @@ nonisolated enum AppShortcutAction: String, CaseIterable, Identifiable, Sendable
         case .renamePreview:
             return "Edits the capture filename while the pointer is over its preview."
         case .openPreviewsInEditor:
-            return "Opens the captures in the corner previews in the editor, one tab each, while they're on screen."
+            return "Opens the photos and videos selected in Finder, or else the captures in the corner previews, in the editor, one tab each."
         case .toggleCaptureToolbar:
             return "Shows a toolbar along the bottom of the screen with every way to capture, record and measure."
         }

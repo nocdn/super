@@ -624,10 +624,14 @@ extension CaptureViewerOptionsController {
     /// they hold, as in measure mode) beside Last (the frame of the last crop
     /// saved, to crop several images alike; faded out without one, or when
     /// it's already there), then Reset (back to the whole image; faded out
-    /// when there is nothing to reset) and Done (applies the crop).
+    /// when there is nothing to reset) and Done (applies the crop). On a
+    /// video, led by what it crops (as for speed); a keyframe's crop keeps
+    /// the video's shape, so the aspects fade out there.
     static func crop(
+        target: (() -> String)? = nil,
         aspect: @escaping () -> CaptureViewerCropAspect,
         setAspect: @escaping (CaptureViewerCropAspect) -> Void,
+        canChangeAspect: (() -> Bool)? = nil,
         isMeasuring: @escaping () -> Bool,
         toggleMeasuring: @escaping () -> Void,
         canUseLast: @escaping () -> Bool,
@@ -636,7 +640,7 @@ extension CaptureViewerOptionsController {
         reset: @escaping () -> Void,
         done: @escaping () -> Void
     ) -> CaptureViewerOptionsController {
-        CaptureViewerOptionsController(rows: [
+        CaptureViewerOptionsController(rows: (target.map { [CaptureViewerOptionRow.label($0)] } ?? []) + [
             .tiles(CaptureViewerCropAspect.allCases.map { option in
                 CaptureViewerOptionItem(
                     label: option.accessibilityTitle,
@@ -644,7 +648,7 @@ extension CaptureViewerOptionsController {
                     isSelected: { aspect() == option },
                     select: { setAspect(option) }
                 )
-            }),
+            }, isEnabled: canChangeAspect),
             .tiles([
                 CaptureViewerOptionItem(
                     label: "Measure",

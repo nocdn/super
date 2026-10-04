@@ -21,6 +21,12 @@
 //  Playback and saving both work from the same chunks of steady speed,
 //  each with its volume at either end.
 //
+//  Crop works the same way too: the video's own crop holds before the
+//  first keyframe (and at keyframes without one of their own), each
+//  keyframe can set its own, eased to the next keyframe's (or held, as
+//  speed is), and the last holds to the end. Every crop keeps the shape of
+//  the video's own, which is the saved video's shape.
+//
 //  The timeline geometry maps times to where they sit on the track.
 //
 
@@ -68,6 +74,9 @@ nonisolated struct CaptureViewerVideoKeyframe: Equatable, Sendable {
     var volume: Double = 1
     /// Eases to the next keyframe's speed and volume; otherwise holds until it.
     var ramps = true
+    /// The part of the frame shown here (unit rect, origin bottom-left), or
+    /// `nil` to show the video's own crop.
+    var crop: CGRect? = nil
 }
 
 /// A stretch of the source played at one steady speed.
@@ -102,6 +111,9 @@ nonisolated struct CaptureViewerVideoEdit: Equatable, Sendable {
     private(set) var speed: Double = 1
     /// Multiplies every part's volume.
     private(set) var volume: Double = 1
+    /// The part of the frame shown before the first keyframe (and at any
+    /// without a crop of their own); its shape is every crop's shape.
+    private(set) var crop = CaptureViewerCropGeometry.full
 
     init(duration: Double) {
         self.duration = max(0, duration)
@@ -119,7 +131,7 @@ nonisolated struct CaptureViewerVideoEdit: Equatable, Sendable {
 
     /// Whether saving would change anything.
     var isEdited: Bool {
-        if isRetimed || isVolumeEdited { return true }
+        if isRetimed || isVolumeEdited || isCropped { return true }
         guard segments.count == 1, let only = segments.first else { return true }
         return only.start > 0.001 || only.end < duration - 0.001
     }
@@ -438,6 +450,59 @@ nonisolated struct CaptureViewerVideoEdit: Equatable, Sendable {
     /// at their new times, and segments and the whole video to 1×.
     func keyframesAfterSaving() -> [Double] {
         keyframes.compactMap { outputTime(of: $0.time) }
+    }
+
+    // MARK: Crop
+
+    /// Whether anything kept shows less than the whole frame.
+    var isCropped: Bool {
+        crop != CaptureViewerCropGeometry.full
+            || visibleKeyframes.contains { $0.keyframe.crop.map { $0 != CaptureViewerCropGeometry.full } ?? false }
+    }
+
+    /// Whether any kept keyframe sets a crop of its own.
+    var hasCropKeyframes: Bool {
+        visibleKeyframes.contains { $0.keyframe.crop != nil }
+    }
+
+    /// The video's own crop. A new shape reshapes every keyframe's crop to
+    /// it, about each one's middle.
+    mutating func setCrop(_ rect: CGRect) {
+        let reshapes = !CaptureViewerCropGeometry.hasSameShape(rect, crop)
+        crop = rect
+        guard reshapes else { return }
+        for index in keyframes.indices {
+            if let own = keyframes[index].crop {
+                keyframes[index].crop = CaptureViewerCropGeometry.reshaped(own, like: rect)
+            }
+        }
+    }
+
+    /// A keyframe's own crop (in the video's shape), or `nil` for none.
+    mutating func setCrop(_ rect: CGRect?, keyframe id: UUID) {
+        guard let index = keyframes.firstIndex(where: { $0.id == id }) else { return }
+        keyframes[index].crop = rect.map { CaptureViewerCropGeometry.reshaped($0, like: crop) }
+    }
+
+    /// The part of the frame shown at `time`: eased between keyframes that
+    /// ramp (as speed is), held otherwise. Only what is kept counts.
+    func crop(at time: Double) -> CGRect {
+        let visible = visibleKeyframes.map(\.keyframe)
+        guard let first = visible.first, time >= first.time, let last = visible.last else { return crop }
+        guard let next = visible.firstIndex(where: { $0.time > time }) else { return last.crop ?? crop }
+        let from = visible[next - 1]
+        let to = visible[next]
+        guard from.ramps, to.time > from.time else { return from.crop ?? crop }
+        let progress = (time - from.time) / (to.time - from.time)
+        let eased = progress * progress * (3 - 2 * progress)
+        return CaptureViewerCropGeometry.interpolate(from.crop ?? crop, to.crop ?? crop, CGFloat(eased))
+    }
+
+    /// The saved video's size for a source `videoSize` pixels big: the
+    /// video's own crop of it, in even pixels as encoders want.
+    func renderSize(forVideoOfSize videoSize: CGSize) -> CGSize {
+        func even(_ value: CGFloat) -> CGFloat { max(2, (value / 2).rounded() * 2) }
+        return CGSize(width: even(crop.width * videoSize.width), height: even(crop.height * videoSize.height))
     }
 
     /// Deletes a segment; the last one can't go.

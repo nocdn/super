@@ -146,7 +146,10 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
     /// On a video: the playhead, in seconds of the source. `nil` on photos.
     private(set) var currentTime: Double?
 
-    private let naturalMediaSize: CGSize
+    /// What markup is placed against; a video saved cropped changes it.
+    var naturalMediaSize: CGSize {
+        didSet { contentFrameDidChange() }
+    }
     private let settings = CaptureViewerMarkupSettingsStore.shared
     private(set) var annotations: [CaptureViewerAnnotation] = []
     private var annotationLayers: [CALayer] = []

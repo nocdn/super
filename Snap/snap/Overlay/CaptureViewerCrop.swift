@@ -321,6 +321,60 @@ nonisolated enum CaptureViewerCropGeometry {
         return (result, x, y)
     }
 
+    /// Whether two unit rects have the same shape (on any image).
+    static func hasSameShape(_ a: CGRect, _ b: CGRect) -> Bool {
+        guard a.height > 0, b.height > 0 else { return a.size == b.size }
+        return abs((a.width / a.height) / max(.ulpOfOne, b.width / b.height) - 1) < 0.001
+    }
+
+    /// `rect` in the shape of `model` (unit rects), about its middle and
+    /// about as big, kept inside the image.
+    static func reshaped(_ rect: CGRect, like model: CGRect) -> CGRect {
+        guard model.width > 0, model.height > 0, !hasSameShape(rect, model) else { return rect }
+        let ratio = model.width / model.height
+        var height = (rect.width * rect.height / ratio).squareRoot()
+        var width = height * ratio
+        let fit = min(1, 1 / max(width, .ulpOfOne), 1 / max(height, .ulpOfOne))
+        width *= fit
+        height *= fit
+        return inside(CGRect(x: rect.midX - width / 2, y: rect.midY - height / 2, width: width, height: height))
+    }
+
+    /// The smallest rect in the shape of `model` holding `rect` (unit
+    /// rects), about its middle, as far as the image allows.
+    static func containing(_ rect: CGRect, like model: CGRect) -> CGRect {
+        guard model.width > 0, model.height > 0, rect.height > 0 else { return rect }
+        let ratio = model.width / model.height
+        var width = max(rect.width, rect.height * ratio)
+        var height = width / ratio
+        let fit = min(1, 1 / width, 1 / height)
+        width *= fit
+        height *= fit
+        return inside(CGRect(x: rect.midX - width / 2, y: rect.midY - height / 2, width: width, height: height))
+    }
+
+    /// `rect` moved (no bigger than the image) to lie inside it.
+    private static func inside(_ rect: CGRect) -> CGRect {
+        var result = rect
+        result.size.width = min(result.width, 1)
+        result.size.height = min(result.height, 1)
+        result.origin.x = min(max(result.minX, 0), 1 - result.width)
+        result.origin.y = min(max(result.minY, 0), 1 - result.height)
+        return result
+    }
+
+    /// The pixels of a `width` × `height` image (origin top-left) inside
+    /// the unit `rect` (origin bottom-left).
+    static func pixelRect(of rect: CGRect, width: Int, height: Int) -> CGRect {
+        let size = CGSize(width: width, height: height)
+        return CGRect(
+            x: rect.minX * size.width,
+            y: (1 - rect.maxY) * size.height,
+            width: rect.width * size.width,
+            height: rect.height * size.height
+        ).integral.intersection(CGRect(origin: .zero, size: size))
+    }
+
     private static func toPoints(_ rect: CGRect, _ size: CGSize) -> CGRect {
         CGRect(x: rect.minX * size.width, y: rect.minY * size.height, width: rect.width * size.width, height: rect.height * size.height)
     }

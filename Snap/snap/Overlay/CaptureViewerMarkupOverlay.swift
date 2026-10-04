@@ -7,7 +7,7 @@
 //  uses, and animated frame by frame through the saved video's time: each
 //  saved frame's moment is mapped back to the source (through cuts, trims
 //  and speed changes), and the markup takes the look it has there, or
-//  hides.
+//  hides. A crop moves and scales it with the frames.
 //
 
 import AVFoundation
@@ -28,11 +28,13 @@ nonisolated final class CaptureViewerMarkupOverlay: @unchecked Sendable {
     }
 
     /// `markup` is placed as in a viewer showing the video at
-    /// `naturalMediaSize` points; `renderSize` is the saved video's pixels.
+    /// `naturalMediaSize` points; `videoSize` is the source's pixels, and
+    /// `renderSize` the saved video's (its crop's).
     @MainActor
     static func make(
         markup: [CaptureViewerAnnotation],
         naturalMediaSize: CGSize,
+        videoSize: CGSize,
         renderSize: CGSize,
         frameRate: Int32,
         edit: CaptureViewerVideoEdit
@@ -44,16 +46,42 @@ nonisolated final class CaptureViewerMarkupOverlay: @unchecked Sendable {
         let videoLayer = CALayer()
         videoLayer.frame = bounds
         parent.addSublayer(videoLayer)
-        let renderer = CaptureViewerMarkupRenderer(contentFrame: bounds, naturalMediaSize: naturalMediaSize, backingScale: 1)
+        // Markup is drawn over the whole source frame, which the crop
+        // moves and scales into the saved one.
+        let sourceBounds = CGRect(origin: .zero, size: videoSize)
+        let markupLayer = CALayer()
+        markupLayer.anchorPoint = .zero
+        markupLayer.bounds = sourceBounds
+        markupLayer.position = .zero
+        parent.addSublayer(markupLayer)
+        let renderer = CaptureViewerMarkupRenderer(contentFrame: sourceBounds, naturalMediaSize: naturalMediaSize, backingScale: 1)
         let duration = max(edit.length, 0.001)
         // One sample per saved frame, mapped back to the source.
         let frameCount = Int((duration * Double(frameRate)).rounded(.up))
         let outputTimes = (0...frameCount).map { min(Double($0) / Double(frameRate), duration) }
         let sourceTimes = outputTimes.map { edit.sourceTime(atOutput: $0) }
+        if edit.isCropped {
+            let crops = sourceTimes.map { edit.crop(at: $0 ?? edit.duration) }
+            markupLayer.transform = CaptureViewerCropPlan.layerTransform(for: crops[0], videoSize: videoSize, renderSize: renderSize)
+            if edit.hasCropKeyframes {
+                let animation = CAKeyframeAnimation(keyPath: #keyPath(CALayer.transform))
+                animation.values = crops.map {
+                    NSValue(caTransform3D: CaptureViewerCropPlan.layerTransform(for: $0, videoSize: videoSize, renderSize: renderSize))
+                }
+                animation.keyTimes = outputTimes.map { NSNumber(value: $0 / duration) }
+                // Keyed on every frame, so frames land on their own crop.
+                animation.calculationMode = .linear
+                animation.beginTime = AVCoreAnimationBeginTimeAtZero
+                animation.duration = duration
+                animation.fillMode = .both
+                animation.isRemovedOnCompletion = false
+                markupLayer.add(animation, forKey: "markup-crop")
+            }
+        }
         for annotation in markup where annotation.timing != nil {
             let annotationLayer = CaptureViewerMarkupRenderer.makeLayer(for: annotation.kind, scale: 1)
-            parent.addSublayer(annotationLayer)
-            animate(annotationLayer, annotation, renderer: renderer, bounds: bounds, outputTimes: outputTimes, sourceTimes: sourceTimes, duration: duration)
+            markupLayer.addSublayer(annotationLayer)
+            animate(annotationLayer, annotation, renderer: renderer, bounds: sourceBounds, outputTimes: outputTimes, sourceTimes: sourceTimes, duration: duration)
         }
         let tool = AVVideoCompositionCoreAnimationTool(postProcessingAsVideoLayer: videoLayer, in: parent)
         return CaptureViewerMarkupOverlay(renderSize: renderSize, frameRate: frameRate, tool: tool)

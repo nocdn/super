@@ -17,6 +17,10 @@ final class HotkeyManager {
     private var globalMonitor: Any?
     private var localMonitor: Any?
     private var appResignObserver: NSObjectProtocol?
+    private var appActivationObserver: NSObjectProtocol?
+    /// Finder is in front, where the open-in-editor shortcut opens what's
+    /// selected.
+    private var finderIsFrontmost = false
     private var carbonEventHandler: EventHandlerRef?
     private var configuredHotKeys: [AppShortcutAction: EventHotKeyRef] = [:]
     private var areaRecaptureHotKey: EventHotKeyRef?
@@ -110,6 +114,21 @@ final class HotkeyManager {
             }
             return event
         }
+        finderIsFrontmost = FinderSelection.isFrontmost
+        updatePreviewEditorRegistration()
+        appActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            let isFinder = app?.bundleIdentifier == FinderSelection.bundleIdentifier
+            MainActor.assumeIsolated {
+                guard let self, self.finderIsFrontmost != isFinder else { return }
+                self.finderIsFrontmost = isFinder
+                self.updatePreviewEditorRegistration()
+            }
+        }
         appResignObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didResignActiveNotification,
             object: nil,
@@ -156,6 +175,11 @@ final class HotkeyManager {
             NotificationCenter.default.removeObserver(appResignObserver)
             self.appResignObserver = nil
         }
+        if let appActivationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(appActivationObserver)
+            self.appActivationObserver = nil
+        }
+        finderIsFrontmost = false
         if let carbonEventHandler {
             RemoveEventHandler(carbonEventHandler)
             self.carbonEventHandler = nil
@@ -354,9 +378,10 @@ final class HotkeyManager {
         }
     }
 
-    /// While any corner preview is up (and not being renamed).
+    /// While any corner preview is up (and not being renamed), or Finder is
+    /// in front.
     private func updatePreviewEditorRegistration() {
-        if isStarted && previewNeedsEscape && !previewRenaming && !isRecordingShortcut {
+        if isStarted && (previewNeedsEscape || finderIsFrontmost) && !previewRenaming && !isRecordingShortcut {
             guard previewEditorHotKey == nil,
                   let shortcut = AppSettings.shared.openPreviewsInEditorShortcut else { return }
             installCarbonEventHandler()
@@ -824,7 +849,13 @@ final class HotkeyManager {
         case .renamePreview:
             _ = ScreenshotPreviewController.shared.renameInteractedPreview()
         case .openPreviewsInEditor:
-            _ = ScreenshotPreviewController.shared.openAllInViewer()
+            // In Finder, what's selected there; otherwise the corner previews.
+            let selection = FinderSelection.isFrontmost ? FinderSelection.selectedMedia() : []
+            if !selection.isEmpty {
+                Task { await CaptureViewerWindowController.open(files: selection) }
+            } else if !ScreenshotPreviewController.shared.openAllInViewer() {
+                NSSound.beep()
+            }
         case .toggleCaptureToolbar:
             CaptureToolbarController.shared.toggle()
         }

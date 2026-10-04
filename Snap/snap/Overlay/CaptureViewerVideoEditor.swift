@@ -7,10 +7,11 @@
 //  jumping over what was trimmed or deleted and stopping at the end, at
 //  the speeds the keyframes and the whole video set (followed live; audio
 //  keeps its pitch) and volumes. Saving joins the kept segments, without
-//  re-encoding unless speeds, volumes or markup changed (markup is drawn
-//  into the frames, see CaptureViewerMarkupOverlay), puts the result in
-//  place of the original (see MediaFileStore.publishEditedRecording) and
-//  reloads.
+//  re-encoding unless speeds, volumes, the crop or markup changed (markup
+//  is drawn into the frames, see CaptureViewerMarkupOverlay; the crop,
+//  following its keyframes frame by frame, sets the saved video's size),
+//  puts the result in place of the original (see
+//  MediaFileStore.publishEditedRecording) and reloads.
 //
 
 import AVFoundation
@@ -363,20 +364,30 @@ final class CaptureViewerVideoEditor {
         let source = url
         let edit = edit
         var overlay: CaptureViewerMarkupOverlay?
-        if !markup.isEmpty {
+        var cropPlan: CaptureViewerCropPlan?
+        if !markup.isEmpty || edit.isCropped {
             let asset = AVURLAsset(url: source)
             guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw SaveError.exportUnavailable }
             let size = try await track.load(.naturalSize)
             let transform = try await track.load(.preferredTransform)
             let turned = CGRect(origin: .zero, size: size).applying(transform)
             let rate = (try? await track.load(.nominalFrameRate)) ?? 30
-            overlay = CaptureViewerMarkupOverlay.make(
-                markup: markup,
-                naturalMediaSize: naturalMediaSize,
-                renderSize: CGSize(width: abs(turned.width).rounded(), height: abs(turned.height).rounded()),
-                frameRate: Int32(min(max(rate.rounded(), 24), 60)),
-                edit: edit
-            )
+            let videoSize = CGSize(width: abs(turned.width).rounded(), height: abs(turned.height).rounded())
+            let renderSize = edit.isCropped ? edit.renderSize(forVideoOfSize: videoSize) : videoSize
+            let frameRate = Int32(min(max(rate.rounded(), 24), 60))
+            if !markup.isEmpty {
+                overlay = CaptureViewerMarkupOverlay.make(
+                    markup: markup,
+                    naturalMediaSize: naturalMediaSize,
+                    videoSize: videoSize,
+                    renderSize: renderSize,
+                    frameRate: frameRate,
+                    edit: edit
+                )
+            }
+            if edit.isCropped {
+                cropPlan = CaptureViewerCropPlan(videoSize: videoSize, renderSize: renderSize, frameRate: frameRate, edit: edit)
+            }
         }
         let ranges = edit.segments.map { CMTimeRange(start: Self.time($0.start), end: Self.time($0.end)) }
         // Where each steady-speed chunk sits once the segments are joined,
@@ -411,7 +422,7 @@ final class CaptureViewerVideoEditor {
         let pathExtension = source.pathExtension.isEmpty ? "mp4" : source.pathExtension
         let output = folder.appendingPathComponent(UUID().uuidString).appendingPathExtension(pathExtension)
         let fileType: AVFileType = pathExtension.lowercased() == "mov" ? .mov : .mp4
-        try await Self.export(source, ranges: ranges, retimes: retimes, volumes: volumes, overlay: overlay, to: output, as: fileType)
+        try await Self.export(source, ranges: ranges, retimes: retimes, volumes: volumes, overlay: overlay, cropPlan: cropPlan, to: output, as: fileType)
         let saved = try await Task.detached(priority: .userInitiated) {
             try MediaFileStore.publishEditedRecording(output, replacing: source, stem: stem)
         }.value
@@ -429,14 +440,15 @@ final class CaptureViewerVideoEditor {
         return saved
     }
 
-    /// Without speed or volume changes the frames are copied as they are;
-    /// changed timing or sound has to be encoded afresh.
+    /// Without speed, volume, crop or markup changes the frames are copied
+    /// as they are; otherwise they have to be encoded afresh.
     private nonisolated static func export(
         _ source: URL,
         ranges: [CMTimeRange],
         retimes: [(range: CMTimeRange, duration: CMTime)],
         volumes: [(range: CMTimeRange, start: Float, end: Float)],
         overlay: CaptureViewerMarkupOverlay?,
+        cropPlan: CaptureViewerCropPlan?,
         to output: URL,
         as fileType: AVFileType
     ) async throws {
@@ -454,22 +466,37 @@ final class CaptureViewerVideoEditor {
         if let transform = try? await asset.loadTracks(withMediaType: .video).first?.load(.preferredTransform) {
             composition.tracks.first { $0.mediaType == .video }?.preferredTransform = transform
         }
-        let preset = retimes.isEmpty && volumes.isEmpty && overlay == nil
+        let preset = retimes.isEmpty && volumes.isEmpty && overlay == nil && cropPlan == nil
             ? AVAssetExportPresetPassthrough
             : AVAssetExportPresetHighestQuality
         guard let session = AVAssetExportSession(asset: composition, presetName: preset) else {
             throw SaveError.exportUnavailable
         }
         session.audioTimePitchAlgorithm = .spectral
-        if !retimes.isEmpty || overlay != nil {
+        if !retimes.isEmpty || overlay != nil || cropPlan != nil {
             // Sped-up stretches pack frames closer than the encoder takes;
             // a steady frame rate (the source's) keeps the frames it needs.
             let video = try await AVMutableVideoComposition.videoComposition(withPropertiesOf: composition)
             let rate = (try? await asset.loadTracks(withMediaType: .video).first?.load(.nominalFrameRate)) ?? 30
-            video.frameDuration = CMTime(value: 1, timescale: overlay?.frameRate ?? CMTimeScale(min(max(rate.rounded(), 24), 60)))
+            video.frameDuration = CMTime(
+                value: 1,
+                timescale: overlay?.frameRate ?? cropPlan?.frameRate ?? CMTimeScale(min(max(rate.rounded(), 24), 60))
+            )
             if let overlay {
                 video.renderSize = overlay.renderSize
                 video.animationTool = overlay.tool
+            }
+            // Each frame shows its crop, filling the saved (cropped) size.
+            if let cropPlan, let track = composition.tracks.first(where: { $0.mediaType == .video }) {
+                video.renderSize = cropPlan.renderSize
+                let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: track)
+                for change in cropPlan.changes() {
+                    layer.setTransform(cropPlan.transform(for: change.crop, turnedBy: track.preferredTransform), at: change.time)
+                }
+                let instruction = AVMutableVideoCompositionInstruction()
+                instruction.timeRange = CMTimeRange(start: .zero, duration: composition.duration)
+                instruction.layerInstructions = [layer]
+                video.instructions = [instruction]
             }
             session.videoComposition = video
         }
@@ -492,12 +519,68 @@ final class CaptureViewerVideoEditor {
 
     // MARK: Time
 
-    private nonisolated static func time(_ seconds: Double) -> CMTime {
+    nonisolated static func time(_ seconds: Double) -> CMTime {
         CMTime(seconds: seconds, preferredTimescale: 6000)
     }
 
     private nonisolated static func seconds(_ time: CMTime) -> Double {
         let seconds = CMTimeGetSeconds(time)
         return seconds.isFinite ? seconds : 0
+    }
+}
+
+/// How a crop (and its keyframes) goes into a saved video: the saved size,
+/// and the part of the source each frame shows.
+nonisolated struct CaptureViewerCropPlan: Sendable {
+    /// The source's frames, turned upright, and the saved video's.
+    let videoSize: CGSize
+    let renderSize: CGSize
+    let frameRate: Int32
+    let edit: CaptureViewerVideoEdit
+
+    /// The crop at each saved frame where it changes (just the first,
+    /// without keyframes of its own), in the saved video's time.
+    func changes() -> [(time: CMTime, crop: CGRect)] {
+        guard edit.hasCropKeyframes else { return [(.zero, edit.crop)] }
+        let length = edit.length
+        let count = Int((length * Double(frameRate)).rounded(.up))
+        var result: [(time: CMTime, crop: CGRect)] = []
+        var last: CGRect?
+        for frame in 0...max(0, count) {
+            let time = min(Double(frame) / Double(frameRate), length)
+            let crop = edit.crop(at: edit.sourceTime(atOutput: time) ?? edit.duration)
+            guard crop != last else { continue }
+            result.append((CMTime(value: CMTimeValue(frame), timescale: frameRate), crop))
+            last = crop
+        }
+        return result
+    }
+
+    /// Takes the source track's frames (turned upright by `turn`) to `crop`
+    /// filling the saved frame. (Video compositions count from the top.)
+    func transform(for crop: CGRect, turnedBy turn: CGAffineTransform) -> CGAffineTransform {
+        let scale = Self.scale(for: crop, videoSize: videoSize, renderSize: renderSize)
+        return turn
+            .concatenating(CGAffineTransform(translationX: -crop.minX * videoSize.width, y: -(1 - crop.maxY) * videoSize.height))
+            .concatenating(CGAffineTransform(scaleX: scale.width, y: scale.height))
+    }
+
+    /// The same for a layer the source's size (counting from the bottom),
+    /// as markup is drawn.
+    static func layerTransform(for crop: CGRect, videoSize: CGSize, renderSize: CGSize) -> CATransform3D {
+        let scale = scale(for: crop, videoSize: videoSize, renderSize: renderSize)
+        let moved = CATransform3DMakeTranslation(
+            -crop.minX * videoSize.width * scale.width,
+            -crop.minY * videoSize.height * scale.height,
+            0
+        )
+        return CATransform3DScale(moved, scale.width, scale.height, 1)
+    }
+
+    private static func scale(for crop: CGRect, videoSize: CGSize, renderSize: CGSize) -> CGSize {
+        CGSize(
+            width: renderSize.width / max(1, crop.width * videoSize.width),
+            height: renderSize.height / max(1, crop.height * videoSize.height)
+        )
     }
 }
