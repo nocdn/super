@@ -12,6 +12,7 @@ private enum DictateNetworkingTests {
         cartesiaRequestsUseTheRealtimeAndBatchSchemas()
         cartesiaDeltasAssembleIntoOneTranscript()
         microsoftMAIRealtimeSpeaksTheFoundryProtocol()
+        groqCleanupRequestsQwenWithoutReasoning()
         assemblyAICatalogContainsOnlyDictation()
         assemblyAIResponsesPreferTheRewrite()
         assemblyAILiveFramingIsConfigFirst()
@@ -166,6 +167,38 @@ private enum DictateNetworkingTests {
             (try? DictateMicrosoftMAI.batchTranscript(from: Data(#"{"combinedPhrases":[{"text":"Hi there."}]}"#.utf8))) == "Hi there.",
             "the batch fallback reads combinedPhrases"
         )
+    }
+
+    private static func groqCleanupRequestsQwenWithoutReasoning() {
+        let request = DictateGroqCleanup.request(transcript: "um hi", apiKey: "gsk_test")
+        expect(request.url?.absoluteString == "https://api.groq.com/openai/v1/chat/completions", "Groq cleanup uses chat completions")
+        expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer gsk_test", "Groq cleanup uses bearer auth")
+        guard let body = request.httpBody,
+              let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let messages = object["messages"] as? [[String: String]] else {
+            preconditionFailure("Groq cleanup body must decode")
+        }
+        expect(object["model"] as? String == "qwen/qwen3.8-27b", "Groq cleanup uses Qwen3.8 27B")
+        expect(object["reasoning_effort"] as? String == "none", "Groq cleanup turns reasoning off")
+        expect(object["temperature"] as? Int == 0, "Groq cleanup is deterministic")
+        expect(messages.first?["role"] == "system" && messages.last?["content"] == "<transcript>\num hi\n</transcript>", "the transcript is wrapped in tags")
+
+        let decoded = try? DictateGroqCleanup.decode(Data(#"{"choices":[{"message":{"content":"<think></think>\n Hi. "}}],"usage":{"completion_tokens":3,"total_time":0.081}}"#.utf8))
+        expect(decoded?.text == "Hi.", "stray reasoning tags and whitespace are stripped")
+        expect(decoded?.serverMilliseconds == 81, "Groq server time is reported")
+
+        let withScreen = DictateGroqCleanup.request(transcript: "use grock", screenText: "Groq API keys", apiKey: "k")
+        guard let screenBody = withScreen.httpBody,
+              let screenObject = try? JSONSerialization.jsonObject(with: screenBody) as? [String: Any],
+              let screenMessages = screenObject["messages"] as? [[String: String]] else {
+            preconditionFailure("Groq cleanup body with screen text must decode")
+        }
+        expect(screenMessages[0]["content"]?.contains("<screen> block") == true, "screen text adds the screen instructions")
+        expect(
+            screenMessages[1]["content"] == "<screen>\nGroq API keys\n</screen>\n\n<transcript>\nuse grock\n</transcript>",
+            "screen text goes before the transcript in its own tags"
+        )
+        expect(messages.first?["content"]?.contains("<screen> block") == false, "no screen instructions without screen text")
     }
 
     private static func sessionFactoryUsesIsolatedEphemeralConfiguration() {

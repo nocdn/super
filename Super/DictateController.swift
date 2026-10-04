@@ -26,6 +26,8 @@ final class DictateController {
     private var assemblyAILiveUpload: DictateAssemblyAILiveUpload?
     /// Cartesia or Microsoft MAI realtime socket for the current hold.
     private var realtimeStream: DictateRealtimeStream?
+    /// OCR of the screen, started at key-down for the Groq cleanup.
+    private var screenContextTask: Task<DictateScreenContext.Snapshot?, Never>?
 
     init() {
         textInserter = DictateTextInserter(pasteTargetChecker: DictateAccessibilityPasteTargetChecker(
@@ -170,6 +172,7 @@ final class DictateController {
         }
         warmTranscriptionConnection()
         warmPasteTargetAccessibility()
+        startScreenContextCaptureIfNeeded()
         Self.ensureS1MiniIfNeeded()
         Self.ensureParakeetIfNeeded()
         startTask?.cancel()
@@ -335,6 +338,28 @@ final class DictateController {
         }
     }
 
+    /// Reads the screen at key-down, before the pill or any paste changes
+    /// it, so the text is ready by key-up for the Groq cleanup.
+    private func startScreenContextCaptureIfNeeded() {
+        screenContextTask?.cancel()
+        screenContextTask = nil
+        guard DictatePreferences.shared.shouldCaptureScreenContext else { return }
+        guard DictateScreenContext.hasPermission else {
+            SuperLog.warning("Dictate screen context skipped; Screen Recording permission is not granted")
+            return
+        }
+        screenContextTask = Task.detached(priority: .userInitiated) {
+            do {
+                let snapshot = try await DictateScreenContext.capture()
+                    "Dictate screen context captured; chars=\(snapshot.text.count); lines=\(snapshot.lineCount); truncated=\(snapshot.truncated); captureMilliseconds=\(snapshot.captureMilliseconds); ocrMilliseconds=\(snapshot.ocrMilliseconds)"
+                )
+                return snapshot
+            } catch {
+                return nil
+            }
+        }
+    }
+
     /// Starts (or reuses) the resident S1-mini server while recording runs,
     /// so the local rewrite is hot when a transcript arrives. Only when
     /// cleanup is enabled and a verbatim pipeline may need it (Sync,
@@ -342,12 +367,16 @@ final class DictateController {
     private static func ensureS1MiniIfNeeded() {
         let preferences = DictatePreferences.shared
         let provider = preferences.provider
-        let cartesiaNeedsIt = provider == .cartesia && preferences.cartesiaLocalRewriteEnabled
+        if provider == .cartesia, preferences.cartesiaLocalRewriteEnabled {
+            // Loads S1-mini or opens the Groq connection while the user
+            // speaks, so cleanup at key-up starts on a warm path.
+            preferences.prepareCartesiaCleanup()
+        }
         let verbatimPipelineNeedsIt = preferences.localRewriteEnabled
             && (provider == .assemblyAISync
                 || provider == .localParakeet
                 || preferences.parakeetOfflineFallback)
-        guard cartesiaNeedsIt || verbatimPipelineNeedsIt else { return }
+        guard verbatimPipelineNeedsIt else { return }
         Task {
             await DictateS1MiniServer.shared.ensureReady()
         }
@@ -421,6 +450,8 @@ final class DictateController {
         assemblyAILiveUpload = nil
         let realtime = realtimeStream
         realtimeStream = nil
+        let screenContext = screenContextTask
+        screenContextTask = nil
         guard shouldProcess, var configuration else {
             liveUpload?.cancel()
             realtime?.cancel()
@@ -498,7 +529,8 @@ final class DictateController {
             keepInClipboard: keepInClipboard,
             offlineFallbackEnabled: offlineFallbackEnabled,
             liveUpload: streamableUpload,
-            realtimeStream: realtime
+            realtimeStream: realtime,
+            screenContext: screenContext
         )
     }
 
@@ -526,6 +558,8 @@ final class DictateController {
         assemblyAILiveUpload = nil
         realtimeStream?.cancel()
         realtimeStream = nil
+        screenContextTask?.cancel()
+        screenContextTask = nil
         accessibilityWarmupTask?.cancel()
         accessibilityWarmupTask = nil
         audioCapture.stopAndDiscard()
@@ -543,7 +577,8 @@ final class DictateController {
         keepInClipboard: Bool,
         offlineFallbackEnabled: Bool,
         liveUpload: DictateAssemblyAILiveUpload? = nil,
-        realtimeStream: DictateRealtimeStream? = nil
+        realtimeStream: DictateRealtimeStream? = nil,
+        screenContext: Task<DictateScreenContext.Snapshot?, Never>? = nil
     ) {
         let processingStartedAt = CACurrentMediaTime()
         let operationID = UUID()
@@ -615,7 +650,10 @@ final class DictateController {
                             configuration: configuration,
                             liveStream: realtimeStream
                         )
-                        transcript = await Self.rewriteCartesiaWithS1MiniIfEnabled(verbatim)
+                        transcript = await Self.rewriteCartesiaIfEnabled(
+                            verbatim,
+                            screenContext: screenContext
+                        )
                     } else if configuration.provider == .microsoftMAI {
                         transcript = try await Self.transcribeRealtimeWithBatchFallback(
                             preparedAudio: preparedAudio,
@@ -835,37 +873,63 @@ final class DictateController {
         }
     }
 
-    /// Optional on-device S1-mini cleanup of a Cartesia transcript. Any
-    /// problem (toggle off, model not loaded yet, rewrite error, empty
-    /// result) pastes the Cartesia text unchanged.
-    private static func rewriteCartesiaWithS1MiniIfEnabled(_ verbatim: String) async -> String {
+    /// Optional cleanup of a Cartesia transcript with the picked model
+    /// (S1-mini on this Mac or Qwen3.8 27B on Groq). Any problem (toggle
+    /// off, model not ready, missing key, error, empty result) pastes the
+    /// Cartesia text unchanged.
+    private static func rewriteCartesiaIfEnabled(
+        _ verbatim: String,
+        screenContext: Task<DictateScreenContext.Snapshot?, Never>? = nil
+    ) async -> String {
         // Full text, quoted and escaped onto one line, so raw and cleaned
         // dictations can be compared side by side in the log.
         SuperLog.info("Dictate Cartesia raw transcript; chars=\(verbatim.count); text=\(String(reflecting: verbatim))")
-        guard DictatePreferences.shared.cartesiaLocalRewriteEnabled else { return verbatim }
+        let preferences = DictatePreferences.shared
+        guard preferences.cartesiaLocalRewriteEnabled else { return verbatim }
         let trimmed = verbatim.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return verbatim }
-        guard let s1BaseURL = DictateS1MiniServer.shared.baseURL else {
-            SuperLog.warning("Dictate Cartesia rewrite unavailable; S1-mini is not ready; using Cartesia text")
-            return verbatim
-        }
+        let model = preferences.cartesiaCleanupModel
         let rewriteStartedAt = CACurrentMediaTime()
+        let result: (text: String, details: String)
         do {
-            let result = try await DictateS1MiniRewriter(baseURL: s1BaseURL).rewrite(trimmed)
-            SuperLog.info(
-                "Dictate Cartesia rewrite finished; milliseconds=\(millisecondsDescription(max(0, CACurrentMediaTime() - rewriteStartedAt))); inputChars=\(trimmed.count); outputChars=\(result.text.count); completionTokens=\(result.completionTokens.map(String.init) ?? "unavailable"); tokensPerSecond=\(result.tokensPerSecond.map { String(format: "%.0f", $0) } ?? "unavailable")"
-            )
-            let cleaned = result.text.isEmpty ? verbatim : result.text
-            SuperLog.info(
-                "Dictate Cartesia cleaned transcript; chars=\(cleaned.count); keptRaw=\(result.text.isEmpty); text=\(String(reflecting: cleaned))"
-            )
-            return cleaned
+            switch model {
+            case .s1Mini:
+                guard let s1BaseURL = DictateS1MiniServer.shared.baseURL else {
+                    SuperLog.warning("Dictate Cartesia rewrite unavailable; S1-mini is not ready; using Cartesia text")
+                    return verbatim
+                }
+                let rewrite = try await DictateS1MiniRewriter(baseURL: s1BaseURL).rewrite(trimmed)
+                result = (rewrite.text, "completionTokens=\(rewrite.completionTokens.map(String.init) ?? "unavailable"); tokensPerSecond=\(rewrite.tokensPerSecond.map { String(format: "%.0f", $0) } ?? "unavailable")")
+            case .groqQwen:
+                let apiKey = preferences.groqAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !apiKey.isEmpty else {
+                    SuperLog.warning("Dictate Cartesia rewrite unavailable; no Groq API key; using Cartesia text")
+                    return verbatim
+                }
+                var screenText: String?
+                var screenDetails = "screenContext=off"
+                if let screenContext {
+                    let (snapshot, waited) = await DictateScreenContext.awaitSnapshot(screenContext)
+                    screenText = snapshot?.text
+                    screenDetails = "screenContextChars=\(snapshot?.text.count ?? 0); screenContextWaitMilliseconds=\(waited); screenContextReady=\(snapshot != nil)"
+                }
+                let rewrite = try await DictateGroqCleanup.cleanup(trimmed, screenText: screenText, apiKey: apiKey)
+                result = (rewrite.text, "\(screenDetails); completionTokens=\(rewrite.completionTokens.map(String.init) ?? "unavailable"); groqServerMilliseconds=\(rewrite.serverMilliseconds.map(String.init) ?? "unavailable")")
+            }
         } catch {
             SuperLog.warning(
-                "Dictate Cartesia rewrite failed; using Cartesia text; error=\(DictateOperationFailure(error).message)"
+                "Dictate Cartesia rewrite failed; model=\(model.rawValue); using Cartesia text; error=\(DictateOperationFailure(error).message)"
             )
             return verbatim
         }
+        SuperLog.info(
+            "Dictate Cartesia rewrite finished; model=\(model.rawValue); milliseconds=\(millisecondsDescription(max(0, CACurrentMediaTime() - rewriteStartedAt))); inputChars=\(trimmed.count); outputChars=\(result.text.count); \(result.details)"
+        )
+        let cleaned = result.text.isEmpty ? verbatim : result.text
+        SuperLog.info(
+            "Dictate Cartesia cleaned transcript; model=\(model.rawValue); chars=\(cleaned.count); keptRaw=\(result.text.isEmpty); text=\(String(reflecting: cleaned))"
+        )
+        return cleaned
     }
 
     /// Finalizes a live AssemblyAI upload when one is in flight, falling back

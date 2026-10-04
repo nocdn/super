@@ -1521,7 +1521,7 @@ nonisolated enum DictateTranscriptionClient {
     }
 }
 
-private nonisolated final class DictateRequestMetricsDelegate: NSObject, URLSessionTaskDelegate {
+nonisolated final class DictateRequestMetricsDelegate: NSObject, URLSessionTaskDelegate {
     private let provider: DictateProvider
     private let phase: String
 

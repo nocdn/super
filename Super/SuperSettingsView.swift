@@ -867,19 +867,67 @@ private struct DictateSettingsView: View {
             if preferences.provider == .cartesia {
                 SwitchSettingRow(
                     isOn: $preferences.cartesiaLocalRewriteEnabled,
-                    title: "Clean up with S1-mini",
-                    subtitle: "Runs S1-mini by Superwhisper on this Mac after Cartesia finishes, before pasting. Off pastes Cartesia's text as is."
+                    title: "Clean up transcript",
+                    subtitle: "Removes fillers, repeats, and self-corrections after Cartesia finishes, before pasting. Off pastes Cartesia's text as is."
                 )
 
                 if preferences.cartesiaLocalRewriteEnabled {
-                    HStack {
-                        SettingLabel(
-                            title: "Local rewrite status",
-                            subtitle: "S1-mini runs on this Mac; transcripts never leave it for cleanup."
+                    SettingsMenuRow(
+                        title: "Cleanup model",
+                        subtitle: preferences.cartesiaCleanupModel == .s1Mini
+                            ? "S1-mini by Superwhisper runs on this Mac; transcripts never leave it."
+                            : "Qwen3.8 27B on Groq, reasoning off. Catches more, but the transcript is sent to Groq.",
+                        selection: $preferences.cartesiaCleanupModel,
+                        menuWidth: 200
+                    ) {
+                        ForEach(DictateCleanupModel.allCases) { model in
+                            Text(model.displayName).tag(model)
+                        }
+                    }
+
+                    switch preferences.cartesiaCleanupModel {
+                    case .s1Mini:
+                        HStack {
+                            SettingLabel(
+                                title: "Local rewrite status",
+                                subtitle: "S1-mini stays loaded while Super runs."
+                            )
+                            Spacer()
+                            Text(preferences.s1MiniStatusText)
+                                .foregroundStyle(.secondary)
+                        }
+                    case .groqQwen:
+                        SettingsAPIKeyRow(
+                            title: "Groq API Key",
+                            apiKey: Binding(
+                                get: { preferences.groqAPIKey },
+                                set: { preferences.setGroqAPIKey($0) }
+                            ),
+                            onSubmit: { preferences.prepareCartesiaCleanup() }
                         )
-                        Spacer()
-                        Text(preferences.s1MiniStatusText)
-                            .foregroundStyle(.secondary)
+                        if let error = preferences.groqAPIKeyStorageError {
+                            inlineError(error)
+                        }
+                        SwitchSettingRow(
+                            isOn: $preferences.groqScreenContextEnabled,
+                            title: "Use screen text",
+                            subtitle: "Reads your screen with on-device OCR when you start dictating and sends the text with the cleanup, so names and terms on screen are spelled right. Screen text is sent to Groq."
+                        )
+                        if preferences.groqScreenContextEnabled, !DictateScreenContext.hasPermission {
+                            HStack {
+                                SettingLabel(
+                                    title: "Screen Recording permission",
+                                    subtitle: "Needed to read the screen. Turn on Super in System Settings, then quit and reopen Super."
+                                )
+                                Spacer()
+                                Button("Open Settings") {
+                                    DictateScreenContext.requestPermission()
+                                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                                        NSWorkspace.shared.open(url)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

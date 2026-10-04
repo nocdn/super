@@ -1,3 +1,4 @@
+import CoreGraphics
 import Combine
 import Foundation
 import SQLite3
@@ -535,8 +536,10 @@ final class DictatePreferences: ObservableObject {
             } else {
                 cancelOpenRouterModelDiscovery()
             }
-            if provider == .assemblyAISync
-                || (provider == .cartesia && cartesiaLocalRewriteEnabled) {
+            if provider == .cartesia {
+                prepareCartesiaCleanup()
+            }
+            if provider == .assemblyAISync {
                 // Start the model fetch now so it isn't first paid for
                 // mid-dictation: downloads in the background, rewrite
                 // falls back to verbatim until ready.
@@ -576,14 +579,65 @@ final class DictatePreferences: ObservableObject {
                 cartesiaLocalRewriteEnabled,
                 forKey: PreferenceKey.cartesiaLocalRewriteEnabled
             )
-            if cartesiaLocalRewriteEnabled, provider == .cartesia {
-                // Fetch and load the model now, not mid-dictation.
-                Task {
-                    await DictateS1MiniServer.shared.ensureReady()
-                }
+            // Load S1-mini or open the Groq connection now, not mid-dictation.
+            prepareCartesiaCleanup()
+        }
+    }
+    /// Model used when `cartesiaLocalRewriteEnabled` is on.
+    @Published var cartesiaCleanupModel: DictateCleanupModel {
+        didSet {
+            defaults.set(cartesiaCleanupModel.rawValue, forKey: PreferenceKey.cartesiaCleanupModel)
+            prepareCartesiaCleanup()
+        }
+    }
+    /// Sends on-screen text (OCR at key-down) with Groq cleanups so it can
+    /// fix misheard names and terms that are visible on screen.
+    @Published var groqScreenContextEnabled: Bool {
+        didSet {
+            defaults.set(groqScreenContextEnabled, forKey: PreferenceKey.groqScreenContextEnabled)
+            // Same calls as DictateScreenContext; CoreGraphics keeps this
+            // file free of the capture and OCR frameworks.
+            if groqScreenContextEnabled, !CGPreflightScreenCaptureAccess() {
+                CGRequestScreenCaptureAccess()
             }
         }
     }
+    @Published private(set) var groqAPIKey: String
+    @Published private(set) var groqAPIKeyStorageError: String?
+
+    func setGroqAPIKey(_ apiKey: String) {
+        guard apiKey != groqAPIKey || groqAPIKeyStorageError != nil else { return }
+        groqAPIKey = apiKey
+        do {
+            try keyStore.setAPIKey(apiKey, account: DictateGroqCleanup.keychainAccount)
+            groqAPIKeyStorageError = nil
+        } catch {
+            groqAPIKeyStorageError = error.localizedDescription
+        }
+    }
+
+    /// Whether this dictation should read the screen for the Groq cleanup.
+    var shouldCaptureScreenContext: Bool {
+        provider == .cartesia
+            && cartesiaLocalRewriteEnabled
+            && cartesiaCleanupModel == .groqQwen
+            && groqScreenContextEnabled
+    }
+
+    /// Gets the picked cleanup model ready ahead of the next dictation:
+    /// loads S1-mini, or opens the Groq connection.
+    func prepareCartesiaCleanup() {
+        guard provider == .cartesia, cartesiaLocalRewriteEnabled else { return }
+        switch cartesiaCleanupModel {
+        case .s1Mini:
+            Task { await DictateS1MiniServer.shared.ensureReady() }
+        case .groqQwen:
+            let apiKey = groqAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !apiKey.isEmpty else { return }
+            Task.detached(priority: .utility) { await DictateGroqCleanup.warmConnection(apiKey: apiKey) }
+        }
+    }
+
     /// Off keeps the words but sends no dictionary to any provider.
     @Published var dictionaryEnabled: Bool {
         didSet {
@@ -750,6 +804,21 @@ final class DictatePreferences: ObservableObject {
         dictionaryEnabled = defaults.object(
             forKey: PreferenceKey.dictionaryEnabled
         ) as? Bool ?? true
+        cartesiaCleanupModel = DictateCleanupModel(
+            rawValue: defaults.string(forKey: PreferenceKey.cartesiaCleanupModel) ?? ""
+        ) ?? .s1Mini
+        var loadedGroqAPIKey = ""
+        var loadedGroqAPIKeyError: String?
+        do {
+            loadedGroqAPIKey = try keyStore.apiKey(account: DictateGroqCleanup.keychainAccount)
+        } catch {
+            loadedGroqAPIKeyError = error.localizedDescription
+        }
+        groqAPIKey = loadedGroqAPIKey
+        groqScreenContextEnabled = defaults.object(
+            forKey: PreferenceKey.groqScreenContextEnabled
+        ) as? Bool ?? true
+        groqAPIKeyStorageError = loadedGroqAPIKeyError
         cartesiaLocalRewriteEnabled = defaults.object(
             forKey: PreferenceKey.cartesiaLocalRewriteEnabled
         ) as? Bool ?? false
@@ -1365,6 +1434,8 @@ final class DictatePreferences: ObservableObject {
         /// Shared by every provider; the key predates that, so words saved
         static let localRewriteEnabled = "super.dictate.local-rewrite.enabled"
         static let cartesiaLocalRewriteEnabled = "super.dictate.cartesia.local-rewrite.enabled"
+        static let cartesiaCleanupModel = "super.dictate.cartesia.cleanup-model"
+        static let groqScreenContextEnabled = "super.dictate.groq.screen-context.enabled"
         static let dictionaryEnabled = "super.dictate.dictionary.enabled"
         static let lastOnlineProvider = "super.dictate.last-online-provider"
         static let parakeetModel = "super.dictate.parakeet.model"
@@ -1378,7 +1449,16 @@ private final class DictateAPIKeyStore {
     private let service = "bartoszbak.org.Super.dictate"
 
     func apiKey(for provider: DictateProvider) throws -> String {
-        var query = baseQuery(for: provider)
+        try apiKey(account: provider.keychainAccount.rawValue)
+    }
+
+    func setAPIKey(_ apiKey: String, for provider: DictateProvider) throws {
+        try setAPIKey(apiKey, account: provider.keychainAccount.rawValue)
+    }
+
+    /// Non-provider keys (e.g. the Groq cleanup key) use their own account.
+    func apiKey(account: String) throws -> String {
+        var query = baseQuery(account: account)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
 
@@ -1397,8 +1477,8 @@ private final class DictateAPIKeyStore {
         return apiKey
     }
 
-    func setAPIKey(_ apiKey: String, for provider: DictateProvider) throws {
-        let query = baseQuery(for: provider)
+    func setAPIKey(_ apiKey: String, account: String) throws {
+        let query = baseQuery(account: account)
         guard !apiKey.isEmpty else {
             let status = SecItemDelete(query as CFDictionary)
             guard status == errSecSuccess || status == errSecItemNotFound else {
@@ -1433,11 +1513,11 @@ private final class DictateAPIKeyStore {
         }
     }
 
-    private func baseQuery(for provider: DictateProvider) -> [String: Any] {
+    private func baseQuery(account: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: provider.keychainAccount.rawValue,
+            kSecAttrAccount as String: account,
         ]
     }
 
