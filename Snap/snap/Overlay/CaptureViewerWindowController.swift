@@ -1267,6 +1267,12 @@ private final class CaptureViewerContentView: NSView {
     private var cropAspect = CaptureViewerCropAspect.free
     /// The Crop tool is open (on a photo, or a video's own keys).
     private var isCropping = false
+    /// The media's corners go to this radius while cropping.
+    private static let croppingMediaCornerRadius: CGFloat = 5
+    /// How far the media's corners are from their usual radius (0) to the
+    /// cropping one (1), easing between as the tool opens and closes.
+    private var mediaCornerCropProgress: CGFloat = 0
+    private var mediaCornerTransition: (link: CADisplayLink, startTime: CFTimeInterval?, from: CGFloat, to: CGFloat)?
     /// What a video's crop changes: its own crop, a keyframe's, or one for
     /// a keyframe the crop adds at the playhead (where keyframes already
     /// crop, so it eases in from what's showing there).
@@ -2560,6 +2566,7 @@ private final class CaptureViewerContentView: NSView {
         cropView.aspectRatio = cropRatio(current: start)
         annotationView.unitBounds = CaptureViewerCropGeometry.full
         setCropViewVisible(true)
+        setMediaCornersCropping(true)
         transition(to: CaptureViewerCropGeometry.full)
         toolOptions[.crop]?.refresh()
     }
@@ -2579,6 +2586,7 @@ private final class CaptureViewerContentView: NSView {
         isCropping = false
         clearCropSteps()
         setCropViewVisible(false)
+        setMediaCornersCropping(false)
         let crop = cropView.cropRect
         if let videoEditor {
             if crop != cropAtToolStart {
@@ -2846,6 +2854,38 @@ private final class CaptureViewerContentView: NSView {
             guard let self, !visible, !self.isCropping else { return }
             self.cropView.isHidden = true
         }
+    }
+
+    /// Eases the media's corners to the cropping radius, or back.
+    private func setMediaCornersCropping(_ cropping: Bool) {
+        mediaCornerTransition?.link.invalidate()
+        mediaCornerTransition = nil
+        let target: CGFloat = cropping ? 1 : 0
+        guard target != mediaCornerCropProgress else { return }
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, window != nil else {
+            mediaCornerCropProgress = target
+            needsLayout = true
+            return
+        }
+        let link = displayLink(target: self, selector: #selector(mediaCornerLinkDidFire(_:)))
+        DisplayLinkSetup.install(link)
+        mediaCornerTransition = (link, nil, mediaCornerCropProgress, target)
+    }
+
+    @objc private func mediaCornerLinkDidFire(_ link: CADisplayLink) {
+        guard var transition = mediaCornerTransition else { return }
+        let startTime = transition.startTime ?? link.timestamp
+        transition.startTime = startTime
+        mediaCornerTransition = transition
+        let progress = min(1, (link.timestamp - startTime) / Motion.duration(0.18))
+        let eased = CGFloat(1 - pow(1 - progress, 3))
+        mediaCornerCropProgress = transition.from + (transition.to - transition.from) * eased
+        if progress >= 1 {
+            link.invalidate()
+            mediaCornerTransition = nil
+        }
+        needsLayout = true
+        layoutSubtreeIfNeeded()
     }
 
     /// Glides the well to show `target` (unit rect of the image). The window
@@ -3159,7 +3199,9 @@ private final class CaptureViewerContentView: NSView {
     override func layout() {
         super.layout()
         let frame = viewerLayout.mediaFrame(inWindowOfSize: bounds.size)
-        let radius = viewerLayout.mediaCornerRadius(forMediaSize: frame.size)
+        let usualRadius = viewerLayout.mediaCornerRadius(forMediaSize: frame.size)
+        let croppingRadius = min(usualRadius, Self.croppingMediaCornerRadius)
+        let radius = usualRadius + (croppingRadius - usualRadius) * mediaCornerCropProgress
         mediaClipView.frame = frame
         mediaClipView.layer?.cornerRadius = radius
         mediaView.frame = mediaView is CaptureViewerImageView

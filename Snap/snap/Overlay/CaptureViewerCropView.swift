@@ -3,8 +3,9 @@
 //  snap
 //
 //  The Crop tool's frame over the whole image: everything outside the crop
-//  is dimmed, and bracket handles at the corners and bars on the edges
-//  resize it (a set aspect ratio holds; ⇧ takes as much off the opposite
+//  is dimmed, a blue dashed line runs round it, and rounded square handles
+//  at the corners and edge middles resize it (a set aspect ratio holds; ⇧
+//  takes as much off the opposite
 //  side, symmetric about the middle; ⌥ on a corner keeps the current
 //  shape). Dragging inside moves it (⇧ keeps to the way it first went,
 //  across or up and down; near the middle of the image it snaps there, a
@@ -18,7 +19,7 @@
 //  selection does, and Measure ends. Holding ⌥ and moving the pointer grows
 //  or shrinks the crop about its middle, again as in measure mode (read
 //  every frame, the same way; a measured crop never smaller than what was
-//  found). The handles fade out while a crop is drawn, tightened or grown.
+//  found). The handles go while a crop is drawn, tightened or grown.
 //
 
 import AppKit
@@ -26,12 +27,17 @@ import QuartzCore
 
 @MainActor
 final class CaptureViewerCropView: NSView {
-    private static let handleLength: CGFloat = 18
-    private static let handleThickness: CGFloat = 3
+    private static let handleSize: CGFloat = 10
+    private static let handleCornerRadius: CGFloat = 2
+    private static let handleLineWidth: CGFloat = 1.5
+    private static let color = NSColor(srgbRed: 45 / 255, green: 150 / 255, blue: 230 / 255, alpha: 1)
     /// How close to a corner or an edge the pointer must be to grab it.
     private static let grabDistance: CGFloat = 12
-    /// Smallest crop, in view points at the current zoom.
+    /// Smallest crop a handle takes it to, in view points at the current
+    /// zoom (never above what it already is).
     private static let minimumViewSize: CGFloat = 24
+    /// Smallest crop drawn, in media points: it follows the pointer.
+    private static let minimumDrawnSize: CGFloat = 1
     private static let dragThreshold: CGFloat = 3
     /// How near (view points) the crop's middle snaps to the image's.
     private static let centerSnapReach: CGFloat = 6
@@ -59,7 +65,12 @@ final class CaptureViewerCropView: NSView {
     /// Width over height in media points, or `nil` for any shape.
     var aspectRatio: CGFloat?
     var cornerRadius: CGFloat = 0 {
-        didSet { clipLayer.cornerRadius = cornerRadius }
+        didSet {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            clipLayer.cornerRadius = cornerRadius
+            CATransaction.commit()
+        }
     }
     /// After a drag changes the crop.
     var onChange: ((CGRect) -> Void)?
@@ -137,15 +148,15 @@ final class CaptureViewerCropView: NSView {
         clipLayer.masksToBounds = true
         layer?.addSublayer(clipLayer)
         dimLayer.fillRule = .evenOdd
-        dimLayer.fillColor = NSColor.black.withAlphaComponent(0.5).cgColor
+        dimLayer.fillColor = NSColor.black.withAlphaComponent(0.35).cgColor
         clipLayer.addSublayer(dimLayer)
         gridLayer.fillColor = nil
         gridLayer.strokeColor = NSColor.white.withAlphaComponent(0.55).cgColor
         gridLayer.opacity = 0
         clipLayer.addSublayer(gridLayer)
         borderLayer.fillColor = nil
-        borderLayer.strokeColor = NSColor.white.withAlphaComponent(0.9).cgColor
         borderLayer.lineWidth = 1
+        borderLayer.lineDashPattern = [4, 3]
         layer?.addSublayer(borderLayer)
         guideLayer.fillColor = nil
         guideLayer.strokeColor = NSColor.white.withAlphaComponent(0.8).cgColor
@@ -156,15 +167,9 @@ final class CaptureViewerCropView: NSView {
         guideLayer.shadowRadius = 1
         guideLayer.shadowOffset = .zero
         clipLayer.addSublayer(guideLayer)
-        // Pills drawn along the crop's edge, half outside it, round at both ends.
-        handlesLayer.fillColor = nil
-        handlesLayer.lineWidth = Self.handleThickness
-        handlesLayer.lineCap = .round
-        handlesLayer.lineJoin = .round
-        handlesLayer.shadowColor = NSColor.black.cgColor
-        handlesLayer.shadowOpacity = 0.35
-        handlesLayer.shadowRadius = 2
-        handlesLayer.shadowOffset = CGSize(width: 0, height: -0.5)
+        // Rounded white squares centred on the crop's edge, outlined in the tint.
+        handlesLayer.fillColor = NSColor.white.cgColor
+        handlesLayer.lineWidth = Self.handleLineWidth
         layer?.addSublayer(handlesLayer)
         updateColors()
         setAccessibilityElement(true)
@@ -346,14 +351,18 @@ final class CaptureViewerCropView: NSView {
         }
     }
 
-    /// The handles stand back (a swift fade) while a crop is drawn, being
-    /// measured, gliding in, or growing with ⌥, and come back after.
+    /// The handles go at once while a crop is drawn, being measured, gliding
+    /// in, or growing with ⌥, and fade back in after.
     private func updateHandlesShown() {
         let shown = !isDrawingCrop && !isAwaitingMeasure && measureGlide == nil && expansion == nil
         guard shown != handlesShown else { return }
         handlesShown = shown
         CATransaction.begin()
-        CATransaction.setAnimationDuration(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : MotionSpec.chromeFade)
+        if shown, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            CATransaction.setAnimationDuration(MotionSpec.chromeFade)
+        } else {
+            CATransaction.setDisableActions(true)
+        }
         handlesLayer.opacity = shown ? 1 : 0
         CATransaction.commit()
     }
@@ -522,7 +531,9 @@ final class CaptureViewerCropView: NSView {
                 let resize = event.modifierFlags.contains(.shift)
                     ? CaptureViewerCropGeometry.resizedSymmetrically
                     : CaptureViewerCropGeometry.resized
-                cropRect = resize(original, handle, unitPoint(for: point), ratio, minimum, mediaSize)
+                // A crop drawn smaller doesn't jump up on its handles.
+                let handleMinimum = min(minimum, original.width * mediaSize.width, original.height * mediaSize.height)
+                cropRect = resize(original, handle, unitPoint(for: point), ratio, handleMinimum, mediaSize)
             }
         case .draw(let anchor, let startPoint, _):
             guard hypot(point.x - startPoint.x, point.y - startPoint.y) >= Self.dragThreshold else { return }
@@ -543,10 +554,10 @@ final class CaptureViewerCropView: NSView {
                     axes: (true, true),
                     size: .zero,
                     ratio: aspectRatio,
-                    minimumSize: minimum,
+                    minimumSize: Self.minimumDrawnSize,
                     bounds: bounds
                 )
-                : CaptureViewerCropGeometry.corner(from: from, to: to, ratio: aspectRatio, minimumSize: minimum, bounds: bounds)
+                : CaptureViewerCropGeometry.corner(from: from, to: to, ratio: aspectRatio, minimumSize: Self.minimumDrawnSize, bounds: bounds)
             cropRect = CGRect(
                 x: drawn.minX / mediaSize.width,
                 y: drawn.minY / mediaSize.height,
@@ -677,45 +688,49 @@ final class CaptureViewerCropView: NSView {
         CATransaction.commit()
     }
 
-    /// An L at each corner and a short bar in the middle of each edge, as
-    /// lines on the crop's edge itself (stroked, so half sits outside), with
-    /// round ends, shrinking with a small crop so they never cross.
+    /// A rounded square on each corner and the middle of each edge, centred
+    /// on the dashed line. The edge middles go when the crop is too small
+    /// for them to sit clear of the corners.
     private func handlesPath(around rect: CGRect) -> CGPath {
-        // The round ends reach half the thickness past each line's end.
-        let cap = Self.handleThickness / 2
-        let length = max(0, min(Self.handleLength, rect.width / 3, rect.height / 3) - cap)
+        let line = rect.insetBy(dx: 0.5, dy: 0.5)
+        var centers = [
+            CGPoint(x: line.minX, y: line.minY), CGPoint(x: line.maxX, y: line.minY),
+            CGPoint(x: line.minX, y: line.maxY), CGPoint(x: line.maxX, y: line.maxY),
+        ]
+        let room = Self.handleSize * 3
+        if line.width >= room {
+            centers += [CGPoint(x: line.midX, y: line.minY), CGPoint(x: line.midX, y: line.maxY)]
+        }
+        if line.height >= room {
+            centers += [CGPoint(x: line.minX, y: line.midY), CGPoint(x: line.maxX, y: line.midY)]
+        }
+        let half = Self.handleSize / 2
         let path = CGMutablePath()
-        for (x, y) in [(rect.minX, rect.minY), (rect.maxX, rect.minY), (rect.minX, rect.maxY), (rect.maxX, rect.maxY)] {
-            let dx: CGFloat = x == rect.minX ? 1 : -1
-            let dy: CGFloat = y == rect.minY ? 1 : -1
-            path.move(to: CGPoint(x: x + dx * length, y: y))
-            path.addLine(to: CGPoint(x: x, y: y))
-            path.addLine(to: CGPoint(x: x, y: y + dy * length))
-        }
-        let bar = max(0, min(Self.handleLength, rect.width / 3) / 2 - cap)
-        let barHeight = max(0, min(Self.handleLength, rect.height / 3) / 2 - cap)
-        for y in [rect.minY, rect.maxY] {
-            path.move(to: CGPoint(x: rect.midX - bar, y: y))
-            path.addLine(to: CGPoint(x: rect.midX + bar, y: y))
-        }
-        for x in [rect.minX, rect.maxX] {
-            path.move(to: CGPoint(x: x, y: rect.midY - barHeight))
-            path.addLine(to: CGPoint(x: x, y: rect.midY + barHeight))
+        for center in centers {
+            path.addRoundedRect(
+                in: CGRect(x: center.x - half, y: center.y - half, width: Self.handleSize, height: Self.handleSize),
+                cornerWidth: Self.handleCornerRadius,
+                cornerHeight: Self.handleCornerRadius
+            )
         }
         return path
     }
 
-    /// Dashed lines through the image's middle, for the crop snapped there.
+    /// Dashed lines along the image's middle, for the crop snapped there,
+    /// stopping at the crop so they never cross it.
     private func showGuides(_ guides: (vertical: Bool, horizontal: Bool)) {
         let frame = imageFrame
+        let crop = viewRect
         let path = CGMutablePath()
         if guides.vertical {
-            path.move(to: CGPoint(x: frame.midX.rounded() + 0.5, y: frame.minY))
-            path.addLine(to: CGPoint(x: frame.midX.rounded() + 0.5, y: frame.maxY))
+            let x = frame.midX.rounded() + 0.5
+            path.addLines(between: [CGPoint(x: x, y: frame.minY), CGPoint(x: x, y: crop.minY)])
+            path.addLines(between: [CGPoint(x: x, y: crop.maxY), CGPoint(x: x, y: frame.maxY)])
         }
         if guides.horizontal {
-            path.move(to: CGPoint(x: frame.minX, y: frame.midY.rounded() + 0.5))
-            path.addLine(to: CGPoint(x: frame.maxX, y: frame.midY.rounded() + 0.5))
+            let y = frame.midY.rounded() + 0.5
+            path.addLines(between: [CGPoint(x: frame.minX, y: y), CGPoint(x: crop.minX, y: y)])
+            path.addLines(between: [CGPoint(x: crop.maxX, y: y), CGPoint(x: frame.maxX, y: y)])
         }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -724,12 +739,12 @@ final class CaptureViewerCropView: NSView {
         CATransaction.commit()
     }
 
-    /// White, or measure mode's red while measuring.
+    /// Blue, or measure mode's red while measuring.
     private func updateColors() {
-        let color = isMeasuring ? SnapColors.accent : NSColor.white
+        let color = isMeasuring ? SnapColors.accent : Self.color
         CATransaction.begin()
         CATransaction.setAnimationDuration(0.15)
-        borderLayer.strokeColor = (isMeasuring ? color : color.withAlphaComponent(0.9)).cgColor
+        borderLayer.strokeColor = color.cgColor
         handlesLayer.strokeColor = color.cgColor
         CATransaction.commit()
     }
