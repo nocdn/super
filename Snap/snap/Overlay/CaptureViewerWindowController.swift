@@ -1468,7 +1468,7 @@ private final class CaptureViewerContentView: NSView {
 
         case .video(let url, let firstFrame):
             let player = AVPlayer(url: url)
-            let playerView = AVPlayerView()
+            let playerView = CaptureViewerPlayerView()
             playerView.player = player
             // The timeline below is the controls.
             playerView.controlsStyle = .none
@@ -3868,6 +3868,15 @@ private final class CaptureViewerTitlebarDragView: NSView, NSTextFieldDelegate {
             return
         }
         window.performDrag(with: event)
+    }
+}
+
+/// The player without its own two-finger scrubbing: only the timeline
+/// scrubs a video.
+@MainActor
+private final class CaptureViewerPlayerView: AVPlayerView {
+    override func scrollWheel(with event: NSEvent) {
+        nextResponder?.scrollWheel(with: event)
     }
 }
 
