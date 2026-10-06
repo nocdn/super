@@ -2013,6 +2013,8 @@ struct EmptyRectangleOverlay: View {
                         .transition(.sendButtonIcon)
                 }
             }
+            // One box for every glyph, so none resizes the others mid-swap.
+            .frame(width: Self.sendCircleSize, height: Self.sendCircleSize)
             .animation(Self.sendIconSpring, value: sendButtonMode)
         }
         .frame(width: Self.sendCircleSize, height: Self.sendCircleSize)

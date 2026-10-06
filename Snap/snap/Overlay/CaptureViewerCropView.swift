@@ -47,6 +47,9 @@ final class CaptureViewerCropView: NSView {
     /// The way a ⇧-drag of the whole crop keeps to, once it's clear:
     /// true across, false up and down.
     private var lockedAxis: Bool?
+    /// Where the crop and pointer were as ⇧ went down, so the locked drag
+    /// keeps to that line rather than the one the drag started on.
+    private var axisLockAnchor: (rect: CGRect, point: CGPoint)?
     /// The image's middle lines, while the crop sits snapped to them.
     private let guideLayer = CAShapeLayer()
 
@@ -479,6 +482,7 @@ final class CaptureViewerCropView: NSView {
         }
         let grabbed = freeDraws ? nil : underPointer
         lockedAxis = nil
+        axisLockAnchor = event.modifierFlags.contains(.shift) ? (cropRect, point) : nil
         if let grabbed {
             drag = .handle(grabbed, original: cropRect, startPoint: point)
             if grabbed == CaptureViewerCropHandle(x: 0, y: 0) {
@@ -504,21 +508,31 @@ final class CaptureViewerCropView: NSView {
         switch drag {
         case .handle(let handle, let original, let startPoint):
             if handle == CaptureViewerCropHandle(x: 0, y: 0) {
+                var base = original
                 var delta = CGPoint(x: point.x - startPoint.x, y: point.y - startPoint.y)
-                // ⇧: only the way it first went.
+                // ⇧: only the way it first went, from where it was as ⇧ went down.
                 if event.modifierFlags.contains(.shift) {
+                    if axisLockAnchor == nil {
+                        axisLockAnchor = (cropRect, point)
+                        lockedAxis = nil
+                    }
+                    if let anchor = axisLockAnchor {
+                        base = anchor.rect
+                        delta = CGPoint(x: point.x - anchor.point.x, y: point.y - anchor.point.y)
+                    }
                     (delta, lockedAxis) = CaptureViewerCropGeometry.axisLocked(delta, axis: lockedAxis, distance: Self.axisLockDistance)
                 } else {
+                    axisLockAnchor = nil
                     lockedAxis = nil
                 }
-                let moved = CaptureViewerCropGeometry.moved(original, by: CGPoint(x: delta.x / frame.width, y: delta.y / frame.height))
+                let moved = CaptureViewerCropGeometry.moved(base, by: CGPoint(x: delta.x / frame.width, y: delta.y / frame.height))
                 // Its middle lands on the image's middle when close (⌃: free).
                 // Along a locked way only, so ⇧ never shifts it sideways.
                 let snaps = !event.modifierFlags.contains(.control)
                 let snapped = CaptureViewerCropGeometry.snappedToMiddle(
                     moved,
                     reach: CGSize(width: Self.centerSnapReach / frame.width, height: Self.centerSnapReach / frame.height),
-                    axes: (snaps && lockedAxis != false, snaps && lockedAxis != true)
+                    axes: (snaps && (axisLockAnchor == nil || lockedAxis == true), snaps && (axisLockAnchor == nil || lockedAxis == false))
                 )
                 cropRect = snapped.rect
                 showGuides((snapped.x, snapped.y))
@@ -571,6 +585,7 @@ final class CaptureViewerCropView: NSView {
     override func mouseUp(with event: NSEvent) {
         showGuides((false, false))
         lockedAxis = nil
+        axisLockAnchor = nil
         if isFreeDrawing {
             isFreeDrawing = false
             isCommandHeld = event.modifierFlags.contains(.command) && isCommandHeld

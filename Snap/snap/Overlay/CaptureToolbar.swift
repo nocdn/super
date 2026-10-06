@@ -1156,6 +1156,8 @@ struct CaptureToolbarRecordLabel: View {
                     .transition(.captureViewerIconSwap)
             }
         }
+        // The whole key for both faces, so neither resizes the other mid-swap.
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .animation(.spring(duration: MotionSpec.videoPlaybackIcon, bounce: 0), value: model.isOn)
     }
 }

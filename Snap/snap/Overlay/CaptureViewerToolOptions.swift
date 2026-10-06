@@ -1448,6 +1448,9 @@ struct CaptureViewerSaveLabel: View {
         Text(model.text)
             .font(.system(size: NSFont.systemFontSize))
             .contentTransition(.numericText())
+            // Centred inside the animation, so the word glides to its new
+            // width as its letters roll, rather than jumping first.
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .animation(.snappy(duration: 0.3), value: model.text)
     }
 }
@@ -1469,6 +1472,9 @@ struct CaptureViewerCopyLabel: View {
             }
         }
         .font(.system(size: 11, weight: .medium))
+        // One box for both (the copy icon is the bigger), so nothing
+        // resizes mid-swap and both grow and shrink about the same middle.
+        .frame(width: 16, height: 16)
         .animation(.spring(duration: MotionSpec.videoPlaybackIcon, bounce: 0), value: model.isOn)
     }
 }

@@ -1365,7 +1365,7 @@ private final class CaptureViewerContentView: NSView {
         var title: String {
             switch self {
             case .idle: return "Save"
-            case .saving: return "Saving…"
+            case .saving: return "Saving"
             case .saved: return "Saved"
             }
         }
@@ -2307,7 +2307,7 @@ private final class CaptureViewerContentView: NSView {
     }
 
     /// ⌘S or the Save button: saves the capture with its edits and any new
-    /// name typed into the title, showing Saving… then Saved, or explains
+    /// name typed into the title, showing Saving then Saved, or explains
     /// what went wrong. A capture not saved yet goes to Downloads; a saved
     /// one is updated where it is. A photo is saved cropped with its markup
     /// drawn in, which stays editable (the next save draws it afresh).
@@ -2387,7 +2387,7 @@ private final class CaptureViewerContentView: NSView {
                 self.videoEditor?.fileDidMove(to: saved)
                 self.titlebarDragView.clearPendingTitle(ifEqualTo: stem)
                 self.onFileChange?(saved)
-                // "Saving…" stays long enough to read before "Saved".
+                // "Saving" stays long enough to read before "Saved".
                 let wait = Self.minimumSavingTime - Date().timeIntervalSince(startedSaving)
                 if wait > 0 {
                     try? await Task.sleep(for: .seconds(wait))
