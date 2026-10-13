@@ -69,7 +69,7 @@ enum WindowConfiguration {
         window.isReleasedWhenClosed = false
         window.hidesOnDeactivate = false
         window.animationBehavior = policy.animationBehavior
-        window.sharingType = policy.sharingType
+        CaptureExclusionRegistry.shared.applySharingType(policy.sharingType, to: window)
         if let captureRole {
             CaptureExclusionRegistry.shared.register(window, role: captureRole)
         }

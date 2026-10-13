@@ -18,6 +18,7 @@ final class MotionSettings: ObservableObject {
     private static let slowAnimationsDefaultsKey = "snap.debug.slowAnimations"
     private static let previewCaptureDefaultsKey = "snap.debug.show-previews-in-future-captures"
     private static let hidePreviewShadowDefaultsKey = "snap.debug.hide-preview-shadow"
+    private static let meetingCapturesDefaultsKey = "snap.debug.show-app-in-meeting-captures"
 
     @Published var isDebugModeEnabled: Bool {
         didSet {
@@ -47,8 +48,21 @@ final class MotionSettings: ObservableObject {
         }
     }
 
+    @Published var showAppInMeetingCaptures: Bool {
+        didSet {
+            defaults.set(showAppInMeetingCaptures, forKey: Self.meetingCapturesDefaultsKey)
+            CaptureExclusionRegistry.shared.capturePreferencesDidChange()
+        }
+    }
+
     var capturesPreviewVisuals: Bool {
         isDebugModeEnabled && showPreviewsInFutureCaptures
+    }
+
+    /// Lets other apps' screen sharing see Snap's overlays. Snap's own
+    /// captures still leave them out by window ID.
+    var exposesWindowsToScreenSharing: Bool {
+        isDebugModeEnabled && showAppInMeetingCaptures
     }
 
     var hidesPreviewShadows: Bool {
@@ -68,6 +82,7 @@ final class MotionSettings: ObservableObject {
         slowAnimationsEnabled = legacyDebugMode
         showPreviewsInFutureCaptures = defaults.bool(forKey: Self.previewCaptureDefaultsKey)
         hidePreviewShadow = defaults.bool(forKey: Self.hidePreviewShadowDefaultsKey)
+        showAppInMeetingCaptures = defaults.bool(forKey: Self.meetingCapturesDefaultsKey)
         if !hadStoredDebugMode, hadLegacyDebugMode {
             defaults.set(isDebugModeEnabled, forKey: Self.debugModeDefaultsKey)
         }

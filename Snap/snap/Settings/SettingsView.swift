@@ -119,6 +119,12 @@ private struct GeneralSettingsView: View {
                         title: "Hide preview shadow",
                         subtitle: "Removes shadows from previews while they animate and after they settle."
                     )
+
+                    SwitchSettingRow(
+                        isOn: $motionSettings.showAppInMeetingCaptures,
+                        title: "Show app in meeting captures",
+                        subtitle: "Lets screen sharing in apps like Google Meet show Snap's overlays, animations, and previews."
+                    )
                 }
                 .padding(.leading, 16)
             }

@@ -3545,7 +3545,7 @@ private final class ScreenshotThumbnailInteractionWindow: NSPanel, NSPopoverDele
         if let popoverWindow = view.window {
             // Above the previews, and kept out of captures as they are.
             popoverWindow.level = level
-            popoverWindow.sharingType = .none
+            CaptureExclusionRegistry.shared.applySharingType(.none, to: popoverWindow)
         }
         NSApp.activate(ignoringOtherApps: true)
         focusRename()

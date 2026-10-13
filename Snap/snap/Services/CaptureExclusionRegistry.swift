@@ -17,6 +17,8 @@ final class CaptureExclusionRegistry {
 
     private let windows = NSHashTable<NSWindow>.weakObjects()
     private let previewVisualWindows = NSHashTable<NSWindow>.weakObjects()
+    /// Windows that asked for `.none`; debug settings may still expose them.
+    private let screenSharingHiddenWindows = NSHashTable<NSWindow>.weakObjects()
 
     private init() {}
 
@@ -27,14 +29,24 @@ final class CaptureExclusionRegistry {
         windows.add(window)
         if role == .previewVisual {
             previewVisualWindows.add(window)
+            screenSharingHiddenWindows.add(window)
             updateSharingType(for: window)
         }
         guard isNewWindow || isNewPreviewVisual else { return }
         notifyCaptureExclusionsChanged(for: window)
     }
 
+    func applySharingType(_ sharingType: NSWindow.SharingType, to window: NSWindow) {
+        if sharingType == .none {
+            screenSharingHiddenWindows.add(window)
+        } else {
+            screenSharingHiddenWindows.remove(window)
+        }
+        updateSharingType(for: window)
+    }
+
     func capturePreferencesDidChange() {
-        previewVisualWindows.allObjects.forEach(updateSharingType)
+        screenSharingHiddenWindows.allObjects.forEach(updateSharingType)
         RegionRecorder.shared.captureExclusionsDidChange()
     }
 
@@ -63,9 +75,14 @@ final class CaptureExclusionRegistry {
     }
 
     private func updateSharingType(for window: NSWindow) {
-        window.sharingType = MotionSettings.shared.capturesPreviewVisuals
-            ? .readOnly
-            : .none
+        guard screenSharingHiddenWindows.contains(window) else {
+            window.sharingType = .readOnly
+            return
+        }
+        let settings = MotionSettings.shared
+        let isExposed = settings.exposesWindowsToScreenSharing
+            || (settings.capturesPreviewVisuals && previewVisualWindows.contains(window))
+        window.sharingType = isExposed ? .readOnly : .none
     }
 
     private func notifyCaptureExclusionsChanged(for window: NSWindow) {
