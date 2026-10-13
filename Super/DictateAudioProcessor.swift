@@ -569,7 +569,7 @@ nonisolated final class DictateAudioAccumulator: @unchecked Sendable {
     /// duration cap or a capture-storage failure. The sticky properties expose
     /// which event occurred.
     @discardableResult
-    func append(from buffer: AVAudioPCMBuffer) -> Bool {
+    func append(from buffer: AVAudioPCMBuffer, onAcceptedBuffer: () -> Void = {}) -> Bool {
         guard buffer.format.commonFormat == .pcmFormatFloat32,
               buffer.format.channelCount > 0,
               buffer.frameLength > 0,
@@ -636,6 +636,10 @@ nonisolated final class DictateAudioAccumulator: @unchecked Sendable {
             }
             condition.unlock()
         }
+
+        // Delivery to streaming providers is part of the accepted callback.
+        // seal() waits for it and prevents any later buffer from reaching them.
+        onAcceptedBuffer()
 
         let channelCount = Int(buffer.format.channelCount)
         let stride = buffer.format.isInterleaved

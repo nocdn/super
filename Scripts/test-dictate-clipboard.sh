@@ -35,4 +35,4 @@ xcrun swiftc \
   -o "${OUTPUT}"
 
 codesign --force --sign - "${OUTPUT}"
-"${OUTPUT}"
+"${OUTPUT}" "$@"

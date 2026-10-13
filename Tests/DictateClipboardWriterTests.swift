@@ -12,6 +12,10 @@ private enum DictateTextInserterTests {
         if DictateClipboardHelperRunner.shouldRun {
             exit(Int32(DictateClipboardHelperRunner.runFromStandardInput()))
         }
+        if CommandLine.arguments.contains("--benchmark") {
+            try await benchmarkInsertion()
+            return
+        }
         try flavorPolicyDistinguishesAuthoritativeAndSystemTranslatedData()
         semanticKeyResolverChoosesTheMatchingCandidate()
         pasteTargetDecisionRequiresEditableFocus()
@@ -22,6 +26,7 @@ private enum DictateTextInserterTests {
         accessibilityWarmGateCoversOneAppPerMinute()
         try await modifierWaitIsBounded()
         accessibilityElementConversionChecksTypeIDs()
+        batchedAccessibilityValuesPreservePartialResults()
         manualAccessibilityOnlyEnablesSupportedDisabledApplications()
         keyboardFocusTakesPrecedenceOverFrontmostApplication()
         clipboardLimitsBoundSnapshotAndWireAmplification()
@@ -40,8 +45,10 @@ private enum DictateTextInserterTests {
         try await snapshotWorkerSerializesHelperInvocations()
         try await structuredPreReadyRestoreFailureIsRetryable()
         try await preparationPrefetchesAndInsertionReusesSnapshot()
+        try await repeatedPreparationReusesTheUnchangedClipboard()
         try await insertionOwnsTransactionDuringCapture()
         try await discardedPreparationCancelsWithoutBlockingInsertion()
+        try await changedClipboardCancelsStaleInFlightPreparation()
         try await prepareSkipsWhileRestoreTransactionIsActive()
         try await keepModePreservesBeforeWritingAnOrdinaryString()
         try await externalCopyDuringTargetPreparationIsNotOverwritten()
@@ -71,6 +78,44 @@ private enum DictateTextInserterTests {
         try await terminationFlushesPendingRestoration()
         try await stalePreparedSnapshotIsRecapturedAfterClipboardChange()
         print("Dictate text inserter tests passed")
+    }
+
+    @MainActor
+    private static func benchmarkInsertion() async throws {
+        guard let executable = Bundle.main.executableURL else { throw FixtureError() }
+        print("Isolated paste-dispatch benchmark: private pasteboards, real preservation helper, stub paste target, no keyboard events")
+        for mode in ["cold", "prefetch-at-release-10ms-transcription", "prefetch-while-recording"] {
+            var timings: [Double] = []
+            for _ in 0..<15 {
+                let pasteboard = makePasteboard()
+                defer { pasteboard.releaseGlobally() }
+                writeString("Preserve this original clipboard", to: pasteboard)
+                let worker = DictatePasteboardSnapshotWorker(
+                    pasteboardName: pasteboard.name.rawValue,
+                    executableURL: executable
+                )
+                let inserter = makeInserter(pasteboard: pasteboard, snapshotWorker: worker)
+                let preparation: Task<Void, Never>?
+                if mode == "prefetch-while-recording" {
+                    await inserter.prepare()
+                    preparation = nil
+                } else if mode == "prefetch-at-release-10ms-transcription" {
+                    preparation = Task { await inserter.prepare() }
+                    try await sleep(.milliseconds(10))
+                } else {
+                    preparation = nil
+                }
+                let start = ContinuousClock.now
+                var dispatched: ContinuousClock.Instant?
+                _ = try await inserter.insert("Benchmark transcript", keepInClipboard: true,
+                    onPasteDispatched: { dispatched = ContinuousClock.now })
+                guard let dispatched else { throw FixtureError() }
+                timings.append((dispatched - start) / .milliseconds(1))
+                await preparation?.value
+            }
+            timings.sort()
+            print("\(mode): median=\(String(format: "%.2f", timings[timings.count / 2]))ms p90=\(String(format: "%.2f", timings[Int(Double(timings.count - 1) * 0.9)]))ms n=\(timings.count)")
+        }
     }
 
     private static func flavorPolicyDistinguishesAuthoritativeAndSystemTranslatedData() throws {
@@ -360,6 +405,29 @@ private enum DictateTextInserterTests {
         precondition(DictateAXElementResolver.checkedElement(from: notAnElement) == nil)
         let systemWide = AXUIElementCreateSystemWide()
         precondition(DictateAXElementResolver.checkedElement(from: systemWide) != nil)
+    }
+
+    private static func batchedAccessibilityValuesPreservePartialResults() {
+        var range = CFRange(location: 3, length: 2)
+        let rangeValue = AXValueCreate(.cfRange, &range)!
+        let complete = DictateAXTextAttributes(values: ["hello", rangeValue, "AXTextArea", NSNull()])
+        precondition(complete.value == "hello" && complete.role == "AXTextArea")
+        precondition(complete.selectedRange?.location == 3 && complete.selectedRange?.length == 2)
+        precondition(complete.subrole == nil)
+
+        var error = AXError.attributeUnsupported
+        let errorValue = AXValueCreate(.axError, &error)!
+        let partial = DictateAXTextAttributes(values: [errorValue, rangeValue, "AXTextField", "AXSearchField"])
+        precondition(partial.value == nil && partial.selectedRange?.location == 3)
+        precondition(partial.role == "AXTextField" && partial.subrole == "AXSearchField")
+        let missingRange = DictateAXTextAttributes(values: ["hello", errorValue])
+        precondition(missingRange.value == "hello" && missingRange.selectedRange == nil)
+        let malformed = DictateAXTextAttributes(values: [NSNumber(value: 3), "not a range", NSNull()])
+        precondition(malformed.value == nil && malformed.selectedRange == nil && malformed.role == nil)
+        let oversized = DictateAXTextAttributes(values: [String(repeating: "x", count: 1_000_001)])
+        precondition(oversized.value == nil)
+        let empty = DictateAXTextAttributes(values: [])
+        precondition(empty.value == nil && empty.selectedRange == nil)
     }
 
     private static func manualAccessibilityOnlyEnablesSupportedDisabledApplications() {
@@ -899,6 +967,28 @@ private enum DictateTextInserterTests {
     }
 
     @MainActor
+    private static func repeatedPreparationReusesTheUnchangedClipboard() async throws {
+        let pasteboard = makePasteboard()
+        defer { pasteboard.releaseGlobally() }
+        writeString("original", to: pasteboard)
+        let worker = GatedCaptureWorker()
+        let inserter = makeInserter(pasteboard: pasteboard, snapshotWorker: worker)
+        let first = Task { await inserter.prepare() }
+        try await waitForCaptureCalls(1, from: worker)
+        let second = Task { await inserter.prepare() }
+        try await sleep(.milliseconds(20))
+        let inFlightCount = await worker.captureCallCount()
+        precondition(inFlightCount == 1, "Concurrent preparation must share the existing capture")
+        await worker.release(with: stringSnapshot("original"))
+        await first.value
+        await second.value
+        await inserter.prepare()
+        _ = try await inserter.insert("transcript", keepInClipboard: true)
+        let finalCount = await worker.captureCallCount()
+        precondition(finalCount == 1, "A completed, unchanged snapshot must be reused")
+    }
+
+    @MainActor
     private static func insertionOwnsTransactionDuringCapture() async throws {
         let pasteboard = makePasteboard()
         defer { pasteboard.releaseGlobally() }
@@ -961,6 +1051,28 @@ private enum DictateTextInserterTests {
         let captureCount = await worker.captureCallCount()
         precondition(captureCount == 2)
         precondition(pasteboard.string(forType: .string) == "transcript")
+    }
+
+    @MainActor
+    private static func changedClipboardCancelsStaleInFlightPreparation() async throws {
+        let pasteboard = makePasteboard()
+        defer { pasteboard.releaseGlobally() }
+        writeString("original", to: pasteboard)
+        let worker = CancellableCaptureWorker(snapshotAfterCancellation: stringSnapshot("new clipboard"))
+        let coordinator = DictateClipboardMutationCoordinator()
+        let inserter = makeInserter(pasteboard: pasteboard, snapshotWorker: worker,
+            mutationCoordinator: coordinator)
+        let preparation = Task { await inserter.prepare() }
+        try await waitForCaptureCalls(1, from: worker)
+        writeString("new clipboard", to: pasteboard)
+        let start = ContinuousClock.now
+        _ = try await inserter.insert("transcript", keepInClipboard: true)
+        precondition(ContinuousClock.now - start < .seconds(1), "A stale promise must not delay insertion")
+        await preparation.value
+        let cancellations = await worker.cancellationCount()
+        let captures = await worker.captureCallCount()
+        precondition(cancellations == 1 && captures == 2)
+        precondition(!coordinator.isActive(for: pasteboard.name))
     }
 
     @MainActor

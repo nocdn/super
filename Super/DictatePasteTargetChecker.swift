@@ -362,10 +362,54 @@ extension DictatePasteTargetChecking {
     func noteRunVerdict(_ verdict: DictatePasteVerificationOutcome) {}
 }
 
+/// A single accessibility round trip reads a consistent text/cursor pair.
+/// Missing attributes remain nil; one unsupported field must not discard the rest.
+nonisolated struct DictateAXTextAttributes {
+    let value: String?
+    let selectedRange: CFRange?
+    let role: String?
+    let subrole: String?
+
+    init(values: [Any]) {
+        let text = values.first as? String
+        value = text.flatMap { $0.count <= 1_000_000 ? $0 : nil }
+        selectedRange = values.count > 1 ? Self.range(from: values[1]) : nil
+        role = values.count > 2 ? values[2] as? String : nil
+        subrole = values.count > 3 ? values[3] as? String : nil
+    }
+
+    static func read(from element: AXUIElement, includingRole: Bool) -> Self {
+        var attributes = [kAXValueAttribute, kAXSelectedTextRangeAttribute]
+        if includingRole { attributes += [kAXRoleAttribute, kAXSubroleAttribute] }
+        var result: CFArray?
+        let status = AXUIElementCopyMultipleAttributeValues(
+            element, attributes as CFArray, [], &result
+        )
+        if status == .success, let values = result as? [Any] {
+            return Self(values: values)
+        }
+        // Some accessibility bridges implement only individual reads. Keep
+        // that compatibility path, but don't multiply a messaging timeout.
+        guard status == .notImplemented else { return Self(values: []) }
+        return Self(values: attributes.map { attribute -> Any in
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
+                  let value else { return NSNull() }
+            return value
+        })
+    }
+
+    private static func range(from value: Any) -> CFRange? {
+        guard CFGetTypeID(value as CFTypeRef) == AXValueGetTypeID() else { return nil }
+        let axValue = unsafeBitCast(value as CFTypeRef, to: AXValue.self)
+        guard AXValueGetType(axValue) == .cfRange else { return nil }
+        var range = CFRange(location: 0, length: 0)
+        return AXValueGetValue(axValue, .cfRange, &range) ? range : nil
+    }
+}
+
 @MainActor
 final class DictateAccessibilityPasteTargetChecker: DictatePasteTargetChecking {
-    private static let maximumObservedValueCharacters = 1_000_000
-
     private struct Observation {
         let element: AXUIElement
         let value: String?
@@ -441,32 +485,38 @@ final class DictateAccessibilityPasteTargetChecker: DictatePasteTargetChecking {
             log("Dictate paste target unavailable; trusted=\(trusted); frontmostPID=\(frontmostPID); focusedElement=false")
             return false
         }
-        let role = stringAttribute(kAXRoleAttribute as CFString, from: focused)
-        let subrole = stringAttribute(kAXSubroleAttribute as CFString, from: focused)
-        let selectedTextIsSettable = isAttributeSettable(
-            kAXSelectedTextAttribute as CFString,
-            on: focused
+        let attributes = DictateAXTextAttributes.read(from: focused, includingRole: true)
+        let isTextEntry = DictatePasteTargetDecision.isViable(
+            accessibilityTrusted: trusted,
+            role: attributes.role,
+            subrole: attributes.subrole,
+            selectedTextIsSettable: false,
+            valueIsSettable: false
         )
-        let valueIsSettable = isAttributeSettable(
-            kAXValueAttribute as CFString,
-            on: focused
+        // Recognized text-entry roles already satisfy the existing policy.
+        // Only custom elements need the two additional mutability requests.
+        let selectedTextIsSettable = isTextEntry ? nil : isAttributeSettable(
+            kAXSelectedTextAttribute as CFString, on: focused
+        )
+        let valueIsSettable = isTextEntry ? nil : isAttributeSettable(
+            kAXValueAttribute as CFString, on: focused
         )
         let viable = DictatePasteTargetDecision.isViable(
             accessibilityTrusted: trusted,
-            role: role,
-            subrole: subrole,
-            selectedTextIsSettable: selectedTextIsSettable,
-            valueIsSettable: valueIsSettable
+            role: attributes.role,
+            subrole: attributes.subrole,
+            selectedTextIsSettable: selectedTextIsSettable ?? false,
+            valueIsSettable: valueIsSettable ?? false
         )
         var focusedPID: pid_t = 0
         AXUIElementGetPid(focused, &focusedPID)
-        log("Dictate paste target checked; frontmostPID=\(frontmostPID); focusedPID=\(focusedPID); role=\(role ?? "none"); subrole=\(subrole ?? "none"); selectedTextSettable=\(selectedTextIsSettable); valueSettable=\(valueIsSettable); viable=\(viable)")
+        log("Dictate paste target checked; frontmostPID=\(frontmostPID); focusedPID=\(focusedPID); role=\(attributes.role ?? "none"); subrole=\(attributes.subrole ?? "none"); selectedTextSettable=\(selectedTextIsSettable.map { String($0) } ?? "not-queried"); valueSettable=\(valueIsSettable.map { String($0) } ?? "not-queried"); viable=\(viable)")
         guard viable else { return false }
 
         observation = Observation(
             element: focused,
-            value: boundedValue(from: focused),
-            selectedRange: selectedTextRange(from: focused)
+            value: attributes.value,
+            selectedRange: attributes.selectedRange
         )
         return true
     }
@@ -482,14 +532,14 @@ final class DictateAccessibilityPasteTargetChecker: DictatePasteTargetChecking {
         }
 
         let targetMatches = CFEqual(focused, observation.element)
-        let currentValue = boundedValue(from: focused)
+        let attributes = DictateAXTextAttributes.read(from: focused, includingRole: false)
         let acceptance = DictatePasteEvidenceDecision.acceptance(
             targetMatches: targetMatches,
             pastedText: text,
             previousValue: observation.value,
-            currentValue: currentValue,
+            currentValue: attributes.value,
             previousSelectedRange: observation.selectedRange,
-            currentSelectedRange: selectedTextRange(from: focused)
+            currentSelectedRange: attributes.selectedRange
         )
         if acceptance == .accepted {
             unverifiedTracker.reset()
@@ -591,42 +641,4 @@ final class DictateAccessibilityPasteTargetChecker: DictatePasteTargetChecking {
         ) == .success && settable.boolValue
     }
 
-    private func stringAttribute(
-        _ attribute: CFString,
-        from element: AXUIElement
-    ) -> String? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-            element,
-            attribute,
-            &value
-        ) == .success else {
-            return nil
-        }
-        return value as? String
-    }
-
-    private func boundedValue(from element: AXUIElement) -> String? {
-        guard let value = stringAttribute(kAXValueAttribute as CFString, from: element),
-              value.count <= Self.maximumObservedValueCharacters else {
-            return nil
-        }
-        return value
-    }
-
-    private func selectedTextRange(from element: AXUIElement) -> CFRange? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-            element,
-            kAXSelectedTextRangeAttribute as CFString,
-            &value
-        ) == .success, let value,
-              CFGetTypeID(value) == AXValueGetTypeID() else {
-            return nil
-        }
-        let rangeValue = unsafeBitCast(value, to: AXValue.self)
-        guard AXValueGetType(rangeValue) == .cfRange else { return nil }
-        var range = CFRange(location: 0, length: 0)
-        return AXValueGetValue(rangeValue, .cfRange, &range) ? range : nil
-    }
 }

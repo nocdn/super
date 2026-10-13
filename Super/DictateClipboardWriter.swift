@@ -251,9 +251,16 @@ final class DictateTextInserter {
     }
 
     /// Best-effort preparation only holds the mutation transaction while the clipboard
-    /// is captured. The completed snapshot can then wait for the network request
+    /// is captured. The completed snapshot can then wait for transcription
     /// without blocking other clipboard features.
-    func prepare() async {        discardPreparedSnapshot()
+    func prepare() async {
+        if preparedClipboard?.changeCount == pasteboard.changeCount { return }
+        if let capture = inFlightPreparedCapture,
+           capture.changeCount == pasteboard.changeCount {
+            await cachePreparedCapture(capture)
+            return
+        }
+        discardPreparedSnapshot()
         await pasteTargetChecker.prepareAccessibility()
         guard !Task.isCancelled,
               let transaction = mutationCoordinator.beginIfAvailable(
@@ -675,6 +682,10 @@ final class DictateTextInserter {
     private func finishInFlightPreparationIfNeeded() async {
         guard let capture = inFlightPreparedCapture,
               capture.speculativeTransaction != nil else { return }
+        guard capture.changeCount == pasteboard.changeCount else {
+            discardPreparedSnapshot()
+            return
+        }
         await cachePreparedCapture(capture)
     }
 

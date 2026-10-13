@@ -23,6 +23,7 @@ final class DictateController {
     private var lastConnectionWarmup: (provider: DictateProvider, startedAt: CFTimeInterval)?
     private var accessibilityWarmupTask: Task<Void, Never>?
     private var clipboardPreparationTask: Task<Void, Never>?
+    private var clipboardPreparationID: UUID?
     private var assemblyAILiveUpload: DictateAssemblyAILiveUpload?
     /// Cartesia or Microsoft MAI realtime socket for the current hold.
     private var realtimeStream: DictateRealtimeStream?
@@ -174,6 +175,7 @@ final class DictateController {
         }
         warmTranscriptionConnection()
         warmPasteTargetAccessibility()
+        prepareClipboardForRecording(holdID: holdID)
         startScreenContextCaptureIfNeeded()
         Self.ensureS1MiniIfNeeded()
         ensureLocalTranscriptionIfNeeded(holdID: holdID)
@@ -231,7 +233,7 @@ final class DictateController {
                 } else {
                     tapHook = nil
                 }
-                let capture = try audioCapture.start(tapHook: tapHook)
+                let capture = try await audioCapture.start(tapHook: tapHook)
                 guard activeHoldID == holdID else {
                     liveUpload?.cancel()
                     realtime?.cancel()
@@ -260,6 +262,11 @@ final class DictateController {
                 }
                 SuperLog.info("Dictate microphone capture started")
                 guard holdMonitor.reconcilePhysicalState() else { return }
+            } catch is CancellationError {
+                liveUpload?.cancel()
+                realtime?.cancel()
+                appleSpeech?.cancel()
+                return
             } catch {
                 liveUpload?.cancel()
                 realtime?.cancel()
@@ -461,7 +468,11 @@ final class DictateController {
     }
 
     private func finishCurrentHold() {
-        defer { endLocalTranscriptionRecording() }
+        let processingStartedAt = CACurrentMediaTime()
+        defer {
+            endLocalTranscriptionRecording()
+            if transcriptionID == nil { discardClipboardPreparation() }
+        }
         guard activeHoldID != nil
                 || capturingHoldID != nil
                 || startTask != nil
@@ -568,6 +579,7 @@ final class DictateController {
             )
         }
         startTranscription(
+            processingStartedAt: processingStartedAt,
             recording: recording,
             configuration: configuration,
             keepInClipboard: keepInClipboard,
@@ -620,6 +632,7 @@ final class DictateController {
     }
 
     private func startTranscription(
+        processingStartedAt: TimeInterval,
         recording: DictateAudioAccumulator.SealedCapture,
         configuration: DictateProviderConfiguration,
         keepInClipboard: Bool,
@@ -629,7 +642,6 @@ final class DictateController {
         appleSpeechStream: DictateAppleSpeechStream? = nil,
         screenContext: Task<DictateScreenContext.Snapshot?, Never>? = nil
     ) {
-        let processingStartedAt = CACurrentMediaTime()
         let operationID = UUID()
         transcriptionID = operationID
         refreshMonitor()
@@ -1310,13 +1322,31 @@ final class DictateController {
         }
     }
 
+    /// Capture promised clipboard flavours while the user speaks. Insertion
+    /// rechecks changeCount and recaptures if a copy happened during the hold.
+    private func prepareClipboardForRecording(holdID: UUID) {
+        guard activeHoldID == holdID else { return }
+        discardClipboardPreparation()
+        startClipboardPreparation()
+    }
+
     private func prepareClipboardForTranscription(operationID: UUID) {
-        guard transcriptionID == operationID else { return }
-        clipboardPreparationTask?.cancel()
+        guard transcriptionID == operationID, clipboardPreparationTask == nil else { return }
+        // A completed capture is reused immediately. If the clipboard was
+        // busy at key-down, retry now while the transcription is running.
+        startClipboardPreparation()
+    }
+
+    private func startClipboardPreparation() {
+        let preparationID = UUID()
+        clipboardPreparationID = preparationID
         clipboardPreparationTask = Task { @MainActor [weak self] in
             guard let self, !Task.isCancelled,
-                  transcriptionID == operationID else { return }
+                  clipboardPreparationID == preparationID else { return }
             await textInserter.prepare()
+            guard clipboardPreparationID == preparationID else { return }
+            clipboardPreparationTask = nil
+            clipboardPreparationID = nil
         }
     }
 
@@ -1342,6 +1372,9 @@ final class DictateController {
                 onPasteDispatched: { [weak self] in
                     guard let self,
                           transcriptionID == operationID else { return }
+                    metrics.notePasteDispatched(
+                        at: CACurrentMediaTime(), insertionStartedAt: insertionStartedAt
+                    )
                     pillPresenter.dismiss()
                 }
             )
@@ -1452,9 +1485,7 @@ final class DictateController {
         guard transcriptionID == operationID else { return }
         transcriptionID = nil
         transcriptionTask = nil
-        clipboardPreparationTask?.cancel()
-        clipboardPreparationTask = nil
-        textInserter.discardPreparedSnapshot()
+        discardClipboardPreparation()
         refreshMonitor()
     }
 
@@ -1466,10 +1497,15 @@ final class DictateController {
         connectionWarmupTask?.cancel()
         connectionWarmupTask = nil
         lastConnectionWarmup = nil
+        discardClipboardPreparation()
+        refreshMonitor()
+    }
+
+    private func discardClipboardPreparation() {
+        clipboardPreparationID = nil
         clipboardPreparationTask?.cancel()
         clipboardPreparationTask = nil
         textInserter.discardPreparedSnapshot()
-        refreshMonitor()
     }
 
     private var isProcessingTranscription: Bool {
@@ -1494,6 +1530,10 @@ final class DictateController {
             ?? "unavailable"
         let insertionMilliseconds = metrics.insertionDuration.map(millisecondsDescription)
             ?? "unavailable"
+        let pasteDispatchMilliseconds = metrics.pasteDispatchDuration.map(millisecondsDescription)
+            ?? "unavailable"
+        let releaseToPasteMilliseconds = metrics.releaseToPasteDuration.map(millisecondsDescription)
+            ?? "unavailable"
         let endToEndMilliseconds = metrics.endToEndDuration.map(millisecondsDescription)
             ?? "unavailable"
         let providerRequestRTF = realTimeFactorDescription(
@@ -1508,7 +1548,7 @@ final class DictateController {
             elapsedDuration: metrics.endToEndDuration,
             audioDuration: metrics.originalDuration
         )
-        return "provider=\(configuration.provider.rawValue); model=\(logValue(configuration.modelID)); originalDurationSeconds=\(durationDescription(metrics.originalDuration)); trimmedDurationSeconds=\(trimmedDuration); encodedByteCount=\(encodedByteCount); transcriptCharacterCount=\(transcriptCharacterCount); prepareMilliseconds=\(millisecondsDescription(metrics.prepareDuration)); preparationRTF=\(preparationRTF); networkMilliseconds=\(millisecondsDescription(metrics.networkDuration)); providerRequestRTF=\(providerRequestRTF); processingMilliseconds=\(millisecondsDescription(metrics.processingDuration)); insertionMilliseconds=\(insertionMilliseconds); endToEndMilliseconds=\(endToEndMilliseconds); endToEndRTF=\(endToEndRTF)"
+        return "provider=\(configuration.provider.rawValue); model=\(logValue(configuration.modelID)); originalDurationSeconds=\(durationDescription(metrics.originalDuration)); trimmedDurationSeconds=\(trimmedDuration); encodedByteCount=\(encodedByteCount); transcriptCharacterCount=\(transcriptCharacterCount); prepareMilliseconds=\(millisecondsDescription(metrics.prepareDuration)); preparationRTF=\(preparationRTF); networkMilliseconds=\(millisecondsDescription(metrics.networkDuration)); providerRequestRTF=\(providerRequestRTF); processingMilliseconds=\(millisecondsDescription(metrics.processingDuration)); pasteDispatchMilliseconds=\(pasteDispatchMilliseconds); releaseToPasteMilliseconds=\(releaseToPasteMilliseconds); insertionMilliseconds=\(insertionMilliseconds); endToEndMilliseconds=\(endToEndMilliseconds); endToEndRTF=\(endToEndRTF)"
     }
 
     private static func durationDescription(_ duration: TimeInterval) -> String {
@@ -1571,9 +1611,16 @@ private nonisolated struct DictateTranscriptionMetrics: Sendable {
     let processingStartedAt: TimeInterval
     private(set) var insertionDuration: TimeInterval? = nil
     private(set) var endToEndDuration: TimeInterval? = nil
+    private(set) var pasteDispatchDuration: TimeInterval? = nil
+    private(set) var releaseToPasteDuration: TimeInterval? = nil
 
     var processingDuration: TimeInterval {
         prepareDuration + networkDuration
+    }
+
+    mutating func notePasteDispatched(at dispatchedAt: TimeInterval, insertionStartedAt: TimeInterval) {
+        pasteDispatchDuration = max(0, dispatchedAt - insertionStartedAt)
+        releaseToPasteDuration = max(0, dispatchedAt - processingStartedAt)
     }
 
     mutating func complete(
@@ -1769,6 +1816,7 @@ private final class TemporaryMicrophoneCaptureController {
     private var levelSource: DictateAudioLevelSource?
     private var accumulator: DictateAudioAccumulator?
     private var configurationObserver: NSObjectProtocol?
+    private var hardwareShutdown: Task<Void, Never>?
 
     var isCapturing: Bool { engine?.isRunning == true }
 
@@ -1777,8 +1825,13 @@ private final class TemporaryMicrophoneCaptureController {
     /// Sendable session weakly.
     func start(
         tapHook: ((AVAudioPCMBuffer) -> Void)? = nil
-    ) throws -> CaptureSession {
+    ) async throws -> CaptureSession {
         stopAndDiscard()
+        // A rapid new hold waits for the previous engine to finish closing.
+        // This wait happens at startup, never before the finished audio transcribes.
+        await hardwareShutdown?.value
+        try Task.checkCancellation()
+        hardwareShutdown = nil
 
         let engine = AVAudioEngine()
         let inputNode = engine.inputNode
@@ -1825,9 +1878,10 @@ private final class TemporaryMicrophoneCaptureController {
             bufferSize: 1_024,
             format: format
         ) { buffer, _ in
-            levelSource.update(from: buffer)
-            tapHook?(buffer)
-            if accumulator.append(from: buffer) {
+            if accumulator.append(from: buffer, onAcceptedBuffer: {
+                levelSource.update(from: buffer)
+                tapHook?(buffer)
+            }) {
                 let terminalError: DictateAudioCaptureError = accumulator.hasCaptureError
                     ? .captureStorageFailed
                     : .durationLimitReached
@@ -1857,15 +1911,15 @@ private final class TemporaryMicrophoneCaptureController {
     }
 
     func stopAndTakeRecording() -> DictateAudioAccumulator.SealedCapture? {
-        stopHardwareCapture()
         let recording = accumulator?.seal()
+        stopHardwareCapture()
         clearCaptureReferences()
         return recording
     }
 
     func stopAndDiscard() {
-        stopHardwareCapture()
         let discardedRecording = accumulator?.seal()
+        stopHardwareCapture()
         clearCaptureReferences()
         if let discardedRecording {
             Task.detached(priority: .utility) {
@@ -1878,12 +1932,12 @@ private final class TemporaryMicrophoneCaptureController {
         if let configurationObserver {
             NotificationCenter.default.removeObserver(configurationObserver)
         }
-        if let inputNode {
-            inputNode.removeTap(onBus: 0)
-        }
-        engine?.stop()
-        engine?.reset()
         levelSource?.markCaptureStopped()
+        guard let engine else { return }
+        let shutdown = DictateMicrophoneHardwareShutdown(engine: engine, inputNode: inputNode)
+        hardwareShutdown = Task.detached(priority: .userInitiated) {
+            shutdown.run()
+        }
     }
 
     private func clearCaptureReferences() {
@@ -1892,6 +1946,24 @@ private final class TemporaryMicrophoneCaptureController {
         engine = nil
         levelSource = nil
         accumulator = nil
+    }
+}
+
+/// After sealing, ownership of the old engine moves to this worker. No
+/// actor or future recording touches it while hardware shutdown runs.
+nonisolated private final class DictateMicrophoneHardwareShutdown: @unchecked Sendable {
+    private let engine: AVAudioEngine
+    private let inputNode: AVAudioInputNode?
+
+    init(engine: AVAudioEngine, inputNode: AVAudioInputNode?) {
+        self.engine = engine
+        self.inputNode = inputNode
+    }
+
+    func run() {
+        inputNode?.removeTap(onBus: 0)
+        engine.stop()
+        engine.reset()
     }
 }
 

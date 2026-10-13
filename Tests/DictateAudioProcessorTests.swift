@@ -7,6 +7,7 @@ private enum DictateAudioProcessorTests {
     static func main() async throws {
         accumulatorDownmixesAndCapsCapture()
         sealSnapshotsLimitReachedAfterWaitingForAppend()
+        sealWaitsForAcceptedBufferDeliveryAndStopsLaterDelivery()
         chunkRolloverUsesSpareAndRefillsOffCallback()
         try sparePoolExhaustionFailsClosed()
         try sealedCaptureTransfersAudioOnlyOnce()
@@ -160,6 +161,44 @@ private enum DictateAudioProcessorTests {
         precondition(capture.captureIsComplete)
         precondition(!capture.hasCaptureError)
         precondition(finishOffMainThread(capture).samples.count == frameCount)
+    }
+
+    private static func sealWaitsForAcceptedBufferDeliveryAndStopsLaterDelivery() {
+        let hookStarted = DispatchSemaphore(value: 0)
+        let finishHook = DispatchSemaphore(value: 0)
+        let sealWaiting = DispatchSemaphore(value: 0)
+        let appendFinished = DispatchSemaphore(value: 0)
+        let sealFinished = DispatchSemaphore(value: 0)
+        let delivered = LockedValue<Bool>()
+        let captured = LockedValue<DictateAudioAccumulator.SealedCapture>()
+        let accumulator = DictateAudioAccumulator(sampleRate: 16_000,
+            testingHooks: .init(sealWillWaitForActiveAppends: { sealWaiting.signal() }))
+        let buffer = makeMonoBuffer(frameCount: 64, sampleRate: 16_000, value: 0.25)
+        DispatchQueue.global(qos: .userInitiated).async {
+            accumulator.append(from: buffer, onAcceptedBuffer: {
+                hookStarted.signal()
+                wait(finishHook, message: "accepted buffer delivery was not released")
+                delivered.store(true)
+            })
+            appendFinished.signal()
+        }
+        wait(hookStarted, message: "accepted buffer delivery did not start")
+        DispatchQueue.global(qos: .userInitiated).async {
+            captured.store(accumulator.seal())
+            sealFinished.signal()
+        }
+        wait(sealWaiting, message: "seal must wait for the last streaming buffer")
+        precondition(delivered.load() == nil)
+        finishHook.signal()
+        wait(appendFinished, message: "accepted buffer did not finish")
+        wait(sealFinished, message: "seal did not finish")
+        precondition(delivered.load() == true)
+        guard let capture = captured.load() else { preconditionFailure("Missing sealed capture") }
+        precondition(capture.sampleCount == 64 && capture.captureIsComplete)
+        accumulator.append(from: buffer, onAcceptedBuffer: {
+            preconditionFailure("A buffer after seal must not reach a streaming provider")
+        })
+        precondition(finishOffMainThread(capture).samples == [Float](repeating: 0.25, count: 64))
     }
 
     private static func chunkRolloverUsesSpareAndRefillsOffCallback() {
