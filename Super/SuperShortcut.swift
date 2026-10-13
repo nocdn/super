@@ -15,6 +15,7 @@ nonisolated enum SuperShortcutAction: String, CaseIterable, Identifiable, Sendab
     case toggleMaxFanSpeed
     case toggleLowerFanSpeed
     case pastePlainText
+    case showAgentQuotaUsage
 
     var id: String { rawValue }
 
@@ -34,6 +35,8 @@ nonisolated enum SuperShortcutAction: String, CaseIterable, Identifiable, Sendab
             return "Lower fan speed"
         case .pastePlainText:
             return "Paste as plain text"
+        case .showAgentQuotaUsage:
+            return "Agent Quota Usage"
         }
     }
 
@@ -53,6 +56,8 @@ nonisolated enum SuperShortcutAction: String, CaseIterable, Identifiable, Sendab
             return "Keyboard shortcut to run fans at a quieter fixed speed or restore automatic control."
         case .pastePlainText:
             return "Keyboard shortcut to paste the clipboard as plain text."
+        case .showAgentQuotaUsage:
+            return "Keyboard shortcut to open the quota popover with fresh numbers."
         }
     }
 
@@ -65,6 +70,7 @@ nonisolated enum SuperShortcutAction: String, CaseIterable, Identifiable, Sendab
         case .pastePlainText: return 4
         case .toggleMaxFanSpeed: return 5
         case .toggleLowerFanSpeed: return 7
+        case .showAgentQuotaUsage: return 9
         }
     }
 }
@@ -99,6 +105,11 @@ extension SuperShortcut {
         keyCode: UInt32(kVK_ANSI_F),
         modifiers: [.command, .option],
         keyLabel: "F"
+    )
+    static let defaultAgentQuotaUsage = SuperShortcut(
+        keyCode: UInt32(kVK_ANSI_A),
+        modifiers: .option,
+        keyLabel: "A"
     )
     static let defaultLowerFanSpeed = SuperShortcut(
         keyCode: UInt32(kVK_ANSI_F),

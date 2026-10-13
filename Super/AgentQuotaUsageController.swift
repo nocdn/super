@@ -1,0 +1,672 @@
+import AppKit
+import Combine
+import SwiftUI
+
+/// Agent Quota Usage: a gauge in the menu bar whose popover shows how much of
+/// the Codex and Claude Code rate limits is left. Refreshes every two minutes
+/// in the background and again whenever the popover opens, as long as each
+/// service's own rate limit allows it.
+@MainActor
+final class AgentQuotaUsageController: NSObject, ObservableObject, NSPopoverDelegate {
+    static let shared = AgentQuotaUsageController()
+
+    struct ProviderState: Equatable {
+        var usage: AgentQuotaUsage?
+        var updatedAt: Date?
+        var error: AgentQuotaError?
+        /// Set while the service has rate-limited us; no requests go out before it.
+        var retryAt: Date?
+    }
+
+    @Published private(set) var states: [AgentQuotaProvider: ProviderState] = [:]
+    @Published private(set) var isRefreshing = false
+    /// Drives the refresh button's spinner: a refresh someone can see, or a
+    /// stand-in spin for a press that had to be queued behind the rate limits.
+    @Published private(set) var isSpinning = false
+    @Published private(set) var lastUpdated: Date?
+
+    private static let refreshInterval: TimeInterval = 2 * 60
+    private static let symbolName = "gauge.with.dots.needle.33percent"
+    /// Used when a 429 does not say how long to wait.
+    private static let defaultRateLimitBackoff: TimeInterval = 60
+
+    private var isEnabled = false
+    private var statusItem: NSStatusItem?
+    private var popover: NSPopover?
+    private var previousApplication: NSRunningApplication?
+    private var refreshTimer: Timer?
+    private var refreshTask: Task<Void, Never>?
+    private var wakeObserver: NSObjectProtocol?
+    private var rateLimitRetryTimer: Timer?
+    private var queuedRefreshTimer: Timer?
+    private var keyMonitor: Any?
+    private var refreshIsVisible = false
+    private var refreshStartedAt: Date?
+    private var lastRefreshDuration: TimeInterval = 0.6
+    private var standInSpinActive = false
+
+    private override init() {
+        super.init()
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        guard isEnabled != enabled else { return }
+        isEnabled = enabled
+        if enabled {
+            installStatusItem()
+            startRefreshing()
+            SuperLog.info("agent quota usage enabled")
+        } else {
+            stopRefreshing()
+            popover?.close()
+            removeStatusItem()
+            SuperLog.info("agent quota usage disabled")
+        }
+    }
+
+    /// Opens the popover with a fresh fetch, or closes it if it is open.
+    func togglePopover() {
+        guard isEnabled else { return }
+        if let popover, popover.isShown {
+            popover.performClose(nil)
+        } else {
+            showPopover()
+        }
+    }
+
+    /// Anthropic's usage endpoint only allows a few calls in a short burst, so
+    /// opening the popover repeatedly reuses numbers that are still fresh.
+    private static func minimumRequestInterval(for provider: AgentQuotaProvider) -> TimeInterval {
+        switch provider {
+        case .codex: return 15
+        case .claudeCode: return 60
+        }
+    }
+
+    /// When a provider may be asked again: after a rate limit lifts, or once
+    /// a good fetch is older than its quiet period. `nil` means now.
+    private func nextRequestDate(for provider: AgentQuotaProvider) -> Date? {
+        guard let state = states[provider] else { return nil }
+        if let retryAt = state.retryAt {
+            return retryAt
+        }
+        // Only a good fetch earns the quiet period; a failed one may retry.
+        guard state.error == nil, let updatedAt = state.updatedAt else { return nil }
+        return updatedAt.addingTimeInterval(Self.minimumRequestInterval(for: provider))
+    }
+
+    /// The refresh button and R key. Refreshes for real when the rate limits
+    /// allow it. Otherwise it spins for as long as a real refresh takes, then
+    /// quietly refreshes in the background as soon as a provider may be
+    /// asked again, so a press always feels like it worked.
+    func refreshFromButton() {
+        guard isEnabled, !isSpinning else { return }
+        if refreshTask == nil {
+            refresh(reason: "button")
+            if refreshTask != nil { return }
+            queueQuietRefresh()
+        }
+        // Throttled, or only a quiet background refresh is running.
+        standInSpinActive = true
+        updateSpinner()
+        let duration = min(max(lastRefreshDuration, 0.3), 1.5)
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in
+            guard let self else { return }
+            self.standInSpinActive = false
+            self.lastUpdated = Date()
+            self.updateSpinner()
+        }
+    }
+
+    private func queueQuietRefresh() {
+        guard queuedRefreshTimer == nil else { return }
+        let earliest = AgentQuotaProvider.allCases.compactMap { nextRequestDate(for: $0) }.min() ?? Date()
+        let timer = Timer(fire: max(earliest, Date()), interval: 0, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.queuedRefreshTimer = nil
+                self?.refresh(reason: "queued button", visible: false)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        queuedRefreshTimer = timer
+        SuperLog.info("agent quota refresh queued; firesAt=\(timer.fireDate)")
+    }
+
+    private func updateSpinner() {
+        let spinning = standInSpinActive || (refreshTask != nil && refreshIsVisible)
+        if isSpinning != spinning {
+            isSpinning = spinning
+        }
+    }
+
+    func refresh(reason: String, visible: Bool = true) {
+        guard isEnabled, refreshTask == nil else { return }
+        let now = Date()
+        let due = AgentQuotaProvider.allCases.filter { provider in
+            nextRequestDate(for: provider).map { $0 <= now } ?? true
+        }
+        guard !due.isEmpty else {
+            SuperLog.info("agent quota refresh skipped; reason=\(reason); every provider is fresh or rate-limited")
+            return
+        }
+        // A real refresh covers any button press still waiting.
+        queuedRefreshTimer?.invalidate()
+        queuedRefreshTimer = nil
+        isRefreshing = true
+        refreshIsVisible = visible
+        refreshStartedAt = Date()
+        SuperLog.info("agent quota refresh started; reason=\(reason); providers=\(due.map(\.rawValue).joined(separator: ","))")
+        refreshTask = Task { [weak self] in
+            await withTaskGroup(of: (AgentQuotaProvider, Result<AgentQuotaUsage, AgentQuotaError>).self) { group in
+                for provider in due {
+                    group.addTask {
+                        do {
+                            return (provider, .success(try await AgentQuotaUsageClient.fetch(provider)))
+                        } catch let error as AgentQuotaError {
+                            return (provider, .failure(error))
+                        } catch {
+                            return (provider, .failure(.network))
+                        }
+                    }
+                }
+                for await (provider, result) in group where !Task.isCancelled {
+                    self?.apply(result, for: provider)
+                }
+            }
+            guard !Task.isCancelled else { return }
+            self?.finishRefresh()
+        }
+        updateSpinner()
+    }
+
+    private func apply(_ result: Result<AgentQuotaUsage, AgentQuotaError>, for provider: AgentQuotaProvider) {
+        var state = states[provider] ?? ProviderState()
+        switch result {
+        case .success(let usage):
+            state = ProviderState(usage: usage, updatedAt: Date())
+        case .failure(let error):
+            // Keep the last good numbers on a transient failure, but drop them
+            // once the login is gone so stale quota is not shown as current.
+            if error == .notLoggedIn || error == .loginExpired {
+                state.usage = nil
+                state.updatedAt = nil
+            }
+            state.error = error
+            state.retryAt = nil
+            if case .rateLimited(let retryAfter) = error {
+                // Asking again during the cooldown only extends it, so hold
+                // off until the service says it is fine, then retry once.
+                let retryAt = Date().addingTimeInterval((retryAfter ?? Self.defaultRateLimitBackoff) + 1)
+                state.retryAt = retryAt
+                scheduleRateLimitRetry(at: retryAt)
+            }
+            SuperLog.warning("agent quota fetch failed; provider=\(provider.rawValue); error=\(error)")
+        }
+        states[provider] = state
+    }
+
+    private func scheduleRateLimitRetry(at date: Date) {
+        if let existing = rateLimitRetryTimer, existing.isValid, existing.fireDate >= date {
+            return
+        }
+        rateLimitRetryTimer?.invalidate()
+        let timer = Timer(fire: date, interval: 0, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.rateLimitRetryTimer = nil
+                self?.refresh(reason: "rate-limit retry")
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        rateLimitRetryTimer = timer
+    }
+
+    private func finishRefresh() {
+        refreshTask = nil
+        isRefreshing = false
+        if let refreshStartedAt {
+            lastRefreshDuration = Date().timeIntervalSince(refreshStartedAt)
+        }
+        refreshStartedAt = nil
+        updateSpinner()
+        lastUpdated = Date()
+        updateToolTip()
+        SuperLog.info("agent quota refresh finished; \(statusItem?.button?.toolTip ?? "no status item")")
+    }
+
+    // MARK: Background refresh
+
+    private func startRefreshing() {
+        refresh(reason: "enabled")
+        let timer = Timer(timeInterval: Self.refreshInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.refresh(reason: "timer")
+            }
+        }
+        timer.tolerance = 10
+        RunLoop.main.add(timer, forMode: .common)
+        refreshTimer = timer
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.refresh(reason: "wake")
+            }
+        }
+    }
+
+    private func stopRefreshing() {
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+        rateLimitRetryTimer?.invalidate()
+        rateLimitRetryTimer = nil
+        queuedRefreshTimer?.invalidate()
+        queuedRefreshTimer = nil
+        standInSpinActive = false
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
+        refreshTask?.cancel()
+        refreshTask = nil
+        isRefreshing = false
+        updateSpinner()
+    }
+
+    // MARK: Status item
+
+    private func installStatusItem() {
+        guard statusItem == nil else { return }
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        guard let button = item.button else {
+            NSStatusBar.system.removeStatusItem(item)
+            SuperLog.error("agent quota status item has no button")
+            return
+        }
+        let image = NSImage(systemSymbolName: Self.symbolName, accessibilityDescription: "Agent Quota Usage")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 15, weight: .medium))
+        image?.isTemplate = true
+        button.image = image
+        // Shares the feature-item identifier so Super's own popovers keep
+        // anchoring to the main menu bar icon.
+        button.identifier = FeatureStatusItems.buttonIdentifier
+        button.target = self
+        button.action = #selector(statusItemClicked(_:))
+        button.sendAction(on: [.leftMouseUp])
+        statusItem = item
+        updateToolTip()
+    }
+
+    private func removeStatusItem() {
+        guard let statusItem else { return }
+        NSStatusBar.system.removeStatusItem(statusItem)
+        self.statusItem = nil
+    }
+
+    @objc private func statusItemClicked(_ sender: Any?) {
+        togglePopover()
+    }
+
+    private func updateToolTip() {
+        let parts = AgentQuotaProvider.allCases.compactMap { provider -> String? in
+            guard let usage = states[provider]?.usage else { return nil }
+            let windows = [
+                usage.fiveHour.map { "5hr \($0.remainingPercent)%" },
+                usage.weekly.map { "weekly \($0.remainingPercent)%" },
+            ].compactMap { $0 }
+            return ([provider.shortTitle] + windows).joined(separator: " ")
+        }
+        let toolTip = parts.isEmpty ? "Agent Quota Usage" : parts.joined(separator: " · ")
+        statusItem?.button?.toolTip = toolTip
+        statusItem?.button?.setAccessibilityLabel(toolTip)
+    }
+
+    // MARK: Popover
+
+    private func showPopover() {
+        guard let button = statusItem?.button else {
+            SuperLog.warning("agent quota popover skipped; status item button not found")
+            return
+        }
+        refresh(reason: "popover")
+
+        let host = NSHostingController(rootView: AgentQuotaUsageView(controller: self))
+        host.sizingOptions = .preferredContentSize
+
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.animates = true
+        popover.delegate = self
+        popover.contentViewController = host
+        self.popover = popover
+
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        previousApplication = frontmost == NSRunningApplication.current ? nil : frontmost
+        // Super is a menu-bar accessory; activate it so Escape and outside
+        // clicks close the popover when it was opened from the shortcut.
+        NSApp.activate(ignoringOtherApps: true)
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        popover.contentViewController?.view.window?.makeKey()
+        button.highlight(true)
+        installKeyMonitor()
+    }
+
+    /// R (or ⌘R) while the popover is open presses the refresh button.
+    private func installKeyMonitor() {
+        removeKeyMonitor()
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self,
+                  let popoverWindow = self.popover?.contentViewController?.view.window,
+                  event.window === popoverWindow,
+                  event.charactersIgnoringModifiers?.lowercased() == "r" else {
+                return event
+            }
+            let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            guard modifiers.isEmpty || modifiers == .command else { return event }
+            if !event.isARepeat {
+                self.refreshFromButton()
+            }
+            return nil
+        }
+    }
+
+    private func removeKeyMonitor() {
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        guard popover === notification.object as? NSPopover else { return }
+        popover = nil
+        statusItem?.button?.highlight(false)
+        removeKeyMonitor()
+        // Hand focus back to whatever the user was in, unless they already
+        // clicked into another app to dismiss the popover.
+        if NSApp.isActive, let previousApplication, !previousApplication.isTerminated {
+            NSApp.yieldActivation(to: previousApplication)
+            previousApplication.activate()
+        }
+        previousApplication = nil
+    }
+}
+
+// MARK: - Popover content
+
+private struct AgentQuotaUsageView: View {
+    static let width: CGFloat = 280
+    static let padding: CGFloat = 14
+
+    @ObservedObject var controller: AgentQuotaUsageController
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ForEach(AgentQuotaProvider.allCases) { provider in
+                AgentQuotaProviderSection(
+                    provider: provider,
+                    state: controller.states[provider],
+                    isRefreshing: controller.isRefreshing
+                )
+            }
+
+            Divider()
+
+            HStack(spacing: 6) {
+                TimelineView(.periodic(from: .now, by: 30)) { context in
+                    Text(updatedText(now: context.date))
+                        .font(.system(size: NSFont.smallSystemFontSize))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    controller.refreshFromButton()
+                } label: {
+                    if controller.isSpinning {
+                        ProgressView()
+                            .controlSize(.small)
+                            .scaleEffect(0.7)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                }
+                .buttonStyle(AgentQuotaCornerButtonStyle())
+                .disabled(controller.isSpinning)
+                .help("Refresh now (R)")
+            }
+            // Tuck the refresh tile into the popover's bottom-right corner.
+            .padding(.trailing, AgentQuotaCornerButtonStyle.trailingInset - Self.padding)
+            .padding(.bottom, AgentQuotaCornerButtonStyle.bottomInset - Self.padding)
+            // The tile is taller than the text; pull the row up so the text
+            // sits as close under the divider as the sections sit above it.
+            .padding(.top, -(AgentQuotaCornerButtonStyle.size - NSFont.smallSystemFontSize) / 2)
+        }
+        .padding(Self.padding)
+        .frame(width: Self.width)
+    }
+
+    private func updatedText(now: Date) -> String {
+        guard let lastUpdated = controller.lastUpdated else {
+            return controller.isRefreshing ? "Checking…" : "Not checked yet"
+        }
+        if now.timeIntervalSince(lastUpdated) < 60 {
+            return "Updated just now"
+        }
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .full
+        return "Updated \(formatter.localizedString(for: lastUpdated, relativeTo: now))"
+    }
+}
+
+/// A square tile for the popover's bottom-right corner. Its outer corner
+/// follows the popover's own curve; the other three are tighter.
+private struct AgentQuotaCornerButtonStyle: ButtonStyle {
+    static let size: CGFloat = 26
+    /// Gaps between the tile and the popover's right and bottom edges.
+    static let trailingInset: CGFloat = 9
+    static let bottomInset: CGFloat = 6
+    /// Rounder than the other three so it echoes the popover's own corner.
+    static let outerRadius: CGFloat = 13
+    static let innerRadius: CGFloat = 5
+
+    func makeBody(configuration: Configuration) -> some View {
+        AgentQuotaCornerButton(configuration: configuration)
+    }
+}
+
+private struct AgentQuotaCornerButton: View {
+    let configuration: ButtonStyle.Configuration
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var isHovered = false
+
+    var body: some View {
+        let shape = UnevenRoundedRectangle(
+            topLeadingRadius: AgentQuotaCornerButtonStyle.innerRadius,
+            bottomLeadingRadius: AgentQuotaCornerButtonStyle.innerRadius,
+            bottomTrailingRadius: AgentQuotaCornerButtonStyle.outerRadius,
+            topTrailingRadius: AgentQuotaCornerButtonStyle.innerRadius,
+            style: .continuous
+        )
+        let held = configuration.isPressed && isEnabled
+        let opacity = held ? 0.14 : (isHovered && isEnabled ? 0.1 : 0)
+        configuration.label
+            .foregroundStyle(.secondary)
+            .frame(width: AgentQuotaCornerButtonStyle.size, height: AgentQuotaCornerButtonStyle.size)
+            .background(Color.primary.opacity(opacity), in: shape)
+            .contentShape(shape)
+            .animation(.easeOut(duration: 0.12), value: isHovered)
+            .animation(.easeOut(duration: 0.06), value: held)
+            .onHover { isHovered = $0 }
+    }
+}
+
+private struct AgentQuotaProviderSection: View {
+    let provider: AgentQuotaProvider
+    let state: AgentQuotaUsageController.ProviderState?
+    let isRefreshing: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(provider.iconName)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: provider.iconSize, height: provider.iconSize)
+                    .frame(width: 16, height: 16)
+                    .accessibilityHidden(true)
+                Text(provider.title)
+                    .font(.system(size: NSFont.systemFontSize, weight: .semibold))
+            }
+
+            if let usage = state?.usage {
+                if let fiveHour = usage.fiveHour {
+                    AgentQuotaWindowRow(title: "5-hour", window: fiveHour)
+                }
+                if let weekly = usage.weekly {
+                    AgentQuotaWindowRow(title: "Weekly", window: weekly)
+                }
+            }
+
+            if let error = state?.error {
+                Label(errorText(error), systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: NSFont.smallSystemFontSize))
+                    .foregroundStyle(state?.usage == nil ? Color(nsColor: .systemRed) : .secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if state == nil {
+                Text(isRefreshing ? "Loading…" : "No data yet")
+                    .font(.system(size: NSFont.smallSystemFontSize))
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+private extension AgentQuotaProviderSection {
+    /// The error, plus when the shown numbers are from and when it retries.
+    func errorText(_ error: AgentQuotaError) -> String {
+        var parts = [error.message(for: provider)]
+        if let retryAt = state?.retryAt, retryAt > Date() {
+            parts.append("Retrying at \(retryAt.formatted(date: .omitted, time: .shortened)).")
+        }
+        if state?.usage != nil, let updatedAt = state?.updatedAt {
+            parts.append("Showing numbers from \(updatedAt.formatted(date: .omitted, time: .shortened)).")
+        }
+        return parts.joined(separator: " ")
+    }
+}
+
+private extension AgentQuotaProvider {
+    /// Vector icons in Assets.xcassets, from LobeHub's icon set.
+    var iconName: String {
+        switch self {
+        case .codex: return "CodexIcon"
+        case .claudeCode: return "ClaudeCodeIcon"
+        }
+    }
+
+    /// Claude's mark fills its whole canvas while the Codex cloud has a
+    /// margin, so Claude draws smaller to look the same size.
+    var iconSize: CGFloat {
+        switch self {
+        case .codex: return 16
+        case .claudeCode: return 13
+        }
+    }
+}
+
+private struct AgentQuotaWindowRow: View {
+    let title: String
+    let window: AgentQuotaWindow
+    @State private var isHovered = false
+
+    private static let rowFontSize = NSFont.systemFontSize
+    /// Half a point under the title so the heavier weight reads the same size.
+    private static let percentFontSize: CGFloat = 12.5
+
+    private var tint: Color {
+        switch window.remainingPercent {
+        case ..<15: return Color(nsColor: .systemRed)
+        case ..<40: return Color(nsColor: .systemOrange)
+        default: return Color(nsColor: .systemGreen)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(title)
+                    .font(.system(size: Self.rowFontSize))
+                Spacer()
+                Text("\(window.remainingPercent)% left")
+                    .font(.system(size: Self.percentFontSize, weight: .medium))
+                    .monospacedDigit()
+                    .contentTransition(.numericText())
+                    .animation(.snappy(duration: 0.2), value: window.remainingPercent)
+            }
+
+            GeometryReader { proxy in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.primary.opacity(0.08))
+                    Capsule()
+                        .fill(tint)
+                        .frame(width: proxy.size.width * CGFloat(window.remainingPercent) / 100)
+                        .animation(.easeOut(duration: 0.25), value: window.remainingPercent)
+                }
+            }
+            .frame(height: 5)
+
+            if let resetsAt = window.resetsAt {
+                TimelineView(.periodic(from: .now, by: 30)) { context in
+                    Text(
+                        isHovered
+                            ? Self.exactResetText(resetsAt, now: context.date)
+                            : Self.resetText(resetsAt, now: context.date)
+                    )
+                    .font(.system(size: NSFont.smallSystemFontSize))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    // Swap straight to the exact time and back, no cross-fade.
+                    .transaction { $0.animation = nil }
+                }
+            }
+        }
+        // Hovering anywhere on the title, bar or reset line shows the exact time.
+        .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
+    }
+
+    /// "Resets in 2h 14m" within a day, otherwise "Resets in 6 days".
+    static func resetText(_ date: Date, now: Date) -> String {
+        let seconds = date.timeIntervalSince(now)
+        guard seconds > 0 else { return "Resets now" }
+        let minutes = Int(seconds / 60)
+        if minutes < 1 { return "Resets in under a minute" }
+        if minutes < 24 * 60 {
+            let hours = minutes / 60
+            let remainder = minutes % 60
+            if hours == 0 { return "Resets in \(remainder)m" }
+            return remainder == 0 ? "Resets in \(hours)h" : "Resets in \(hours)h \(remainder)m"
+        }
+        let days = minutes / (24 * 60)
+        return days == 1 ? "Resets in 1 day" : "Resets in \(days) days"
+    }
+
+    /// "Resets today at 20:39", "Resets tomorrow at 06:59" or
+    /// "Resets Tuesday 20 Oct at 10:16".
+    static func exactResetText(_ date: Date, now: Date) -> String {
+        let calendar = Calendar.current
+        let time = date.formatted(date: .omitted, time: .shortened)
+        if calendar.isDate(date, inSameDayAs: now) {
+            return "Resets today at \(time)"
+        }
+        if let tomorrow = calendar.date(byAdding: .day, value: 1, to: now),
+           calendar.isDate(date, inSameDayAs: tomorrow) {
+            return "Resets tomorrow at \(time)"
+        }
+        let day = date.formatted(.dateTime.weekday(.wide).day().month(.abbreviated))
+        return "Resets \(day) at \(time)"
+    }
+}

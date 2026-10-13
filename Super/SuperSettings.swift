@@ -21,6 +21,7 @@ nonisolated enum SuperPreferenceKey {
     static let purePasteShortcut = "super.shortcuts.pure-paste"
     static let maxFanSpeedShortcut = "super.shortcuts.max-fan-speed"
     static let lowerFanSpeedShortcut = "super.shortcuts.lower-fan-speed"
+    static let agentQuotaUsageShortcut = "super.shortcuts.agent-quota-usage"
 }
 
 nonisolated enum ReminderDelay: Int, CaseIterable, Identifiable, Sendable {
@@ -201,6 +202,12 @@ final class SuperSettings: ObservableObject {
         }
     }
 
+    @Published var agentQuotaUsageShortcut: SuperShortcut? {
+        didSet {
+            shortcutDidChange(agentQuotaUsageShortcut, key: SuperPreferenceKey.agentQuotaUsageShortcut)
+        }
+    }
+
     private let defaults: UserDefaults
 
     private init(defaults: UserDefaults = .standard) {
@@ -226,6 +233,7 @@ final class SuperSettings: ObservableObject {
             SuperPreferenceKey.purePasteShortcut: Self.encodedShortcut(.defaultPurePaste),
             SuperPreferenceKey.maxFanSpeedShortcut: Self.encodedShortcut(.defaultMaxFanSpeed),
             SuperPreferenceKey.lowerFanSpeedShortcut: Self.encodedShortcut(.defaultLowerFanSpeed),
+            SuperPreferenceKey.agentQuotaUsageShortcut: Self.encodedShortcut(.defaultAgentQuotaUsage),
         ])
 
         brightScreenReminderDelay = ReminderDelay(
@@ -289,6 +297,11 @@ final class SuperSettings: ObservableObject {
             key: SuperPreferenceKey.maxFanSpeedShortcut,
             fallback: .defaultMaxFanSpeed
         )
+        agentQuotaUsageShortcut = Self.decodedShortcut(
+            from: defaults,
+            key: SuperPreferenceKey.agentQuotaUsageShortcut,
+            fallback: .defaultAgentQuotaUsage
+        )
         let proposedLowerFanSpeedShortcut = Self.decodedShortcut(
             from: defaults,
             key: SuperPreferenceKey.lowerFanSpeedShortcut,
@@ -326,6 +339,7 @@ final class SuperSettings: ObservableObject {
         case .toggleMaxFanSpeed: return maxFanSpeedShortcut
         case .toggleLowerFanSpeed: return lowerFanSpeedShortcut
         case .pastePlainText: return purePasteShortcut
+        case .showAgentQuotaUsage: return agentQuotaUsageShortcut
         }
     }
 
@@ -338,6 +352,7 @@ final class SuperSettings: ObservableObject {
         case .toggleMaxFanSpeed: maxFanSpeedShortcut = shortcut
         case .toggleLowerFanSpeed: lowerFanSpeedShortcut = shortcut
         case .pastePlainText: purePasteShortcut = shortcut
+        case .showAgentQuotaUsage: agentQuotaUsageShortcut = shortcut
         }
     }
 
@@ -369,6 +384,8 @@ final class SuperSettings: ObservableObject {
         switch action {
         case .pastePlainText:
             return !purePasteAutomaticallyPurify
+        case .showAgentQuotaUsage:
+            return SuperAppState.shared.agentQuotaUsageEnabled
         case .toggleMiniBrowser, .toggleBrightScreen, .toggleNoSleepLidClose, .timedNoSleepLidClose,
              .toggleMaxFanSpeed, .toggleLowerFanSpeed:
             return true

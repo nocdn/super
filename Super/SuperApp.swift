@@ -144,6 +144,8 @@ private struct SuperMenuBarContent: View {
 
         purePasteMenuToggle
 
+        agentQuotaUsageMenuToggle
+
         Divider()
 
         Menu("Logs") {
@@ -222,6 +224,22 @@ private struct SuperMenuBarContent: View {
         } else {
             toggle
         }
+    }
+
+    private var agentQuotaUsageMenuToggle: some View {
+        Toggle(
+            "Agent Quota Usage",
+            isOn: Binding(
+                get: { appState.agentQuotaUsageEnabled },
+                set: { appState.setAgentQuotaUsageEnabled($0) }
+            )
+        )
+        .help({
+            if let shortcut = settings.agentQuotaUsageShortcut {
+                return "Shows a gauge in the menu bar with how much Codex and Claude Code quota is left. \(shortcut.displayString) opens it with fresh numbers."
+            }
+            return "Shows a gauge in the menu bar with how much Codex and Claude Code quota is left. Assign a shortcut in Settings."
+        }())
     }
 
     @ViewBuilder

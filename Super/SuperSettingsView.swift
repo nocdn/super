@@ -25,6 +25,7 @@ enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
     case maxFanSpeed
     case clipboardJS
     case purePaste
+    case agentQuotaUsage
     case folderMonitor
     case contextMenu
     case general
@@ -46,6 +47,7 @@ enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
         case .maxFanSpeed: return "Max Fan Speed"
         case .clipboardJS: return "Clipboard JS"
         case .purePaste: return "Pure Paste"
+        case .agentQuotaUsage: return "Agent Quota Usage"
         case .folderMonitor: return "Folder Monitor"
         case .contextMenu: return "Context Menu"
         case .general: return "General"
@@ -159,6 +161,8 @@ struct SuperSettingsView: View {
             ClipboardJSSettingsView()
         case .purePaste:
             PurePasteSettingsView()
+        case .agentQuotaUsage:
+            AgentQuotaUsageSettingsView()
         case .folderMonitor:
             FolderMonitorSettingsView()
         case .contextMenu:
@@ -1442,6 +1446,25 @@ private struct PurePasteSettingsView: View {
                 SuperKeyboardShortcutSettingRow(action: .pastePlainText)
                     .disabled(!appState.featurePermissionsGranted || !appState.purePasteEnabled)
             }
+        }
+    }
+}
+
+private struct AgentQuotaUsageSettingsView: View {
+    @ObservedObject private var appState = SuperAppState.shared
+
+    var body: some View {
+        SettingsPage {
+            SwitchSettingRow(
+                isOn: Binding(
+                    get: { appState.agentQuotaUsageEnabled },
+                    set: { appState.setAgentQuotaUsageEnabled($0) }
+                ),
+                title: "Show quota in the menu bar",
+                subtitle: "Shows how much Codex and Claude Code quota is left, using the logins already on this Mac. Refreshes every 2 minutes and whenever it opens."
+            )
+
+            SuperKeyboardShortcutSettingRow(action: .showAgentQuotaUsage)
         }
     }
 }

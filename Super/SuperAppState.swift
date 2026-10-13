@@ -36,6 +36,7 @@ final class SuperAppState: ObservableObject {
     @Published private(set) var maxFanSpeedIsBusy: Bool
     @Published private(set) var clipboardJSEnabled: Bool
     @Published private(set) var purePasteEnabled: Bool
+    @Published private(set) var agentQuotaUsageEnabled: Bool
     @Published private(set) var monitorCopyFolderEnabled: Bool
     @Published private(set) var monitorCopyFolderPath: String?
     @Published private(set) var featurePermissionsGranted: Bool
@@ -86,6 +87,7 @@ final class SuperAppState: ObservableObject {
     private let brightScreenDefaultsKey = "brightScreenEnabled"
     private let clipboardJSDefaultsKey = "clipboardJSEnabled"
     private let purePasteDefaultsKey = "purePasteEnabled"
+    private let agentQuotaUsageDefaultsKey = "agentQuotaUsageEnabled"
     private let monitorCopyFolderDefaultsKey = "monitorCopyFolderEnabled"
     private let monitorCopyFolderPathDefaultsKey = "monitorCopyFolderPath"
 
@@ -182,6 +184,7 @@ final class SuperAppState: ObservableObject {
         self.maxFanSpeedIsBusy = false
 
         self.clipboardJSEnabled = UserDefaults.standard.bool(forKey: clipboardJSDefaultsKey)
+        self.agentQuotaUsageEnabled = UserDefaults.standard.bool(forKey: agentQuotaUsageDefaultsKey)
 
         self.monitorCopyFolderEnabled = UserDefaults.standard.bool(forKey: monitorCopyFolderDefaultsKey)
         self.monitorCopyFolderPath = UserDefaults.standard.string(forKey: monitorCopyFolderPathDefaultsKey)
@@ -309,7 +312,7 @@ final class SuperAppState: ObservableObject {
 
         SuperLog.info(
             """
-            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); privilegedHelper=\(privilegedHelperStatusText); permissions=\(initialPermissionState.logDescription); miniBrowserEnabled=\(miniBrowserEnabled); quickChatEnabled=\(quickChatEnabled); dictateEnabled=\(dictateEnabled); middleClickEnabled=\(middleClickEnabled); stableMouseEnabled=\(stableMouseEnabled); windowManagementEnabled=\(windowManagementEnabled); brightScreenEnabled=\(brightScreenEnabled); noSleepLidCloseEnabled=\(noSleepLidCloseEnabled); maxFanSpeedEnabled=\(maxFanSpeedEnabled); clipboardJSEnabled=\(clipboardJSEnabled); purePasteEnabled=\(purePasteEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
+            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); privilegedHelper=\(privilegedHelperStatusText); permissions=\(initialPermissionState.logDescription); miniBrowserEnabled=\(miniBrowserEnabled); quickChatEnabled=\(quickChatEnabled); dictateEnabled=\(dictateEnabled); middleClickEnabled=\(middleClickEnabled); stableMouseEnabled=\(stableMouseEnabled); windowManagementEnabled=\(windowManagementEnabled); brightScreenEnabled=\(brightScreenEnabled); noSleepLidCloseEnabled=\(noSleepLidCloseEnabled); maxFanSpeedEnabled=\(maxFanSpeedEnabled); clipboardJSEnabled=\(clipboardJSEnabled); purePasteEnabled=\(purePasteEnabled); agentQuotaUsageEnabled=\(agentQuotaUsageEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
             """
         )
 
@@ -328,6 +331,9 @@ final class SuperAppState: ObservableObject {
             FinderSyncExtensionSupport.enableIfNeeded()
             ContextMenuAirDropService.shared.start()
             FeatureStatusItems.shared.start()
+            if let self {
+                AgentQuotaUsageController.shared.setEnabled(self.agentQuotaUsageEnabled)
+            }
         }
     }
 
@@ -443,6 +449,17 @@ final class SuperAppState: ObservableObject {
         clipboardJSEnabled = isEnabled
         UserDefaults.standard.set(isEnabled, forKey: clipboardJSDefaultsKey)
         clipboardJSController.setEnabled(isEnabled)
+    }
+
+    /// Needs no Accessibility / Input Monitoring: it only reads the Codex and
+    /// Claude Code logins and calls their usage endpoints.
+    func setAgentQuotaUsageEnabled(_ isEnabled: Bool) {
+        SuperLog.info("agent quota usage toggle requested; isEnabled=\(isEnabled)")
+        agentQuotaUsageEnabled = isEnabled
+        UserDefaults.standard.set(isEnabled, forKey: agentQuotaUsageDefaultsKey)
+        AgentQuotaUsageController.shared.setEnabled(isEnabled)
+        // Register/unregister ⌥A with the feature toggle.
+        globalHotKeyController.shortcutsDidChange()
     }
 
     func runClipboardJSTest(
@@ -1525,6 +1542,16 @@ extension SuperAppState: SuperGlobalHotKeyControllerDelegate {
 
         SuperLog.info("pure paste shortcut requested")
         purePasteController.performPlainTextPaste()
+    }
+
+    func showAgentQuotaUsageFromShortcut() {
+        guard agentQuotaUsageEnabled else {
+            SuperLog.info("agent quota usage shortcut ignored because feature is disabled")
+            return
+        }
+
+        SuperLog.info("agent quota usage shortcut requested popover")
+        AgentQuotaUsageController.shared.togglePopover()
     }
 
 }

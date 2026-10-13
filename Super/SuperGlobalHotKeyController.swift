@@ -109,6 +109,8 @@ final class SuperGlobalHotKeyController {
                 self.delegate?.toggleLowerFanSpeedFromShortcut()
             case .pastePlainText:
                 self.delegate?.pastePlainTextFromShortcut()
+            case .showAgentQuotaUsage:
+                self.delegate?.showAgentQuotaUsageFromShortcut()
             }
         }
 
@@ -129,6 +131,10 @@ final class SuperGlobalHotKeyController {
                 if !purePasteEnabled || automaticallyPurify {
                     continue
                 }
+            }
+            // Leave ⌥A typing å everywhere while the quota gauge is off.
+            if action == .showAgentQuotaUsage, !SuperAppState.shared.agentQuotaUsageEnabled {
+                continue
             }
             guard let shortcut = SuperSettings.shared.shortcut(for: action) else {
                 continue
@@ -214,6 +220,7 @@ protocol SuperGlobalHotKeyControllerDelegate: AnyObject {
     func toggleMaxFanSpeedFromShortcut()
     func toggleLowerFanSpeedFromShortcut()
     func pastePlainTextFromShortcut()
+    func showAgentQuotaUsageFromShortcut()
 }
 
 private let superGlobalHotKeyEventHandler: EventHandlerUPP = { _, event, userData in
