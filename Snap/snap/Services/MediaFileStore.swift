@@ -92,6 +92,22 @@ enum MediaFileStore {
         }
     }
 
+    /// `image` in Downloads as a `pathExtension` file (one
+    /// PreviewImageEncoder writes).
+    nonisolated static func writeImageToDownloads(
+        _ image: CGImage,
+        fileNameStem: String,
+        pathExtension: String
+    ) throws -> URL {
+        try withWriteLock {
+            let destination = availableURL(for: try validatedDirectory(directory(.downloadsDirectory))
+                .appendingPathComponent(fileNameStem)
+                .appendingPathExtension(pathExtension))
+            try PreviewImageEncoder.write(image, to: destination)
+            return destination
+        }
+    }
+
     nonisolated static func copyRecordingToDownloads(_ sourceURL: URL) throws -> URL {
         try copyRecording(sourceURL, to: directory(.downloadsDirectory))
     }
@@ -230,11 +246,17 @@ enum MediaFileStore {
     /// `original`. A saved capture is replaced where it is, its original
     /// moved to the Trash so it can be recovered; a recording not saved yet
     /// is saved to Downloads, as the preview's save button does.
-    /// `stem` names the result instead of the original's name.
-    nonisolated static func publishEditedRecording(_ output: URL, replacing original: URL, stem: String? = nil) throws -> URL {
+    /// `stem` names the result instead of the original's name, and
+    /// `pathExtension` (for a result in another format) its extension.
+    nonisolated static func publishEditedRecording(
+        _ output: URL,
+        replacing original: URL,
+        stem: String? = nil,
+        pathExtension: String? = nil
+    ) throws -> URL {
         try withWriteLock {
             let original = original.standardizedFileURL
-            let name = (stem ?? original.deletingPathExtension().lastPathComponent) + "." + original.pathExtension
+            let name = (stem ?? original.deletingPathExtension().lastPathComponent) + "." + (pathExtension ?? original.pathExtension)
             if isUnsavedRecording(original) {
                 let folder = try validatedDirectory(directory(.downloadsDirectory))
                 let destination = availableURL(for: folder.appendingPathComponent(name))
@@ -258,13 +280,15 @@ enum MediaFileStore {
         }
     }
 
-    /// Renames a saved capture where it is, keeping its extension; a short
-    /// suffix is added if the name is taken by another file.
-    nonisolated static func renameFile(_ url: URL, toStem stem: String) throws -> URL {
+    /// Renames a saved capture where it is, keeping its extension unless
+    /// given another spelling of it (`pathExtension`); a short suffix is
+    /// added if the name is taken by another file.
+    nonisolated static func renameFile(_ url: URL, toStem stem: String, pathExtension: String? = nil) throws -> URL {
         try withWriteLock {
             let source = url.standardizedFileURL
             var preferred = source.deletingLastPathComponent().appendingPathComponent(stem)
-            if !source.pathExtension.isEmpty { preferred.appendPathExtension(source.pathExtension) }
+            let pathExtension = pathExtension ?? source.pathExtension
+            if !pathExtension.isEmpty { preferred.appendPathExtension(pathExtension) }
             guard preferred != source else { return source }
             // Only the letters' case changing: the name isn't "taken" by
             // this same file, so go through a temporary name.
@@ -282,13 +306,15 @@ enum MediaFileStore {
 
     /// Writes an edited photo over its file (`stem` renames it, keeping its
     /// kind), in the file's own format when that can be written, else as a
-    /// PNG. With `trashingOriginal` the file as it was goes to the Trash
-    /// first, so the very first edit of someone's file can be got back;
-    /// later saves of the same edit just overwrite it.
+    /// PNG; or in the format of `newExtension` (one PreviewImageEncoder
+    /// writes), converting it. With `trashingOriginal` the file as it was
+    /// goes to the Trash first, so the very first edit of someone's file
+    /// can be got back; later saves of the same edit just overwrite it.
     nonisolated static func replaceImage(
         at url: URL,
         with image: CGImage,
         stem: String? = nil,
+        pathExtension newExtension: String? = nil,
         trashingOriginal: Bool
     ) throws -> URL {
         try withWriteLock {
@@ -296,8 +322,8 @@ enum MediaFileStore {
             let folder = source.deletingLastPathComponent()
             let writable = (CGImageDestinationCopyTypeIdentifiers() as? [String]) ?? []
             var type = UTType(filenameExtension: source.pathExtension)
-            var pathExtension = source.pathExtension
-            if type.map({ !writable.contains($0.identifier) }) ?? true {
+            var pathExtension = newExtension ?? source.pathExtension
+            if newExtension == nil, type.map({ !writable.contains($0.identifier) }) ?? true {
                 type = .png
                 pathExtension = "png"
             }
@@ -307,9 +333,20 @@ enum MediaFileStore {
             if destination != source, FileManager.default.fileExists(atPath: destination.path) {
                 destination = availableURL(for: destination)
             }
-            let data = try encoded(image, as: type ?? .png)
-            let staging = folder.appendingPathComponent(".\(destination.lastPathComponent).\(UUID().uuidString).saving")
-            try data.write(to: staging, options: .atomic)
+            var staging = folder.appendingPathComponent(".\(destination.lastPathComponent).\(UUID().uuidString).saving")
+            if newExtension != nil {
+                // Written as the preview's rename writes it (flattened for
+                // formats without transparency), by its extension.
+                staging.appendPathExtension(pathExtension)
+                do {
+                    try PreviewImageEncoder.write(image, to: staging)
+                } catch {
+                    try? FileManager.default.removeItem(at: staging)
+                    throw error
+                }
+            } else {
+                try encoded(image, as: type ?? .png).write(to: staging, options: .atomic)
+            }
             do {
                 if trashingOriginal, FileManager.default.fileExists(atPath: source.path) {
                     var trashed: NSURL?

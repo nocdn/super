@@ -203,13 +203,15 @@ private enum FinderConversionRequestTests {
             equals: [480, 720, 1080, 1440, 2160, nil] as [Int?]
         )
 
-        // Markup: photos and playable videos, every item in the selection.
+        // Markup: photos, playable videos and sound, every item in the selection.
         var markup = URLComponents(string: "snapsnap://markup")!
         markup.queryItems = [first, second, first].map { URLQueryItem(name: "source", value: $0.absoluteString) }
         expect(FinderMarkupRequest.parse(markup.url!)?.sourceURLs, equals: [first, second])
         expect(FinderMarkupRequest.parse(components.url!), equals: nil)
         expect(FinderConversionMenuCatalog.supportsMarkup(pathExtensions: ["PNG", "mov"]), equals: true)
         expect(FinderConversionMenuCatalog.supportsMarkup(pathExtensions: ["png", "gif"]), equals: false)
+        expect(FinderConversionMenuCatalog.supportsMarkup(pathExtensions: ["M4A", "wav", "mov"]), equals: true)
+        expect(FinderConversionMenuCatalog.supportsMarkup(pathExtensions: ["ogg"]), equals: false)
 
         print("Finder conversion request tests passed")
     }

@@ -22,19 +22,37 @@ enum CaptureViewerMedia {
     case image(CGImage, title: String, fileURL: URL?)
     case video(URL, firstFrame: CGImage)
     case animatedImage(URL, firstFrame: CGImage)
+    /// Sound alone, with how many sound tracks it has. It shows no media,
+    /// just its timeline (see CaptureViewerLayout.showsMedia).
+    case audio(URL, audioTracks: Int)
 
+    /// Sound has nothing to show; a clear pixel stands in for flights.
     var posterImage: CGImage {
         switch self {
         case .image(let image, _, _): return image
         case .video(_, let firstFrame): return firstFrame
         case .animatedImage(_, let firstFrame): return firstFrame
+        case .audio: return Self.blankPoster
         }
     }
+
+    private static let blankPoster: CGImage = {
+        let context = CGContext(
+            data: nil,
+            width: 1,
+            height: 1,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )
+        return context!.makeImage()!
+    }()
 
     var title: String {
         switch self {
         case .image(_, let title, _): return title
-        case .video(let url, _), .animatedImage(let url, _):
+        case .video(let url, _), .animatedImage(let url, _), .audio(let url, _):
             return url.deletingPathExtension().lastPathComponent
         }
     }
@@ -42,19 +60,31 @@ enum CaptureViewerMedia {
     var fileURL: URL? {
         switch self {
         case .image(_, _, let url): return url
-        case .video(let url, _), .animatedImage(let url, _): return url
+        case .video(let url, _), .animatedImage(let url, _), .audio(let url, _): return url
         }
     }
 
-    /// A photo or video on disk, or `nil` if it can't be shown.
+    /// A photo, video or sound file on disk, or `nil` if it can't be shown.
     init?(file url: URL) async {
         let type = UTType(filenameExtension: url.pathExtension)
+        if type?.conforms(to: .audio) == true {
+            guard let audio = await Self.audio(at: url) else { return nil }
+            self = audio
+            return
+        }
         if type?.conforms(to: .movie) == true || type?.conforms(to: .audiovisualContent) == true {
-            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+            let asset = AVURLAsset(url: url)
+            let generator = AVAssetImageGenerator(asset: asset)
             generator.appliesPreferredTrackTransform = true
             generator.requestedTimeToleranceBefore = .zero
             generator.requestedTimeToleranceAfter = .zero
-            guard let firstFrame = try? await generator.image(at: .zero).image else { return nil }
+            guard let firstFrame = try? await generator.image(at: .zero).image else {
+                // A movie file with no frames at all may still be sound.
+                guard (try? await asset.loadTracks(withMediaType: .video).isEmpty) == true,
+                      let audio = await Self.audio(at: url) else { return nil }
+                self = audio
+                return
+            }
             self = .video(url, firstFrame: firstFrame)
             return
         }
@@ -71,6 +101,15 @@ enum CaptureViewerMedia {
         self = .image(image, title: url.deletingPathExtension().lastPathComponent, fileURL: url)
     }
 
+    /// Sound on disk, or `nil` without a sound track AVFoundation can play.
+    private static func audio(at url: URL) async -> CaptureViewerMedia? {
+        let asset = AVURLAsset(url: url)
+        guard let tracks = try? await asset.loadTracks(withMediaType: .audio), !tracks.isEmpty,
+              (try? await asset.load(.isPlayable)) == true
+        else { return nil }
+        return .audio(url, audioTracks: tracks.count)
+    }
+
     var pixelSize: CGSize {
         CGSize(width: posterImage.width, height: posterImage.height)
     }
@@ -80,21 +119,29 @@ enum CaptureViewerMedia {
         return false
     }
 
-    /// The bottom row: markup tools for images, video tools for videos
-    /// (Volume only when there is sound).
-    func tools(hasAudio: Bool) -> [CaptureViewerTool] {
-        guard isVideo else { return CaptureViewerTool.photoTools }
-        return CaptureViewerTool.videoTools.filter { $0 != .volume || hasAudio }
+    var isAudio: Bool {
+        if case .audio = self { return true }
+        return false
     }
 
-    /// Whether a video has a sound track. Asked as the viewer opens, before
-    /// its tool keys are laid out; a local file answers in moments.
-    var hasAudio: Bool {
-        guard case .video(let url, _) = self else { return false }
+    /// The bottom row: markup tools for images, video tools for videos
+    /// (Volume only when there is sound), and the few that apply to sound.
+    func tools(audioTracks: Int) -> [CaptureViewerTool] {
+        if isAudio { return CaptureViewerTool.audioTools }
+        guard isVideo else { return CaptureViewerTool.photoTools }
+        return CaptureViewerTool.videoTools.filter { $0 != .volume || audioTracks > 0 }
+    }
+
+    /// How many sound tracks a video (or sound file) has. Asked of a video
+    /// as the viewer opens, before its tool keys are laid out; a local file
+    /// answers in moments.
+    var audioTrackCount: Int {
+        if case .audio(_, let count) = self { return count }
+        guard case .video(let url, _) = self else { return 0 }
         let answer = CaptureViewerAudioCheck()
         let done = DispatchSemaphore(value: 0)
         Task.detached {
-            answer.value = (try? await AVURLAsset(url: url).loadTracks(withMediaType: .audio).isEmpty == false) ?? false
+            answer.value = (try? await AVURLAsset(url: url).loadTracks(withMediaType: .audio).count) ?? 0
             done.signal()
         }
         _ = done.wait(timeout: .now() + 1)
@@ -147,7 +194,9 @@ private final class CaptureViewerTab {
         self.viewerView = viewerView
     }
 
-    var title: String { currentFileURL?.deletingPathExtension().lastPathComponent ?? media.title }
+    /// Its file's own name, once it has one: a title passed in can be
+    /// stale (the preview renamed since).
+    var title: String { fileURL?.deletingPathExtension().lastPathComponent ?? media.title }
     var fileURL: URL? { currentFileURL ?? media.fileURL }
 }
 
@@ -227,7 +276,7 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
         await open(files: [url])
     }
 
-    /// Opens photo and video files (selected in Finder) as tabs, in order,
+    /// Opens photo, video and sound files (selected in Finder) as tabs, in order,
     /// the last one showing: joining the viewer in front, or in a new plain
     /// window, as other apps open documents. Ones already open come forward.
     static func open(files urls: [URL]) async {
@@ -359,7 +408,7 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
         let viewerView = tab.viewerView
         super.init()
 
-        window.title = media.title
+        window.title = tab.title
         window.titlebarSeparatorStyle = .none
         // Only the top bar moves the window; the media and bottom bar keep
         // their clicks and drags for zooming, panning and the tools.
@@ -642,10 +691,12 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
         )
         tab.viewerView.setInfo(
             title: tab.title,
+            // A capture not saved yet saves as a PNG.
+            pathExtension: tab.fileURL?.pathExtension ?? "png",
             details: CaptureViewerInfo.details(
-                pixelSize: pixelSize,
+                // Sound has no pixels.
+                pixelSize: media.isAudio ? nil : pixelSize,
                 duration: duration,
-                format: tab.fileURL?.pathExtension,
                 byteCount: tab.currentFileURL.flatMap { url in
                     (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
                 } ?? media.byteCount
@@ -662,23 +713,23 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
 
     /// A capture's editor, sized for the window's chrome.
     private static func makeTab(_ media: CaptureViewerMedia, in window: CaptureViewerWindow, scale: CGFloat) -> CaptureViewerTab {
-        let hasAudio = media.hasAudio
-        let tools = media.tools(hasAudio: hasAudio)
-        let poster = media.posterImage
+        let audioTracks = media.audioTrackCount
+        let tools = media.tools(audioTracks: audioTracks)
         let layout = CaptureViewerLayout(
             windowCornerRadius: window.systemCornerRadius,
             titlebarHeight: max(0, window.frame.height - window.contentLayoutRect.height),
             naturalMediaSize: CGSize(
-                width: CGFloat(poster.width) / scale,
-                height: CGFloat(poster.height) / scale
+                width: CGFloat(media.posterImage.width) / scale,
+                height: CGFloat(media.posterImage.height) / scale
             ),
-            timelineHeight: media.isVideo
-                ? (hasAudio ? CaptureViewerLayout.timelineRowHeightWithAudio : CaptureViewerLayout.timelineRowHeight)
+            timelineHeight: media.isVideo || media.isAudio
+                ? CaptureViewerLayout.timelineRowHeight(audioTracks: audioTracks, showsFrames: media.isVideo)
                 : 0,
             // A video's rows swap, so the window fits the longest.
-            toolCount: media.isVideo ? CaptureViewerTool.mostTools : tools.count
+            toolCount: media.isVideo ? CaptureViewerTool.mostTools : tools.count,
+            showsMedia: !media.isAudio
         )
-        let view = CaptureViewerContentView(media: media, layout: layout, tools: tools, hasAudio: hasAudio, scale: scale)
+        let view = CaptureViewerContentView(media: media, layout: layout, tools: tools, audioTracks: audioTracks, scale: scale)
         return CaptureViewerTab(media: media, tools: tools, viewerView: view)
     }
 
@@ -704,7 +755,7 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
             view.setTitlebarLeadingInset(zoomButton.convert(zoomButton.bounds, to: nil).maxX)
         }
         showInfo(for: tab, duration: tab.media.animatedImageDuration)
-        if case .video(let url, _) = tab.media {
+        if let url = tab.media.fileURL, tab.media.isVideo || tab.media.isAudio {
             Task { @MainActor [weak self, weak tab] in
                 guard let duration = try? await AVURLAsset(url: url).load(.duration), let tab else { return }
                 self?.showInfo(for: tab, duration: CMTimeGetSeconds(duration))
@@ -813,7 +864,8 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
         let index = (tabs.firstIndex { $0 === selectedTab } ?? tabs.count - 1) + 1
         tabs.insert(tab, at: index)
         configure(tab)
-        let flies = source != nil && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        // Sound has no media to land on.
+        let flies = source != nil && !media.isAudio && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         select(tab, animated: true, deferringPlayback: flies)
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -933,13 +985,13 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
         return true
     }
 
-    /// + or ⌘O: photos and videos to open, each in a new tab.
+    /// + or ⌘O: photos, videos and sound files to open, each in a new tab.
     private func chooseFiles() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.image, .movie]
+        panel.allowedContentTypes = [.image, .movie, .audio]
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
-        panel.message = "Choose photos or videos to open in new tabs"
+        panel.message = "Choose photos, videos or audio to open in new tabs"
         panel.beginSheetModal(for: window) { [weak self] response in
             guard response == .OK else { return }
             let urls = panel.urls
@@ -1122,7 +1174,7 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
 /// The answer to an audio check, filled in by a background task while the
 /// asking thread waits for it.
 private nonisolated final class CaptureViewerAudioCheck: @unchecked Sendable {
-    var value = false
+    var value = 0
 }
 
 // MARK: - Window
@@ -1311,6 +1363,13 @@ private final class CaptureViewerContentView: NSView {
     /// (for videos) the edits.
     private let videoEditor: CaptureViewerVideoEditor?
     private let timelineView: CaptureViewerTimelineView?
+    /// Sound alone edits like a video, less what needs frames: no markup,
+    /// crop or snapshots.
+    private let isAudio: Bool
+    /// What the capture is, for the extensions it can be saved as.
+    private let fileKind: CaptureViewerInfo.FileKind
+    /// FFmpeg writes .mp3; looked for once, as the viewer opens.
+    private let hasFFmpeg = FinderMediaConversionService.ffmpegURL != nil
     private let saveButton: CaptureViewerOptionTile
     /// Joined to Save's trailing side: copies the capture as edited.
     private let copyButton: CaptureViewerOptionTile
@@ -1343,11 +1402,24 @@ private final class CaptureViewerContentView: NSView {
     var onFileChange: ((URL) -> Void)?
     /// A video's own row of keys, and whether the markup tools have taken
     /// its place.
-    private let videoRowTools: [CaptureViewerTool]
+    private var videoRowTools: [CaptureViewerTool]
     private var isMarkingUp = false
     /// The timeline's height without markup, the markup lane's rows, and
     /// each markup's row (kept while a bar is dragged).
     private var baseTimelineHeight: CGFloat
+    /// The sound tracks the lanes and Volume's options were last made for:
+    /// how many the source has, and the ones laid in.
+    private var fittedTracks: (sourceTracks: Int, added: [UUID])?
+    /// Audio is being dragged over the window, which can lay it in.
+    private var acceptsDrop = false
+    /// Its sound tracks, once read, and where the pointer last was (window
+    /// coordinates). Counted, so a read finishing after the drag has gone
+    /// (or come in again) is dropped.
+    private var dropTracks: [DroppedTrack]?
+    private var dropPoint = CGPoint.zero
+    private var dropGeneration = 0
+    /// The lanes its tracks wait in, which the timeline grows by.
+    private var dropLanes = 0
     private var markupLaneRows = 0
     private var markupRowAssignment: [Int] = []
     private var timelineHeightTransition: (
@@ -1360,12 +1432,13 @@ private final class CaptureViewerContentView: NSView {
     )?
 
     private enum SaveState {
-        case idle, saving, saved
+        case idle, saving, converting, saved
 
         var title: String {
             switch self {
             case .idle: return "Save"
             case .saving: return "Saving"
+            case .converting: return "Converting"
             case .saved: return "Saved"
             }
         }
@@ -1400,13 +1473,7 @@ private final class CaptureViewerContentView: NSView {
             reset: { [weak self] in self?.resetCrop() },
             done: { [weak self] in self?.closeCropTool() }
         ),
-        .volume: .volume(
-            target: { [weak self] in self?.speedTargetTitle ?? "Whole Video" },
-            current: { [weak self] in self?.volumeTarget ?? 1 },
-            select: { [weak self] volume in self?.setVolume(volume) },
-            fades: { [weak self] in self?.fadeTarget },
-            setFade: { [weak self] fadeIn, on in self?.setFade(fadeIn: fadeIn, on: on) }
-        ),
+        .volume: makeVolumeOptions(),
         .speed: .speed(
             target: { [weak self] in self?.speedTargetTitle ?? "Whole Video" },
             current: { [weak self] in self?.speedTarget.speed ?? 1 },
@@ -1441,8 +1508,15 @@ private final class CaptureViewerContentView: NSView {
     private let sourceImage: CGImage
     private var hasPresented = false
 
-    init(media: CaptureViewerMedia, layout: CaptureViewerLayout, tools: [CaptureViewerTool], hasAudio: Bool, scale: CGFloat) {
+    init(media: CaptureViewerMedia, layout: CaptureViewerLayout, tools: [CaptureViewerTool], audioTracks: Int, scale: CGFloat) {
         self.viewerLayout = layout
+        isAudio = media.isAudio
+        switch media {
+        case .image: fileKind = .image
+        case .animatedImage: fileKind = .animatedImage
+        case .video: fileKind = .video
+        case .audio: fileKind = .audio
+        }
         videoRowTools = tools
         baseTimelineHeight = layout.timelineHeight
         fullMediaSize = layout.naturalMediaSize
@@ -1486,10 +1560,21 @@ private final class CaptureViewerContentView: NSView {
             mediaView = playerView
             self.player = player
             playerCoverView = coverView
+
+        case .audio(let url, _):
+            // Nothing to show: the well stays hidden, the timeline is all.
+            mediaView = NSView()
+            player = AVPlayer(url: url)
+            playerCoverView = nil
         }
-        if case .video(let url, _) = media, let player {
-            videoEditor = CaptureViewerVideoEditor(player: player, url: url)
-            timelineView = CaptureViewerTimelineView(layout: layout, hasAudio: hasAudio, posterFrame: media.posterImage)
+        if let url = media.fileURL, media.isVideo || media.isAudio, let player {
+            videoEditor = CaptureViewerVideoEditor(player: player, url: url, isAudio: media.isAudio)
+            timelineView = CaptureViewerTimelineView(
+                layout: layout,
+                audioTracks: audioTracks,
+                showsFrames: !media.isAudio,
+                posterFrame: media.posterImage
+            )
         } else {
             videoEditor = nil
             timelineView = nil
@@ -1507,6 +1592,9 @@ private final class CaptureViewerContentView: NSView {
         mediaClipView.addSubview(mediaView)
         addSubview(mediaClipView)
         addSubview(annotationView)
+        // No well for sound, and nothing to draw on.
+        mediaClipView.isHidden = isAudio
+        annotationView.isHidden = isAudio
         cropView.isHidden = true
         cropView.alphaValue = 0
         addSubview(cropView)
@@ -1519,6 +1607,9 @@ private final class CaptureViewerContentView: NSView {
         observePlayback()
         configureSaving()
         configureVideoEditing()
+        if videoEditor != nil {
+            registerForDraggedTypes([.fileURL])
+        }
 
         annotationView.gestureTarget = mediaView
         annotationView.contentFrameProvider = { [weak self] in self?.imageFrame ?? .zero }
@@ -1601,6 +1692,11 @@ private final class CaptureViewerContentView: NSView {
         saveControls.addSubview(copyButton)
         sizeSaveButton()
         titlebarDragView.accessoryView = saveControls
+        titlebarDragView.savableExtensions = CaptureViewerInfo.savableExtensions(
+            for: fileKind,
+            imageExtensions: PreviewImageEncoder.supportedExtensions,
+            convertsToMP3: hasFFmpeg
+        )
         titlebarDragView.focusAfterEditing = mediaView
         titlebarDragView.onTitleEdit = { [weak self] in self?.updateSaveButton() }
         // Photos: new markup counts as something to save. (Videos follow
@@ -1709,7 +1805,7 @@ private final class CaptureViewerContentView: NSView {
                 pasteboard.setData(tiff, forType: .tiff)
             }
         } else if let url = videoEditor?.url ?? fileURL {
-            // A video (or GIF) goes as its file, as it's saved.
+            // A video (or GIF, or sound) goes as its file, as it's saved.
             pasteboard.clearContents()
             pasteboard.writeObjects([url as NSURL])
         } else {
@@ -1796,7 +1892,7 @@ private final class CaptureViewerContentView: NSView {
     /// being drawn), as a fresh capture (the flash, the flight into a
     /// corner preview, copied), as ⌘C on a crop does.
     private func takeSnapshot() {
-        guard let videoEditor, let window else { return }
+        guard let videoEditor, !isAudio, let window else { return }
         let time = videoEditor.currentTime
         let url = videoEditor.url
         let markup = annotationView.annotations.compactMap { $0.shown(at: time) }
@@ -1886,7 +1982,10 @@ private final class CaptureViewerContentView: NSView {
             }
         }
         videoEditor.onThumbnails = { [weak timelineView] images in timelineView?.setThumbnails(images) }
-        videoEditor.onWaveform = { [weak timelineView] peaks in timelineView?.setWaveform(peaks) }
+        videoEditor.onWaveforms = { [weak timelineView] peaks in timelineView?.setWaveforms(peaks) }
+        videoEditor.onAddedWaveform = { [weak timelineView] id, peaks in timelineView?.setAddedWaveform(peaks, for: id) }
+        timelineView.onTrackMove = { [weak self] edit in self?.showVideoEdit(edit) }
+        timelineView.onRemoveTrack = { [weak self] id in self?.removeTrack(id) }
         // Dragging a volume line changes the sound as it goes, no seeking.
         timelineView.onVolumeChange = { [weak self] edit in
             guard let self else { return }
@@ -1930,7 +2029,7 @@ private final class CaptureViewerContentView: NSView {
     /// chosen), and markup on the video can be picked and drawn. Back: the
     /// video's keys return and nothing is picked.
     private func setMarkingUp(_ on: Bool) {
-        guard let videoEditor, on != isMarkingUp else { return }
+        guard let videoEditor, !isAudio, on != isMarkingUp else { return }
         if on, isCropping {
             finishCropping()
         }
@@ -2005,16 +2104,51 @@ private final class CaptureViewerContentView: NSView {
         return line.isEmpty ? annotation.kind.title : line
     }
 
-    /// The timeline grows (or shrinks) for the markup lane's rows, and the
-    /// window with it, from its bottom edge up, so the keys and the
-    /// timeline stay where they are and the video keeps its size.
     private func setMarkupLaneRows(_ rows: Int) {
         guard rows != markupLaneRows else { return }
         markupLaneRows = rows
-        let target = baseTimelineHeight + CaptureViewerLayout.markupLaneHeight(rows: rows)
+        updateTimelineHeight()
+    }
+
+    /// A lane for each sound track: the source's own (a save can mix them
+    /// into one) and those laid in, with Volume's options to match. A
+    /// video without sound gets Volume once some is laid in.
+    private func fitAudioLanes(to edit: CaptureViewerVideoEdit) {
+        guard let timelineView else { return }
+        let tracks = (edit.sourceTrackCount, edit.addedTracks.map(\.id))
+        if let fittedTracks, fittedTracks == tracks { return }
+        fittedTracks = tracks
+        timelineView.setAudioTrackCount(edit.sourceTrackCount)
+        if toolbarView.isShowingOptions(for: .volume) {
+            toolbarView.closeOptions()
+        }
+        toolOptions[.volume] = makeVolumeOptions()
+        baseTimelineHeight = CaptureViewerLayout.timelineRowHeight(audioTracks: edit.trackVolumes.count, showsFrames: !isAudio)
+        updateTimelineHeight()
+        let rowTools = isAudio ? videoRowTools : CaptureViewerTool.videoTools.filter { $0 != .volume || !edit.trackVolumes.isEmpty }
+        guard rowTools != videoRowTools else { return }
+        videoRowTools = rowTools
+        if !isMarkingUp, let videoEditor {
+            toolbarView.setTools(rowTools)
+            toolbarView.setSymbolName(videoEditor.isPlaying ? "pause.fill" : "play.fill", for: .playPause)
+        }
+    }
+
+    /// The timeline grows (or shrinks) for its lanes, those waiting for a
+    /// drop and the markup lane's rows, and the window with it, from its
+    /// bottom edge up, so the keys and the timeline stay where they are
+    /// and the video keeps its size.
+    private func updateTimelineHeight() {
+        let target = baseTimelineHeight + CaptureViewerLayout.markupLaneHeight(rows: markupLaneRows)
+            + CaptureViewerLayout.soundLanesHeight(dropLanes, showsFrames: !isAudio)
         let from = viewerLayout.timelineHeight
         stopTimelineHeightTransition()
-        guard let window, target != from else { return }
+        guard target != from else { return }
+        guard let window else {
+            // A tab behind another: its window fits it once it's in front.
+            applyTimelineHeight(target, windowFrame: nil)
+            return
+        }
         var toFrame: CGRect?
         if !window.styleMask.contains(.fullScreen) {
             var frame = window.frame
@@ -2096,7 +2230,7 @@ private final class CaptureViewerContentView: NSView {
         if let segment = target.segment, let count = videoEditor?.edit.segments.count {
             return "Segment \(segment + 1) of \(count)"
         }
-        return "Whole Video"
+        return isAudio ? "Whole Clip" : "Whole Video"
     }
 
     private func setSpeed(_ speed: Double) {
@@ -2139,6 +2273,47 @@ private final class CaptureViewerContentView: NSView {
         var edit = videoEditor.edit
         edit.setVolume(volume, keyframe: target.keyframe?.id, segment: target.segment.map { edit.segments[$0].id })
         setVideoEdit(edit, actionName: volume == 0 ? "Mute" : "Change Volume")
+    }
+
+    /// Volume's options, with each sound track's own volume when there are
+    /// several (and Remove, for one laid in).
+    private func makeVolumeOptions() -> CaptureViewerOptionsController {
+        let edit = videoEditor?.edit
+        let tracks = (edit?.trackVolumes.indices).map { indices in
+            indices.map { track in
+                edit?.addedTrack(at: track).map { ($0.name, true) } ?? ("Track \(track + 1)", false)
+            }
+        } ?? []
+        return .volume(
+            target: { [weak self] in self?.speedTargetTitle ?? "Whole Video" },
+            current: { [weak self] in self?.volumeTarget ?? 1 },
+            select: { [weak self] volume in self?.setVolume(volume) },
+            fades: { [weak self] in self?.fadeTarget },
+            setFade: { [weak self] fadeIn, on in self?.setFade(fadeIn: fadeIn, on: on) },
+            tracks: tracks,
+            trackVolume: { [weak self] track in self?.videoEditor?.edit.trackVolume(track) ?? 1 },
+            setTrackVolume: { [weak self] track, volume in self?.setTrackVolume(volume, track: track) },
+            removeTrack: { [weak self] track in
+                guard let id = self?.videoEditor?.edit.addedTrack(at: track)?.id else { return }
+                self?.removeTrack(id)
+            }
+        )
+    }
+
+    /// Takes a track laid in back out.
+    private func removeTrack(_ id: UUID) {
+        guard let videoEditor else { return }
+        var edit = videoEditor.edit
+        edit.removeTrack(id)
+        setVideoEdit(edit, actionName: "Remove Track")
+    }
+
+    /// One sound track's own volume, whatever is selected.
+    private func setTrackVolume(_ volume: Double, track: Int) {
+        guard let videoEditor else { return }
+        var edit = videoEditor.edit
+        edit.setTrackVolume(volume, track: track)
+        setVideoEdit(edit, actionName: volume == 0 ? "Mute Track" : "Change Track Volume")
     }
 
     private func setFade(fadeIn: Bool, on: Bool) {
@@ -2239,6 +2414,7 @@ private final class CaptureViewerContentView: NSView {
         guard let videoEditor else { return }
         videoEditor.setEdit(edit)
         timelineView?.setEdit(edit)
+        fitAudioLanes(to: edit)
         // A playhead left on a part that is gone moves to what comes next.
         let now = videoEditor.currentTime
         if !videoEditor.isPlaying, edit.clamped(now) != now {
@@ -2261,16 +2437,25 @@ private final class CaptureViewerContentView: NSView {
         onVideoChange?(videoEditor.url, videoEditor.edit.length)
     }
 
-    /// Wide enough for its longest label, so it never jumps between states.
-    private func sizeSaveButton() {
+    /// Wide enough for its longest label, so it never jumps between states;
+    /// while converting, wider still, springing out to fit and back after
+    /// when `springs`. Copy stays where it is, and Save grows leftwards.
+    private func sizeSaveButton(springs: Bool = false) {
         let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
-        let widest = [SaveState.idle, .saving, .saved].map { state in
+        let states = [SaveState.idle, .saving, .saved] + (saveState == .converting ? [.converting] : [])
+        let widest = states.map { state in
             NSAttributedString(string: state.title, attributes: [.font: font]).size().width
         }.max() ?? 40
         let height = Self.saveControlsHeight
-        saveButton.frame = CGRect(x: 0, y: 0, width: ceil(widest) + 22, height: height)
-        copyButton.frame = CGRect(x: saveButton.frame.maxX + Self.joinedGap, y: 0, width: Self.copyButtonWidth, height: height)
-        saveControls.frame.size = CGSize(width: copyButton.frame.maxX, height: height)
+        let saveFrame = CGRect(x: 0, y: 0, width: ceil(widest) + 22, height: height)
+        guard saveFrame != saveButton.frame else { return }
+        saveButton.setFrame(saveFrame, springs: springs)
+        copyButton.setFrame(
+            CGRect(x: saveFrame.maxX + Self.joinedGap, y: 0, width: Self.copyButtonWidth, height: height),
+            springs: springs
+        )
+        saveControls.frame.size = CGSize(width: saveFrame.maxX + Self.joinedGap + Self.copyButtonWidth, height: height)
+        titlebarDragView.accessoryDidResize(springs: springs)
     }
 
     /// Anything Save would write: a capture not saved yet, a new name,
@@ -2278,6 +2463,7 @@ private final class CaptureViewerContentView: NSView {
     /// on it included).
     private var hasChangesToSave: Bool {
         titlebarDragView.pendingTitle != nil
+            || titlebarDragView.pendingExtension != nil
             || videoEditor?.edit.isEdited == true
             || hasVideoMarkup
             || hasPhotoEdits
@@ -2286,6 +2472,33 @@ private final class CaptureViewerContentView: NSView {
 
     private var hasVideoMarkup: Bool {
         videoEditor != nil && !annotationView.annotations.isEmpty
+    }
+
+    /// Something to save, and a name it can be saved under: an extension
+    /// it can't be saved as (shown red) holds Save back.
+    private var canSave: Bool {
+        hasChangesToSave && !titlebarDragView.hasUnsavableExtension
+    }
+
+    /// Whether the sound, as edited, can be written under the extension
+    /// the title shows. Snap can't write some formats it plays (.mp3
+    /// without FFmpeg, say); rather than come out as another, the
+    /// extension shows red until another is typed (see CaptureViewerSavePlan).
+    private var writesShownExtension: Bool {
+        guard isAudio, let videoEditor else { return true }
+        let edit = videoEditor.edit
+        let source = videoEditor.url.pathExtension
+        let pending = titlebarDragView.pendingExtension
+        // Only renaming, it stays as it is.
+        guard edit.isEdited || pending.map({ PreviewSaveRequest.changesFormat(from: source, to: $0) }) == true else { return true }
+        return CaptureViewerSavePlan.savedExtension(
+            isAudio: true,
+            sourceExtension: source,
+            requestedExtension: pending,
+            reencodesSound: edit.isRetimed || edit.isVolumeEdited,
+            mixesTracks: !edit.addedTracks.isEmpty,
+            hasFFmpeg: hasFFmpeg
+        ) != nil
     }
 
     /// Save lights up once something changes, and while it saves.
@@ -2297,11 +2510,16 @@ private final class CaptureViewerContentView: NSView {
         if saveState == .saved, hasChangesToSave {
             saveState = .idle
         }
+        let writes = writesShownExtension
+        titlebarDragView.writesCurrentExtension = writes
+        saveButton.toolTip = writes ? nil
+            : "Snap can't save this edit as .\(titlebarDragView.currentExtension). Rename it with another extension, such as .m4a."
         saveLabel.text = saveState.title
         saveButton.setAccessibilityLabel(saveState.title)
+        sizeSaveButton(springs: true)
         switch saveState {
-        case .idle: saveButton.setEnabled(hasChangesToSave, animated: true)
-        case .saving: saveButton.setEnabled(true, animated: true)
+        case .idle: saveButton.setEnabled(canSave, animated: true)
+        case .saving, .converting: saveButton.setEnabled(true, animated: true)
         case .saved: saveButton.setEnabled(false, animated: true)
         }
     }
@@ -2312,19 +2530,26 @@ private final class CaptureViewerContentView: NSView {
     /// one is updated where it is. A photo is saved cropped with its markup
     /// drawn in, which stays editable (the next save draws it afresh).
     /// Markup on a video is drawn into its frames, and so leaves the editor.
+    /// A new extension converts it (showing Converting), edits and all, in
+    /// place of the original.
     @discardableResult
     func save() -> Bool {
         // A name still being typed counts, as if Return was pressed.
         titlebarDragView.endEditingTitle()
         // Straight after a save ("Saved" still showing) is fine too.
-        guard saveState != .saving, hasChangesToSave else { return false }
+        guard saveState != .saving, saveState != .converting, canSave else { return false }
         let stem = titlebarDragView.pendingTitle
+        let pathExtension = titlebarDragView.pendingExtension
         let markup = hasVideoMarkup ? annotationView.annotations : []
         let isVideoEdit = videoEditor?.edit.isEdited == true || !markup.isEmpty
         let naturalMediaSize = fullMediaSize
         let source = videoEditor?.url ?? fileURL
+        // Another spelling of the same format (.jpeg for .jpg) only renames.
+        let converts = pathExtension.map {
+            PreviewSaveRequest.changesFormat(from: source?.pathExtension ?? "png", to: $0)
+        } ?? false
         let isPhoto = mediaView is CaptureViewerImageView
-        let photo = isPhoto && (hasPhotoEdits || fileURL == nil) ? renderedPhoto() : nil
+        let photo = isPhoto && (hasPhotoEdits || fileURL == nil || converts) ? renderedPhoto() : nil
         let photoName = stem ?? titlebarDragView.currentTitle
         let trashesOriginal = !savedFileIsOwn
         let isUnsaved = isUnsavedCapture
@@ -2332,19 +2557,35 @@ private final class CaptureViewerContentView: NSView {
         let editedCrop = appliedCrop
         // A video saved cropped comes back the size of its crop.
         let savedVideoCrop = videoEditor.flatMap { $0.edit.isCropped ? $0.edit.crop : nil }
+        // A video converted is reloaded from its new file, as an edit is.
+        let reloadsVideo = videoEditor != nil && (isVideoEdit || converts)
         holdsVideoCrop = isVideoEdit
         let startedSaving = Date()
-        saveState = .saving
+        saveState = converts ? .converting : .saving
         updateSaveButton()
         Task { @MainActor [weak self] in
             do {
                 let saved: URL
-                if isVideoEdit, let videoEditor = self?.videoEditor {
-                    saved = try await videoEditor.save(renamingTo: stem, markup: markup, naturalMediaSize: naturalMediaSize)
+                if reloadsVideo, let videoEditor = self?.videoEditor {
+                    saved = try await videoEditor.save(
+                        renamingTo: stem,
+                        as: pathExtension,
+                        markup: markup,
+                        naturalMediaSize: naturalMediaSize
+                    )
                 } else if let photo {
                     saved = try await Task.detached(priority: .userInitiated) {
                         if let source {
-                            return try MediaFileStore.replaceImage(at: source, with: photo, stem: stem, trashingOriginal: trashesOriginal)
+                            return try MediaFileStore.replaceImage(
+                                at: source,
+                                with: photo,
+                                stem: stem,
+                                pathExtension: pathExtension,
+                                trashingOriginal: trashesOriginal
+                            )
+                        }
+                        if let pathExtension {
+                            return try MediaFileStore.writeImageToDownloads(photo, fileNameStem: photoName, pathExtension: pathExtension)
                         }
                         return try MediaFileStore.writePNGToDownloads(photo, fileNameStem: photoName)
                     }.value
@@ -2352,10 +2593,18 @@ private final class CaptureViewerContentView: NSView {
                     saved = try await Task.detached(priority: .userInitiated) {
                         try MediaFileStore.copyRecordingToDownloads(source, stem: stem ?? photoName)
                     }.value
-                } else if let stem {
+                } else if converts {
+                    // Nothing above wrote the new format (the photo didn't render).
+                    throw MediaFileStore.StoreError.imageEncodingFailed
+                } else if stem != nil || pathExtension != nil {
                     saved = try await Task.detached(priority: .userInitiated) {
                         guard let source else { throw CocoaError(.fileNoSuchFile) }
-                        return try MediaFileStore.renameFile(source, toStem: stem)
+                        // Only the extension respelled: under the file's own name.
+                        return try MediaFileStore.renameFile(
+                            source,
+                            toStem: stem ?? source.deletingPathExtension().lastPathComponent,
+                            pathExtension: pathExtension
+                        )
                     }.value
                 } else {
                     // Nothing to write after all: back to how it was.
@@ -2367,7 +2616,7 @@ private final class CaptureViewerContentView: NSView {
                     CaptureViewerWindowController.onFileMoved?(source, saved)
                 }
                 guard let self else { return }
-                if isVideoEdit {
+                if reloadsVideo {
                     self.videoSaveCount += 1
                     self.holdsVideoCrop = false
                     if let savedVideoCrop {
@@ -2385,7 +2634,11 @@ private final class CaptureViewerContentView: NSView {
                 }
                 self.fileURL = saved
                 self.videoEditor?.fileDidMove(to: saved)
-                self.titlebarDragView.clearPendingTitle(ifEqualTo: stem)
+                // The extension typed is done with only if it's what was saved.
+                self.titlebarDragView.clearPendingName(
+                    ifEqualTo: stem,
+                    pathExtension: saved.pathExtension.lowercased() == pathExtension?.lowercased() ? pathExtension : nil
+                )
                 self.onFileChange?(saved)
                 // "Saving" stays long enough to read before "Saved".
                 let wait = Self.minimumSavingTime - Date().timeIntervalSince(startedSaving)
@@ -2401,8 +2654,9 @@ private final class CaptureViewerContentView: NSView {
                 self.saveState = .idle
                 self.updateSaveButton()
                 let alert = NSAlert()
-                alert.messageText = isVideoEdit ? "Couldn't Save the Video"
-                    : isPhoto ? "Couldn't Save the Image" : "Couldn't Save"
+                let verb = converts ? "Convert" : "Save"
+                alert.messageText = reloadsVideo ? (self.isAudio ? "Couldn't \(verb) the Audio" : "Couldn't \(verb) the Video")
+                    : isPhoto ? "Couldn't \(verb) the Image" : "Couldn't Save"
                 alert.informativeText = error.localizedDescription
                 if let window = self.window {
                     alert.beginSheetModal(for: window) { _ in }
@@ -2549,6 +2803,7 @@ private final class CaptureViewerContentView: NSView {
     /// Shows the whole image under the crop frame. A video pauses, on the
     /// keyframe it crops if one is picked.
     private func beginCropping() {
+        guard !isAudio else { return }
         isCropping = true
         clearCropSteps()
         cropView.resetFreeDrawing()
@@ -3034,6 +3289,153 @@ private final class CaptureViewerContentView: NSView {
 
     override var mouseDownCanMoveWindow: Bool { false }
 
+    // MARK: Laying in audio
+
+    /// Sound or movie files dragged over a video or sound file (once it's
+    /// loaded, and not while saving), whose sound can be laid in.
+    private func droppableURLs(_ info: NSDraggingInfo) -> [URL] {
+        guard let videoEditor, videoEditor.edit.duration > 0, saveState != .saving, saveState != .converting else { return [] }
+        let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        return urls.filter { UTType(filenameExtension: $0.pathExtension)?.conforms(to: .audiovisualContent) == true }
+    }
+
+    /// A sound track of a file dragged in: which of the file's, what
+    /// Volume calls it, and how long it lasts.
+    private typealias DroppedTrack = (url: URL, track: Int, name: String, length: Double)
+
+    /// ⌘ or ⌃ held: what's dragged in starts right at the pointer, never snapping.
+    private static var dropMovesFreely: Bool {
+        !NSEvent.modifierFlags.intersection([.command, .control]).isEmpty
+    }
+
+    /// Reads each file's sound tracks off the main thread, so they can wait
+    /// in lanes of their own while dragged over.
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let urls = droppableURLs(sender)
+        acceptsDrop = !urls.isEmpty
+        dropPoint = sender.draggingLocation
+        dropGeneration += 1
+        dropTracks = nil
+        guard acceptsDrop else { return [] }
+        let generation = dropGeneration
+        Task { [weak self] in
+            let found = await Task.detached(priority: .userInitiated) { await Self.soundTracks(in: urls) }.value
+            guard let self, self.dropGeneration == generation else { return }
+            self.dropTracks = found
+            // Nothing to lay in: the drag is turned away.
+            guard !found.isEmpty else {
+                self.acceptsDrop = false
+                return
+            }
+            self.showDropPreview(found)
+        }
+        return .copy
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        dropPoint = sender.draggingLocation
+        if dropLanes > 0, let timelineView {
+            timelineView.moveDropPreview(to: timelineView.convert(dropPoint, from: nil), free: Self.dropMovesFreely)
+        }
+        return acceptsDrop ? .copy : []
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        endDropPreview()
+    }
+
+    override func concludeDragOperation(_ sender: NSDraggingInfo?) {
+        endDropPreview()
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        acceptsDrop = false
+        endDropPreview()
+    }
+
+    /// Lays the tracks in where they wait; dropped before they were read,
+    /// they're read first and start where they would have waited.
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let urls = droppableURLs(sender)
+        guard !urls.isEmpty, let timelineView else {
+            endDropPreview()
+            return false
+        }
+        let point = timelineView.convert(sender.draggingLocation, from: nil)
+        let free = Self.dropMovesFreely
+        if let tracks = dropTracks, !tracks.isEmpty {
+            let start = timelineView.dropPreviewStart ?? timelineView.dropStart(tracks.map(\.length), at: point, free: free)
+            // The tracks take the lanes that waited for them, so the
+            // timeline is already as tall as it will be.
+            endDropPreview(keepingHeight: true)
+            layIn(tracks, at: start)
+            return true
+        }
+        endDropPreview()
+        Task { [weak self] in
+            let found = await Task.detached(priority: .userInitiated) { await Self.soundTracks(in: urls) }.value
+            guard let self, let timelineView = self.timelineView else { return }
+            self.layIn(found, at: timelineView.dropStart(found.map(\.length), at: point, free: free))
+        }
+        return true
+    }
+
+    /// A lane for each dragged track below the rest, the window growing to
+    /// fit them.
+    private func showDropPreview(_ tracks: [DroppedTrack]) {
+        guard let timelineView else { return }
+        timelineView.setDropPreview(tracks.map(\.length), at: timelineView.convert(dropPoint, from: nil), free: Self.dropMovesFreely)
+        dropLanes = tracks.count
+        updateTimelineHeight()
+    }
+
+    /// The drag is over: its lanes go and the window shrinks back, unless
+    /// `keepingHeight` for tracks about to take them.
+    private func endDropPreview(keepingHeight: Bool = false) {
+        dropGeneration += 1
+        dropTracks = nil
+        timelineView?.setDropPreview(nil, at: .zero, free: false)
+        guard dropLanes > 0 else { return }
+        dropLanes = 0
+        if !keepingHeight {
+            updateTimelineHeight()
+        }
+    }
+
+    /// Lays in `tracks` from `time`, in one step (a beep, if there are none).
+    private func layIn(_ tracks: [DroppedTrack], at time: Double) {
+        guard let videoEditor else { return }
+        var edit = videoEditor.edit
+        for track in tracks {
+            edit.addTrack(url: track.url, track: track.track, name: track.name, length: track.length, at: time)
+        }
+        if edit == videoEditor.edit {
+            NSSound.beep()
+        } else {
+            setVideoEdit(edit, actionName: "Add Audio")
+        }
+        // Settles the height whatever happened to the lanes that waited.
+        updateTimelineHeight()
+    }
+
+    /// Every sound track of `urls`; files without any are passed over.
+    private nonisolated static func soundTracks(in urls: [URL]) async -> [DroppedTrack] {
+        var found: [DroppedTrack] = []
+        for url in urls {
+            let asset = AVURLAsset(url: url)
+            guard let tracks = try? await asset.loadTracks(withMediaType: .audio) else { continue }
+            let stem = url.deletingPathExtension().lastPathComponent
+            for (index, track) in tracks.enumerated() {
+                guard let range = try? await track.load(.timeRange) else { continue }
+                let length = CMTimeGetSeconds(range.end)
+                guard length.isFinite, length > 0 else { continue }
+                found.append((url, index, tracks.count > 1 ? "\(stem), Track \(index + 1)" : stem, length))
+            }
+            withExtendedLifetime(asset) {}
+        }
+        return found
+    }
+
     func handleToolShortcut(_ event: NSEvent) -> Bool {
         if let videoEditor {
             let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
@@ -3161,8 +3563,8 @@ private final class CaptureViewerContentView: NSView {
         return annotationView.deselect() || toolbarView.clearSelection()
     }
 
-    func setInfo(title: String, details: String) {
-        titlebarDragView.setInfo(title: title, details: details)
+    func setInfo(title: String, pathExtension: String, details: String) {
+        titlebarDragView.setInfo(title: title, pathExtension: pathExtension, details: details)
     }
 
     func setTitlebarLeadingInset(_ inset: CGFloat) {
@@ -3634,10 +4036,21 @@ private final class CaptureViewerTitlebarDragView: NSView, NSTextFieldDelegate {
         color: .secondaryLabelColor,
         truncation: .byTruncatingTail
     )
-    /// The file's own name, and a different one typed into the title and
-    /// not saved yet.
+    /// The file's own name and extension, and a different one of each
+    /// typed into the title and not saved yet.
     private var fileTitle = ""
+    private var fileExtension = ""
     private(set) var pendingTitle: String?
+    private(set) var pendingExtension: String?
+    /// What else the file can be saved as; its own extension can too,
+    /// unless the edits can't be written in its format.
+    var savableExtensions: Set<String> = [] {
+        didSet { styleTitle() }
+    }
+    /// The edits can be written under the extension shown (else it's red).
+    var writesCurrentExtension = true {
+        didSet { if writesCurrentExtension != oldValue { styleTitle() } }
+    }
     /// A new name was typed (or the old one put back).
     var onTitleEdit: (() -> Void)?
     /// Where typing goes once the name is done.
@@ -3650,6 +4063,8 @@ private final class CaptureViewerTitlebarDragView: NSView, NSTextFieldDelegate {
         super.init(frame: frameRect)
         titleLabel.delegate = self
         titleLabel.focusRingType = .none
+        // For the extension's colour while it's being typed.
+        titleLabel.allowsEditingTextAttributes = true
         addSubview(titleLabel)
         addSubview(detailsLabel)
     }
@@ -3677,34 +4092,74 @@ private final class CaptureViewerTitlebarDragView: NSView, NSTextFieldDelegate {
         return self
     }
 
-    func setInfo(title: String, details: String) {
+    func setInfo(title: String, pathExtension: String, details: String) {
         fileTitle = title
+        fileExtension = pathExtension
         if pendingTitle == title { pendingTitle = nil }
-        if !isEditingTitle {
-            titleLabel.stringValue = pendingTitle ?? title
-        }
-        titleLabel.toolTip = pendingTitle ?? title
+        if pendingExtension?.lowercased() == pathExtension.lowercased() { pendingExtension = nil }
+        showName()
         detailsLabel.stringValue = details
         needsLayout = true
     }
 
     /// What the title shows: a new name typed in, or the file's own.
     var currentTitle: String { pendingTitle ?? fileTitle }
+    var currentExtension: String { pendingExtension ?? fileExtension }
 
-    /// Once `stem` is saved it's the file's own name (a suffix may have
-    /// been added to it); a newer name typed meanwhile stays.
-    func clearPendingTitle(ifEqualTo stem: String?) {
-        guard pendingTitle == stem else { return }
-        pendingTitle = nil
-        if !isEditingTitle { titleLabel.stringValue = fileTitle }
-        titleLabel.toolTip = fileTitle
+    /// A new extension typed that the file can't be saved as, or one the
+    /// edits can't be written in.
+    var hasUnsavableExtension: Bool {
+        !writesCurrentExtension || pendingExtension.map { !savableExtensions.contains($0.lowercased()) } ?? false
+    }
+
+    /// Once `stem` and `pathExtension` are saved they're the file's own
+    /// (a suffix may have been added to the name); newer ones typed
+    /// meanwhile stay.
+    func clearPendingName(ifEqualTo stem: String?, pathExtension: String?) {
+        if pendingTitle == stem { pendingTitle = nil }
+        if pendingExtension == pathExtension { pendingExtension = nil }
+        showName()
         onTitleEdit?()
+    }
+
+    /// The name with its extension, unless it's being edited.
+    private func showName() {
+        let name = CaptureViewerInfo.fileName(stem: currentTitle, pathExtension: currentExtension)
+        if !isEditingTitle {
+            titleLabel.stringValue = name
+            styleTitle()
+        }
+        titleLabel.toolTip = name
+    }
+
+    /// The name as shown (or typed), its extension red if the file can't
+    /// be saved as that, as the preview's rename field does.
+    private func styleTitle() {
+        let editor = isEditingTitle ? titleLabel.currentEditor() as? NSTextView : nil
+        let string = editor?.string ?? titleLabel.stringValue
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = isEditingTitle ? .byClipping : .byTruncatingMiddle
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: titleLabel.font ?? .systemFont(ofSize: NSFont.systemFontSize),
+            .foregroundColor: NSColor.labelColor,
+            .paragraphStyle: paragraph,
+        ]
+        let styled = NSMutableAttributedString(string: string, attributes: attributes)
+        let savable = writesCurrentExtension ? savableExtensions.union([fileExtension.lowercased()]) : savableExtensions
+        if let range = PreviewSaveRequest.unsupportedExtensionRange(in: string, supportedExtensions: savable) {
+            styled.addAttribute(.foregroundColor, value: NSColor.systemRed, range: range)
+        }
+        if editor != nil {
+            titleLabel.restyle(styled, typingAttributes: attributes)
+        } else {
+            titleLabel.attributedStringValue = styled
+        }
     }
 
     // MARK: Editing the name
 
     /// The title becomes editable where it is, looking just the same, with
-    /// the name selected.
+    /// the name selected (not its extension).
     private func beginEditingTitle() {
         guard let window, !isEditingTitle, !titleLabel.isHidden else { return }
         isEditingTitle = true
@@ -3720,7 +4175,8 @@ private final class CaptureViewerTitlebarDragView: NSView, NSTextFieldDelegate {
             finishEditingTitle()
             return
         }
-        titleLabel.currentEditor()?.selectedRange = NSRange(location: 0, length: (titleLabel.stringValue as NSString).length)
+        styleTitle()
+        titleLabel.currentEditor()?.selectedRange = PreviewSaveRequest.stemRange(in: titleLabel.stringValue)
         // A click anywhere else is done with the name.
         editingClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
             guard let self, self.isEditingTitle else { return event }
@@ -3753,6 +4209,10 @@ private final class CaptureViewerTitlebarDragView: NSView, NSTextFieldDelegate {
         }
     }
 
+    func controlTextDidChange(_ notification: Notification) {
+        styleTitle()
+    }
+
     func controlTextDidEndEditing(_ notification: Notification) {
         finishEditingTitle()
     }
@@ -3764,8 +4224,9 @@ private final class CaptureViewerTitlebarDragView: NSView, NSTextFieldDelegate {
         isEditingTitle = false
         if let editingClickMonitor { NSEvent.removeMonitor(editingClickMonitor) }
         editingClickMonitor = nil
-        if !cancelsEdit, let stem = CaptureViewerInfo.fileStem(from: titleLabel.stringValue) {
-            pendingTitle = stem == fileTitle ? nil : stem
+        if !cancelsEdit, let name = CaptureViewerInfo.fileName(from: titleLabel.stringValue, currentExtension: currentExtension) {
+            pendingTitle = name.stem == fileTitle ? nil : name.stem
+            pendingExtension = name.pathExtension.lowercased() == fileExtension.lowercased() ? nil : name.pathExtension
         }
         cancelsEdit = false
         titleLabel.isEditable = false
@@ -3773,8 +4234,7 @@ private final class CaptureViewerTitlebarDragView: NSView, NSTextFieldDelegate {
         titleLabel.cell?.isScrollable = false
         titleLabel.lineBreakMode = .byTruncatingMiddle
         titleLabel.cell?.truncatesLastVisibleLine = true
-        titleLabel.stringValue = pendingTitle ?? fileTitle
-        titleLabel.toolTip = pendingTitle ?? fileTitle
+        showName()
         needsLayout = true
         onTitleEdit?()
     }
@@ -3811,6 +4271,19 @@ private final class CaptureViewerTitlebarDragView: NSView, NSTextFieldDelegate {
         // While editing, the name has all the room there is to grow into.
         let titleWidth = isEditingTitle ? titleLimit : min(title.width, titleLimit)
         titleLabel.frame = centered(leadingInset, max(0, titleWidth), title.height)
+    }
+
+    /// Lays out again for an accessory that changed size, springing it and
+    /// the details to their new places when `springs`.
+    func accessoryDidResize(springs: Bool) {
+        let moving = [accessoryView?.layer, detailsLabel.layer].compactMap { $0 }
+        let before = moving.map { $0.presentation()?.position ?? $0.position }
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+        guard springs, window != nil, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        for (moved, position) in zip(moving, before) where position != moved.position {
+            moved.add(captureViewerKeySpring(#keyPath(CALayer.position), from: NSValue(point: position), to: NSValue(point: moved.position)), forKey: "accessory-spring-position")
+        }
     }
 
     func snapshots() -> (leading: [CaptureViewerSnapshot], trailing: [CaptureViewerSnapshot]) {

@@ -190,23 +190,26 @@ final class PreviewRenameView: NSView, NSTextFieldDelegate {
             .paragraphStyle: paragraph,
         ]
         let attributed = NSMutableAttributedString(string: string, attributes: attributes)
-        let normalizedName = string.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let extensionRange = PreviewSaveRequest.extensionRange(in: normalizedName),
-           extensionRange.length > 0,
-           !supportedExtensions.contains((normalizedName as NSString).substring(with: extensionRange).lowercased()),
-           let range = PreviewSaveRequest.extensionRange(in: string) {
+        if let range = PreviewSaveRequest.unsupportedExtensionRange(in: string, supportedExtensions: supportedExtensions) {
             attributed.addAttribute(.foregroundColor, value: NSColor.systemRed, range: range)
         }
-        if let editor, let storage = editor.textStorage {
-            // Change only attributes, preserving native undo and marked text.
-            storage.beginEditing()
-            attributed.enumerateAttributes(in: NSRange(location: 0, length: attributed.length)) { attributes, range, _ in
-                storage.setAttributes(attributes, range: range)
-            }
-            storage.endEditing()
-            editor.typingAttributes = attributes
-        } else {
-            textField.attributedStringValue = attributed
+        textField.restyle(attributed, typingAttributes: attributes)
+    }
+}
+
+extension NSTextField {
+    /// Shows `styled`, the field's own text restyled. While it's being
+    /// edited only attributes change, preserving native undo and marked text.
+    func restyle(_ styled: NSAttributedString, typingAttributes: [NSAttributedString.Key: Any]) {
+        guard let editor = currentEditor() as? NSTextView, let storage = editor.textStorage else {
+            attributedStringValue = styled
+            return
         }
+        storage.beginEditing()
+        styled.enumerateAttributes(in: NSRange(location: 0, length: styled.length)) { attributes, range, _ in
+            storage.setAttributes(attributes, range: range)
+        }
+        storage.endEditing()
+        editor.typingAttributes = typingAttributes
     }
 }

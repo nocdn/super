@@ -727,15 +727,20 @@ extension CaptureViewerOptionsController {
 
     /// What it changes (as for speed), the volume, and fades at the edges
     /// (a segment's, or the whole video's start and end; not a keyframe's).
+    /// With several sound tracks, each track's own volume below, by name;
+    /// a track laid in from another file can be removed there too.
     static func volume(
         target: @escaping () -> String,
         current: @escaping () -> Double,
         select: @escaping (Double) -> Void,
         fades: @escaping () -> (in: Bool, out: Bool)?,
-        setFade: @escaping (_ fadeIn: Bool, _ on: Bool) -> Void
+        setFade: @escaping (_ fadeIn: Bool, _ on: Bool) -> Void,
+        tracks: [(name: String, isRemovable: Bool)] = [],
+        trackVolume: @escaping (Int) -> Double = { _ in 1 },
+        setTrackVolume: @escaping (_ track: Int, _ volume: Double) -> Void = { _, _ in },
+        removeTrack: @escaping (Int) -> Void = { _ in }
     ) -> CaptureViewerOptionsController {
-        CaptureViewerOptionsController(rows: [
-            .label(target),
+        func volumeTiles(current: @escaping () -> Double, select: @escaping (Double) -> Void) -> CaptureViewerOptionRow {
             .tiles(CaptureViewerVideoEdit.volumeOptions.map { volume in
                 let title = volume == 0 ? "Mute" : "\(Int(volume * 100))%"
                 return CaptureViewerOptionItem(
@@ -744,7 +749,22 @@ extension CaptureViewerOptionsController {
                     isSelected: { abs(current() - volume) < 0.001 },
                     select: { select(volume) }
                 )
-            }),
+            })
+        }
+        let trackRows: [CaptureViewerOptionRow] = tracks.count > 1 ? tracks.enumerated().flatMap { track, info in
+            let remove: [CaptureViewerOptionRow] = info.isRemovable ? [.tiles([
+                CaptureViewerOptionItem(
+                    label: "Remove \(info.name)",
+                    glyph: { CaptureViewerOptionGlyphs.label("Remove", symbol: "trash", color: $0, scale: $1) },
+                    isSelected: { false },
+                    select: { removeTrack(track) }
+                ),
+            ])] : []
+            return [.label { info.name }, volumeTiles(current: { trackVolume(track) }, select: { setTrackVolume(track, $0) })] + remove
+        } : []
+        return CaptureViewerOptionsController(rows: [
+            .label(target),
+            volumeTiles(current: current, select: select),
             .tiles([true, false].map { fadeIn in
                 let title = fadeIn ? "Fade In" : "Fade Out"
                 return CaptureViewerOptionItem(
@@ -764,7 +784,7 @@ extension CaptureViewerOptionsController {
                     }
                 )
             }, isEnabled: { fades() != nil }),
-        ])
+        ] + trackRows)
     }
 
     /// Style (arrow or line), colour, thickness.

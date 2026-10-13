@@ -174,7 +174,8 @@ nonisolated enum FinderMediaConversionService {
         return Outcome(sourceURL: source, convertedURL: destination)
     }
 
-    private static var ffmpegURL: URL? {
+    /// FFmpeg, if installed: it converts more (and to .mp3 at all).
+    static var ffmpegURL: URL? {
         let candidates = [
             "/opt/homebrew/bin/ffmpeg",
             "/usr/local/bin/ffmpeg",

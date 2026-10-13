@@ -152,7 +152,7 @@ final class RegionRecorder: NSObject, ObservableObject {
         cancelledStartingOperationID = nil
         do {
             let microphoneDeviceID: String?
-            if audioSource == .microphone {
+            if audioSource?.capturesMicrophone == true {
                 guard await PermissionService.requestMicrophoneAccess() else {
                     throw RecorderError.microphoneAccessDenied
                 }
@@ -230,15 +230,17 @@ final class RegionRecorder: NSObject, ObservableObject {
             )
             if let audioSource {
                 config.sampleRate = 48_000
-                config.channelCount = audioSource.channelCount
-                config.capturesAudio = audioSource == .internalAudio
-                config.excludesCurrentProcessAudio = audioSource == .internalAudio
+                config.channelCount = audioSource.capturesSystemAudio
+                    ? RecordingAudioSource.systemChannelCount
+                    : RecordingAudioSource.microphoneChannelCount
+                config.capturesAudio = audioSource.capturesSystemAudio
+                config.excludesCurrentProcessAudio = audioSource.capturesSystemAudio
             }
             if #available(macOS 14.0, *) {
                 config.captureResolution = .best
             }
             if #available(macOS 15.0, *) {
-                config.captureMicrophone = audioSource == .microphone
+                config.captureMicrophone = audioSource?.capturesMicrophone == true
                 config.microphoneCaptureDeviceID = microphoneDeviceID
             }
             if #available(macOS 14.2, *) {
@@ -255,7 +257,12 @@ final class RegionRecorder: NSObject, ObservableObject {
                 width: pixelWidth,
                 height: pixelHeight,
                 framesPerSecond: frameRate.rawValue,
-                audioChannelCount: audioSource?.channelCount,
+                systemAudioChannelCount: audioSource?.capturesSystemAudio == true
+                    ? RecordingAudioSource.systemChannelCount
+                    : nil,
+                microphoneChannelCount: audioSource?.capturesMicrophone == true
+                    ? RecordingAudioSource.microphoneChannelCount
+                    : nil,
                 queue: writerQueue
             )
             sampleHandler.setPointerTransitioning(pointerTransitionInProgress)
@@ -272,15 +279,11 @@ final class RegionRecorder: NSObject, ObservableObject {
             var didAttemptStartCapture = false
             do {
                 try stream.addStreamOutput(sampleHandler, type: .screen, sampleHandlerQueue: writerQueue)
-                if let audioSource {
-                    let outputType: SCStreamOutputType = audioSource == .internalAudio
-                        ? .audio
-                        : .microphone
-                    try stream.addStreamOutput(
-                        sampleHandler,
-                        type: outputType,
-                        sampleHandlerQueue: writerQueue
-                    )
+                if audioSource?.capturesSystemAudio == true {
+                    try stream.addStreamOutput(sampleHandler, type: .audio, sampleHandlerQueue: writerQueue)
+                }
+                if audioSource?.capturesMicrophone == true {
+                    try stream.addStreamOutput(sampleHandler, type: .microphone, sampleHandlerQueue: writerQueue)
                 }
                 try ensureStartIsCurrent(operationID)
                 didAttemptStartCapture = true
@@ -952,6 +955,11 @@ final class RegionRecorder: NSObject, ObservableObject {
         let mp4URL = try await sampleHandler.finishWriting(queue: writerQueue)
         switch recordingFormat {
         case .mp4:
+            do {
+                try await RecordingAudioMixdown.mixAudioTracks(of: mp4URL)
+            } catch {
+                SnapLog.error(.capture, "Recording audio mixdown failed; keeping separate tracks: \(error)")
+            }
             SnapLog.info(.capture, "region record STOP → \(mp4URL.path)")
             return mp4URL
         case .gif:
@@ -1066,7 +1074,10 @@ private final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate, @
     var streamDidStop: (@Sendable (SCStream, Error) -> Void)?
     private var writer: AVAssetWriter?
     private var videoInput: AVAssetWriterInput?
+    /// The Mac's sound, or the microphone when only it is recorded.
     private var audioInput: AVAssetWriterInput?
+    /// The microphone on its own track, alongside the Mac's sound.
+    private var microphoneInput: AVAssetWriterInput?
     private var adaptor: AVAssetWriterInputPixelBufferAdaptor?
     private var sessionStarted = false
     private var firstPTS: CMTime?
@@ -1108,7 +1119,8 @@ private final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate, @
         width: Int,
         height: Int,
         framesPerSecond: Int,
-        audioChannelCount: Int?,
+        systemAudioChannelCount: Int?,
+        microphoneChannelCount: Int?,
         queue: DispatchQueue
     ) throws {
         reset()
@@ -1134,7 +1146,7 @@ private final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate, @
 
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         input.expectsMediaDataInRealTime = true
-        let audioInput = audioChannelCount.map { channelCount in
+        func makeAudioInput(channelCount: Int) -> AVAssetWriterInput {
             let input = AVAssetWriterInput(
                 mediaType: .audio,
                 outputSettings: [
@@ -1147,6 +1159,12 @@ private final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate, @
             input.expectsMediaDataInRealTime = true
             return input
         }
+        // The Mac's sound is the first track (what single-track players
+        // play); the microphone, recorded with it, the second.
+        let audioInput = (systemAudioChannelCount ?? microphoneChannelCount).map(makeAudioInput)
+        let microphoneInput = systemAudioChannelCount != nil
+            ? microphoneChannelCount.map(makeAudioInput)
+            : nil
 
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(
             assetWriterInput: input,
@@ -1162,7 +1180,7 @@ private final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate, @
             throw RegionRecorder.RecorderError.writerFailed("Cannot add video input")
         }
         writer.add(input)
-        if let audioInput {
+        for audioInput in [audioInput, microphoneInput].compactMap({ $0 }) {
             guard writer.canAdd(audioInput) else {
                 try? FileManager.default.removeItem(at: url)
                 throw RegionRecorder.RecorderError.writerFailed("Cannot add audio input")
@@ -1179,6 +1197,7 @@ private final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate, @
         self.writer = writer
         self.videoInput = input
         self.audioInput = audioInput
+        self.microphoneInput = microphoneInput
         self.adaptor = adaptor
         self.outputURL = url
         self.sessionStarted = false
@@ -1241,6 +1260,7 @@ private final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate, @
 
                 input.markAsFinished()
                 self.audioInput?.markAsFinished()
+                self.microphoneInput?.markAsFinished()
                 writer.finishWriting {
                     let status = writer.status
                     let error = writer.error
@@ -1293,6 +1313,7 @@ private final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate, @
         writer = nil
         videoInput = nil
         audioInput = nil
+        microphoneInput = nil
         adaptor = nil
         sessionStarted = false
         firstPTS = nil
@@ -1325,8 +1346,10 @@ private final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate, @
         case .screen:
             guard !isPointerTransitioning else { return }
             appendScreenSample(sampleBuffer)
-        case .audio, .microphone:
-            appendAudioSample(sampleBuffer)
+        case .audio:
+            appendAudioSample(sampleBuffer, to: audioInput)
+        case .microphone:
+            appendAudioSample(sampleBuffer, to: microphoneInput ?? audioInput)
         @unknown default:
             break
         }
@@ -1383,8 +1406,8 @@ private final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate, @
         }
     }
 
-    private func appendAudioSample(_ sampleBuffer: CMSampleBuffer) {
-        guard let input = audioInput,
+    private func appendAudioSample(_ sampleBuffer: CMSampleBuffer, to input: AVAssetWriterInput?) {
+        guard let input,
               let writer,
               writer.status == .writing,
               sessionStarted,

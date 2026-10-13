@@ -5,7 +5,8 @@
 //  Geometry for the capture viewer window. The media sits between the
 //  titlebar on top and an equally tall bottom bar, with an even padding on
 //  the sides. Parts inset from a window corner stay concentric with it:
-//  outer = inner + padding.
+//  outer = inner + padding. Sound alone has no media: just the bars and
+//  the timeline between them, as wide as the window is.
 //
 
 import CoreGraphics
@@ -51,6 +52,8 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
     }
     /// Space kept between an initially opened window and the screen edges.
     static let screenMargin: CGFloat = 80
+    /// How wide a window for sound alone opens.
+    static let audioWindowWidth: CGFloat = 760
 
     let windowCornerRadius: CGFloat
     let titlebarHeight: CGFloat
@@ -58,12 +61,29 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
     var bottomBarHeight: CGFloat { titlebarHeight }
     let naturalMediaSize: CGSize
     let padding: CGFloat
-    /// Videos have a timeline row between the media and the tool keys: a
-    /// 48pt track (taller with a lane for sound, and for markup), plus the
-    /// gap above it.
+    /// Videos (and sound) have a timeline row between the media and the
+    /// tool keys: a 48pt track (taller with a lane for each sound track,
+    /// and for markup), plus the gap above it.
     let timelineHeight: CGFloat
-    static let timelineRowHeight: CGFloat = 56
-    static let timelineRowHeightWithAudio: CGFloat = 98
+    static let timelineRowHeight = timelineRowHeight(audioTracks: 0)
+    static let timelineRowHeightWithAudio = timelineRowHeight(audioTracks: 1)
+
+    /// The frames' lane (unless it's sound alone) and a lane for each sound
+    /// track below it, plus the gap above them.
+    static func timelineRowHeight(audioTracks: Int, showsFrames: Bool = true) -> CGFloat {
+        let audioLane = showsFrames ? CaptureViewerTimelineMetrics.audioLaneHeight : CaptureViewerTimelineMetrics.audioOnlyLaneHeight
+        let lanes = (showsFrames ? [CaptureViewerTimelineMetrics.videoLaneHeight] : [])
+            + Array(repeating: audioLane, count: max(0, audioTracks))
+        guard !lanes.isEmpty else { return 0 }
+        return lanes.reduce(0, +) + CGFloat(lanes.count - 1) * CaptureViewerTimelineMetrics.laneGap + contentPadding
+    }
+
+    /// How much taller `count` more sound lanes make the timeline, each
+    /// with its gap.
+    static func soundLanesHeight(_ count: Int, showsFrames: Bool = true) -> CGFloat {
+        let audioLane = showsFrames ? CaptureViewerTimelineMetrics.audioLaneHeight : CaptureViewerTimelineMetrics.audioOnlyLaneHeight
+        return CGFloat(max(0, count)) * (audioLane + CaptureViewerTimelineMetrics.laneGap)
+    }
     /// The most keys the bottom bar holds, which sets the narrowest window.
     let toolCount: Int
     /// A row of tabs under the top bar, while the window holds several.
@@ -71,6 +91,9 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
     static let tabBarRowHeight: CGFloat = 36
     /// The top bar and the tabs under it, if any.
     var topBarHeight: CGFloat { titlebarHeight + tabBarHeight }
+    /// A well for the media; sound alone has none, and its window keeps the
+    /// height of its bars and timeline.
+    let showsMedia: Bool
 
     /// Room for `rows` rows of markup above a video's frames.
     static func markupLaneHeight(rows: Int) -> CGFloat {
@@ -87,7 +110,8 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
         padding: CGFloat = CaptureViewerLayout.contentPadding,
         timelineHeight: CGFloat = 0,
         toolCount: Int = CaptureViewerLayout.toolButtonCount,
-        tabBarHeight: CGFloat = 0
+        tabBarHeight: CGFloat = 0,
+        showsMedia: Bool = true
     ) {
         self.windowCornerRadius = windowCornerRadius
         self.titlebarHeight = titlebarHeight
@@ -99,6 +123,7 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
         self.timelineHeight = timelineHeight
         self.toolCount = toolCount
         self.tabBarHeight = tabBarHeight
+        self.showsMedia = showsMedia
     }
 
     /// The same window chrome around media of another size, e.g. a crop.
@@ -110,7 +135,8 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
             padding: padding,
             timelineHeight: timelineHeight,
             toolCount: toolCount,
-            tabBarHeight: tabBarHeight
+            tabBarHeight: tabBarHeight,
+            showsMedia: showsMedia
         )
     }
 
@@ -123,7 +149,8 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
             padding: padding,
             timelineHeight: timelineHeight,
             toolCount: toolCount,
-            tabBarHeight: height
+            tabBarHeight: height,
+            showsMedia: showsMedia
         )
     }
 
@@ -136,12 +163,17 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
             padding: padding,
             timelineHeight: height,
             toolCount: toolCount,
-            tabBarHeight: tabBarHeight
+            tabBarHeight: tabBarHeight,
+            showsMedia: showsMedia
         )
     }
 
-    /// The smallest well for this many tool keys.
-    var minimumAreaSize: CGSize { Self.minimumMediaAreaSize(toolCount: toolCount) }
+    /// The smallest well for this many tool keys (no taller than nothing,
+    /// without media).
+    var minimumAreaSize: CGSize {
+        let size = Self.minimumMediaAreaSize(toolCount: toolCount)
+        return showsMedia ? size : CGSize(width: size.width, height: 0)
+    }
 
     /// Radius for anything inset `padding` from a window corner, so the two
     /// stay concentric: the window radius minus the padding between them.
@@ -182,7 +214,12 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
     }
 
     /// Natural point size, scaled down only when it would not fit on screen.
+    /// Sound alone opens `audioWindowWidth` wide, as far as the screen allows.
     func initialWindowSize(fitting visibleSize: CGSize) -> CGSize {
+        guard showsMedia else {
+            let fitted = min(Self.audioWindowWidth, visibleSize.width - Self.screenMargin * 2)
+            return CGSize(width: max(minimumWindowSize.width, fitted.rounded()), height: minimumWindowSize.height)
+        }
         let maximumArea = CGSize(
             width: max(
                 minimumAreaSize.width,
@@ -375,7 +412,11 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
     }
 
     /// Keeps the media filling its padded well while the user resizes.
+    /// Without media, only the width changes.
     func constrainedWindowSize(from currentSize: CGSize, proposed: CGSize) -> CGSize {
+        guard showsMedia else {
+            return CGSize(width: max(minimumWindowSize.width, proposed.width).rounded(), height: minimumWindowSize.height)
+        }
         guard !showsMediaAtNaturalSize else {
             return CGSize(
                 width: max(minimumWindowSize.width, proposed.width),
@@ -407,6 +448,11 @@ nonisolated struct CaptureViewerLayout: Equatable, Sendable {
 nonisolated enum CaptureViewerTimelineMetrics {
     /// Between the lanes (frames, sound, markup).
     static let laneGap: CGFloat = 4
+    /// The frames' lane, and each sound track's lane below it (taller with
+    /// no frames above, for sound alone).
+    static let videoLaneHeight: CGFloat = 48
+    static let audioLaneHeight: CGFloat = 38
+    static let audioOnlyLaneHeight: CGFloat = 80
     static let markupRowHeight: CGFloat = 26
     static let markupRowGap: CGFloat = 3
     /// Rows beyond this share the last one.

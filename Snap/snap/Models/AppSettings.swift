@@ -87,6 +87,8 @@ nonisolated enum RecordingFormat: String, CaseIterable, Identifiable, Sendable {
 nonisolated enum RecordingAudioSource: String, CaseIterable, Identifiable, Sendable {
     case internalAudio = "internal"
     case microphone
+    /// The Mac's sound and the microphone, each on its own track.
+    case both
 
     static let defaultValue: Self = .internalAudio
 
@@ -96,15 +98,16 @@ nonisolated enum RecordingAudioSource: String, CaseIterable, Identifiable, Senda
         switch self {
         case .internalAudio: return "Internal"
         case .microphone: return "Microphone"
+        case .both: return "Both"
         }
     }
 
-    var channelCount: Int {
-        switch self {
-        case .internalAudio: return 2
-        case .microphone: return 1
-        }
-    }
+    var capturesSystemAudio: Bool { self != .microphone }
+    var capturesMicrophone: Bool { self != .internalAudio }
+
+    /// The Mac's sound is recorded in stereo, the microphone in mono.
+    static let systemChannelCount = 2
+    static let microphoneChannelCount = 1
 }
 
 /// Multiplier applied to display points when sizing recorded video.

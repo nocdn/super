@@ -19,7 +19,16 @@
 //  can fade in and out at its edges. A segment's sound can be trimmed on
 //  its own, shorter than its frames (never past them); the rest is silent.
 //  Playback and saving both work from the same chunks of steady speed,
-//  each with its volume at either end.
+//  each with its volume at either end. Each sound track also has a volume
+//  of its own, multiplying all that for just that track.
+//
+//  Sound tracks from other files can be laid in, each from a time of the
+//  source on; cuts, speeds and volumes are theirs as much as the source's.
+//  A video's length holds, so what runs past its end goes unheard; sound
+//  alone runs on as long as its longest track, its last segment growing
+//  (and shrinking back) with it. Sound dragged in is held by its middle
+//  (or nearer its start, near the timeline's) and starts where it's let go.
+//  Its ends trim it: its start later plays its file from further in.
 //
 //  Crop works the same way too: the video's own crop holds before the
 //  first keyframe (and at keyframes without one of their own), each
@@ -79,6 +88,37 @@ nonisolated struct CaptureViewerVideoKeyframe: Equatable, Sendable {
     var crop: CGRect? = nil
 }
 
+/// A sound track laid in from another file.
+nonisolated struct CaptureViewerAddedTrack: Equatable, Sendable {
+    let id: UUID
+    /// The file it's from, and which of that file's sound tracks.
+    let url: URL
+    let track: Int
+    /// What Volume calls it.
+    let name: String
+    /// Where it starts, a time of the source, and how long it lasts.
+    var offset: Double
+    var length: Double
+    /// How far into its file it starts, and how much sound the file has.
+    var inset: Double = 0
+    let available: Double
+
+    var end: Double { offset + length }
+}
+
+/// Part of a sound track in one segment's slot, from `from` to `to`.
+nonisolated struct CaptureViewerTrackPiece: Equatable, Sendable {
+    let segment: Int
+    let from: Double
+    let to: Double
+    /// What of it the segment's sound keeps, if any.
+    let kept: ClosedRange<Double>?
+    /// Whether it runs to the segment's sound's start, and its end, where
+    /// the handles that trim it sit.
+    let holdsStart: Bool
+    let holdsEnd: Bool
+}
+
 /// A stretch of the source played at one steady speed.
 nonisolated struct CaptureViewerSpeedChunk: Equatable, Sendable {
     var start: Double
@@ -111,12 +151,24 @@ nonisolated struct CaptureViewerVideoEdit: Equatable, Sendable {
     private(set) var speed: Double = 1
     /// Multiplies every part's volume.
     private(set) var volume: Double = 1
+    /// Each sound track's own volume, from 0 to 1, in the source's order,
+    /// then the added tracks'.
+    private(set) var trackVolumes: [Double]
+    /// In the order they were added.
+    private(set) var addedTracks: [CaptureViewerAddedTrack] = []
+    /// How long the source itself runs; sound alone can run longer.
+    let sourceDuration: Double
+    /// Sound alone runs on for added tracks longer than it; a video doesn't.
+    let growsWithAddedTracks: Bool
     /// The part of the frame shown before the first keyframe (and at any
     /// without a crop of their own); its shape is every crop's shape.
     private(set) var crop = CaptureViewerCropGeometry.full
 
-    init(duration: Double) {
+    init(duration: Double, audioTracks: Int = 0, growsWithAddedTracks: Bool = false) {
         self.duration = max(0, duration)
+        sourceDuration = self.duration
+        self.growsWithAddedTracks = growsWithAddedTracks
+        trackVolumes = Array(repeating: 1, count: max(0, audioTracks))
         segments = [CaptureViewerVideoSegment(
             id: UUID(),
             slotStart: 0,
@@ -131,7 +183,7 @@ nonisolated struct CaptureViewerVideoEdit: Equatable, Sendable {
 
     /// Whether saving would change anything.
     var isEdited: Bool {
-        if isRetimed || isVolumeEdited || isCropped { return true }
+        if isRetimed || isVolumeEdited || isCropped || !addedTracks.isEmpty { return true }
         guard segments.count == 1, let only = segments.first else { return true }
         return only.start > 0.001 || only.end < duration - 0.001
     }
@@ -143,6 +195,7 @@ nonisolated struct CaptureViewerVideoEdit: Equatable, Sendable {
                 abs($0.volume - 1) > 0.001 || $0.fadesIn || $0.fadesOut || $0.audioLead > 0.001 || $0.audioTail > 0.001
             }
             || visibleKeyframes.contains { abs($0.keyframe.volume - 1) > 0.001 }
+            || trackVolumes.contains { abs($0 - 1) > 0.001 }
     }
 
     /// Whether anything kept plays at other than 1×.
@@ -338,6 +391,160 @@ nonisolated struct CaptureViewerVideoEdit: Equatable, Sendable {
         } else {
             self.volume = volume
         }
+    }
+
+    /// One sound track's own volume (0 to 1).
+    mutating func setTrackVolume(_ volume: Double, track: Int) {
+        guard trackVolumes.indices.contains(track) else { return }
+        trackVolumes[track] = min(max(volume, 0), 1)
+    }
+
+    /// A track's own volume; full for a track it doesn't know.
+    func trackVolume(_ track: Int) -> Double {
+        trackVolumes.indices.contains(track) ? trackVolumes[track] : 1
+    }
+
+    // MARK: Added tracks
+
+    /// The source's own sound tracks, which come first.
+    var sourceTrackCount: Int { trackVolumes.count - addedTracks.count }
+
+    /// The added track at `track` among all of them, if it is one.
+    func addedTrack(at track: Int) -> CaptureViewerAddedTrack? {
+        let index = track - sourceTrackCount
+        return addedTracks.indices.contains(index) ? addedTracks[index] : nil
+    }
+
+    /// Lays in sound track `track` of `url`, `length` long, from `time` on,
+    /// at full volume. Returns its id.
+    @discardableResult
+    mutating func addTrack(url: URL, track: Int, name: String, length: Double, at time: Double) -> UUID? {
+        guard length > 0 else { return nil }
+        let added = CaptureViewerAddedTrack(
+            id: UUID(), url: url, track: track, name: name, offset: trackOffset(time), length: length, available: length
+        )
+        addedTracks.append(added)
+        trackVolumes.append(1)
+        fitDuration()
+        return added.id
+    }
+
+    /// Moves an added track to start at `time`.
+    mutating func moveTrack(_ id: UUID, to time: Double) {
+        guard let index = addedTracks.firstIndex(where: { $0.id == id }) else { return }
+        addedTracks[index].offset = trackOffset(time)
+        fitDuration()
+    }
+
+    /// Moves an added track's start to `time`, its end holding: later
+    /// trims its file's sound off, earlier brings it back, as far as the
+    /// file's start (or the timeline's) at most.
+    mutating func trimTrack(_ id: UUID, start time: Double) {
+        guard let index = addedTracks.firstIndex(where: { $0.id == id }) else { return }
+        let track = addedTracks[index]
+        let shortest = min(Self.minimumLength, track.available)
+        let earliest = max(0, track.offset - track.inset)
+        let latest = max(earliest, min(track.end - shortest, duration - minimumLength))
+        let start = min(max(time, earliest), latest)
+        addedTracks[index].inset = track.inset + start - track.offset
+        addedTracks[index].offset = start
+        addedTracks[index].length = track.end - start
+        fitDuration()
+    }
+
+    /// Moves an added track's end to `time`, as far as its file's sound
+    /// runs (and, in a video, its end) at most.
+    mutating func trimTrack(_ id: UUID, end time: Double) {
+        guard let index = addedTracks.firstIndex(where: { $0.id == id }) else { return }
+        let track = addedTracks[index]
+        let shortest = min(Self.minimumLength, track.available)
+        var latest = track.offset + track.available - track.inset
+        if !growsWithAddedTracks { latest = min(latest, max(duration, track.offset + shortest)) }
+        let end = max(min(time, latest), track.offset + shortest)
+        addedTracks[index].length = end - track.offset
+        fitDuration()
+    }
+
+    /// Takes an added track out; the source's own stay.
+    mutating func removeTrack(_ id: UUID) {
+        guard let index = addedTracks.firstIndex(where: { $0.id == id }) else { return }
+        trackVolumes.remove(at: sourceTrackCount + index)
+        addedTracks.remove(at: index)
+        fitDuration()
+    }
+
+    /// Where a track can start: from the beginning to just before the end.
+    private func trackOffset(_ time: Double) -> Double {
+        min(max(time, 0), max(0, duration - minimumLength))
+    }
+
+    /// Where the stretch `start` to `end` of the source shows: a piece in
+    /// each segment whose slot holds part of it, none elsewhere.
+    func pieces(from start: Double, to end: Double) -> [CaptureViewerTrackPiece] {
+        segments.enumerated().compactMap { index, segment in
+            let from = max(start, segment.slotStart)
+            let to = min(end, segment.slotEnd)
+            guard to > from else { return nil }
+            let holdsStart = start <= segment.audioStart + 0.000_001
+            let holdsEnd = end >= segment.audioEnd - 0.000_001
+            let lower = max(from, segment.audioStart)
+            let upper = min(to, segment.audioEnd)
+            let isKept = upper > lower || (holdsStart && holdsEnd && upper >= lower)
+            return CaptureViewerTrackPiece(
+                segment: index, from: from, to: to, kept: isKept ? lower...upper : nil,
+                holdsStart: holdsStart, holdsEnd: holdsEnd
+            )
+        }
+    }
+
+    /// A sound track's pieces: the source's own run the whole timeline, one
+    /// laid in just where it plays.
+    func pieces(ofTrack track: Int) -> [CaptureViewerTrackPiece] {
+        guard let added = addedTrack(at: track) else { return pieces(from: -.infinity, to: .infinity) }
+        return pieces(from: added.offset, to: added.end)
+    }
+
+    /// How far in from its start sound `length` long is held, dragged in
+    /// with the pointer at `time`: by its middle, or nearer its start where
+    /// that would put the start before the timeline's.
+    static func dropGrabOffset(length: Double, pointerAt time: Double) -> Double {
+        min(max(0, length / 2), max(0, time))
+    }
+
+    /// Where sound held `grabOffset` in from its start would start with the
+    /// pointer at `time`: wherever a track can.
+    func dropStart(pointerAt time: Double, grabOffset: Double = 0) -> Double {
+        trackOffset(time - grabOffset)
+    }
+
+    /// Sound alone runs as long as its longest track. Growing, the last
+    /// segment's slot runs on to the new end (keeping it, if it kept the
+    /// old end), or one is added there if the end was cut away; shrinking,
+    /// segments past the new end go and the last one ends there.
+    private mutating func fitDuration() {
+        guard growsWithAddedTracks else { return }
+        let target = max(sourceDuration, addedTracks.map(\.end).max() ?? 0)
+        let old = duration
+        guard abs(target - old) > 0.000_001 else { return }
+        duration = target
+        if target > old {
+            guard let last = segments.indices.last else { return }
+            if segments[last].slotEnd >= old - 0.000_001 {
+                if segments[last].end >= old - 0.000_001 { segments[last].end = target }
+                segments[last].slotEnd = target
+            } else {
+                segments.append(CaptureViewerVideoSegment(id: UUID(), slotStart: old, slotEnd: target, start: old, end: target))
+            }
+            return
+        }
+        while segments.count > 1, let last = segments.last, last.slotStart >= target - minimumLength {
+            segments.removeLast()
+        }
+        guard let last = segments.indices.last, segments[last].slotEnd > target else { return }
+        segments[last].slotEnd = target
+        segments[last].end = min(segments[last].end, target)
+        segments[last].start = max(segments[last].slotStart, min(segments[last].start, segments[last].end - minimumLength))
+        segments[last].fitAudio()
     }
 
     mutating func setFades(in fadesIn: Bool? = nil, out fadesOut: Bool? = nil, segment id: UUID) {
@@ -580,6 +787,25 @@ nonisolated struct CaptureViewerTimelineGeometry {
         guard strip.width > 0 else { return slot.lowerBound }
         let fraction = Double(min(max((x - strip.minX) / strip.width, 0), 1))
         return slot.lowerBound + fraction * (slot.upperBound - slot.lowerBound)
+    }
+
+    /// Which end of a track laid in `x` grabs (`true` for its start),
+    /// given where they show, each with how wide the piece of the track
+    /// there is: within `reach` outside either, or inside up to a third of
+    /// the piece, the middle left for moving it. The nearer end wins; on a
+    /// clip too narrow to tell, the side of its middle.
+    static func trackEdge(
+        at x: CGFloat,
+        start: (x: CGFloat, width: CGFloat)?,
+        end: (x: CGFloat, width: CGFloat)?,
+        reach: CGFloat
+    ) -> Bool? {
+        let nearStart = start.map { x >= $0.x - reach && x <= $0.x + min(reach, $0.width / 3) } ?? false
+        let nearEnd = end.map { x <= $0.x + reach && x >= $0.x - min(reach, $0.width / 3) } ?? false
+        guard let start, let end, nearStart, nearEnd else { return nearStart ? true : nearEnd ? false : nil }
+        let toStart = abs(x - start.x)
+        let toEnd = abs(x - end.x)
+        return toStart == toEnd ? x < (start.x + end.x) / 2 : toStart < toEnd
     }
 
     /// The segment under `x`, counting its handles and half of each gap;

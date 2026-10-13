@@ -30,11 +30,13 @@ nonisolated enum FinderConversionMenuCatalog {
         "caf", "ogg", "oga", "opus", "wma",
     ]
 
-    /// Photos and videos the capture viewer can open and mark up. (GIFs
-    /// only play there, and other video containers don't play at all.)
+    /// Photos, videos and sound the capture viewer can open and edit.
+    /// (GIFs only play there, and other video containers and Ogg, Opus or
+    /// WMA sound don't play at all.)
     private static let markupSourceExtensions: Set<String> = [
         "png", "jpg", "jpeg", "heic", "heif", "tif", "tiff", "bmp", "webp",
         "mp4", "mov", "m4v",
+        "m4a", "mp3", "wav", "wave", "aac", "aiff", "aif", "caf", "flac",
     ]
 
     static func supportsMarkup(pathExtensions: [String]) -> Bool {

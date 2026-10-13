@@ -27,8 +27,8 @@ enum FinderSelection {
         end tell
         """)
 
-    /// The selected photos and videos, in Finder's order; empty when there
-    /// are none (or Snap isn't allowed to ask).
+    /// The selected photos, videos and sound files, in Finder's order;
+    /// empty when there are none (or Snap isn't allowed to ask).
     static func selectedMedia() -> [URL] {
         guard let script else { return [] }
         var error: NSDictionary?
@@ -48,7 +48,7 @@ enum FinderSelection {
             let url = URL(fileURLWithPath: path)
             guard !url.hasDirectoryPath,
                   let type = UTType(filenameExtension: url.pathExtension),
-                  type.conforms(to: .image) || type.conforms(to: .movie)
+                  type.conforms(to: .image) || type.conforms(to: .movie) || type.conforms(to: .audio)
             else { return nil }
             return url
         }

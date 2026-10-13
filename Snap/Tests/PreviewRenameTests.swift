@@ -11,6 +11,9 @@ private enum PreviewRenameTests {
         let formats: Set<String> = ["png", "jpg", "jpeg"]
         let request = try PreviewSaveRequest(name: " New name.JPEG ", defaultExtension: "png", supportedExtensions: formats)
         precondition(request.fileName == "New name.JPEG" && request.pathExtension == "jpeg")
+        // A last part that doesn't look like an extension is part of the name.
+        let dotted = try PreviewSaveRequest(name: "v2.0 notes", defaultExtension: "png", supportedExtensions: formats)
+        precondition(dotted.fileName == "v2.0 notes.png")
         for name in ["New name", "New name."] {
             let fallback = try PreviewSaveRequest(name: name, defaultExtension: "png", supportedExtensions: formats)
             precondition(fallback.fileName == "New name.png")
@@ -49,6 +52,19 @@ private enum PreviewRenameTests {
         let originalData = try Data(contentsOf: jpeg)
         let renamedData = try Data(contentsOf: renamed)
         precondition(renamedData == originalData)
+
+        // The editor converting a photo it saved: the new format under the
+        // new name, flattened, in place of the old file.
+        let png = try MediaFileStore.writePNG(image, to: folder, fileNameStem: "edited")
+        let converted = try MediaFileStore.replaceImage(at: png, with: image, stem: "edited", pathExtension: "jpg", trashingOriginal: false)
+        precondition(converted.lastPathComponent == "edited.jpg" && !FileManager.default.fileExists(atPath: png.path))
+        let convertedSource = CGImageSourceCreateWithURL(converted as CFURL, nil)!
+        precondition(CGImageSourceGetType(convertedSource) as String? == UTType.jpeg.identifier)
+        // Another spelling of the same format just renames.
+        let convertedData = try Data(contentsOf: converted)
+        let respelled = try MediaFileStore.renameFile(converted, toStem: "edited", pathExtension: "jpeg")
+        let respelledData = try Data(contentsOf: respelled)
+        precondition(respelled.lastPathComponent == "edited.jpeg" && respelledData == convertedData)
 
         var submittedName: String?
         var cancelled = false

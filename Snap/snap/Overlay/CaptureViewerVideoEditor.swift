@@ -13,6 +13,17 @@
 //  puts the result in place of the original (see
 //  MediaFileStore.publishEditedRecording) and reloads.
 //
+//  Sound files play and save the same way, without frames. Each sound
+//  track plays at its own volume too.
+//
+//  Sound tracks laid in from other files play from a composition of the
+//  source and them, each from its place, in the source's own time (so
+//  playing the edit works just the same); without any, the source plays
+//  as it is. Saving mixes every track into one.
+//
+//  A save can also change the format, edits and all, in one go: which way
+//  it's written for each format is CaptureViewerSavePlan's.
+//
 
 import AVFoundation
 import AppKit
@@ -21,6 +32,9 @@ import AppKit
 final class CaptureViewerVideoEditor {
     let player: AVPlayer
     private(set) var url: URL
+    /// Sound alone: saved as sound, whatever else the file holds (an
+    /// .m4a's cover art can be a video track).
+    let isAudio: Bool
     private(set) var edit = CaptureViewerVideoEdit(duration: 0)
 
     /// A file finished loading (on open, and after a save), with a fresh edit.
@@ -28,11 +42,15 @@ final class CaptureViewerVideoEditor {
     var onTimeChange: ((Double) -> Void)?
     var onPlayingChange: ((Bool) -> Void)?
     var onThumbnails: (([CGImage]) -> Void)?
-    /// Loudness across the whole video, 0 to 1 per step, for the sound lane.
-    var onWaveform: (([Float]) -> Void)?
+    /// Loudness across the whole video, 0 to 1 per step, for each sound
+    /// track's lane.
+    var onWaveforms: (([[Float]]) -> Void)?
+    /// The same across a track laid in, for its lane.
+    var onAddedWaveform: ((UUID, [Float]) -> Void)?
 
-    /// Sound is played (and saved) through a mix that follows the edit's volumes.
-    private var audioTrack: AVAssetTrack?
+    /// Sound is played (and saved) through a mix that follows the edit's
+    /// volumes, each track at its own.
+    private var audioTracks: [AVAssetTrack] = []
 
     private var timeObserver: Any?
     private var statusObservation: NSKeyValueObservation?
@@ -46,10 +64,15 @@ final class CaptureViewerVideoEditor {
     private var isAdvancing = false
     /// Keyframes to put back, at their new times, once a saved file loads.
     private var carriedKeyframeTimes: [Double] = []
+    /// Builds what plays once tracks are laid in (or taken out).
+    private var itemTask: Task<Void, Never>?
+    /// Added tracks whose waveforms have been read (or are being read).
+    private var readWaveformIDs: Set<UUID> = []
 
-    init(player: AVPlayer, url: URL) {
+    init(player: AVPlayer, url: URL, isAudio: Bool) {
         self.player = player
         self.url = url
+        self.isAudio = isAudio
         timeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(value: 1, timescale: 60),
             queue: .main
@@ -90,6 +113,7 @@ final class CaptureViewerVideoEditor {
     /// Stops observing; the viewer is closing.
     func invalidate() {
         loadTask?.cancel()
+        itemTask?.cancel()
         if let timeObserver {
             player.removeTimeObserver(timeObserver)
         }
@@ -145,8 +169,15 @@ final class CaptureViewerVideoEditor {
     func setEdit(_ edit: CaptureViewerVideoEdit) {
         let volumeChanged = edit.speedChunks.map { [$0.start, $0.end, $0.volumeStart, $0.volumeEnd] }
             != self.edit.speedChunks.map { [$0.start, $0.end, $0.volumeStart, $0.volumeEnd] }
+            || edit.trackVolumes != self.edit.trackVolumes
+        let tracksChanged = edit.addedTracks != self.edit.addedTracks
         self.edit = edit
-        if volumeChanged { updateAudioMix() }
+        if tracksChanged {
+            rebuildItem()
+            readWaveforms(of: edit.addedTracks)
+        } else if volumeChanged {
+            updateAudioMix()
+        }
         guard isPlaying, !isAdvancing else { return }
         let now = currentTime
         if let segment = edit.segments.first(where: { now >= $0.start - 0.01 && now < $0.end }) {
@@ -234,59 +265,153 @@ final class CaptureViewerVideoEditor {
         loadTask = Task { [weak self] in
             let asset = AVURLAsset(url: url)
             guard let duration = try? await asset.load(.duration), !Task.isCancelled, let self else { return }
+            let audioTracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
+            guard !Task.isCancelled else { return }
             let seconds = Self.seconds(duration)
-            var edit = CaptureViewerVideoEdit(duration: seconds)
+            var edit = CaptureViewerVideoEdit(duration: seconds, audioTracks: audioTracks.count, growsWithAddedTracks: self.isAudio)
             for time in self.carriedKeyframeTimes {
                 edit.insertKeyframe(at: min(time, seconds))
             }
             self.carriedKeyframeTimes = []
             self.edit = edit
-            self.audioTrack = try? await asset.loadTracks(withMediaType: .audio).first
+            self.audioTracks = audioTracks
             self.updateAudioMix()
             self.onLoad?(url, edit)
             if self.playsWhenLoaded {
                 self.playsWhenLoaded = false
                 self.play()
             }
-            let thumbnails = await Self.thumbnails(of: asset, duration: seconds)
-            guard !Task.isCancelled else { return }
-            self.onThumbnails?(thumbnails)
-            if self.audioTrack != nil {
-                let waveform = await Self.waveform(of: url, duration: seconds)
+            if !self.isAudio {
+                let thumbnails = await Self.thumbnails(of: asset, duration: seconds)
                 guard !Task.isCancelled else { return }
-                self.onWaveform?(waveform)
+                self.onThumbnails?(thumbnails)
+            }
+            if !audioTracks.isEmpty {
+                let waveforms = await Self.waveforms(of: url, tracks: audioTracks.count, duration: seconds)
+                guard !Task.isCancelled else { return }
+                self.onWaveforms?(waveforms)
             }
         }
     }
 
     /// Plays the sound at the edit's volumes: each steady chunk of the
-    /// source ramps evenly from its start volume to its end volume.
+    /// source ramps evenly from its start volume to its end volume, on
+    /// every track, times the track's own volume.
     private func updateAudioMix() {
-        guard let audioTrack, let item = player.currentItem else { return }
+        guard !audioTracks.isEmpty, let item = player.currentItem else { return }
         guard edit.isVolumeEdited else {
             item.audioMix = nil
             return
         }
-        let parameters = AVMutableAudioMixInputParameters(track: audioTrack)
-        for chunk in edit.speedChunks {
-            parameters.setVolumeRamp(
-                fromStartVolume: Float(chunk.volumeStart),
-                toEndVolume: Float(chunk.volumeEnd),
-                timeRange: CMTimeRange(start: Self.time(chunk.start), end: Self.time(chunk.end))
-            )
-        }
+        let chunks = edit.speedChunks
         let mix = AVMutableAudioMix()
-        mix.inputParameters = [parameters]
+        mix.inputParameters = audioTracks.enumerated().map { index, track in
+            let parameters = AVMutableAudioMixInputParameters(track: track)
+            let gain = edit.trackVolume(index)
+            for chunk in chunks {
+                parameters.setVolumeRamp(
+                    fromStartVolume: Float(chunk.volumeStart * gain),
+                    toEndVolume: Float(chunk.volumeEnd * gain),
+                    timeRange: CMTimeRange(start: Self.time(chunk.start), end: Self.time(chunk.end))
+                )
+            }
+            return parameters
+        }
         item.audioMix = mix
     }
 
-    /// The loudest sample in each of many short steps across the video,
+    /// Plays the source with the added tracks (or just the source, without
+    /// any), once built.
+    private func rebuildItem() {
+        itemTask?.cancel()
+        let url = url
+        let added = edit.addedTracks
+        let duration = edit.duration
+        let includesFrames = !isAudio
+        itemTask = Task { [weak self] in
+            let asset = AVURLAsset(url: url)
+            let item: AVPlayerItem
+            let tracks: [AVAssetTrack]
+            if added.isEmpty {
+                guard let sound = try? await asset.loadTracks(withMediaType: .audio) else { return }
+                item = AVPlayerItem(asset: asset)
+                tracks = sound
+            } else {
+                guard let (composition, sound) = try? await Self.composition(
+                    of: asset,
+                    adding: added,
+                    ranges: [CMTimeRange(start: .zero, end: Self.time(duration))],
+                    retimes: [],
+                    includesFrames: includesFrames
+                ) else { return }
+                item = AVPlayerItem(asset: composition)
+                tracks = sound
+            }
+            guard !Task.isCancelled, let self, self.edit.addedTracks == added else { return }
+            self.swap(to: item, audioTracks: tracks)
+        }
+    }
+
+    /// Plays `item` in place of what's playing, from the same time, and on
+    /// if it was playing (the Play key holding still meanwhile).
+    private func swap(to item: AVPlayerItem, audioTracks: [AVAssetTrack]) {
+        let time = player.currentTime()
+        let wasPlaying = isPlaying
+        playingSegmentID = nil
+        isAdvancing = wasPlaying
+        player.pause()
+        item.audioTimePitchAlgorithm = .spectral
+        self.audioTracks = audioTracks
+        player.replaceCurrentItem(with: item)
+        updateAudioMix()
+        player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+            Task { @MainActor [weak self] in
+                guard let self, self.isAdvancing, self.player.currentItem === item else { return }
+                self.isAdvancing = false
+                guard finished else {
+                    self.onPlayingChange?(self.isPlaying)
+                    return
+                }
+                self.play()
+            }
+        }
+    }
+
+    /// Reads each newly added track's waveform, once, off the main thread.
+    private func readWaveforms(of added: [CaptureViewerAddedTrack]) {
+        for track in added where readWaveformIDs.insert(track.id).inserted {
+            Task { [weak self] in
+                let peaks = await Task.detached(priority: .utility) {
+                    await Self.waveform(of: track.url, track: track.track, duration: track.available)
+                }.value
+                self?.onAddedWaveform?(track.id, peaks)
+            }
+        }
+    }
+
+    /// Each sound track's waveform, read side by side.
+    private nonisolated static func waveforms(of url: URL, tracks count: Int, duration: Double) async -> [[Float]] {
+        await withTaskGroup(of: (Int, [Float]).self) { group in
+            for index in 0..<count {
+                group.addTask { (index, await waveform(of: url, track: index, duration: duration)) }
+            }
+            var waveforms = [[Float]](repeating: [], count: count)
+            for await (index, peaks) in group {
+                waveforms[index] = peaks
+            }
+            return waveforms
+        }
+    }
+
+    /// The loudest sample in each of many short steps across one track,
     /// scaled so the loudest step is 1. Read at a low rate; it's only drawn.
-    private nonisolated static func waveform(of url: URL, duration: Double) async -> [Float] {
+    private nonisolated static func waveform(of url: URL, track index: Int, duration: Double) async -> [Float] {
         let asset = AVURLAsset(url: url)
         guard duration > 0,
-              let track = try? await asset.loadTracks(withMediaType: .audio).first,
+              let tracks = try? await asset.loadTracks(withMediaType: .audio),
+              tracks.indices.contains(index),
               let reader = try? AVAssetReader(asset: asset) else { return [] }
+        let track = tracks[index]
         let sampleRate = 8000.0
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
             AVFormatIDKey: kAudioFormatLinearPCM,
@@ -346,26 +471,41 @@ final class CaptureViewerVideoEditor {
 
     enum SaveError: LocalizedError {
         case exportUnavailable
+        case formatUnavailable(String)
 
         var errorDescription: String? {
-            "This video can't be edited."
+            switch self {
+            case .exportUnavailable: return "This video can't be edited."
+            case .formatUnavailable(let pathExtension): return "Snap can't save this as .\(pathExtension)."
+            }
         }
     }
 
     /// Joins the kept segments at their speeds, with `markup` (placed as on
     /// a video `naturalMediaSize` points big) drawn in, puts the result in
-    /// place (named `stem`, if given) and shows it. Returns where it was saved.
+    /// place (named `stem`, if given, in `pathExtension`'s format, if
+    /// given) and shows it. Returns where it was saved.
     func save(
         renamingTo stem: String? = nil,
+        as pathExtension: String? = nil,
         markup: [CaptureViewerAnnotation] = [],
         naturalMediaSize: CGSize = .zero
     ) async throws -> URL {
         pause()
         let source = url
         let edit = edit
+        let targetExtension = pathExtension ?? (source.pathExtension.isEmpty && !isAudio ? "mp4" : source.pathExtension)
+        guard let plan = CaptureViewerSavePlan.make(
+            isAudio: isAudio,
+            sourceExtension: source.pathExtension,
+            targetExtension: targetExtension,
+            reencodesSound: edit.isRetimed || edit.isVolumeEdited,
+            mixesTracks: !edit.addedTracks.isEmpty,
+            hasFFmpeg: FinderMediaConversionService.ffmpegURL != nil
+        ) else { throw SaveError.formatUnavailable(targetExtension) }
         var overlay: CaptureViewerMarkupOverlay?
         var cropPlan: CaptureViewerCropPlan?
-        if !markup.isEmpty || edit.isCropped {
+        if !isAudio, !markup.isEmpty || edit.isCropped {
             let asset = AVURLAsset(url: source)
             guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw SaveError.exportUnavailable }
             let size = try await track.load(.naturalSize)
@@ -419,12 +559,42 @@ final class CaptureViewerVideoEditor {
         }
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("SnapTrim", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let pathExtension = source.pathExtension.isEmpty ? "mp4" : source.pathExtension
-        let output = folder.appendingPathComponent(UUID().uuidString).appendingPathExtension(pathExtension)
-        let fileType: AVFileType = pathExtension.lowercased() == "mov" ? .mov : .mp4
-        try await Self.export(source, ranges: ranges, retimes: retimes, volumes: volumes, overlay: overlay, cropPlan: cropPlan, to: output, as: fileType)
+        let output: URL
+        switch plan {
+        case .video(let container):
+            output = folder.appendingPathComponent(UUID().uuidString).appendingPathExtension(targetExtension)
+            try await Self.export(
+                source,
+                adding: edit.addedTracks,
+                ranges: ranges,
+                retimes: retimes,
+                volumes: volumes,
+                trackVolumes: edit.trackVolumes,
+                overlay: overlay,
+                cropPlan: cropPlan,
+                to: output,
+                as: container.fileType
+            )
+        case .audio(let route):
+            output = try await Self.exportSound(
+                source,
+                adding: edit.addedTracks,
+                ranges: ranges,
+                retimes: retimes,
+                volumes: volumes,
+                trackVolumes: edit.trackVolumes,
+                route: route,
+                as: targetExtension,
+                in: folder
+            )
+        }
         let saved = try await Task.detached(priority: .userInitiated) {
-            try MediaFileStore.publishEditedRecording(output, replacing: source, stem: stem)
+            try MediaFileStore.publishEditedRecording(
+                output,
+                replacing: source,
+                stem: stem,
+                pathExtension: output.pathExtension
+            )
         }.value
         url = saved
         // Keyframes follow the video into the saved file, back at 1× now
@@ -434,41 +604,56 @@ final class CaptureViewerVideoEditor {
         self.edit = CaptureViewerVideoEdit(duration: edit.length)
         let item = AVPlayerItem(url: saved)
         item.audioTimePitchAlgorithm = .spectral
-        audioTrack = nil
+        itemTask?.cancel()
+        audioTracks = []
         player.replaceCurrentItem(with: item)
         load(saved)
         return saved
     }
 
-    /// Without speed, volume, crop or markup changes the frames are copied
-    /// as they are; otherwise they have to be encoded afresh.
-    private nonisolated static func export(
+    /// Exported once into `fileType`'s container. Without speed, volume,
+    /// crop or markup changes (or tracks `added`) every frame and sound
+    /// track is copied as it is (if the container takes them); otherwise
+    /// they're encoded afresh, the sound mixed into one track.
+    nonisolated static func export(
         _ source: URL,
+        adding added: [CaptureViewerAddedTrack],
         ranges: [CMTimeRange],
         retimes: [(range: CMTimeRange, duration: CMTime)],
         volumes: [(range: CMTimeRange, start: Float, end: Float)],
+        trackVolumes: [Double],
         overlay: CaptureViewerMarkupOverlay?,
         cropPlan: CaptureViewerCropPlan?,
         to output: URL,
         as fileType: AVFileType
     ) async throws {
         let asset = AVURLAsset(url: source)
-        let composition = AVMutableComposition()
-        var cursor = CMTime.zero
-        for range in ranges {
-            try await composition.insertTimeRange(range, of: asset, at: cursor)
-            cursor = cursor + range.duration
+        let (composition, audioTracks) = try await Self.composition(of: asset, adding: added, ranges: ranges, retimes: retimes, includesFrames: true)
+        var mix = audioMix(for: audioTracks, volumes: volumes, trackVolumes: trackVolumes)
+        // Players often play just the first sound track, and an export
+        // keeps each apart: with tracks laid in, they're all mixed into
+        // one first (uncompressed, beside the output), in their place.
+        var mixed: URL?
+        defer { mixed.map { try? FileManager.default.removeItem(at: $0) } }
+        if !added.isEmpty, !audioTracks.isEmpty {
+            let file = output.deletingLastPathComponent().appendingPathComponent(UUID().uuidString).appendingPathExtension("caf")
+            mixed = file
+            try await render(composition, tracks: audioTracks, audioMix: mix, to: file, as: .caf)
+            audioTracks.forEach(composition.removeTrack)
+            let mixedAsset = AVURLAsset(url: file)
+            guard let source = try await mixedAsset.loadTracks(withMediaType: .audio).first,
+                  let track = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+                throw SaveError.exportUnavailable
+            }
+            try track.insertTimeRange(try await source.load(.timeRange), of: source, at: .zero)
+            withExtendedLifetime(mixedAsset) {}
+            mix = nil
         }
-        // Last first, so each scaling leaves the earlier positions as they were.
-        for retime in retimes.reversed() where abs(retime.range.duration.seconds - retime.duration.seconds) > 0.000_01 {
-            composition.scaleTimeRange(retime.range, toDuration: retime.duration)
+        var preset = AVAssetExportPresetHighestQuality
+        if retimes.isEmpty, volumes.isEmpty, added.isEmpty, overlay == nil, cropPlan == nil,
+           await AVAssetExportSession.compatibility(ofExportPreset: AVAssetExportPresetPassthrough, with: composition, outputFileType: fileType) {
+            preset = AVAssetExportPresetPassthrough
         }
-        if let transform = try? await asset.loadTracks(withMediaType: .video).first?.load(.preferredTransform) {
-            composition.tracks.first { $0.mediaType == .video }?.preferredTransform = transform
-        }
-        let preset = retimes.isEmpty && volumes.isEmpty && overlay == nil && cropPlan == nil
-            ? AVAssetExportPresetPassthrough
-            : AVAssetExportPresetHighestQuality
         guard let session = AVAssetExportSession(asset: composition, presetName: preset) else {
             throw SaveError.exportUnavailable
         }
@@ -500,15 +685,262 @@ final class CaptureViewerVideoEditor {
             }
             session.videoComposition = video
         }
-        if !volumes.isEmpty, let audio = composition.tracks.first(where: { $0.mediaType == .audio }) {
-            let parameters = AVMutableAudioMixInputParameters(track: audio)
-            for volume in volumes {
-                parameters.setVolumeRamp(fromStartVolume: volume.start, toEndVolume: volume.end, timeRange: volume.range)
+        session.audioMix = mix
+        try await export(session, to: output, as: fileType)
+    }
+
+    /// Sound alone (with any tracks `added`), written by `route` as a
+    /// `pathExtension` file in `folder` (see CaptureViewerSavePlan).
+    /// Returns the file made.
+    nonisolated static func exportSound(
+        _ source: URL,
+        adding added: [CaptureViewerAddedTrack],
+        ranges: [CMTimeRange],
+        retimes: [(range: CMTimeRange, duration: CMTime)],
+        volumes: [(range: CMTimeRange, start: Float, end: Float)],
+        trackVolumes: [Double],
+        route: CaptureViewerSavePlan.AudioRoute,
+        as pathExtension: String,
+        in folder: URL
+    ) async throws -> URL {
+        let (composition, tracks) = try await Self.composition(
+            of: AVURLAsset(url: source),
+            adding: added,
+            ranges: ranges,
+            retimes: retimes,
+            includesFrames: false
+        )
+        let mix = audioMix(for: tracks, volumes: volumes, trackVolumes: trackVolumes)
+        let output = folder.appendingPathComponent(UUID().uuidString).appendingPathExtension(pathExtension)
+        switch route {
+        case .copy(let container):
+            guard try await copy(composition, to: output, as: container.fileType) else {
+                throw SaveError.formatUnavailable(pathExtension)
             }
-            let mix = AVMutableAudioMix()
-            mix.inputParameters = [parameters]
+        case .pcm(let container, let triesCopy):
+            if triesCopy, try await copy(composition, to: output, as: container.fileType) { return output }
+            try await render(composition, tracks: tracks, audioMix: mix, to: output, as: container)
+        case .aac(let triesCopy):
+            // MPEG-4 sound copies as .mp4, the same file under another
+            // name: AVFoundation won't copy edits straight into .m4a.
+            if triesCopy, try await copy(composition, to: output, as: .mp4) { return output }
+            guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetAppleM4A) else {
+                throw SaveError.exportUnavailable
+            }
+            session.audioTimePitchAlgorithm = .spectral
             session.audioMix = mix
+            try await export(session, to: output, as: .m4a)
+        case .converted:
+            let rendered = folder.appendingPathComponent(UUID().uuidString).appendingPathExtension("wav")
+            try await render(composition, tracks: tracks, audioMix: mix, to: rendered, as: .wav)
+            return try await converted(rendered, to: pathExtension)
         }
+        return output
+    }
+
+    /// The composition copied into `fileType` without encoding; `false`
+    /// (writing nothing) if that format won't take its sound as it is.
+    private nonisolated static func copy(_ composition: AVComposition, to output: URL, as fileType: AVFileType) async throws -> Bool {
+        guard await AVAssetExportSession.compatibility(ofExportPreset: AVAssetExportPresetPassthrough, with: composition, outputFileType: fileType),
+              let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough),
+              session.supportedFileTypes.contains(fileType) else { return false }
+        try await export(session, to: output, as: fileType)
+        return true
+    }
+
+    /// Every sound track mixed (at `audioMix`'s volumes, keeping its pitch
+    /// where sped up) into one uncompressed track, at the source's sample
+    /// rate and bit depth: nothing is lost that the source had.
+    private nonisolated static func render(
+        _ composition: AVComposition,
+        tracks: [AVAssetTrack],
+        audioMix: AVAudioMix?,
+        to output: URL,
+        as container: CaptureViewerSavePlan.AudioContainer
+    ) async throws {
+        var sampleRate = 0.0
+        var channels = 1
+        var bitDepth = 16
+        var isFloat = false
+        for track in tracks {
+            for description in try await track.load(.formatDescriptions) {
+                guard let format = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee else { continue }
+                sampleRate = max(sampleRate, format.mSampleRate)
+                channels = max(channels, Int(format.mChannelsPerFrame))
+                bitDepth = max(bitDepth, sourceBitDepth(of: format))
+                isFloat = isFloat || (format.mFormatID == kAudioFormatLinearPCM && format.mFormatFlags & kAudioFormatFlagIsFloat != 0)
+            }
+        }
+        // AIFF holds whole numbers only, and AVFoundation writes WAV so too.
+        if container == .aiff || container == .wav, isFloat {
+            isFloat = false
+            bitDepth = 32
+        }
+        let bigEndian = container == .aiff || container == .aifc
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: sampleRate > 0 ? sampleRate : 44_100,
+            // More than two channels would need a layout to say which is which.
+            AVNumberOfChannelsKey: min(channels, 2),
+            AVLinearPCMBitDepthKey: isFloat ? 32 : (bitDepth <= 16 ? 16 : bitDepth <= 24 ? 24 : 32),
+            AVLinearPCMIsFloatKey: isFloat,
+            AVLinearPCMIsBigEndianKey: bigEndian,
+            AVLinearPCMIsNonInterleaved: false,
+        ]
+        let reader = try AVAssetReader(asset: composition)
+        let mixOutput = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: settings)
+        mixOutput.audioMix = audioMix
+        mixOutput.audioTimePitchAlgorithm = .spectral
+        guard reader.canAdd(mixOutput) else { throw SaveError.exportUnavailable }
+        reader.add(mixOutput)
+        let writer = try AVAssetWriter(outputURL: output, fileType: container.fileType)
+        let input = AVAssetWriterInput(mediaType: .audio, outputSettings: settings)
+        input.expectsMediaDataInRealTime = false
+        guard writer.canAdd(input) else { throw SaveError.exportUnavailable }
+        writer.add(input)
+        guard reader.startReading(), writer.startWriting() else {
+            reader.cancelReading()
+            throw writer.error ?? reader.error ?? SaveError.exportUnavailable
+        }
+        writer.startSession(atSourceTime: .zero)
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            input.requestMediaDataWhenReady(on: DispatchQueue(label: "snap.sound-render")) {
+                while input.isReadyForMoreMediaData {
+                    guard let buffer = mixOutput.copyNextSampleBuffer(), input.append(buffer) else {
+                        input.markAsFinished()
+                        done.resume()
+                        return
+                    }
+                }
+            }
+        }
+        if reader.status != .completed {
+            reader.cancelReading()
+            writer.cancelWriting()
+        } else {
+            await writer.finishWriting()
+        }
+        guard reader.status == .completed, writer.status == .completed else {
+            try? FileManager.default.removeItem(at: output)
+            throw writer.error ?? reader.error ?? SaveError.exportUnavailable
+        }
+    }
+
+    /// The bits each sample had before any compression (16 for lossy sound).
+    private nonisolated static func sourceBitDepth(of format: AudioStreamBasicDescription) -> Int {
+        switch format.mFormatID {
+        case kAudioFormatLinearPCM:
+            return Int(format.mBitsPerChannel)
+        case kAudioFormatFLAC, kAudioFormatAppleLossless:
+            // The source's depth is kept in the flags.
+            switch format.mFormatFlags {
+            case 1: return 16
+            case 2, 3: return 24
+            case 4: return 32
+            default: return 16
+            }
+        default:
+            return 16
+        }
+    }
+
+    /// `file` converted to `pathExtension`'s format beside it (see
+    /// FinderMediaConversionService). The file goes once it's converted.
+    private nonisolated static func converted(_ file: URL, to pathExtension: String) async throws -> URL {
+        defer { try? FileManager.default.removeItem(at: file) }
+        guard let format = FinderMediaConversionService.Format(rawValue: pathExtension.lowercased()) else {
+            throw SaveError.formatUnavailable(pathExtension)
+        }
+        let converted = try await FinderMediaConversionService.convertCopy(sourceURL: file, to: format).convertedURL
+        guard converted.pathExtension != pathExtension else { return converted }
+        let output = converted.deletingPathExtension().appendingPathExtension(pathExtension)
+        try FileManager.default.moveItem(at: converted, to: output)
+        return output
+    }
+
+    /// The kept ranges joined, each steady-speed chunk stretched to how
+    /// long it plays: a track for each of the source's sound tracks (and,
+    /// with `includesFrames`, its frames), and for each track `added`
+    /// from its place, so none can swap places with another. Returns the
+    /// sound tracks too, the source's in its order, then the added ones.
+    private nonisolated static func composition(
+        of asset: AVURLAsset,
+        adding added: [CaptureViewerAddedTrack],
+        ranges: [CMTimeRange],
+        retimes: [(range: CMTimeRange, duration: CMTime)],
+        includesFrames: Bool
+    ) async throws -> (AVMutableComposition, [AVMutableCompositionTrack]) {
+        let composition = AVMutableComposition()
+        let frames = includesFrames ? try await asset.loadTracks(withMediaType: .video) : []
+        let sound = try await asset.loadTracks(withMediaType: .audio)
+        // Each of the source's tracks from its start; each added one from
+        // its offset, as much of its file as it keeps, from its inset.
+        // (A track needs its asset kept while it's read.)
+        var placed = (frames + sound).map { (track: $0, offset: CMTime.zero, inset: CMTime.zero, length: CMTime?.none) }
+        var assets: [AVURLAsset] = []
+        for track in added {
+            let asset = AVURLAsset(url: track.url)
+            assets.append(asset)
+            let tracks = try await asset.loadTracks(withMediaType: .audio)
+            guard tracks.indices.contains(track.track) else { throw SaveError.exportUnavailable }
+            placed.append((tracks[track.track], Self.time(track.offset), Self.time(track.inset), Self.time(track.length)))
+        }
+        var audioTracks: [AVMutableCompositionTrack] = []
+        for (source, offset, inset, length) in placed {
+            guard let track = composition.addMutableTrack(withMediaType: source.mediaType, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+                throw SaveError.exportUnavailable
+            }
+            let own = try await source.load(.timeRange)
+            let rest = own.duration - inset
+            let available = CMTimeRange(start: own.start + offset, duration: length.map { CMTimeMinimum($0, rest) } ?? rest)
+            var cursor = CMTime.zero
+            for range in ranges {
+                // A track shorter than the file leaves a gap.
+                let kept = range.intersection(available)
+                if !kept.isEmpty {
+                    try track.insertTimeRange(
+                        CMTimeRange(start: kept.start - offset + inset, duration: kept.duration),
+                        of: source,
+                        at: cursor + kept.start - range.start
+                    )
+                }
+                cursor = cursor + range.duration
+            }
+            if source.mediaType == .video {
+                track.preferredTransform = try await source.load(.preferredTransform)
+            } else {
+                audioTracks.append(track)
+            }
+        }
+        withExtendedLifetime(assets) {}
+        // Last first, so each scaling leaves the earlier positions as they were.
+        for retime in retimes.reversed() where abs(retime.range.duration.seconds - retime.duration.seconds) > 0.000_01 {
+            composition.scaleTimeRange(retime.range, toDuration: retime.duration)
+        }
+        return (composition, audioTracks)
+    }
+
+    /// Each sound track at `volumes`, times its own volume (by its place
+    /// among the source's); `nil` when the volumes weren't changed.
+    private nonisolated static func audioMix(
+        for tracks: [AVAssetTrack],
+        volumes: [(range: CMTimeRange, start: Float, end: Float)],
+        trackVolumes: [Double]
+    ) -> AVAudioMix? {
+        guard !volumes.isEmpty else { return nil }
+        let mix = AVMutableAudioMix()
+        mix.inputParameters = tracks.enumerated().map { index, track in
+            let parameters = AVMutableAudioMixInputParameters(track: track)
+            let gain = Float(trackVolumes.indices.contains(index) ? trackVolumes[index] : 1)
+            for volume in volumes {
+                parameters.setVolumeRamp(fromStartVolume: volume.start * gain, toEndVolume: volume.end * gain, timeRange: volume.range)
+            }
+            return parameters
+        }
+        return mix
+    }
+
+    private nonisolated static func export(_ session: AVAssetExportSession, to output: URL, as fileType: AVFileType) async throws {
         do {
             try await session.export(to: output, as: fileType)
         } catch {
@@ -582,5 +1014,27 @@ nonisolated struct CaptureViewerCropPlan: Sendable {
             width: renderSize.width / max(1, crop.width * videoSize.width),
             height: renderSize.height / max(1, crop.height * videoSize.height)
         )
+    }
+}
+
+private extension CaptureViewerSavePlan.VideoContainer {
+    nonisolated var fileType: AVFileType {
+        switch self {
+        case .mp4: return .mp4
+        case .mov: return .mov
+        case .m4v: return .m4v
+        }
+    }
+}
+
+private extension CaptureViewerSavePlan.AudioContainer {
+    nonisolated var fileType: AVFileType {
+        switch self {
+        case .wav: return .wav
+        case .aiff: return .aiff
+        case .aifc: return .aifc
+        case .caf: return .caf
+        case .mov: return .mov
+        }
     }
 }

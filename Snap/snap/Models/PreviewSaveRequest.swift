@@ -28,11 +28,26 @@ nonisolated struct PreviewSaveRequest: Equatable, Sendable {
     }
 
     /// UTF-16 ranges also work for emoji and non-Latin names in NSTextView.
+    /// What follows the last dot is an extension only if it looks like one
+    /// (see looksLikeExtension), or is empty ("name."); "v2.0 notes" is
+    /// all name.
     static func extensionRange(in name: String) -> NSRange? {
         let value = name as NSString
         let dot = value.range(of: ".", options: .backwards)
         guard dot.location != NSNotFound else { return nil }
-        return NSRange(location: dot.location + 1, length: value.length - dot.location - 1)
+        let range = NSRange(location: dot.location + 1, length: value.length - dot.location - 1)
+        let suffix = value.substring(with: range)
+        guard suffix.isEmpty || looksLikeExtension(suffix) else { return nil }
+        return range
+    }
+
+    /// One to five letters and digits, at least one a letter (as a file
+    /// name template's extension is spotted, see MediaFilenameTemplate):
+    /// "png" and "mp4", not "0 notes" or "2".
+    static func looksLikeExtension(_ value: String) -> Bool {
+        (1...5).contains(value.count)
+            && value.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) }
+            && value.contains { $0.isLetter }
     }
 
     static func stemRange(in name: String) -> NSRange {
@@ -40,8 +55,24 @@ nonisolated struct PreviewSaveRequest: Equatable, Sendable {
             ?? (name as NSString).length)
     }
 
+    /// Where `name` (as typed) shows an extension that isn't one of
+    /// `supportedExtensions`, to colour it; an empty one ("name.") isn't.
+    static func unsupportedExtensionRange(in name: String, supportedExtensions: Set<String>) -> NSRange? {
+        let normalizedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let range = extensionRange(in: normalizedName), range.length > 0,
+              !supportedExtensions.contains((normalizedName as NSString).substring(with: range).lowercased())
+        else { return nil }
+        return extensionRange(in: name)
+    }
+
     func changesFormat(from sourceExtension: String) -> Bool {
-        Self.canonicalExtension(sourceExtension) != Self.canonicalExtension(pathExtension)
+        Self.changesFormat(from: sourceExtension, to: pathExtension)
+    }
+
+    /// Whether going from one extension to the other means converting,
+    /// rather than another spelling of the same format (.jpg and .jpeg).
+    static func changesFormat(from sourceExtension: String, to pathExtension: String) -> Bool {
+        canonicalExtension(sourceExtension) != canonicalExtension(pathExtension)
     }
 
     private static func canonicalExtension(_ value: String) -> String {
@@ -49,6 +80,8 @@ nonisolated struct PreviewSaveRequest: Equatable, Sendable {
         case "jpeg": return "jpg"
         case "tiff": return "tif"
         case "heif": return "heic"
+        case "aiff": return "aif"
+        case "wave": return "wav"
         default: return value.lowercased()
         }
     }

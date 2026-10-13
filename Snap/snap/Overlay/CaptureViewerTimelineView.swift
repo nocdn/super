@@ -12,12 +12,23 @@
 //  any part plays at other than 1×, a line across the frames traces the
 //  speed: 1× through the middle, faster higher.
 //
-//  A video with sound has a second lane below: each segment's sound, framed
-//  in yellow and linked to its frames (trimming, cutting and selecting take
-//  both; ⌥-dragging a handle trims just that lane), drawn as a waveform. A line across it is the volume: drag it up
+//  A video with sound has a lane below for each sound track: each
+//  segment's sound, framed in yellow and linked to its frames (trimming,
+//  cutting and selecting take both; ⌥-dragging a handle trims just the
+//  sound), drawn as the track's waveform, dimmed as far as the track is
+//  turned down. A line across each is the volume: drag it up
 //  or down to set the segment's volume, or drag a keyframe's dot on it to
 //  set that keyframe's. While dragging, a popover above shows the time, or
-//  the volume.
+//  the volume. Sound alone has no frames, just its lanes: the keyframes
+//  sit on the first one's top edge, full volume a little lower, clear of
+//  them, and the speed line runs across it in the accent colour.
+//
+//  A track laid in from another file has a lane of its own below, framed
+//  just where it plays and empty elsewhere. Drag it sideways to move it
+//  (its ends snap to the cuts and the playhead), drag either end to trim
+//  it (a small handle shows at the end the pointer is near, easy to grab
+//  even on a sliver of a clip), or right-click it to remove it. While audio is dragged over the window, a lane for each of
+//  its tracks waits below, showing where and how long it would play.
 //
 //  Markup drawn on the video sits in a lane above the frames: a bar in its
 //  own colour, with its icon and name, for the stretch it shows (stacked
@@ -62,9 +73,7 @@ final class CaptureViewerTimelineView: NSView {
     private static let stripCornerRadius: CGFloat = 5
     /// Handles are easier to grab than they look.
     private static let handleSlop: CGFloat = 6
-    /// The frames' lane; the sound lane below it, and the gap between lanes.
-    private static let videoLaneHeight: CGFloat = 48
-    private static let audioLaneHeight: CGFloat = 38
+    /// The gap between lanes.
     private static let laneGap = CaptureViewerTimelineMetrics.laneGap
     private static let markupRowHeight = CaptureViewerTimelineMetrics.markupRowHeight
     private static let markupRowGap = CaptureViewerTimelineMetrics.markupRowGap
@@ -76,6 +85,11 @@ final class CaptureViewerTimelineView: NSView {
     /// How far in from a bar's end its grip sits.
     private static let markupGripInset: CGFloat = 4
     private static let markupSelectionDuration: CFTimeInterval = 0.2
+    /// A track laid in: how far outside its ends (and inside, up to a
+    /// third of the clip) the pointer can grab them, and how wide the
+    /// handle showing there is.
+    private static let trackEdgeReach: CGFloat = 8
+    private static let trackHandleWidth: CGFloat = 5
     /// How near (in points) the playhead snaps to a cut or a markup's end.
     private static let snapReach: CGFloat = 6
     /// Wide enough apart for a moving bar's start and end to have a
@@ -84,6 +98,9 @@ final class CaptureViewerTimelineView: NSView {
     /// How near the volume line (or a dot on it) the pointer must be.
     private static let volumeReach: CGFloat = 6
     private static let volumeDotDiameter: CGFloat = 7
+    /// Sound alone: how far below a lane's top edge full volume sits, so
+    /// its dots stay clear of the keyframes on the edge.
+    private static let keyframeClearance: CGFloat = 15
     /// How much of each end of a snapshot keeps its shape while the
     /// opening flight stretches the middle: the padding, the handle and the
     /// rounded corners.
@@ -101,9 +118,14 @@ final class CaptureViewerTimelineView: NSView {
         case start(UUID, lane: Lane, alone: Bool, offset: CGFloat, before: CaptureViewerVideoEdit)
         case end(UUID, lane: Lane, alone: Bool, offset: CGFloat, before: CaptureViewerVideoEdit)
         case keyframe(UUID, offset: CGFloat, before: CaptureViewerVideoEdit)
-        /// The volume line of a segment, grabbed at `time`.
-        case segmentVolume(UUID, time: Double, before: CaptureViewerVideoEdit)
-        case keyframeVolume(UUID, before: CaptureViewerVideoEdit)
+        /// The volume line of a segment, grabbed at `time` in a sound
+        /// track's lane.
+        case segmentVolume(UUID, time: Double, track: Int, before: CaptureViewerVideoEdit)
+        case keyframeVolume(UUID, track: Int, before: CaptureViewerVideoEdit)
+        /// An added track, grabbed at `grabTime` (in `before`'s timeline).
+        case trackMove(UUID, grabTime: Double, before: CaptureViewerVideoEdit)
+        /// An added track's start or end, trimming it.
+        case trackEdge(UUID, isStart: Bool, offset: CGFloat, before: CaptureViewerVideoEdit)
         case scrub
         /// A markup bar (its markup's index), grabbed at `grabTime`.
         case markupMove(Int, grabTime: Double, before: CaptureViewerMarkupTiming)
@@ -122,6 +144,10 @@ final class CaptureViewerTimelineView: NSView {
     var onSelectionChange: (() -> Void)?
     /// A drag finished having changed the edit from `before`.
     var onEditCommit: ((_ before: CaptureViewerVideoEdit, _ actionName: String) -> Void)?
+    /// An added track was let go moved or trimmed (dragging it just redraws).
+    var onTrackMove: ((CaptureViewerVideoEdit) -> Void)?
+    /// An added track's lane was right-clicked, and Remove chosen.
+    var onRemoveTrack: ((UUID) -> Void)?
     /// A markup bar was clicked (its markup's index), or empty space in
     /// the markup lane (`nil`).
     var onMarkupSelect: ((Int?) -> Void)?
@@ -131,7 +157,16 @@ final class CaptureViewerTimelineView: NSView {
     var onMarkupTimingCommit: ((Int, _ before: CaptureViewerMarkupTiming, _ actionName: String) -> Void)?
 
     private let viewerLayout: CaptureViewerLayout
-    private let hasAudio: Bool
+    /// A lane of the video's frames (none for sound alone), and one below
+    /// it for each sound track: the source's own, then those laid in.
+    private let showsFrames: Bool
+    private(set) var audioTrackCount: Int
+    private var trackCount: Int { audioTrackCount + edit.addedTracks.count }
+    /// The tracks', then a lane for each track of sound dragged over.
+    private var laneCount: Int { trackCount + (dropPreview?.lengths.count ?? 0) }
+    /// Sound dragged over the window: how long each of its tracks is, where
+    /// they'd start, and how far in from that the pointer holds them.
+    private var dropPreview: (lengths: [Double], start: Double, grabOffset: Double)?
     /// Until the video's length is known, one whole clip filled with its
     /// first frame stands in, so the timeline is there from the start (and
     /// flies in with the window). It takes no clicks.
@@ -143,7 +178,9 @@ final class CaptureViewerTimelineView: NSView {
     private(set) var selectedKeyframeID: UUID?
     private var playhead: Double = 0
     private var thumbnails: [CGImage] = []
-    private var waveform: [Float] = []
+    /// One for each of the source's sound tracks, and each added one's.
+    private var waveforms: [[Float]] = []
+    private var addedWaveforms: [UUID: [Float]] = [:]
     private var drag: Drag?
     private(set) var markups: [CaptureViewerTimelineMarkup] = []
     /// Rows of the markup lane; none hides it.
@@ -162,6 +199,14 @@ final class CaptureViewerTimelineView: NSView {
     }
     private var hoveredMarkupEdge: MarkupEdge?
     private var markupEdgeTransitions: [MarkupEdge: (appearing: Bool, start: CFTimeInterval)] = [:]
+    /// Likewise the end of a track laid in the pointer is near, showing
+    /// its handle.
+    private struct TrackEdge: Hashable {
+        let id: UUID
+        let isStart: Bool
+    }
+    private var hoveredTrackEdge: TrackEdge?
+    private var trackEdgeTransitions: [TrackEdge: (appearing: Bool, start: CFTimeInterval)] = [:]
     /// While a bar moves, where the playhead sits in it.
     private var markupPlayheadOffset: Double = 0
     /// Two-finger scrubbing: where the pointer would be, unsnapped.
@@ -174,14 +219,25 @@ final class CaptureViewerTimelineView: NSView {
     /// dimming inside.
     private var stripLayers: [CALayer] = []
     private var dimLayers: [CAShapeLayer] = []
-    private var audioDimLayers: [CAShapeLayer] = []
+    /// Each sound track's, by the segment each piece of it is in.
+    private var audioDimLayers: [[Int: CAShapeLayer]] = []
     /// What the strips were built for, so trimming doesn't rebuild them.
-    private var builtStrips: (slots: [ClosedRange<Double>], size: CGSize, thumbnails: Int, waveform: Int)?
+    private var builtStrips: (
+        slots: [ClosedRange<Double>],
+        size: CGSize,
+        lanes: Int,
+        thumbnails: Int,
+        waveforms: [Int],
+        trackVolumes: [Double],
+        addedTracks: [CaptureViewerAddedTrack]
+    )?
     private let mutedFrameLayer = CAShapeLayer()
     private let frameLayer = CAShapeLayer()
     private let mutedAudioFrameLayer = CAShapeLayer()
     private let audioFrameLayer = CAShapeLayer()
     private let gripLayer = CAShapeLayer()
+    /// The handles at the ends of tracks laid in.
+    private let trackHandleLayer = CALayer()
     private let playheadLayer = CAShapeLayer()
     private let speedLayer = CAShapeLayer()
     private let volumeLayer = CAShapeLayer()
@@ -190,13 +246,16 @@ final class CaptureViewerTimelineView: NSView {
     /// the frames' top edge.
     private let keyframeLayer = CAShapeLayer()
     private let selectedKeyframeLayer = CAShapeLayer()
+    /// Where sound dragged over the window would play, in its lanes.
+    private let dropLayer = CAShapeLayer()
     private let timeBubble = CaptureViewerTimeBubble()
     /// A moving markup bar's end.
     private let endTimeBubble = CaptureViewerTimeBubble()
 
-    init(layout: CaptureViewerLayout, hasAudio: Bool, posterFrame: CGImage?) {
+    init(layout: CaptureViewerLayout, audioTracks: Int, showsFrames: Bool = true, posterFrame: CGImage?) {
         viewerLayout = layout
-        self.hasAudio = hasAudio
+        audioTrackCount = audioTracks
+        self.showsFrames = showsFrames
         self.posterFrame = posterFrame
         super.init(frame: .zero)
         wantsLayer = true
@@ -208,6 +267,7 @@ final class CaptureViewerTimelineView: NSView {
         }
         gripLayer.fillColor = NSColor.white.cgColor
         trackLayer.addSublayer(gripLayer)
+        trackLayer.addSublayer(trackHandleLayer)
         trackLayer.addSublayer(markupLayer)
         markupHintLayer.string = "Markup you draw on the video shows here"
         markupHintLayer.font = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
@@ -248,6 +308,8 @@ final class CaptureViewerTimelineView: NSView {
             shape.shadowOffset = CGSize(width: 0, height: -0.5)
             layer?.addSublayer(shape)
         }
+        dropLayer.lineWidth = 2
+        trackLayer.addSublayer(dropLayer)
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
         setAccessibilityLabel("Timeline")
@@ -320,8 +382,71 @@ final class CaptureViewerTimelineView: NSView {
         updateLayers()
     }
 
-    func setWaveform(_ peaks: [Float]) {
-        waveform = peaks
+    func setWaveforms(_ peaks: [[Float]]) {
+        waveforms = peaks
+        builtStrips = nil
+        updateLayers()
+    }
+
+    func setAddedWaveform(_ peaks: [Float], for id: UUID) {
+        addedWaveforms[id] = peaks
+        builtStrips = nil
+        updateLayers()
+    }
+
+    /// Sound dragged over the window, its tracks `lengths` long (a lane
+    /// each, below the rest), with the pointer at `point` (this view's
+    /// coordinates); `nil` once it's gone.
+    func setDropPreview(_ lengths: [Double]?, at point: CGPoint, free: Bool) {
+        if let lengths, !lengths.isEmpty {
+            let grabOffset = Self.dropGrabOffset(lengths, at: time(atX: point.x - trackFrame.minX))
+            dropPreview = (lengths, dropStart(lengths, grabOffset: grabOffset, at: point, free: free), grabOffset)
+        } else {
+            guard dropPreview != nil else { return }
+            dropPreview = nil
+        }
+        updateLayers()
+    }
+
+    /// The pointer moved, dragging sound over: where it's held follows.
+    func moveDropPreview(to point: CGPoint, free: Bool) {
+        guard var preview = dropPreview else { return }
+        preview.start = dropStart(preview.lengths, grabOffset: preview.grabOffset, at: point, free: free)
+        guard preview.start != dropPreview?.start else { return }
+        dropPreview = preview
+        updateLayers()
+    }
+
+    /// Where the sound dragged over starts, if let go now.
+    var dropPreviewStart: Double? { dropPreview?.start }
+
+    /// Where sound let go at `point` before its lanes showed starts: where
+    /// they would have shown it.
+    func dropStart(_ lengths: [Double], at point: CGPoint, free: Bool) -> Double {
+        let grabOffset = Self.dropGrabOffset(lengths, at: time(atX: point.x - trackFrame.minX))
+        return dropStart(lengths, grabOffset: grabOffset, at: point, free: free)
+    }
+
+    private static func dropGrabOffset(_ lengths: [Double], at time: Double) -> Double {
+        CaptureViewerVideoEdit.dropGrabOffset(length: lengths.max() ?? 0, pointerAt: time)
+    }
+
+    /// The pointer's time, less where it holds the sound; its ends snap
+    /// like a moving track's (unless `free`).
+    private func dropStart(_ lengths: [Double], grabOffset: Double, at point: CGPoint, free: Bool) -> Double {
+        var start = edit.dropStart(pointerAt: time(atX: point.x - trackFrame.minX), grabOffset: grabOffset)
+        if !free, let snap = trackSnap(start: start, length: lengths.max() ?? 0, in: edit, geometry) {
+            start = edit.dropStart(pointerAt: start + snap)
+        }
+        return start
+    }
+
+    /// The source's sound tracks came or went (a save mixes them into
+    /// one): a lane each.
+    func setAudioTrackCount(_ count: Int) {
+        guard count != audioTrackCount else { return }
+        audioTrackCount = count
+        waveforms = []
         builtStrips = nil
         updateLayers()
     }
@@ -372,17 +497,25 @@ final class CaptureViewerTimelineView: NSView {
     }
 
     /// The frames' lane, in the track's coordinates: at the bottom, or
-    /// above the sound.
-    private var videoLane: CGRect {
+    /// above the sound. None for sound alone.
+    private var videoLane: CGRect? {
+        guard showsFrames else { return nil }
         let track = trackFrame
-        let minY = hasAudio ? Self.audioLaneHeight + Self.laneGap : 0
-        return CGRect(x: 0, y: minY, width: track.width, height: max(0, min(Self.videoLaneHeight, track.height - minY)))
+        let minY = audioLanes.first.map { $0.maxY + Self.laneGap } ?? 0
+        let height = CaptureViewerTimelineMetrics.videoLaneHeight
+        return CGRect(x: 0, y: minY, width: track.width, height: max(0, min(height, track.height - minY)))
+    }
+
+    /// The frames' lane, or for sound alone the first track's: keyframes
+    /// sit on its top edge, and the speed line runs across it.
+    private var topLane: CGRect {
+        videoLane ?? audioLanes.first ?? .zero
     }
 
     /// Above the frames, while there are markup rows.
     private var markupLane: CGRect? {
         guard markupRows > 0 else { return nil }
-        let minY = videoLane.maxY + Self.laneGap
+        let minY = topLane.maxY + Self.laneGap
         return CGRect(x: 0, y: minY, width: trackFrame.width, height: max(0, trackFrame.height - minY))
     }
 
@@ -393,8 +526,19 @@ final class CaptureViewerTimelineView: NSView {
         return CGRect(x: 0, y: y, width: lane.width, height: Self.markupRowHeight)
     }
 
-    private var audioLane: CGRect? {
-        hasAudio ? CGRect(x: 0, y: 0, width: trackFrame.width, height: Self.audioLaneHeight) : nil
+    /// A lane for each sound track, from the first (top) down; taller
+    /// without frames above.
+    private var audioLanes: [CGRect] {
+        let height = showsFrames ? CaptureViewerTimelineMetrics.audioLaneHeight : CaptureViewerTimelineMetrics.audioOnlyLaneHeight
+        let count = laneCount
+        return (0..<count).map { track in
+            CGRect(x: 0, y: CGFloat(count - 1 - track) * (height + Self.laneGap), width: trackFrame.width, height: height)
+        }
+    }
+
+    /// The sound track whose lane holds `y` (the track's coordinates).
+    private func audioTrack(atY y: CGFloat) -> Int? {
+        audioLanes.prefix(trackCount).firstIndex { $0.insetBy(dx: 0, dy: -2).contains(CGPoint(x: $0.midX, y: y)) }
     }
 
     private var geometry: CaptureViewerTimelineGeometry {
@@ -419,8 +563,8 @@ final class CaptureViewerTimelineView: NSView {
             transform: nil
         )
         for sublayer in [
-            mutedFrameLayer, frameLayer, mutedAudioFrameLayer, audioFrameLayer, gripLayer,
-            playheadLayer, speedLayer, volumeLayer, volumeDotLayer, markupLayer,
+            mutedFrameLayer, frameLayer, mutedAudioFrameLayer, audioFrameLayer, gripLayer, trackHandleLayer,
+            playheadLayer, speedLayer, volumeLayer, volumeDotLayer, markupLayer, dropLayer,
         ] {
             sublayer.frame = CGRect(origin: .zero, size: track.size)
         }
@@ -437,22 +581,35 @@ final class CaptureViewerTimelineView: NSView {
     private func rebuildStripsIfNeeded(_ geometry: CaptureViewerTimelineGeometry) {
         let size = trackFrame.size
         let slots = edit.segments.map(\.slot)
-        if let built = builtStrips, built.slots == slots, built.size == size,
-           built.thumbnails == thumbnails.count, built.waveform == waveform.count {
+        let waveformCounts = waveforms.map(\.count) + edit.addedTracks.map { addedWaveforms[$0.id]?.count ?? 0 }
+        if let built = builtStrips, built.slots == slots, built.size == size, built.lanes == laneCount,
+           built.thumbnails == thumbnails.count, built.waveforms == waveformCounts,
+           built.trackVolumes == edit.trackVolumes, built.addedTracks == edit.addedTracks {
             return
         }
         // The first frame fills in until the real thumbnails arrive.
         let thumbnails = self.thumbnails.isEmpty ? (posterFrame.map { [$0] } ?? []) : self.thumbnails
-        builtStrips = (slots, size, thumbnails.count, waveform.count)
+        builtStrips = (slots, size, laneCount, thumbnails.count, waveformCounts, edit.trackVolumes, edit.addedTracks)
         stripLayers.forEach { $0.removeFromSuperlayer() }
         stripLayers = []
         dimLayers = []
-        audioDimLayers = []
-        let lane = videoLane
         let scale = window?.backingScaleFactor ?? 2
         let aspect = thumbnails.first.map { CGFloat($0.width) / CGFloat(max(1, $0.height)) } ?? 16 / 9
-        let tileWidth = max(8, lane.height * aspect)
+        // A sound track's waveform where it plays, in each segment.
+        audioDimLayers = audioLanes.prefix(trackCount).enumerated().map { track, lane in
+            var dims: [Int: CAShapeLayer] = [:]
+            for piece in edit.pieces(ofTrack: track) {
+                let minX = geometry.x(for: piece.from, in: piece.segment)
+                let maxX = geometry.x(for: piece.to, in: piece.segment)
+                let audioStrip = makeStripLayer(CGRect(x: minX, y: lane.minY, width: maxX - minX, height: lane.height))
+                audioStrip.addSublayer(makeWaveformLayer(slot: piece.from...piece.to, size: audioStrip.bounds.size, track: track))
+                dims[piece.segment] = addDimLayer(to: audioStrip)
+            }
+            return dims
+        }
         for (slot, strip) in zip(slots, geometry.strips) {
+            guard let lane = videoLane else { continue }
+            let tileWidth = max(8, lane.height * aspect)
             let stripLayer = makeStripLayer(CGRect(x: strip.minX, y: lane.minY, width: strip.width, height: lane.height))
             if !thumbnails.isEmpty, strip.width > 0, edit.duration > 0 {
                 let count = Int((strip.width / tileWidth).rounded(.up))
@@ -475,11 +632,6 @@ final class CaptureViewerTimelineView: NSView {
                 }
             }
             dimLayers.append(addDimLayer(to: stripLayer))
-            if let audioLane {
-                let audioStrip = makeStripLayer(CGRect(x: strip.minX, y: audioLane.minY, width: strip.width, height: audioLane.height))
-                audioStrip.addSublayer(makeWaveformLayer(slot: slot, size: audioStrip.bounds.size))
-                audioDimLayers.append(addDimLayer(to: audioStrip))
-            }
         }
     }
 
@@ -503,31 +655,51 @@ final class CaptureViewerTimelineView: NSView {
         return dim
     }
 
-    /// The loudness across a slot as bright yellow bars mirrored about the
-    /// middle, on a deep amber ground the white volume line stands out on.
-    private func makeWaveformLayer(slot: ClosedRange<Double>, size: CGSize) -> CALayer {
-        let ground = CAShapeLayer()
+    /// What a sound track's lane draws: its waveform, and the stretch of
+    /// the source it spans (all of the source, for its own tracks; for one
+    /// laid in, all of its file, though just what it keeps shows).
+    private func waveform(forTrack track: Int) -> (peaks: [Float], start: Double, length: Double) {
+        if let added = edit.addedTrack(at: track) {
+            return (addedWaveforms[added.id] ?? [], added.offset - added.inset, added.available)
+        }
+        return (waveforms.indices.contains(track) ? waveforms[track] : [], 0, edit.sourceDuration)
+    }
+
+    /// A track's loudness across a stretch of a slot as bright yellow bars
+    /// mirrored about the middle, on a deep amber ground the white volume
+    /// line stands out on. The bars fade as the track is turned down.
+    private func makeWaveformLayer(slot: ClosedRange<Double>, size: CGSize, track: Int) -> CALayer {
+        let ground = CALayer()
         ground.frame = CGRect(origin: .zero, size: size)
         let yellow = NSColor.systemYellow.usingColorSpace(.sRGB) ?? .systemYellow
         ground.backgroundColor = (yellow.blended(withFraction: 0.62, of: .black) ?? yellow).cgColor
-        ground.fillColor = yellow.withAlphaComponent(0.9).cgColor
-        guard !waveform.isEmpty, edit.duration > 0, size.width > 0 else { return ground }
+        let (waveform, start, length) = self.waveform(forTrack: track)
+        let span = slot.upperBound - slot.lowerBound
+        let bars = CAShapeLayer()
+        bars.frame = ground.bounds
+        bars.fillColor = yellow.withAlphaComponent(0.9 * (0.25 + 0.75 * edit.trackVolume(track))).cgColor
+        ground.addSublayer(bars)
+        guard !waveform.isEmpty, length > 0, size.width > 0 else { return ground }
         let path = CGMutablePath()
         let barWidth: CGFloat = 1.5
         let pitch: CGFloat = 2.5
         let reach = size.height / 2 - 3
         var x: CGFloat = 0
         while x < size.width {
-            let from = slot.lowerBound + Double(x / size.width) * (slot.upperBound - slot.lowerBound)
-            let to = slot.lowerBound + Double(min(size.width, x + pitch) / size.width) * (slot.upperBound - slot.lowerBound)
-            let first = max(0, min(waveform.count - 1, Int(from / edit.duration * Double(waveform.count))))
-            let last = max(first, min(waveform.count - 1, Int(to / edit.duration * Double(waveform.count))))
+            let from = slot.lowerBound + Double(x / size.width) * span - start
+            let to = slot.lowerBound + Double(min(size.width, x + pitch) / size.width) * span - start
+            guard to > 0, from < length else {
+                x += pitch
+                continue
+            }
+            let first = max(0, min(waveform.count - 1, Int(from / length * Double(waveform.count))))
+            let last = max(first, min(waveform.count - 1, Int(to / length * Double(waveform.count))))
             let peak = CGFloat(waveform[first...last].max() ?? 0)
             let height = max(1, peak * reach * 2)
             path.addRect(CGRect(x: x, y: (size.height - height) / 2, width: barWidth, height: height))
             x += pitch
         }
-        ground.path = path
+        bars.path = path
         return ground
     }
 
@@ -538,7 +710,7 @@ final class CaptureViewerTimelineView: NSView {
         let geometry = geometry
         rebuildStripsIfNeeded(geometry)
         let hasVideo = edit.duration > 0
-        for sublayer in [mutedFrameLayer, frameLayer, mutedAudioFrameLayer, audioFrameLayer, gripLayer] {
+        for sublayer in [mutedFrameLayer, frameLayer, mutedAudioFrameLayer, audioFrameLayer, gripLayer, trackHandleLayer, dropLayer] {
             sublayer.isHidden = !hasVideo
         }
         guard hasVideo else { return }
@@ -548,6 +720,7 @@ final class CaptureViewerTimelineView: NSView {
         let mutedAudioFrames = CGMutablePath()
         let grips = CGMutablePath()
         let video = videoLane
+        let audioLanes = audioLanes
         func dimming(outside startX: CGFloat, _ endX: CGFloat, in strip: (minX: CGFloat, width: CGFloat), height: CGFloat) -> CGPath {
             let dim = CGMutablePath()
             dim.addRect(CGRect(x: 0, y: 0, width: max(0, startX - strip.minX), height: height))
@@ -558,22 +731,37 @@ final class CaptureViewerTimelineView: NSView {
             let strip = geometry.strips[index]
             let startX = geometry.x(for: segment.start, in: index)
             let endX = geometry.x(for: segment.end, in: index)
-            if dimLayers.indices.contains(index) {
-                dimLayers[index].path = dimming(outside: startX, endX, in: strip, height: video.height)
-            }
             // Everyone's frame is full colour until one is selected.
             let isActive = selectedSegmentID == nil || selectedSegmentID == segment.id
-            addFrame(to: isActive ? frames : mutedFrames, grips: grips, from: startX, to: endX, in: video)
-            if let audioLane {
-                // The sound's own edges, which may sit inside the frames'.
-                let audioStartX = geometry.x(for: segment.audioStart, in: index)
-                let audioEndX = geometry.x(for: segment.audioEnd, in: index)
-                if audioDimLayers.indices.contains(index) {
-                    audioDimLayers[index].path = dimming(outside: audioStartX, audioEndX, in: strip, height: audioLane.height)
+            if let video {
+                if dimLayers.indices.contains(index) {
+                    dimLayers[index].path = dimming(outside: startX, endX, in: strip, height: video.height)
                 }
-                addFrame(to: isActive ? audioFrames : mutedAudioFrames, grips: grips, from: audioStartX, to: audioEndX, in: audioLane)
+                addFrame(to: isActive ? frames : mutedFrames, grips: grips, from: startX, to: endX, in: video)
             }
         }
+        // The sound's own edges, which may sit inside the frames'; a track
+        // laid in is framed just where it plays, with handles only at the
+        // edges it reaches (its own ends have handles of their own).
+        for (track, audioLane) in audioLanes.prefix(trackCount).enumerated() {
+            for piece in edit.pieces(ofTrack: track) {
+                let isActive = selectedSegmentID == nil || selectedSegmentID == edit.segments[piece.segment].id
+                let minX = geometry.x(for: piece.from, in: piece.segment)
+                let maxX = geometry.x(for: piece.to, in: piece.segment)
+                let startX = piece.kept.map { geometry.x(for: $0.lowerBound, in: piece.segment) } ?? maxX
+                let endX = piece.kept.map { geometry.x(for: $0.upperBound, in: piece.segment) } ?? maxX
+                if audioDimLayers.indices.contains(track), let dim = audioDimLayers[track][piece.segment] {
+                    dim.path = dimming(outside: startX, endX, in: (minX, maxX - minX), height: audioLane.height)
+                }
+                guard piece.kept != nil else { continue }
+                addFrame(
+                    to: isActive ? audioFrames : mutedAudioFrames, grips: grips, from: startX, to: endX, in: audioLane,
+                    handles: segmentHandles(piece, track: track)
+                )
+            }
+        }
+        updateTrackHandles(geometry)
+        updateDropPreview(geometry)
         frameLayer.path = frames
         mutedFrameLayer.path = mutedFrames
         audioFrameLayer.path = audioFrames
@@ -587,14 +775,24 @@ final class CaptureViewerTimelineView: NSView {
     }
 
     /// A segment's frame in a lane: a rounded outline around what it
-    /// keeps, wide at the ends for its handles, each with a grip.
-    private func addFrame(to path: CGMutablePath, grips: CGMutablePath, from startX: CGFloat, to endX: CGFloat, in lane: CGRect) {
+    /// keeps, wide at the ends for its handles, each with a grip. An end
+    /// without one is as thin as the rest.
+    private func addFrame(
+        to path: CGMutablePath,
+        grips: CGMutablePath,
+        from startX: CGFloat,
+        to endX: CGFloat,
+        in lane: CGRect,
+        handles: (start: Bool, end: Bool) = (true, true)
+    ) {
         let border = Self.borderWidth
         let handle = Self.handleWidth
+        let lead = handles.start ? handle : border
+        let trail = handles.end ? handle : border
         path.addPath(CGPath(
-            roundedRect: CGRect(x: startX - handle, y: lane.minY, width: endX - startX + handle * 2, height: lane.height),
-            cornerWidth: Self.trackCornerRadius,
-            cornerHeight: Self.trackCornerRadius,
+            roundedRect: CGRect(x: startX - lead, y: lane.minY, width: endX - startX + lead + trail, height: lane.height),
+            cornerWidth: handles.start && handles.end ? Self.trackCornerRadius : Self.stripCornerRadius,
+            cornerHeight: handles.start && handles.end ? Self.trackCornerRadius : Self.stripCornerRadius,
             transform: nil
         ))
         path.addPath(CGPath(
@@ -604,7 +802,7 @@ final class CaptureViewerTimelineView: NSView {
             transform: nil
         ))
         let gripHeight = min(14, lane.height * 0.4)
-        for centerX in [startX - handle / 2, endX + handle / 2] {
+        for (centerX, shows) in [(startX - handle / 2, handles.start), (endX + handle / 2, handles.end)] where shows {
             grips.addPath(CGPath(
                 roundedRect: CGRect(x: centerX - 1.25, y: lane.midY - gripHeight / 2, width: 2.5, height: gripHeight),
                 cornerWidth: 1.25,
@@ -614,6 +812,110 @@ final class CaptureViewerTimelineView: NSView {
         }
     }
 
+    /// Which of a segment's sound handles a piece of a track shows: those
+    /// at the edges it reaches, but not where a track laid in starts or
+    /// ends there, which its own handle trims instead.
+    private func segmentHandles(_ piece: CaptureViewerTrackPiece, track: Int) -> (start: Bool, end: Bool) {
+        guard let added = edit.addedTrack(at: track), let kept = piece.kept else { return (piece.holdsStart, piece.holdsEnd) }
+        return (
+            piece.holdsStart && abs(kept.lowerBound - added.offset) > 0.000_001,
+            piece.holdsEnd && abs(kept.upperBound - added.end) > 0.000_001
+        )
+    }
+
+    /// Where a track laid in starts and ends on the timeline (the track's
+    /// coordinates), if they show, with how wide the piece of it there is.
+    private func trackEdges(
+        _ track: Int,
+        _ geometry: CaptureViewerTimelineGeometry
+    ) -> (start: (x: CGFloat, width: CGFloat)?, end: (x: CGFloat, width: CGFloat)?) {
+        guard let added = edit.addedTrack(at: track) else { return (nil, nil) }
+        var edges: (start: (x: CGFloat, width: CGFloat)?, end: (x: CGFloat, width: CGFloat)?)
+        for piece in edit.pieces(ofTrack: track) {
+            let minX = geometry.x(for: piece.from, in: piece.segment)
+            let maxX = geometry.x(for: piece.to, in: piece.segment)
+            if abs(piece.from - added.offset) < 0.000_001 { edges.start = (minX, maxX - minX) }
+            if abs(piece.to - added.end) < 0.000_001 { edges.end = (maxX, maxX - minX) }
+        }
+        return edges
+    }
+
+    /// A small tab on the outside of a track laid in, at the end the
+    /// pointer is near (or drags), growing in and fading away as a markup
+    /// bar's grips do.
+    private func updateTrackHandles(_ geometry: CaptureViewerTimelineGeometry) {
+        trackHandleLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
+        let lanes = audioLanes
+        let now = CACurrentMediaTime()
+        for (index, added) in edit.addedTracks.enumerated() {
+            let track = edit.sourceTrackCount + index
+            guard lanes.indices.contains(track) else { continue }
+            let lane = lanes[track]
+            let edges = trackEdges(track, geometry)
+            for (isStart, edge) in [(true, edges.start), (false, edges.end)] {
+                guard let edge else { continue }
+                let key = TrackEdge(id: added.id, isStart: isStart)
+                let transition = trackEdgeTransitions[key].flatMap { now - $0.start < Self.markupSelectionDuration + 0.05 ? $0 : nil }
+                guard hoveredTrackEdge == key || transition?.appearing == false else { continue }
+                let segment = edit.segmentIndex(at: isStart ? added.offset : added.end).map { edit.segments[$0].id }
+                let isActive = selectedSegmentID == nil || selectedSegmentID == segment
+                // Just past the frame's thin edge, overlapping it a little.
+                let width = Self.trackHandleWidth
+                let height = min(24, lane.height * 0.55)
+                let outer = Self.borderWidth - 1
+                let handle = CAShapeLayer()
+                handle.frame = CGRect(
+                    x: isStart ? edge.x - outer - width : edge.x + outer,
+                    y: lane.midY - height / 2,
+                    width: width,
+                    height: height
+                )
+                handle.path = CGPath(roundedRect: handle.bounds, cornerWidth: 2, cornerHeight: 2, transform: nil)
+                handle.fillColor = (isActive ? audioFrameLayer : mutedAudioFrameLayer).fillColor
+                let grip = CAShapeLayer()
+                grip.frame = handle.bounds
+                let gripHeight = min(10, height * 0.45)
+                grip.path = CGPath(
+                    roundedRect: CGRect(x: (width - 1.5) / 2, y: (height - gripHeight) / 2, width: 1.5, height: gripHeight),
+                    cornerWidth: 0.75,
+                    cornerHeight: 0.75,
+                    transform: nil
+                )
+                grip.fillColor = NSColor.white.cgColor
+                handle.addSublayer(grip)
+                trackHandleLayer.addSublayer(handle)
+                if let transition {
+                    animateGrip(handle, contents: nil, appearing: transition.appearing, since: transition.start)
+                }
+            }
+        }
+    }
+
+    /// Sound dragged over: in each of its lanes, an outline where it would
+    /// play, as wide as it will be, cut off at the timeline's end.
+    private func updateDropPreview(_ geometry: CaptureViewerTimelineGeometry) {
+        guard let preview = dropPreview else {
+            dropLayer.path = nil
+            return
+        }
+        let path = CGMutablePath()
+        let lanes = audioLanes
+        for (index, length) in preview.lengths.enumerated() where lanes.indices.contains(trackCount + index) {
+            let lane = lanes[trackCount + index]
+            for piece in edit.pieces(from: preview.start, to: preview.start + length) {
+                let minX = geometry.x(for: piece.from, in: piece.segment)
+                let maxX = max(geometry.x(for: piece.to, in: piece.segment), minX + 4)
+                path.addPath(CGPath(
+                    roundedRect: CGRect(x: minX, y: lane.minY, width: maxX - minX, height: lane.height).insetBy(dx: 1, dy: 1),
+                    cornerWidth: Self.stripCornerRadius,
+                    cornerHeight: Self.stripCornerRadius,
+                    transform: nil
+                ))
+            }
+        }
+        dropLayer.path = path
+    }
+
     /// The speed across each segment's kept frames, on a scale where each
     /// doubling rises the same: 1× in the middle, 8× and ⅛× at the edges.
     private func updateSpeedLine(_ geometry: CaptureViewerTimelineGeometry) {
@@ -621,7 +923,7 @@ final class CaptureViewerTimelineView: NSView {
             speedLayer.path = nil
             return
         }
-        let lane = videoLane
+        let lane = topLane
         let reach = lane.height / 2 - Self.borderWidth - 3
         speedLayer.path = line(geometry) { time, segment in
             let level = min(max(log2(self.edit.playbackSpeed(at: time, segment: segment)) / 3, -1), 1)
@@ -629,61 +931,79 @@ final class CaptureViewerTimelineView: NSView {
         }
     }
 
-    /// Where a volume (0 to 1) sits in the sound lane.
-    private func volumeY(_ volume: Double) -> CGFloat {
-        guard let lane = audioLane else { return 0 }
+    /// Where silence and full volume sit in a sound track's lane.
+    private func volumeRange(track: Int) -> (silent: CGFloat, full: CGFloat)? {
+        let lanes = audioLanes
+        guard lanes.indices.contains(track) else { return nil }
+        let lane = lanes[track]
         let inset = Self.borderWidth + 3
-        return lane.minY + inset + CGFloat(volume) * (lane.height - inset * 2)
+        return (lane.minY + inset, lane.maxY - (showsFrames ? inset : Self.keyframeClearance))
     }
 
-    private func volume(atY y: CGFloat) -> Double {
-        guard let lane = audioLane else { return 1 }
-        let inset = Self.borderWidth + 3
-        return Double(min(max((y - lane.minY - inset) / (lane.height - inset * 2), 0), 1))
+    /// Where a volume (0 to 1) sits in a sound track's lane.
+    private func volumeY(_ volume: Double, track: Int) -> CGFloat {
+        guard let range = volumeRange(track: track) else { return 0 }
+        return range.silent + CGFloat(volume) * (range.full - range.silent)
     }
 
-    /// The volume across each segment's kept sound, with a dot for each
-    /// keyframe on it.
+    private func volume(atY y: CGFloat, track: Int) -> Double {
+        guard let range = volumeRange(track: track), range.full > range.silent else { return 1 }
+        return Double(min(max((y - range.silent) / (range.full - range.silent), 0), 1))
+    }
+
+    /// The volume across each segment's kept sound, in every sound track's
+    /// lane (it's every track's) as far as the track plays, with a dot for
+    /// each keyframe on it.
     private func updateVolumeLine(_ geometry: CaptureViewerTimelineGeometry) {
-        guard hasAudio else { return }
-        volumeLayer.path = line(geometry, range: { ($0.audioStart, $0.audioEnd) }) { time, segment in
-            self.volumeY(self.edit.playbackVolume(at: time, segment: segment))
-        }
+        let lines = CGMutablePath()
         let dots = CGMutablePath()
-        for (keyframe, segment, center) in volumeDots(geometry) {
-            _ = keyframe
-            _ = segment
-            let diameter = Self.volumeDotDiameter
-            dots.addEllipse(in: CGRect(x: center.x - diameter / 2, y: center.y - diameter / 2, width: diameter, height: diameter))
+        for track in 0..<trackCount {
+            let spans = edit.pieces(ofTrack: track).compactMap { piece in
+                piece.kept.map { (segment: piece.segment, from: $0.lowerBound, to: $0.upperBound) }
+            }
+            lines.addPath(line(geometry, spans: spans) { time, segment in
+                self.volumeY(self.edit.playbackVolume(at: time, segment: segment), track: track)
+            })
+            for (_, _, center) in volumeDots(geometry, track: track) {
+                let diameter = Self.volumeDotDiameter
+                dots.addEllipse(in: CGRect(x: center.x - diameter / 2, y: center.y - diameter / 2, width: diameter, height: diameter))
+            }
         }
+        volumeLayer.path = lines
         volumeDotLayer.path = dots
     }
 
-    /// Keyframes' dots on the volume line, in the track's coordinates.
-    private func volumeDots(_ geometry: CaptureViewerTimelineGeometry) -> [(CaptureViewerVideoKeyframe, Int, CGPoint)] {
-        guard hasAudio else { return [] }
+    /// Keyframes' dots on the volume line in a track's lane, in the
+    /// track's coordinates.
+    private func volumeDots(_ geometry: CaptureViewerTimelineGeometry, track: Int) -> [(CaptureViewerVideoKeyframe, Int, CGPoint)] {
+        guard track < trackCount else { return [] }
+        let pieces = edit.pieces(ofTrack: track)
         return edit.visibleKeyframes.filter { keyframe, segment in
-            keyframe.time >= edit.segments[segment].audioStart && keyframe.time <= edit.segments[segment].audioEnd
+            pieces.contains { $0.segment == segment && $0.kept?.contains(keyframe.time) == true }
         }.map { keyframe, segment in
             let id = edit.segments[segment].id
             let point = CGPoint(
                 x: geometry.x(for: keyframe.time, in: segment),
-                y: volumeY(edit.playbackVolume(at: keyframe.time, segment: id))
+                y: volumeY(edit.playbackVolume(at: keyframe.time, segment: id), track: track)
             )
             return (keyframe, segment, point)
         }
     }
 
-    /// A line across each segment's kept part (or `range` of it), `y`
-    /// given for each time.
+    /// A line across each segment's kept part, `y` given for each time.
+    private func line(_ geometry: CaptureViewerTimelineGeometry, y: (Double, UUID) -> CGFloat) -> CGPath {
+        line(geometry, spans: edit.segments.enumerated().map { ($0.offset, $0.element.start, $0.element.end) }, y: y)
+    }
+
+    /// A line across stretches of segments (by their index).
     private func line(
         _ geometry: CaptureViewerTimelineGeometry,
-        range: (CaptureViewerVideoSegment) -> (Double, Double) = { ($0.start, $0.end) },
+        spans: [(segment: Int, from: Double, to: Double)],
         y: (Double, UUID) -> CGFloat
     ) -> CGPath {
         let path = CGMutablePath()
-        for (index, segment) in edit.segments.enumerated() {
-            let (from, to) = range(segment)
+        for (index, from, to) in spans where edit.segments.indices.contains(index) {
+            let segment = edit.segments[index]
             guard to > from else { continue }
             let startX = geometry.x(for: from, in: index)
             let endX = geometry.x(for: to, in: index)
@@ -698,10 +1018,13 @@ final class CaptureViewerTimelineView: NSView {
         return path
     }
 
-    /// Where a keyframe's diamond is centred, in this view: on the frames'
-    /// top edge at its time.
+    /// Where a keyframe's diamond is centred, in this view: on the top
+    /// edge of the frames (or the first sound track's) at its time.
     private func keyframeCenter(_ keyframe: CaptureViewerVideoKeyframe, in segment: Int, _ geometry: CaptureViewerTimelineGeometry) -> CGPoint {
-        CGPoint(x: trackFrame.minX + geometry.x(for: keyframe.time, in: segment), y: trackFrame.minY + videoLane.maxY - Self.borderWidth / 2)
+        CGPoint(
+            x: trackFrame.minX + geometry.x(for: keyframe.time, in: segment),
+            y: trackFrame.minY + topLane.maxY - Self.borderWidth / 2
+        )
     }
 
     // MARK: Markup lane
@@ -1009,7 +1332,7 @@ final class CaptureViewerTimelineView: NSView {
         let inset = Self.borderWidth + 1
         // One in each lane, moving together with the lanes' gap between.
         let path = CGMutablePath()
-        for lane in [markupLane, videoLane, audioLane].compactMap({ $0 }) {
+        for lane in [markupLane, videoLane].compactMap({ $0 }) + audioLanes {
             path.addPath(CGPath(
                 roundedRect: CGRect(x: x - 1.25, y: lane.minY + inset, width: 2.5, height: max(0, lane.height - inset * 2)),
                 cornerWidth: 1.25,
@@ -1051,11 +1374,15 @@ final class CaptureViewerTimelineView: NSView {
         audioFrameLayer.fillColor = yellow.cgColor
         mutedAudioFrameLayer.fillColor = yellow.withAlphaComponent(0.4).cgColor
         volumeDotLayer.strokeColor = yellow.cgColor
+        // Over sound alone it shares a lane with the white volume line.
+        speedLayer.strokeColor = showsFrames ? NSColor.white.withAlphaComponent(0.85).cgColor : palette.accent.cgColor
         // White with an accent edge, or the other way round when selected.
         keyframeLayer.fillColor = NSColor.white.cgColor
         keyframeLayer.strokeColor = palette.accent.cgColor
         selectedKeyframeLayer.fillColor = palette.accent.cgColor
         selectedKeyframeLayer.strokeColor = NSColor.white.cgColor
+        dropLayer.strokeColor = palette.accent.cgColor
+        dropLayer.fillColor = palette.accent.withAlphaComponent(0.12).cgColor
         CATransaction.commit()
     }
 
@@ -1093,12 +1420,18 @@ final class CaptureViewerTimelineView: NSView {
         case .markupEnd(let index, _, _)?: setHoveredMarkupEdge(MarkupEdge(index: index, isStart: false))
         default: setHoveredMarkupEdge(nil)
         }
+        let trackEdge = grab == nil ? grabbedTrackEdge(at: point) : nil
+        setHoveredTrackEdge(trackEdge.map { TrackEdge(id: $0.id, isStart: $0.isStart) })
         switch grab {
         case .markupKeyframe?: NSCursor.pointingHand.set(); return
         case .markupStart?: NSCursor.frameResize(position: .left, directions: .all).set(); return
         case .markupEnd?: NSCursor.frameResize(position: .right, directions: .all).set(); return
         case .markupMove?: NSCursor.openHand.set(); return
         default: break
+        }
+        if let trackEdge {
+            NSCursor.frameResize(position: trackEdge.isStart ? .left : .right, directions: .all).set()
+            return
         }
         switch grabbedHandle(at: point) {
         case .start?: NSCursor.frameResize(position: .left, directions: .all).set()
@@ -1107,7 +1440,7 @@ final class CaptureViewerTimelineView: NSView {
             switch grabbedVolume(at: point) {
             case .keyframeVolume?: NSCursor.pointingHand.set()
             case .segmentVolume?: NSCursor.rowResize.set()
-            default: NSCursor.arrow.set()
+            default: (grabbedTrack(at: point) == nil ? NSCursor.arrow : NSCursor.openHand).set()
             }
         }
     }
@@ -1115,6 +1448,7 @@ final class CaptureViewerTimelineView: NSView {
     override func mouseExited(with event: NSEvent) {
         guard drag == nil else { return }
         setHoveredMarkupEdge(nil)
+        setHoveredTrackEdge(nil)
         NSCursor.arrow.set()
     }
 
@@ -1124,6 +1458,15 @@ final class CaptureViewerTimelineView: NSView {
         if let old = hoveredMarkupEdge { markupEdgeTransitions[old] = (false, now) }
         if let edge { markupEdgeTransitions[edge] = (true, now) }
         hoveredMarkupEdge = edge
+        updateLayers()
+    }
+
+    private func setHoveredTrackEdge(_ edge: TrackEdge?) {
+        guard edge != hoveredTrackEdge else { return }
+        let now = CACurrentMediaTime()
+        if let old = hoveredTrackEdge { trackEdgeTransitions[old] = (false, now) }
+        if let edge { trackEdgeTransitions[edge] = (true, now) }
+        hoveredTrackEdge = edge
         updateLayers()
     }
 
@@ -1180,17 +1523,27 @@ final class CaptureViewerTimelineView: NSView {
             mouseDragged(with: event)
             return
         }
-        if let handle = grabbedHandle(at: point, alone: event.modifierFlags.contains(.option)) {
+        if let edge = grabbedTrackEdge(at: point) {
+            setHoveredTrackEdge(TrackEdge(id: edge.id, isStart: edge.isStart))
+            drag = .trackEdge(edge.id, isStart: edge.isStart, offset: edge.x - (point.x - trackFrame.minX), before: edit)
+            NSCursor.frameResize(position: edge.isStart ? .left : .right, directions: .all).set()
+            return
+        } else if let handle = grabbedHandle(at: point, alone: event.modifierFlags.contains(.option)) {
             drag = handle
         } else if let volume = grabbedVolume(at: point) {
             switch volume {
-            case .keyframeVolume(let id, _): setSelectedKeyframe(id)
-            case .segmentVolume(let id, _, _): setSelectedSegment(id)
+            case .keyframeVolume(let id, _, _): setSelectedKeyframe(id)
+            case .segmentVolume(let id, _, _, _): setSelectedSegment(id)
             default: break
             }
             drag = volume
+        } else if let track = grabbedTrack(at: point) {
+            drag = .trackMove(track.id, grabTime: time(atX: point.x - trackFrame.minX), before: edit)
+            NSCursor.closedHand.set()
+            return
         } else {
-            if let index = geometry.segmentIndex(at: point.x - trackFrame.minX) {
+            // An empty stretch of a lane laid in just scrubs.
+            if addedTrack(at: point) == nil, let index = geometry.segmentIndex(at: point.x - trackFrame.minX) {
                 setSelectedSegment(edit.segments[index].id)
             }
             drag = .scrub
@@ -1249,30 +1602,64 @@ final class CaptureViewerTimelineView: NSView {
             onEditChange?(edit, time)
             let speed = edit.keyframes.first { $0.id == id }?.speed ?? 1
             showTime(time, atX: geometry.x(for: time, in: segment), speed: speed)
-        case .segmentVolume(let id, let time, let before):
+        case .segmentVolume(let id, let time, let track, let before):
             // What the line shows is the segment's volume times the rest;
             // set the segment's so the line meets the pointer.
             guard let index = before.index(of: id) else { return }
             let others = before.playbackVolume(at: time, segment: id) / max(before.segments[index].volume, 0.0001)
             var edit = before
-            let target = volume(atY: y)
+            let target = volume(atY: y, track: track)
             edit.setVolume(others > 0.0001 ? target / others : target, segment: id)
             self.edit = edit
             updateLayers()
             onVolumeChange?(edit)
             showVolume(edit.playbackVolume(at: time, segment: id), atX: geometry.x(for: time, in: index))
-        case .keyframeVolume(let id, let before):
+        case .keyframeVolume(let id, let track, let before):
             guard let entry = before.visibleKeyframes.first(where: { $0.keyframe.id == id }) else { return }
             let segmentID = before.segments[entry.segment].id
             let shown = before.playbackVolume(at: entry.keyframe.time, segment: segmentID)
             let others = shown / max(entry.keyframe.volume, 0.0001)
             var edit = before
-            let target = volume(atY: y)
+            let target = volume(atY: y, track: track)
             edit.setVolume(others > 0.0001 ? target / others : target, keyframe: id)
             self.edit = edit
             updateLayers()
             onVolumeChange?(edit)
             showVolume(edit.playbackVolume(at: entry.keyframe.time, segment: segmentID), atX: geometry.x(for: entry.keyframe.time, in: entry.segment))
+        case .trackMove(let id, let grabTime, let before):
+            guard let track = before.addedTracks.first(where: { $0.id == id }) else { return }
+            // Measured along the timeline as it was when grabbed, which
+            // grows and shrinks with the track for sound alone.
+            let grabbed = CaptureViewerTimelineGeometry(width: trackFrame.width, handleWidth: Self.handleWidth, slots: before.segments.map(\.slot))
+            var offset = track.offset + grabbed.time(for: x, in: grabbed.segmentIndex(at: x) ?? 0) - grabTime
+            if !Self.movesFreely(event), let snap = trackSnap(start: offset, length: track.length, in: before, grabbed) {
+                offset += snap
+            }
+            var edit = before
+            edit.moveTrack(id, to: offset)
+            self.edit = edit
+            updateLayers()
+            let start = edit.addedTracks.first { $0.id == id }?.offset ?? offset
+            showTime(start, atX: self.x(forTime: start))
+        case .trackEdge(let id, let isStart, let offset, let before):
+            // Measured along the timeline as it was, as a move is, and on
+            // past its end, where sound alone can run on.
+            let grabbed = CaptureViewerTimelineGeometry(width: trackFrame.width, handleWidth: Self.handleWidth, slots: before.segments.map(\.slot))
+            var target = Self.time(atX: x + offset, runningOnAlong: grabbed)
+            if !Self.movesFreely(event), let snap = trackSnap(near: target, in: before, grabbed, trimming: true) {
+                target = snap.time
+            }
+            var edit = before
+            if isStart {
+                edit.trimTrack(id, start: target)
+            } else {
+                edit.trimTrack(id, end: target)
+            }
+            self.edit = edit
+            updateLayers()
+            guard let track = edit.addedTracks.first(where: { $0.id == id }) else { return }
+            let edge = isStart ? track.offset : track.end
+            showTime(edge, atX: self.x(forTime: edge))
         case .scrub:
             scrub(toX: x, free: Self.movesFreely(event))
         case .markupMove(let index, let grabTime, let before):
@@ -1349,6 +1736,54 @@ final class CaptureViewerTimelineView: NSView {
             .min { $0.1 < $1.1 }?.0
     }
 
+    /// How far to shift a track starting at `start` so its start or end
+    /// lands on a cut, the playhead or the source's end, when one is in
+    /// reach. Ends at the very start or end of the timeline stay put.
+    private func trackSnap(start: Double, length: Double, in edit: CaptureViewerVideoEdit, _ geometry: CaptureViewerTimelineGeometry) -> Double? {
+        var best: (shift: Double, distance: CGFloat)?
+        for edge in [start, start + length] where edge > 0.000_1 && edge < edit.duration - 0.000_1 {
+            if let snap = trackSnap(near: edge, in: edit, geometry), snap.distance < best?.distance ?? .infinity {
+                best = (snap.time - edge, snap.distance)
+            }
+        }
+        return best?.shift
+    }
+
+    /// The cut, the playhead or the source's end nearest a track's edge at
+    /// `edge`, if in reach. `trimming`, sound alone's end doesn't count
+    /// where it's only the tracks' own end.
+    private func trackSnap(
+        near edge: Double,
+        in edit: CaptureViewerVideoEdit,
+        _ geometry: CaptureViewerTimelineGeometry,
+        trimming: Bool = false
+    ) -> (time: Double, distance: CGFloat)? {
+        func x(_ time: Double) -> CGFloat { geometry.x(for: time, in: edit.segmentIndex(at: time) ?? 0) }
+        var targets: [Double] = edit.segments.flatMap { [$0.start, $0.end] } + [playhead, edit.sourceDuration]
+        if trimming, edit.growsWithAddedTracks, edit.duration > edit.sourceDuration + 0.000_1 {
+            targets.removeAll { abs($0 - edit.duration) < 0.000_1 }
+        }
+        let edgeX = x(edge)
+        return targets
+            .map { ($0, abs(x($0) - edgeX)) }
+            .filter { $0.1 <= Self.snapReach }
+            .min { $0.1 < $1.1 }
+    }
+
+    /// The time under `x` along `geometry`, running on past its end at the
+    /// last segment's scale.
+    private static func time(atX x: CGFloat, runningOnAlong geometry: CaptureViewerTimelineGeometry) -> Double {
+        if let last = geometry.strips.indices.last, geometry.strips[last].width > 0 {
+            let strip = geometry.strips[last]
+            let slot = geometry.slots[last]
+            let past = x - (strip.minX + strip.width)
+            if past > 0 {
+                return slot.upperBound + Double(past / strip.width) * (slot.upperBound - slot.lowerBound)
+            }
+        }
+        return geometry.time(for: x, in: geometry.segmentIndex(at: x) ?? 0)
+    }
+
     // MARK: Two-finger scrubbing
 
     /// Sideways scrolling moves the playhead (all its lanes) the way the
@@ -1421,8 +1856,20 @@ final class CaptureViewerTimelineView: NSView {
             if before != edit { onEditCommit?(before, alone ? "Trim Separately" : "Trim") }
         case .keyframe(_, _, let before):
             if before != edit { onEditCommit?(before, "Move Keyframe") }
-        case .segmentVolume(_, _, let before), .keyframeVolume(_, let before):
+        case .segmentVolume(_, _, _, let before), .keyframeVolume(_, _, let before):
             if before != edit { onEditCommit?(before, "Change Volume") }
+        case .trackMove(_, _, let before), .trackEdge(_, _, _, let before):
+            if before != edit {
+                var actionName = "Move Track"
+                if case .trackEdge = drag { actionName = "Trim Track" }
+                onTrackMove?(edit)
+                onEditCommit?(before, actionName)
+            } else {
+                // Just a click: the playhead goes there, as anywhere else.
+                playhead = edit.clamped(time(atX: convert(event.locationInWindow, from: nil).x - trackFrame.minX))
+                updatePlayhead()
+                onScrub?(playhead)
+            }
         case .scrub:
             break
         case .markupMove(let index, _, let before), .markupStart(let index, _, let before),
@@ -1439,6 +1886,51 @@ final class CaptureViewerTimelineView: NSView {
         mouseMoved(with: event)
     }
 
+    /// The added track whose lane holds `point` (this view's coordinates).
+    private func addedTrack(at point: CGPoint) -> CaptureViewerAddedTrack? {
+        guard edit.duration > 0, trackFrame.contains(point), let lane = audioTrack(atY: point.y - trackFrame.minY) else { return nil }
+        return edit.addedTrack(at: lane)
+    }
+
+    /// The end of a track laid in that `point` grabs, in its lane, with
+    /// where that end is.
+    private func grabbedTrackEdge(at point: CGPoint) -> (id: UUID, isStart: Bool, x: CGFloat)? {
+        guard let track = addedTrack(at: point), let lane = audioTrack(atY: point.y - trackFrame.minY) else { return nil }
+        let edges = trackEdges(lane, geometry)
+        let isStart = CaptureViewerTimelineGeometry.trackEdge(
+            at: point.x - trackFrame.minX, start: edges.start, end: edges.end, reach: Self.trackEdgeReach
+        )
+        guard let isStart, let edge = isStart ? edges.start : edges.end else { return nil }
+        return (track.id, isStart, edge.x)
+    }
+
+    /// The added track drawn under `point`, to move it.
+    private func grabbedTrack(at point: CGPoint) -> CaptureViewerAddedTrack? {
+        guard let track = addedTrack(at: point), let lane = audioTrack(atY: point.y - trackFrame.minY) else { return nil }
+        let x = point.x - trackFrame.minX
+        let geometry = geometry
+        let isOver = edit.pieces(ofTrack: lane).contains { piece in
+            x >= geometry.x(for: piece.from, in: piece.segment) - 1 && x <= geometry.x(for: piece.to, in: piece.segment) + 1
+        }
+        return isOver ? track : nil
+    }
+
+    /// Right-clicking a track laid in offers to remove it.
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard drag == nil, let track = grabbedTrack(at: convert(event.locationInWindow, from: nil)) else { return nil }
+        let menu = NSMenu()
+        let item = NSMenuItem(title: "Remove “\(track.name)”", action: #selector(removeTrack(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = track.id
+        menu.addItem(item)
+        return menu
+    }
+
+    @objc private func removeTrack(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? UUID else { return }
+        onRemoveTrack?(id)
+    }
+
     /// The keyframe diamond nearest `point`, if one is within reach.
     private func grabbedKeyframe(at point: CGPoint) -> (id: UUID, time: Double, center: CGPoint)? {
         guard edit.duration > 0 else { return nil }
@@ -1451,52 +1943,62 @@ final class CaptureViewerTimelineView: NSView {
     }
 
     /// A keyframe's dot on the volume line, or the line itself, near
-    /// `point` in the sound lane.
+    /// `point` in a sound track's lane.
     private func grabbedVolume(at point: CGPoint) -> Drag? {
-        guard let lane = audioLane, edit.duration > 0 else { return nil }
+        guard edit.duration > 0 else { return nil }
         let local = CGPoint(x: point.x - trackFrame.minX, y: point.y - trackFrame.minY)
-        guard lane.insetBy(dx: 0, dy: -2).contains(local) else { return nil }
+        guard local.x >= 0, local.x <= trackFrame.width, let track = audioTrack(atY: local.y) else { return nil }
         let geometry = geometry
-        if let dot = volumeDots(geometry)
+        if let dot = volumeDots(geometry, track: track)
             .filter({ hypot($0.2.x - local.x, $0.2.y - local.y) <= Self.volumeReach + 1 })
             .min(by: { hypot($0.2.x - local.x, $0.2.y - local.y) < hypot($1.2.x - local.x, $1.2.y - local.y) }) {
-            return .keyframeVolume(dot.0.id, before: edit)
+            return .keyframeVolume(dot.0.id, track: track, before: edit)
         }
         guard let index = geometry.segmentIndex(at: local.x) else { return nil }
         let segment = edit.segments[index]
-        let startX = geometry.x(for: segment.audioStart, in: index)
-        let endX = geometry.x(for: segment.audioEnd, in: index)
-        guard local.x >= startX, local.x <= endX else { return nil }
+        // As far as the track plays there.
+        guard let kept = edit.pieces(ofTrack: track).first(where: { $0.segment == index })?.kept,
+              local.x >= geometry.x(for: kept.lowerBound, in: index),
+              local.x <= geometry.x(for: kept.upperBound, in: index) else { return nil }
         let time = geometry.time(for: local.x, in: index)
-        guard abs(volumeY(edit.playbackVolume(at: time, segment: segment.id)) - local.y) <= Self.volumeReach else { return nil }
-        return .segmentVolume(segment.id, time: time, before: edit)
+        guard abs(volumeY(edit.playbackVolume(at: time, segment: segment.id), track: track) - local.y) <= Self.volumeReach else { return nil }
+        return .segmentVolume(segment.id, time: time, track: track, before: edit)
     }
 
     /// The trim handle nearest `point`, if any is within reach, in the
-    /// lane the pointer is over; `alone` trims just that lane.
+    /// lane the pointer is over (any sound track's trims the sound);
+    /// `alone` trims just the frames or just the sound.
     private func grabbedHandle(at point: CGPoint, alone: Bool = false) -> Drag? {
         guard edit.duration > 0, trackFrame.insetBy(dx: 0, dy: -2).contains(point) else { return nil }
         let x = point.x - trackFrame.minX
         let lane: Lane
-        if let audioLane, point.y - trackFrame.minY < audioLane.maxY + Self.laneGap / 2 {
+        if let top = audioLanes.first, !showsFrames || point.y - trackFrame.minY < top.maxY + Self.laneGap / 2 {
             lane = .audio
         } else {
             lane = .video
         }
+        // Sound alone has no frames to trim apart from.
+        let alone = alone && showsFrames
         let geometry = geometry
         let handle = Self.handleWidth
         let slop = Self.handleSlop
+        // A lane laid in has handles only at the edges it reaches.
+        let pieces = lane == .audio ? audioTrack(atY: point.y - trackFrame.minY).map { edit.pieces(ofTrack: $0) } : nil
         var best: (drag: Drag, distance: CGFloat)?
         for (index, segment) in edit.segments.enumerated() {
             let startEdge = geometry.x(for: lane == .video ? segment.start : segment.audioStart, in: index)
             let endEdge = geometry.x(for: lane == .video ? segment.end : segment.audioEnd, in: index)
-            if x >= startEdge - handle - slop, x <= startEdge + slop {
+            var holds = (start: true, end: true)
+            if let pieces, let track = audioTrack(atY: point.y - trackFrame.minY) {
+                holds = pieces.first { $0.segment == index && $0.kept != nil }.map { segmentHandles($0, track: track) } ?? (false, false)
+            }
+            if holds.start, x >= startEdge - handle - slop, x <= startEdge + slop {
                 let distance = abs(x - (startEdge - handle / 2))
                 if distance < best?.distance ?? .infinity {
                     best = (.start(segment.id, lane: lane, alone: alone, offset: startEdge - x, before: edit), distance)
                 }
             }
-            if x >= endEdge - slop, x <= endEdge + handle + slop {
+            if holds.end, x >= endEdge - slop, x <= endEdge + handle + slop {
                 let distance = abs(x - (endEdge + handle / 2))
                 if distance < best?.distance ?? .infinity {
                     best = (.end(segment.id, lane: lane, alone: alone, offset: endEdge - x, before: edit), distance)

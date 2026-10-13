@@ -41,6 +41,8 @@ enum CaptureViewerTool: CaseIterable {
 
     static let photoTools: [CaptureViewerTool] = [.select, .crop, .draw, .arrow, .text, .shape, .highlight]
     static let videoTools: [CaptureViewerTool] = [.playPause, .cut, .keyframe, .speed, .volume, .markup, .crop, .snapshot]
+    /// Sound alone: the video's keys that work without frames.
+    static let audioTools: [CaptureViewerTool] = [.playPause, .cut, .keyframe, .speed, .volume]
     /// Drawing on a video: the photo's markup tools, less Crop.
     static let videoMarkupTools: [CaptureViewerTool] = [.markupDone, .select, .draw, .arrow, .text, .shape, .highlight]
     /// The most keys a row has, for the narrowest window.

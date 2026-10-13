@@ -109,9 +109,10 @@ private enum CaptureViewerLayoutTests {
         precondition(zoom.scale == 1 && zoom.imageFrame(in: bounds) == bounds)
 
         // The top bar details list what is known, in order, and skip the rest.
-        precondition(CaptureViewerInfo.details(pixelSize: CGSize(width: 1920, height: 1080), duration: 72.4, format: "mov", byteCount: nil)
-            == "1920 × 1080  ·  1:12  ·  MOV")
-        precondition(CaptureViewerInfo.details(pixelSize: CGSize(width: 600, height: 400), duration: nil, format: nil, byteCount: nil) == "600 × 400")
+        // The format is left to the name's extension.
+        precondition(CaptureViewerInfo.details(pixelSize: CGSize(width: 1920, height: 1080), duration: 72.4, byteCount: nil)
+            == "1920 × 1080  ·  1:12")
+        precondition(CaptureViewerInfo.details(pixelSize: CGSize(width: 600, height: 400), duration: nil, byteCount: nil) == "600 × 400")
         precondition(CaptureViewerInfo.durationText(0.3) == "0:01" && CaptureViewerInfo.durationText(3723) == "1:02:03")
 
         // Shift-drag snaps to 45° steps, and an arrow's head lands on its end.
@@ -193,6 +194,62 @@ private enum CaptureViewerLayoutTests {
         // Typed file names: cleaned up, or nothing when nothing is left.
         precondition(CaptureViewerInfo.fileStem(from: "  ..Trip/Day:1 ") == "Trip-Day-1")
         precondition(CaptureViewerInfo.fileStem(from: " . ") == nil)
+
+        // The name shows its extension; typed without one, it keeps it.
+        precondition(CaptureViewerInfo.fileName(stem: "Trip", pathExtension: "mp4") == "Trip.mp4")
+        precondition(CaptureViewerInfo.fileName(stem: "Trip", pathExtension: "") == "Trip")
+        precondition(CaptureViewerInfo.fileName(from: " Trip/Day.v2.MOV ", currentExtension: "mp4")! == ("Trip-Day.v2", "MOV"))
+        for typed in ["Trip", "Trip."] {
+            precondition(CaptureViewerInfo.fileName(from: typed, currentExtension: "mp4")! == ("Trip", "mp4"))
+        }
+        precondition(CaptureViewerInfo.fileName(from: ".mp4", currentExtension: "mp4") == nil)
+        // A last part that doesn't look like an extension is all name, and
+        // isn't shown red.
+        precondition(CaptureViewerInfo.fileName(from: "v2.0 notes", currentExtension: "mp4")! == ("v2.0 notes", "mp4"))
+        precondition(CaptureViewerInfo.fileName(from: "Take 1.2", currentExtension: "wav")! == ("Take 1.2", "wav"))
+        precondition(CaptureViewerInfo.fileName(from: "v2.0 notes.MP3", currentExtension: "wav")! == ("v2.0 notes", "MP3"))
+        precondition(PreviewSaveRequest.unsupportedExtensionRange(in: "v2.0 notes", supportedExtensions: ["mp4"]) == nil)
+        precondition(PreviewSaveRequest.unsupportedExtensionRange(in: "v2.0 notes.xyz", supportedExtensions: ["mp4"]) == NSRange(location: 11, length: 3))
+
+        // Saving as: videos only as what the player opens again, sound as
+        // .mp3 only with FFmpeg, and GIFs stay GIFs.
+        let video = CaptureViewerInfo.savableExtensions(for: .video, imageExtensions: [], convertsToMP3: true)
+        precondition(video == ["mp4", "mov", "m4v"])
+        precondition(!CaptureViewerInfo.savableExtensions(for: .audio, imageExtensions: [], convertsToMP3: false).contains("mp3"))
+        precondition(CaptureViewerInfo.savableExtensions(for: .audio, imageExtensions: [], convertsToMP3: true).isSuperset(of: ["mp3", "wav", "m4a"]))
+        precondition(CaptureViewerInfo.savableExtensions(for: .animatedImage, imageExtensions: ["png"], convertsToMP3: true) == ["gif"])
+
+        // Saving: a video goes into the container its extension names; sound
+        // is copied, rendered uncompressed or encoded by format, and a
+        // format Snap can't write has no plan, rather than another format.
+        func plan(_ isAudio: Bool, _ source: String, _ target: String, reencodes: Bool = false, ffmpeg: Bool = false) -> CaptureViewerSavePlan? {
+            CaptureViewerSavePlan.make(isAudio: isAudio, sourceExtension: source, targetExtension: target, reencodesSound: reencodes, hasFFmpeg: ffmpeg)
+        }
+        precondition(plan(false, "mp4", "MOV") == .video(.mov) && plan(false, "mov", "mp4") == .video(.mp4) && plan(false, "mov", "m4v") == .video(.m4v))
+        precondition(plan(true, "wav", "wav") == .audio(.pcm(.wav, triesCopy: true)))
+        precondition(plan(true, "wav", "wav", reencodes: true) == .audio(.pcm(.wav, triesCopy: false)))
+        precondition(plan(true, "mp3", "aiff", reencodes: true) == .audio(.pcm(.aiff, triesCopy: false)))
+        precondition(plan(true, "flac", "flac", reencodes: true) == .audio(.converted("flac")))
+        precondition(plan(true, "m4b", "m4b") == .audio(.aac(triesCopy: true)))
+        precondition(plan(true, "mp3", "mp3") == nil && plan(true, "mp3", "mp3", ffmpeg: true) == .audio(.converted("mp3")))
+        precondition(plan(true, "mov", "mov") == .audio(.copy(.mov)) && plan(true, "mov", "mov", reencodes: true) == nil)
+        precondition(plan(true, "au", "au") == nil && plan(true, "3gp", "3gp") == nil)
+        precondition(CaptureViewerSavePlan.savedExtension(isAudio: true, sourceExtension: "mp3", requestedExtension: nil, reencodesSound: false, hasFFmpeg: false) == nil)
+        precondition(CaptureViewerSavePlan.savedExtension(isAudio: true, sourceExtension: "mp3", requestedExtension: "m4a", reencodesSound: true, hasFFmpeg: false) == "m4a")
+        precondition(CaptureViewerSavePlan.savedExtension(isAudio: true, sourceExtension: "aif", requestedExtension: "aiff", reencodesSound: true, hasFFmpeg: false) == "aiff")
+        // Tracks laid in are mixed: never copied, so not into a movie file.
+        let mixed = CaptureViewerSavePlan.make(isAudio: true, sourceExtension: "m4a", targetExtension: "m4a", reencodesSound: false, mixesTracks: true, hasFFmpeg: false)
+        precondition(mixed == .audio(.aac(triesCopy: false)))
+        precondition(CaptureViewerSavePlan.make(isAudio: true, sourceExtension: "wav", targetExtension: "wav", reencodesSound: false, mixesTracks: true, hasFFmpeg: false) == .audio(.pcm(.wav, triesCopy: false)))
+        precondition(CaptureViewerSavePlan.savedExtension(isAudio: true, sourceExtension: "mov", requestedExtension: nil, reencodesSound: false, mixesTracks: true, hasFFmpeg: false) == nil)
+        // Every sound format offered can be written, whatever the edits.
+        for pathExtension in CaptureViewerInfo.savableExtensions(for: .audio, imageExtensions: [], convertsToMP3: false) {
+            precondition(plan(true, "wav", pathExtension, reencodes: true) != nil)
+        }
+
+        // Another spelling of a format renames; another format converts.
+        precondition(!PreviewSaveRequest.changesFormat(from: "JPG", to: "jpeg") && !PreviewSaveRequest.changesFormat(from: "aif", to: "aiff"))
+        precondition(PreviewSaveRequest.changesFormat(from: "mp4", to: "mov") && PreviewSaveRequest.changesFormat(from: "png", to: "heic"))
 
         // ⇧ on a crop handle takes as much off the opposite side, and stops
         // where either side meets the image's edge.
@@ -376,6 +433,184 @@ private enum CaptureViewerLayoutTests {
         framed.setCrop(CaptureViewerCropGeometry.full)
         precondition(abs(framed.keyframes[1].crop!.width / framed.keyframes[1].crop!.height - 1) < 1e-9)
         precondition(framed.renderSize(forVideoOfSize: CGSize(width: 1001, height: 500)) == CGSize(width: 1002, height: 500))
+
+        // Each sound track has its own volume, full to begin with; changing
+        // one counts as an edit and leaves the shared volume alone.
+        var tracks = CaptureViewerVideoEdit(duration: 10, audioTracks: 2)
+        precondition(tracks.trackVolumes == [1, 1] && !tracks.isEdited && !tracks.isVolumeEdited)
+        tracks.setTrackVolume(0.25, track: 1)
+        tracks.setTrackVolume(0.5, track: 2)
+        precondition(tracks.trackVolumes == [1, 0.25] && tracks.isVolumeEdited && tracks.isEdited)
+        precondition(tracks.trackVolume(1) == 0.25 && tracks.trackVolume(5) == 1 && tracks.playbackVolume(at: 3) == 1)
+        tracks.setTrackVolume(-1, track: 0)
+        precondition(tracks.trackVolume(0) == 0)
+        tracks.setTrackVolume(1, track: 0)
+        tracks.setTrackVolume(1, track: 1)
+        precondition(!tracks.isEdited)
+
+        // The timeline: frames, then a lane per sound track; sound alone
+        // has no frames and taller lanes.
+        precondition(CaptureViewerLayout.timelineRowHeight == 56 && CaptureViewerLayout.timelineRowHeightWithAudio == 98)
+        precondition(CaptureViewerLayout.timelineRowHeight(audioTracks: 2) == 140)
+        // Sound alone has no frames and taller lanes, just the usual gap
+        // above them (its keyframes sit on the first lane's edge).
+        precondition(CaptureViewerLayout.timelineRowHeight(audioTracks: 1, showsFrames: false) == 88)
+        precondition(CaptureViewerLayout.timelineRowHeight(audioTracks: 2, showsFrames: false) == 172)
+        precondition(CaptureViewerLayout.timelineRowHeight(audioTracks: 0, showsFrames: false) == 0)
+        // Lanes waiting for a drop grow it by just what the tracks will take.
+        precondition(CaptureViewerLayout.soundLanesHeight(2, showsFrames: false) == 168 && CaptureViewerLayout.soundLanesHeight(1) == 42)
+        precondition(CaptureViewerLayout.timelineRowHeight(audioTracks: 1, showsFrames: false) + CaptureViewerLayout.soundLanesHeight(2, showsFrames: false)
+            == CaptureViewerLayout.timelineRowHeight(audioTracks: 3, showsFrames: false))
+        precondition(CaptureViewerLayout.timelineRowHeight(audioTracks: 0) + CaptureViewerLayout.soundLanesHeight(1) == CaptureViewerLayout.timelineRowHeightWithAudio)
+
+        // Sound alone has no well: its window opens 760pt wide (narrower on
+        // a small screen, never narrower than its keys), as tall as its bars
+        // and timeline, and resizing only widens it.
+        let soundLayout = CaptureViewerLayout(windowCornerRadius: 16, titlebarHeight: 32, naturalMediaSize: CGSize(width: 1, height: 1), timelineHeight: 88, toolCount: 5, showsMedia: false)
+        let soundSize = soundLayout.initialWindowSize(fitting: CGSize(width: 1440, height: 900))
+        precondition(soundSize == CGSize(width: 760, height: 152))
+        precondition(soundLayout.minimumWindowSize.height == 152 && soundLayout.minimumWindowSize.width > CaptureViewerLayout.toolStripWidth(count: 5))
+        precondition(soundLayout.initialWindowSize(fitting: CGSize(width: 400, height: 900)) == soundLayout.minimumWindowSize)
+        precondition(soundLayout.constrainedWindowSize(from: soundSize, proposed: CGSize(width: 1000, height: 600)) == CGSize(width: 1000, height: 152))
+        let narrowestSound = soundLayout.constrainedWindowSize(from: soundSize, proposed: CGSize(width: 50, height: 50))
+        precondition(abs(narrowestSound.width - soundLayout.minimumWindowSize.width) < 1 && narrowestSound.height == 152)
+        precondition(soundLayout.mediaFrame(inWindowOfSize: soundSize).size == .zero)
+        precondition(soundLayout.withTimelineHeight(172).initialWindowSize(fitting: CGSize(width: 1440, height: 900)).height == 236)
+
+        // Tracks laid in come after the source's, each with its own volume.
+        // A video keeps its length: a track starts no later than just
+        // before its end, and runs past it unheard.
+        let voice = URL(fileURLWithPath: "/tmp/voice.m4a")
+        var dubbed = CaptureViewerVideoEdit(duration: 10, audioTracks: 1)
+        let voiceID = dubbed.addTrack(url: voice, track: 0, name: "voice", length: 30, at: 4)!
+        precondition(dubbed.duration == 10 && dubbed.segments[0].slotEnd == 10 && dubbed.isEdited && !dubbed.isVolumeEdited)
+        precondition(dubbed.sourceTrackCount == 1 && dubbed.trackVolumes == [1, 1] && dubbed.addedTrack(at: 1)?.offset == 4 && dubbed.addedTrack(at: 0) == nil)
+        dubbed.moveTrack(voiceID, to: 50)
+        precondition(abs(dubbed.addedTracks[0].offset - 9.8) < 1e-9 && dubbed.duration == 10)
+        dubbed.setTrackVolume(0.5, track: 1)
+        precondition(dubbed.trackVolume(1) == 0.5 && dubbed.isVolumeEdited)
+        dubbed.removeTrack(voiceID)
+        precondition(dubbed.addedTracks.isEmpty && dubbed.trackVolumes == [1] && !dubbed.isEdited)
+
+        // Sound alone runs on for a longer track: the last segment's slot
+        // (and what it keeps, if it kept the end) grows with it, and
+        // shrinks back as the track moves or goes; a trimmed end holds.
+        var music = CaptureViewerVideoEdit(duration: 10, audioTracks: 1, growsWithAddedTracks: true)
+        music.cut(at: 4)
+        let longID = music.addTrack(url: voice, track: 0, name: "voice", length: 8, at: 6)!
+        precondition(music.duration == 14 && music.segments.count == 2 && music.segments[1].slotEnd == 14 && music.segments[1].end == 14)
+        precondition(music.segments[0].slot == 0...4 && abs(music.length - 14) < 1e-9 && music.sourceDuration == 10)
+        music.moveTrack(longID, to: 1)
+        precondition(music.duration == 10 && music.segments[1].slotEnd == 10 && music.segments[1].end == 10)
+        music.moveTrack(longID, to: 7)
+        music.setEnd(13, of: music.segments[1].id)
+        music.moveTrack(longID, to: 8)
+        precondition(music.duration == 16 && music.segments[1].slotEnd == 16 && music.segments[1].end == 13)
+        music.removeTrack(longID)
+        precondition(music.duration == 10 && music.segments[1].slotEnd == 10 && music.segments[1].end == 10)
+        // With the end cut away, a segment comes for the new part, and goes
+        // again with it.
+        music.remove(music.segments[1].id)
+        let tailID = music.addTrack(url: voice, track: 0, name: "voice", length: 10, at: 2)!
+        precondition(music.duration == 12 && music.segments.count == 2 && music.segments[1].slot == 10...12)
+        music.removeTrack(tailID)
+        precondition(music.duration == 10 && music.segments.count == 1 && music.segments[0].slot == 0...4)
+
+        // A track laid in shows just where it plays, a piece per segment,
+        // with handles only at the sound's edges it reaches; the source's
+        // own tracks run the whole timeline.
+        var laid = CaptureViewerVideoEdit(duration: 10, audioTracks: 1)
+        laid.cut(at: 4)
+        laid.setAudioEnd(3, of: laid.segments[0].id)
+        laid.addTrack(url: voice, track: 0, name: "voice", length: 4, at: 2)
+        let laidPieces = laid.pieces(ofTrack: 1)
+        precondition(laidPieces.count == 2 && laidPieces.map(\.segment) == [0, 1])
+        precondition(laidPieces[0].from == 2 && laidPieces[0].to == 4 && laidPieces[0].kept == 2...3 && !laidPieces[0].holdsStart && laidPieces[0].holdsEnd)
+        precondition(laidPieces[1].from == 4 && laidPieces[1].to == 6 && laidPieces[1].kept == 4...6 && laidPieces[1].holdsStart && !laidPieces[1].holdsEnd)
+        let ownPieces = laid.pieces(ofTrack: 0)
+        precondition(ownPieces.map(\.from) == [0, 4] && ownPieces.map(\.to) == [4, 10] && ownPieces.allSatisfy { $0.holdsStart && $0.holdsEnd })
+        // In a trimmed-off part it shows, but nothing of it is kept.
+        precondition(laid.pieces(from: 3.2, to: 3.8) == [CaptureViewerTrackPiece(segment: 0, from: 3.2, to: 3.8, kept: nil, holdsStart: false, holdsEnd: true)])
+        let geometry = CaptureViewerTimelineGeometry(width: 103, handleWidth: 0, slots: laid.segments.map(\.slot))
+        precondition(geometry.x(for: laidPieces[0].from, in: 0) == 20 && geometry.x(for: laidPieces[1].to, in: 1) == 63)
+
+        // Its ends trim a track laid in: a later start plays its file from
+        // further in, its end holding. Neither end runs past the file's
+        // sound, before the timeline's start, nor closer than the shortest
+        // a segment can be; in a video, the end stops at the video's.
+        func roughly(_ a: Double, _ b: Double) -> Bool { abs(a - b) < 1e-9 }
+        var trimmed = CaptureViewerVideoEdit(duration: 10, audioTracks: 1)
+        let clipID = trimmed.addTrack(url: voice, track: 0, name: "voice", length: 5, at: 2)!
+        trimmed.trimTrack(clipID, start: 3.5)
+        var laidClip = trimmed.addedTracks[0]
+        precondition(roughly(laidClip.offset, 3.5) && roughly(laidClip.inset, 1.5) && roughly(laidClip.length, 3.5) && roughly(laidClip.end, 7) && laidClip.available == 5)
+        trimmed.trimTrack(clipID, end: 20)
+        precondition(roughly(trimmed.addedTracks[0].end, 7))
+        trimmed.trimTrack(clipID, end: 3.6)
+        precondition(roughly(trimmed.addedTracks[0].length, 0.2) && roughly(trimmed.addedTracks[0].inset, 1.5))
+        trimmed.trimTrack(clipID, end: 20)
+        trimmed.trimTrack(clipID, start: 6.95)
+        precondition(roughly(trimmed.addedTracks[0].offset, 6.8) && roughly(trimmed.addedTracks[0].end, 7))
+        trimmed.trimTrack(clipID, start: 0)
+        laidClip = trimmed.addedTracks[0]
+        precondition(roughly(laidClip.offset, 2) && roughly(laidClip.inset, 0) && roughly(laidClip.length, 5))
+        // Moving keeps what's trimmed.
+        trimmed.trimTrack(clipID, start: 3)
+        trimmed.moveTrack(clipID, to: 0.5)
+        laidClip = trimmed.addedTracks[0]
+        precondition(roughly(laidClip.offset, 0.5) && roughly(laidClip.inset, 1) && roughly(laidClip.length, 4))
+        trimmed.trimTrack(clipID, start: -3)
+        laidClip = trimmed.addedTracks[0]
+        precondition(laidClip.offset == 0 && roughly(laidClip.inset, 0.5) && roughly(laidClip.length, 4.5))
+        trimmed.trimTrack(clipID, start: 1)
+        trimmed.moveTrack(clipID, to: 8)
+        trimmed.trimTrack(clipID, end: 11)
+        laidClip = trimmed.addedTracks[0]
+        precondition(roughly(laidClip.offset, 8) && roughly(laidClip.inset, 1.5) && roughly(laidClip.end, 10) && trimmed.duration == 10)
+        trimmed.trimTrack(clipID, start: 9.95)
+        precondition(roughly(trimmed.addedTracks[0].offset, 9.8) && roughly(trimmed.addedTracks[0].inset, 3.3))
+        // Its ends are grabbed from just outside them, or inside a clip
+        // with room to keep its middle for moving it; on a sliver, by the
+        // nearer end, or the side of its middle.
+        let wide = (start: (x: CGFloat(100), width: CGFloat(60)), end: (x: CGFloat(160), width: CGFloat(60)))
+        precondition(CaptureViewerTimelineGeometry.trackEdge(at: 93, start: wide.start, end: wide.end, reach: 8) == true)
+        precondition(CaptureViewerTimelineGeometry.trackEdge(at: 107, start: wide.start, end: wide.end, reach: 8) == true)
+        precondition(CaptureViewerTimelineGeometry.trackEdge(at: 130, start: wide.start, end: wide.end, reach: 8) == nil)
+        precondition(CaptureViewerTimelineGeometry.trackEdge(at: 167, start: wide.start, end: wide.end, reach: 8) == false)
+        precondition(CaptureViewerTimelineGeometry.trackEdge(at: 91, start: wide.start, end: wide.end, reach: 8) == nil)
+        let sliver = (start: (x: CGFloat(100), width: CGFloat(3)), end: (x: CGFloat(103), width: CGFloat(3)))
+        precondition(CaptureViewerTimelineGeometry.trackEdge(at: 94, start: sliver.start, end: sliver.end, reach: 8) == true)
+        precondition(CaptureViewerTimelineGeometry.trackEdge(at: 100.8, start: sliver.start, end: sliver.end, reach: 8) == true)
+        precondition(CaptureViewerTimelineGeometry.trackEdge(at: 101.5, start: sliver.start, end: sliver.end, reach: 8) == nil)
+        precondition(CaptureViewerTimelineGeometry.trackEdge(at: 102.2, start: sliver.start, end: sliver.end, reach: 8) == false)
+        precondition(CaptureViewerTimelineGeometry.trackEdge(at: 110, start: sliver.start, end: sliver.end, reach: 8) == false)
+        let point = (x: CGFloat(100), width: CGFloat(0))
+        precondition(CaptureViewerTimelineGeometry.trackEdge(at: 99.5, start: point, end: point, reach: 8) == true)
+        precondition(CaptureViewerTimelineGeometry.trackEdge(at: 100, start: point, end: point, reach: 8) == false)
+        // An end that doesn't show can't be grabbed.
+        precondition(CaptureViewerTimelineGeometry.trackEdge(at: 99, start: nil, end: sliver.end, reach: 8) == nil)
+        precondition(CaptureViewerTimelineGeometry.trackEdge(at: 104, start: nil, end: sliver.end, reach: 8) == false)
+
+        // Sound alone runs as long as its longest track, trimmed or not.
+        var song = CaptureViewerVideoEdit(duration: 10, audioTracks: 1, growsWithAddedTracks: true)
+        let songID = song.addTrack(url: voice, track: 0, name: "voice", length: 8, at: 6)!
+        song.trimTrack(songID, end: 12)
+        precondition(roughly(song.duration, 12) && roughly(song.segments[0].end, 12))
+        song.trimTrack(songID, end: 30)
+        precondition(roughly(song.duration, 14))
+        song.trimTrack(songID, start: 9)
+        precondition(roughly(song.duration, 14) && roughly(song.addedTracks[0].inset, 3) && roughly(song.addedTracks[0].length, 5))
+        song.moveTrack(songID, to: 2)
+        precondition(roughly(song.duration, 10) && roughly(song.addedTracks[0].end, 7) && roughly(song.addedTracks[0].inset, 3))
+
+        // Sound dragged in is held by its middle, or nearer its start near
+        // the timeline's; it starts anywhere a track can (a video's last
+        // moment at the latest), and sound alone can run on past the end.
+        precondition(CaptureViewerVideoEdit.dropGrabOffset(length: 4, pointerAt: 5) == 2)
+        precondition(CaptureViewerVideoEdit.dropGrabOffset(length: 30, pointerAt: 3) == 3)
+        precondition(laid.dropStart(pointerAt: 5, grabOffset: 2) == 3 && laid.dropStart(pointerAt: 1, grabOffset: 2) == 0)
+        precondition(abs(laid.dropStart(pointerAt: 10, grabOffset: 0) - 9.8) < 1e-9)
+        precondition(laid.pieces(from: 9, to: 13).last?.to == 10)
 
         print("Capture viewer layout tests passed")
     }

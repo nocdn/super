@@ -1094,6 +1094,12 @@ private final class CaptureToolbarView: NSView {
                              $0.recordingAudioSource = .microphone
                              $0.recordingAudioEnabled = true
                          }),
+                    item("Internal Sound and Microphone", glyph: label("Both", "waveform.and.mic"),
+                         isSelected: { $0.recordingAudioEnabled && $0.recordingAudioSource == .both },
+                         change: {
+                             $0.recordingAudioSource = .both
+                             $0.recordingAudioEnabled = true
+                         }),
                 ], isEnabled: notRecording),
                 .label { "Size" },
                 .tiles(RecordingScale.allCases.map { scale in
