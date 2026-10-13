@@ -24,7 +24,7 @@ private enum DictateNetworkingTests {
         assemblyAISyncLiveTargetUsesSyncEndpoint()
         s1MiniPromptMatchesTheModelCard()
         s1MiniTokenCapTracksInputLength()
-        parakeetCatalogContainsOnlyLocalModel()
+        localCatalogOffersParakeetAndPhonon()
         parakeetNeedsNoAPIKey()
         parakeetWarmupIsLocalhostAndCredentialFree()
         offlineFallbackTriggersOnlyWhenUnreachable()
@@ -37,6 +37,7 @@ private enum DictateNetworkingTests {
         successfulDiscoveryReconcilesModels()
         discoveryFallbackPreservesTheStoredSelection()
         sharedDictionaryReachesEveryKeytermProvider()
+        llmCleanupOffersOnlyVerbatimModels()
         print("Dictate networking tests passed")
     }
 
@@ -826,11 +827,11 @@ private enum DictateNetworkingTests {
         )
     }
 
-    private static func parakeetCatalogContainsOnlyLocalModel() {
+    private static func localCatalogOffersParakeetAndPhonon() {
         let models = DictateProviderCatalog.models(for: .localParakeet)
         expect(
-            models == [DictateProviderCatalog.parakeetLocal],
-            "Parakeet must expose only its on-device model"
+            models == [DictateProviderCatalog.parakeetLocal, DictateProviderCatalog.phononLocal],
+            "Local dictation must expose Parakeet and Phonon 2"
         )
         expect(
             DictateProviderCatalog.defaultModelID(for: .localParakeet)
@@ -844,7 +845,9 @@ private enum DictateNetworkingTests {
             !DictateProvider.localParakeet.requiresAPIKey,
             "On-device transcription must not require an API key"
         )
-        // app's session token instead of a stored API key.
+        // app's session token instead of a stored API key. Apple's model
+        // is on-device like Parakeet.
+        expect(!DictateProvider.apple.requiresAPIKey, "Apple's on-device provider must not require an API key")
         for provider in DictateProvider.allCases
             expect(
                 provider.requiresAPIKey,
@@ -1911,10 +1914,26 @@ private enum DictateNetworkingTests {
         )
     }
 
+    private static func llmCleanupOffersOnlyVerbatimModels() {
+        func cleanup(_ provider: DictateProvider, _ model: DictateModel) -> DictateCleanupSupport {
+            DictateProviderCatalog.cleanup(provider: provider, modelID: model.id)
+        }
+        expect(cleanup(.apple, DictateProviderCatalog.appleSpeechTranscriber) == .optional, "Apple is verbatim")
+        expect(cleanup(.cartesia, DictateProviderCatalog.cartesiaInk2) == .optional, "Cartesia is verbatim")
+        expect(cleanup(.deepgram, DictateProviderCatalog.nova2) == .optional, "Deepgram is verbatim")
+        expect(cleanup(.assemblyAI, DictateProviderCatalog.assemblyDictation) == .builtIn, "AssemblyAI Dictation cleans up itself")
+        expect(cleanup(.localParakeet, DictateProviderCatalog.parakeetLocal) == .onDeviceRewrite, "Parakeet keeps its S1-mini switch")
+        expect(
+            DictateProviderCatalog.cleanup(provider: .openRouter, modelID: "vendor/discovered-model") == .optional,
+            "discovered OpenRouter models are verbatim"
+        )
+    }
+
     private static func sharedDictionaryReachesEveryKeytermProvider() {
         let words = ["Bartek Bak", "Kumo/Kit"]
         expect(DictateDictionary.limits(for: .openRouter) == nil, "OpenRouter takes no dictionary")
         expect(DictateDictionary.limits(for: .localParakeet) == nil, "Parakeet takes no dictionary")
+        expect(DictateDictionary.limits(for: .apple) == nil, "Apple SpeechTranscriber takes no dictionary")
         expect(!DictateDictionary.isSupported(provider: .deepgram, modelID: "nova-2"), "keyterms are Nova-3 only")
         let many = (0..<150).map { "term\($0)" }
         expect(DictateDictionary.terms(many, for: .cartesia).count == 100, "Cartesia caps at 100 keyterms")
@@ -2215,6 +2234,88 @@ private enum DictateNetworkingTests {
         expect(
             (requestContext["ax_context"] as? [Any])?.isEmpty == true,
             "default requests must send no AX context"
+        )
+    }
+
+        let payload = """
+        {"access_token":"token-i","refresh_token":"refresh-i","expires_at":2000000000,"user":{"id":"user-123","email":"ada@example.com","user_metadata":{"full_name":"Ada Lovelace"}}}
+        """
+            Data(payload.utf8)
+        ) else {
+            preconditionFailure("the session with user metadata must parse")
+        }
+        expect(
+            parsed.session.userID == "user-123",
+        )
+        expect(
+            parsed.session.firstName == "Ada"
+                && parsed.session.lastName == "Lovelace",
+            "full_name must split into first and last name"
+        )
+
+        let singleName = """
+        {"access_token":"token-j","refresh_token":"refresh-j","expires_at":2000000000,"user":{"user_metadata":{"name":"Plato"}}}
+        """
+            Data(singleName.utf8)
+        ) else {
+            preconditionFailure("the single-name session must parse")
+        }
+        expect(
+            single.session.firstName == "Plato" && single.session.lastName == nil,
+            "a single name fills first name only"
+        )
+    }
+
+            audioData: Data([1, 2, 3]),
+            accessToken: "token",
+            sessionID: "s",
+            transcriptEntityUUID: "e",
+            languages: ["en"],
+            dictionary: [],
+                firstName: "Ada",
+                lastName: "Lovelace",
+                userID: "user-123"
+            )
+        )
+        guard let body = request.httpBody,
+              let object = (try? JSONSerialization.jsonObject(with: body))
+                  as? [String: Any],
+              let inner = object["request"] as? [String: Any],
+              let requestContext = inner["context"] as? [String: Any],
+              let user = inner["user"] as? [String: Any] else {
+            preconditionFailure("request body must decode")
+        }
+        expect(
+            requestContext["user_first_name"] as? String == "Ada"
+                && requestContext["user_last_name"] as? String == "Lovelace",
+            "the HTTP body must carry the session names"
+        )
+        expect(
+            user["uuid"] as? String == "user-123",
+        )
+
+            audioBase64: "QUJD",
+            accessToken: "token",
+            sessionID: "s",
+            transcriptEntityUUID: "e",
+            languages: ["en"],
+            dictionary: [],
+                firstName: "Ada",
+                lastName: "Lovelace",
+                userID: "user-123"
+            )
+        )
+        expect(
+            !description.contains("Ada") && !description.contains("Lovelace"),
+            "names must not survive redaction"
+        )
+        expect(
+            !description.contains("user-123"),
+            "the UUID must not survive redaction"
+        )
+        expect(
+            description.contains("<3 chars>") && description.contains("<8 chars>"),
+            "redacted names keep their lengths"
         )
     }
 

@@ -14,6 +14,7 @@ xcrun swiftc \
   -framework AVFoundation \
   -framework Combine \
   -framework Security \
+  -framework Speech \
   -framework SwiftUI \
   "${ROOT}/Super/DictatePreferences.swift" \
   "${ROOT}/Super/SuperLog.swift" \
@@ -24,6 +25,8 @@ xcrun swiftc \
   "${ROOT}/Super/DictateGroqCleanup.swift" \
   "${ROOT}/Super/DictateS1Mini.swift" \
   "${ROOT}/Super/DictateParakeet.swift" \
+  "${ROOT}/Super/DictatePhonon.swift" \
+  "${ROOT}/Super/DictateAppleSpeech.swift" \
   "${ROOT}/Tests/DictateNetworkingTests.swift" \
   -o "${OUTPUT}"
 

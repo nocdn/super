@@ -397,6 +397,10 @@ nonisolated enum DictateTranscriptionClient {
         case .localParakeet:
             // The sidecar itself is the warmup: baseURL is nil until ready.
             url = DictateParakeetServer.healthURL
+        case .apple:
+            // Never sent: Apple's model is on-device, so the controller
+            // skips the warmup and the stream's prepare loads the model.
+            url = DictateParakeetServer.healthURL
         case .openRouter:
             url = URL(string: "https://openrouter.ai/api/v1/models?limit=1")!
         }
@@ -624,15 +628,33 @@ nonisolated enum DictateTranscriptionClient {
                     context: configuration.llmContext
                 )
             case .localParakeet:
-                guard modelID == DictateProviderCatalog.parakeetLocal.id else {
+                guard DictateProviderCatalog.models(for: .localParakeet).contains(where: { $0.id == modelID }) else {
                     throw DictateTranscriptionError.invalidModel(.localParakeet)
                 }
                 guard format.caseInsensitiveCompare("wav") == .orderedSame,
                       ["audio/wav", "audio/x-wav"].contains(mimeType) else {
                     throw DictateTranscriptionError.unsupportedAudioFormat(.localParakeet)
                 }
-                transcript = try await transcribeWithParakeet(
-                    audioData: audioData
+                if modelID == DictateProviderCatalog.phononLocal.id {
+                    transcript = try await DictatePhonon.shared.transcribe(wavData: audioData)
+                } else {
+                    transcript = try await transcribeWithParakeet(audioData: audioData)
+                }
+            case .apple:
+                guard DictateProviderCatalog.models(for: .apple).contains(
+                    where: { $0.id == modelID }
+                ) else {
+                    throw DictateTranscriptionError.invalidModel(.apple)
+                }
+                guard format.caseInsensitiveCompare("wav") == .orderedSame else {
+                    throw DictateTranscriptionError.unsupportedAudioFormat(.apple)
+                }
+                transcript = try await DictateAppleSpeech.transcribe(
+                    wavData: audioData,
+                    settings: DictateAppleSpeechSettings(
+                        modelID: modelID,
+                        localeIdentifier: configuration.appleLocaleIdentifier
+                    )
                 )
             }
 

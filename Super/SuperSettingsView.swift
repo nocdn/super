@@ -592,6 +592,8 @@ private struct DictateSettingsView: View {
     @ObservedObject private var appState = SuperAppState.shared
     @ObservedObject private var preferences = DictatePreferences.shared
     @ObservedObject private var shortcutPreferences = DictateShortcutPreferences.shared
+    @ObservedObject private var appleSpeechAssets = DictateAppleSpeechAssets.shared
+    @ObservedObject private var phonon = DictatePhonon.shared
     @State private var handledInitialAppearance = false
 
     private var modelBinding: Binding<String> {
@@ -606,6 +608,21 @@ private struct DictateSettingsView: View {
             get: { preferences.currentAPIKey },
             set: { preferences.setAPIKey($0, for: preferences.provider) }
         )
+    }
+
+    private var modelPicker: some View {
+        SettingsMenuRow(
+            title: "Model",
+            subtitle: preferences.provider.isLocal
+                ? "Choose the on-device speech model."
+                : "The model used by this provider.",
+            selection: modelBinding,
+            menuWidth: 220
+        ) {
+            ForEach(preferences.modelsForCurrentProvider) { model in
+                Text(model.displayName).tag(model.id)
+            }
+        }
     }
 
     private var modelStatusText: String {
@@ -624,8 +641,10 @@ private struct DictateSettingsView: View {
             return "Dictation API on Universal-3.5 Pro. Returns cleaned dictation ready to send."
         case .assemblyAISync:
             return "Sync transcription plus an on-device rewrite. Fast, private, English only."
+        case .apple:
+            return "SpeechTranscriber is Apple's newer long-form model. It runs on this Mac and doesn't use your Dictionary."
         case .localParakeet:
-            return "Parakeet TDT 0.6B v3 runs fully on-device. No internet or API key needed."
+            return "Parakeet v3 or Phonon 2 runs fully on-device. Phonon 2 uses the Neural Engine and transcribes English."
         }
     }
 
@@ -666,7 +685,7 @@ private struct DictateSettingsView: View {
                     set: { preferences.setUseOnlineModels(!$0) }
                 ),
                 title: "Offline mode",
-                subtitle: "If enabled, forced on-device transcriptions only (Parakeet), no internet needed."
+                subtitle: "If enabled, use Parakeet or Phonon 2 on this Mac. No internet needed after setup."
             )
 
             if preferences.useOnlineModels {
@@ -730,7 +749,7 @@ private struct DictateSettingsView: View {
                     SettingLabel(
                     )
                     Spacer()
-                    HStack(spacing: 3) {
+                    HStack(spacing: 4) {
                         case .ready:
                             Text("Ready")
                                 .foregroundStyle(
@@ -771,16 +790,7 @@ private struct DictateSettingsView: View {
                     )
                 }
 
-                SettingsMenuRow(
-                    title: "Model",
-                    subtitle: "The model used by this provider.",
-                    selection: modelBinding,
-                    menuWidth: 220
-                ) {
-                    ForEach(preferences.modelsForCurrentProvider) { model in
-                        Text(model.displayName).tag(model.id)
-                    }
-                }
+                modelPicker
             }
 
             if preferences.provider == .microsoftMAI {
@@ -798,6 +808,47 @@ private struct DictateSettingsView: View {
                 )
                 if preferences.microsoftMAITarget == nil {
                     inlineError("Enter a valid Foundry resource and deployment name to use Microsoft MAI.")
+                }
+            }
+
+            if preferences.provider == .apple {
+                SettingsMenuRow(
+                    title: "Language",
+                    subtitle: "The language you dictate in.",
+                    selection: $preferences.appleLocaleIdentifier,
+                    menuWidth: 220
+                ) {
+                    Text("System (\(appleSpeechAssets.systemLanguageName))").tag("")
+                    if !preferences.appleLocaleIdentifier.isEmpty,
+                       !appleSpeechAssets.languages.contains(where: { $0.id == preferences.appleLocaleIdentifier }) {
+                        // Keeps the stored choice selectable while the list loads.
+                        Text(DictateAppleSpeech.languageName(Locale(identifier: preferences.appleLocaleIdentifier)))
+                            .tag(preferences.appleLocaleIdentifier)
+                    }
+                    ForEach(appleSpeechAssets.languages) { language in
+                        Text(language.name).tag(language.id)
+                    }
+                }
+
+                HStack {
+                    SettingLabel(
+                        title: "On-device model",
+                        subtitle: "Downloaded and kept up to date by macOS. Audio never leaves this Mac."
+                    )
+                    Spacer()
+                    Text(appleSpeechAssets.statusText)
+                        .foregroundStyle(.secondary)
+                    switch appleSpeechAssets.status {
+                    case .notInstalled, .failed:
+                        Button("Download") {
+                            appleSpeechAssets.install(preferences.appleSpeechSettings)
+                        }
+                    default:
+                        EmptyView()
+                    }
+                }
+                .task(id: [preferences.appleModelID, preferences.appleLocaleIdentifier]) {
+                    await appleSpeechAssets.refresh(preferences.appleSpeechSettings)
                 }
             }
 
@@ -858,26 +909,31 @@ private struct DictateSettingsView: View {
                     .disabled(!preferences.dictionaryEnabled)
                 }
             }
+            } else {
+                modelPicker
             }
 
             if let error = preferences.runtimeError {
                 inlineError(error)
             }
 
-            if preferences.provider == .cartesia {
+            if preferences.cleanupAvailable {
                 SwitchSettingRow(
-                    isOn: $preferences.cartesiaLocalRewriteEnabled,
+                    isOn: Binding(
+                        get: { preferences.isCleanupEnabled(for: preferences.provider) },
+                        set: { preferences.setCleanupEnabled($0, for: preferences.provider) }
+                    ),
                     title: "Clean up transcript",
-                    subtitle: "Removes fillers, repeats, and self-corrections after Cartesia finishes, before pasting. Off pastes Cartesia's text as is."
+                    subtitle: "Removes fillers, repeats, and self-corrections with an LLM after \(preferences.provider.displayName) finishes, before pasting. Off pastes its text as is."
                 )
 
-                if preferences.cartesiaLocalRewriteEnabled {
+                if preferences.cleanupActive {
                     SettingsMenuRow(
                         title: "Cleanup model",
-                        subtitle: preferences.cartesiaCleanupModel == .s1Mini
+                        subtitle: preferences.cleanupModel == .s1Mini
                             ? "S1-mini by Superwhisper runs on this Mac; transcripts never leave it."
                             : "Qwen3.8 27B on Groq, reasoning off. Catches more, but the transcript is sent to Groq.",
-                        selection: $preferences.cartesiaCleanupModel,
+                        selection: $preferences.cleanupModel,
                         menuWidth: 200
                     ) {
                         ForEach(DictateCleanupModel.allCases) { model in
@@ -885,7 +941,7 @@ private struct DictateSettingsView: View {
                         }
                     }
 
-                    switch preferences.cartesiaCleanupModel {
+                    switch preferences.cleanupModel {
                     case .s1Mini:
                         HStack {
                             SettingLabel(
@@ -903,7 +959,7 @@ private struct DictateSettingsView: View {
                                 get: { preferences.groqAPIKey },
                                 set: { preferences.setGroqAPIKey($0) }
                             ),
-                            onSubmit: { preferences.prepareCartesiaCleanup() }
+                            onSubmit: { preferences.prepareCleanup() }
                         )
                         if let error = preferences.groqAPIKeyStorageError {
                             inlineError(error)
@@ -940,18 +996,20 @@ private struct DictateSettingsView: View {
                     subtitle: "On-device cleanup with S1-mini by Superwhisper. Off pastes the verbatim transcript."
                 )
 
-                HStack {
-                    SettingLabel(
-                        title: "Local rewrite status",
-                        subtitle: "S1-mini by Superwhisper runs on this Mac; transcripts never leave it for cleanup."
-                    )
-                    Spacer()
-                    Text(preferences.s1MiniStatusText)
-                        .foregroundStyle(.secondary)
+                if preferences.localRewriteEnabled {
+                    HStack {
+                        SettingLabel(
+                            title: "Local rewrite status",
+                            subtitle: "S1-mini by Superwhisper runs on this Mac; transcripts never leave it for cleanup."
+                        )
+                        Spacer()
+                        Text(preferences.s1MiniStatusText)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
 
-            if preferences.useOnlineModels {
+            if preferences.useOnlineModels && preferences.provider != .apple {
                 SwitchSettingRow(
                     isOn: $preferences.parakeetOfflineFallback,
                     title: "Offline fallback",
@@ -959,7 +1017,30 @@ private struct DictateSettingsView: View {
                 )
             }
 
-            if preferences.provider == .localParakeet || preferences.parakeetOfflineFallback {
+            if preferences.provider == .localParakeet,
+               preferences.currentModelID == DictateProviderCatalog.phononLocal.id {
+                HStack {
+                    SettingLabel(
+                        title: "Phonon 2 status",
+                        subtitle: "English · Apple Neural Engine. First setup prepares this Mac once. Fermion Research, based on NVIDIA Parakeet v3 (CC-BY-4.0)."
+                    )
+                    Spacer()
+                    Text(phonon.statusText).foregroundStyle(.secondary)
+                    if !DictatePhononModel.isInstalled {
+                        Button("Download model") {
+                            phonon.install()
+                        }
+                        .disabled(phonon.isPreparing)
+                    }
+                }
+                .task(id: preferences.currentModelID) {
+                    if DictatePhononModel.isInstalled { try? await phonon.ensureReady() }
+                }
+            }
+
+            if (preferences.provider == .localParakeet
+                && preferences.currentModelID == DictateProviderCatalog.parakeetLocal.id)
+                || preferences.offlineFallbackActive {
                 HStack {
                     SettingLabel(
                         title: "On-device transcription status",

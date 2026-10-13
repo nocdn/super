@@ -30,8 +30,9 @@ nonisolated enum DictateDictionary {
             return Limits(maximumTerms: 100, maximumTotalCharacters: 8_000, maximumEstimatedTokens: nil)
         case .deepgram:
             return Limits(maximumTerms: 100, maximumTotalCharacters: nil, maximumEstimatedTokens: 500)
-        case .openRouter, .smallestAI, .localParakeet, .microsoftMAI:
-            // MAI's realtime socket has no phrase-list input.
+        case .openRouter, .smallestAI, .localParakeet, .microsoftMAI, .apple:
+            // MAI's realtime socket has no phrase-list input, and Apple's
+            // SpeechTranscriber ignores contextual strings.
             return nil
         }
     }
@@ -160,6 +161,7 @@ nonisolated enum DictateProvider: String, CaseIterable, Identifiable, Sendable {
     case microsoftMAI = "microsoft-mai"
     case assemblyAI = "assemblyai"
     case assemblyAISync = "assemblyai-sync"
+    case apple
     case localParakeet = "local-parakeet"
 
     var id: String { rawValue }
@@ -173,7 +175,8 @@ nonisolated enum DictateProvider: String, CaseIterable, Identifiable, Sendable {
         case .microsoftMAI: return "Microsoft MAI"
         case .assemblyAI: return "AssemblyAI"
         case .assemblyAISync: return "AssemblyAI Sync"
-        case .localParakeet: return "Parakeet (on-device)"
+        case .apple: return "Apple (on-device)"
+        case .localParakeet: return "Local (on-device)"
         }
     }
 
@@ -332,13 +335,25 @@ nonisolated enum DictatePillPosition: String, CaseIterable, Identifiable, Sendab
     }
 }
 
+/// How a model's transcript is cleaned up before pasting.
+nonisolated enum DictateCleanupSupport: Sendable {
+    /// The provider already returns cleaned-up text.
+    case builtIn
+    /// Has its own S1-mini rewrite switch (Sync + Local, Parakeet).
+    case onDeviceRewrite
+    /// Verbatim text; the optional LLM cleanup can run over it.
+    case optional
+}
+
 nonisolated struct DictateModel: Identifiable, Equatable, Sendable {
     let id: String
     let displayName: String
+    let cleanup: DictateCleanupSupport
 
-    init(id: String, displayName: String) {
+    init(id: String, displayName: String, cleanup: DictateCleanupSupport = .optional) {
         self.id = id
         self.displayName = displayName
+        self.cleanup = cleanup
     }
 }
 
@@ -353,46 +368,69 @@ nonisolated struct DictateModel: Identifiable, Equatable, Sendable {
     case missing
 }
 
+/// Every provider's models, each marked with how its transcript is
+/// cleaned up. `.optional` models get the LLM cleanup switch.
 nonisolated enum DictateProviderCatalog {
     static let maiTranscribe = DictateModel(
         id: "microsoft/mai-transcribe-2",
-        displayName: "MAI Transcribe 2"
+        displayName: "MAI Transcribe 2",
+        cleanup: .optional
     )
     static let pulsePro = DictateModel(
         id: "pulse-pro",
-        displayName: "Pulse Pro"
+        displayName: "Pulse Pro",
+        cleanup: .optional
     )
     static let nova3 = DictateModel(
         id: "nova-3",
-        displayName: "Nova-3"
+        displayName: "Nova-3",
+        cleanup: .optional
     )
     static let nova2 = DictateModel(
         id: "nova-2",
-        displayName: "Nova-2"
+        displayName: "Nova-2",
+        cleanup: .optional
     )
     static let assemblyDictation = DictateModel(
         id: "dictation",
-        displayName: "Dictation (Universal-3.5 Pro)"
+        displayName: "Dictation (Universal-3.5 Pro)",
+        cleanup: .builtIn
     )
     static let assemblySyncLocal = DictateModel(
         id: "sync-s1mini",
-        displayName: "Sync + S1-mini rewrite (local)"
+        displayName: "Sync + S1-mini rewrite (local)",
+        cleanup: .onDeviceRewrite
     )
         id: "dictation-formatted",
-        displayName: "Dictation (formatted)"
+        displayName: "Dictation (formatted)",
+        cleanup: .builtIn
     )
         id: "dictation-verbatim",
-        displayName: "Dictation (verbatim)"
+        displayName: "Dictation (verbatim)",
+        cleanup: .optional
     )
-    static let cartesiaInk2 = DictateModel(id: "ink-2", displayName: "Ink 2")
-    static let cartesiaInkPreview = DictateModel(id: "ink-preview", displayName: "Ink Preview")
+    static let cartesiaInk2 = DictateModel(id: "ink-2", displayName: "Ink 2", cleanup: .optional)
+    static let cartesiaInkPreview = DictateModel(id: "ink-preview", displayName: "Ink Preview", cleanup: .optional)
     static let maiTranscribe2Streaming = DictateModel(
         id: "MAI-Transcribe-2-Streaming",
-        displayName: "MAI-Transcribe-2-Streaming"
+        displayName: "MAI-Transcribe-2-Streaming",
+        cleanup: .optional
+    )
+    static let appleSpeechTranscriber = DictateModel(
+        id: "apple-speech-transcriber",
+        displayName: "SpeechTranscriber",
+        cleanup: .optional
     )
     static let parakeetLocal = DictateModel(
         id: "parakeet-tdt-0.6b-v3",
-        displayName: "Parakeet TDT 0.6B v3 (on-device)"
+        displayName: "Parakeet TDT 0.6B v3 (on-device)",
+        cleanup: .onDeviceRewrite
+    )
+
+    static let phononLocal = DictateModel(
+        id: "phonon-2",
+        displayName: "Phonon 2 (Neural Engine, English)",
+        cleanup: .onDeviceRewrite
     )
 
     static func models(for provider: DictateProvider) -> [DictateModel] {
@@ -404,12 +442,22 @@ nonisolated enum DictateProviderCatalog {
         case .cartesia: return [cartesiaInk2, cartesiaInkPreview]
         case .assemblyAI: return [assemblyDictation]
         case .assemblyAISync: return [assemblySyncLocal]
-        case .localParakeet: return [parakeetLocal]
+        case .apple: return [appleSpeechTranscriber]
+        case .localParakeet: return [parakeetLocal, phononLocal]
         }
     }
 
     static func defaultModelID(for provider: DictateProvider) -> String {
         models(for: provider)[0].id
+    }
+
+    /// OpenRouter models are discovered at runtime; all are verbatim
+    /// transcription models.
+    static func cleanup(provider: DictateProvider, modelID: String) -> DictateCleanupSupport {
+        if let model = models(for: provider).first(where: { $0.id == modelID }) {
+            return model.cleanup
+        }
+        return provider == .openRouter ? .optional : .builtIn
     }
 }
 
@@ -511,6 +559,8 @@ nonisolated struct DictateProviderConfiguration: Sendable {
     /// Foundry resource and deployment for Microsoft MAI.
     var microsoftMAITarget: DictateMicrosoftMAITarget?
     var cartesiaLanguage: DictateCartesiaLanguage = .english
+    /// Apple speech locale; empty follows the system language.
+    var appleLocaleIdentifier = ""
 
     init(provider: DictateProvider, modelID: String, apiKey: String) {
         self.provider = provider
@@ -536,9 +586,7 @@ final class DictatePreferences: ObservableObject {
             } else {
                 cancelOpenRouterModelDiscovery()
             }
-            if provider == .cartesia {
-                prepareCartesiaCleanup()
-            }
+            prepareCleanup()
             if provider == .assemblyAISync {
                 // Start the model fetch now so it isn't first paid for
                 // mid-dictation: downloads in the background, rewrite
@@ -571,23 +619,42 @@ final class DictatePreferences: ObservableObject {
             )
         }
     }
-    /// Runs S1-mini over Cartesia transcripts before pasting. Separate from
-    /// `localRewriteEnabled`, which also picks the AssemblyAI Sync mode.
-    @Published var cartesiaLocalRewriteEnabled: Bool {
-        didSet {
-            defaults.set(
-                cartesiaLocalRewriteEnabled,
-                forKey: PreferenceKey.cartesiaLocalRewriteEnabled
-            )
-            // Load S1-mini or open the Groq connection now, not mid-dictation.
-            prepareCartesiaCleanup()
-        }
+    /// Providers whose verbatim models get the LLM cleanup before pasting.
+    /// Off by default for each. Separate from `localRewriteEnabled`, which
+    /// is S1-mini only and also picks the AssemblyAI Sync mode.
+    @Published private(set) var cleanupEnabledProviders: Set<DictateProvider>
+
+    func isCleanupEnabled(for provider: DictateProvider) -> Bool {
+        cleanupEnabledProviders.contains(provider)
     }
-    /// Model used when `cartesiaLocalRewriteEnabled` is on.
-    @Published var cartesiaCleanupModel: DictateCleanupModel {
+
+    func setCleanupEnabled(_ enabled: Bool, for provider: DictateProvider) {
+        guard isCleanupEnabled(for: provider) != enabled else { return }
+        if enabled {
+            cleanupEnabledProviders.insert(provider)
+        } else {
+            cleanupEnabledProviders.remove(provider)
+        }
+        defaults.set(enabled, forKey: PreferenceKey.cleanupEnabled(for: provider))
+        // Load S1-mini or open the Groq connection now, not mid-dictation.
+        prepareCleanup()
+    }
+
+    /// Whether the current provider and model offer the LLM cleanup.
+    var cleanupAvailable: Bool {
+        DictateProviderCatalog.cleanup(provider: provider, modelID: currentModelID) == .optional
+    }
+
+    /// Whether the LLM cleanup runs on the next dictation.
+    var cleanupActive: Bool {
+        cleanupAvailable && isCleanupEnabled(for: provider)
+    }
+
+    /// Model used by the LLM cleanup, shared by every provider.
+    @Published var cleanupModel: DictateCleanupModel {
         didSet {
-            defaults.set(cartesiaCleanupModel.rawValue, forKey: PreferenceKey.cartesiaCleanupModel)
-            prepareCartesiaCleanup()
+            defaults.set(cleanupModel.rawValue, forKey: PreferenceKey.cleanupModel)
+            prepareCleanup()
         }
     }
     /// Sends on-screen text (OCR at key-down) with Groq cleanups so it can
@@ -618,17 +685,16 @@ final class DictatePreferences: ObservableObject {
 
     /// Whether this dictation should read the screen for the Groq cleanup.
     var shouldCaptureScreenContext: Bool {
-        provider == .cartesia
-            && cartesiaLocalRewriteEnabled
-            && cartesiaCleanupModel == .groqQwen
+        cleanupActive
+            && cleanupModel == .groqQwen
             && groqScreenContextEnabled
     }
 
     /// Gets the picked cleanup model ready ahead of the next dictation:
     /// loads S1-mini, or opens the Groq connection.
-    func prepareCartesiaCleanup() {
-        guard provider == .cartesia, cartesiaLocalRewriteEnabled else { return }
-        switch cartesiaCleanupModel {
+    func prepareCleanup() {
+        guard cleanupActive else { return }
+        switch cleanupModel {
         case .s1Mini:
             Task { await DictateS1MiniServer.shared.ensureReady() }
         case .groqQwen:
@@ -673,6 +739,13 @@ final class DictatePreferences: ObservableObject {
     @Published private(set) var cartesiaModelID: String
     @Published private(set) var assemblyAIModelID: String
     @Published private(set) var assemblyAISyncModelID: String
+    @Published private(set) var appleModelID: String
+    /// Apple speech locale; empty follows the system language.
+    @Published var appleLocaleIdentifier: String {
+        didSet {
+            defaults.set(appleLocaleIdentifier, forKey: PreferenceKey.appleLocale)
+        }
+    }
     @Published private(set) var dictionaryWords: [String]
     @Published var dictionaryInput: String {
         didSet {
@@ -804,8 +877,8 @@ final class DictatePreferences: ObservableObject {
         dictionaryEnabled = defaults.object(
             forKey: PreferenceKey.dictionaryEnabled
         ) as? Bool ?? true
-        cartesiaCleanupModel = DictateCleanupModel(
-            rawValue: defaults.string(forKey: PreferenceKey.cartesiaCleanupModel) ?? ""
+        cleanupModel = DictateCleanupModel(
+            rawValue: defaults.string(forKey: PreferenceKey.cleanupModel) ?? ""
         ) ?? .s1Mini
         var loadedGroqAPIKey = ""
         var loadedGroqAPIKeyError: String?
@@ -819,9 +892,9 @@ final class DictatePreferences: ObservableObject {
             forKey: PreferenceKey.groqScreenContextEnabled
         ) as? Bool ?? true
         groqAPIKeyStorageError = loadedGroqAPIKeyError
-        cartesiaLocalRewriteEnabled = defaults.object(
-            forKey: PreferenceKey.cartesiaLocalRewriteEnabled
-        ) as? Bool ?? false
+        cleanupEnabledProviders = Set(DictateProvider.allCases.filter {
+            defaults.bool(forKey: PreferenceKey.cleanupEnabled(for: $0))
+        })
         parakeetOfflineFallback = defaults.object(
             forKey: PreferenceKey.parakeetOfflineFallback
         ) as? Bool ?? true
@@ -843,6 +916,8 @@ final class DictatePreferences: ObservableObject {
         ) ?? .english
         assemblyAIModelID = storedAssemblyAIModelID
         assemblyAISyncModelID = storedAssemblyAISyncModelID
+        appleModelID = Self.storedAppleModelID(defaults.string(forKey: PreferenceKey.appleModel))
+        appleLocaleIdentifier = defaults.string(forKey: PreferenceKey.appleLocale) ?? ""
             .joined(separator: ", ")
         parakeetModelID = storedParakeetModelID
         openRouterModels = DictateOpenRouterModelReconciler.fallbackModels(
@@ -979,7 +1054,8 @@ final class DictatePreferences: ObservableObject {
         case .cartesia: return DictateProviderCatalog.models(for: .cartesia)
         case .assemblyAI: return [DictateProviderCatalog.assemblyDictation]
         case .assemblyAISync: return [DictateProviderCatalog.assemblySyncLocal]
-        case .localParakeet: return [DictateProviderCatalog.parakeetLocal]
+        case .apple: return DictateProviderCatalog.models(for: .apple)
+        case .localParakeet: return DictateProviderCatalog.models(for: .localParakeet)
         }
     }
 
@@ -992,6 +1068,7 @@ final class DictatePreferences: ObservableObject {
         case .cartesia: return cartesiaModelID
         case .assemblyAI: return assemblyAIModelID
         case .assemblyAISync: return assemblyAISyncModelID
+        case .apple: return appleModelID
         case .localParakeet: return parakeetModelID
         }
     }
@@ -1029,6 +1106,10 @@ final class DictatePreferences: ObservableObject {
             guard assemblyAISyncModelID != modelID else { return }
             assemblyAISyncModelID = modelID
             defaults.set(modelID, forKey: PreferenceKey.assemblyAISyncModel)
+        case .apple:
+            guard appleModelID != modelID else { return }
+            appleModelID = modelID
+            defaults.set(modelID, forKey: PreferenceKey.appleModel)
         case .localParakeet:
             guard parakeetModelID != modelID else { return }
             parakeetModelID = modelID
@@ -1125,6 +1206,20 @@ final class DictatePreferences: ObservableObject {
         !provider.isLocal
     }
 
+    /// The Parakeet fallback covers unreachable clouds; Apple's on-device
+    /// provider never needs it.
+    var offlineFallbackActive: Bool {
+        parakeetOfflineFallback && provider != .apple
+    }
+
+    /// Key-down snapshot for an Apple dictation.
+    var appleSpeechSettings: DictateAppleSpeechSettings {
+        DictateAppleSpeechSettings(
+            modelID: appleModelID,
+            localeIdentifier: appleLocaleIdentifier
+        )
+    }
+
     func setUseOnlineModels(_ enabled: Bool) {
         let transition = DictateOnlineMode.toggled(
             current: provider,
@@ -1150,6 +1245,7 @@ final class DictatePreferences: ObservableObject {
             apiKey: apiKey(for: provider)
         )
         configuration.cartesiaLanguage = cartesiaLanguage
+        configuration.appleLocaleIdentifier = appleLocaleIdentifier
         configuration.dictionary = dictionaryTerms(for: provider)
         configuration.microsoftMAITarget = microsoftMAITarget
         return configuration
@@ -1175,8 +1271,10 @@ final class DictatePreferences: ObservableObject {
             return "Dictation API on Universal-3.5 Pro. Returns cleaned dictation ready to send."
         case .assemblyAISync:
             return "Sync transcription with on-device rewrite (S1-mini by Superwhisper). Fast and private."
+        case .apple:
+            return "Apple's on-device speech models. Transcribes while you speak; no internet or API key needed."
         case .localParakeet:
-            return "Fully on-device transcription (Parakeet TDT 0.6B v3). Works without internet."
+            return "Parakeet v3 or Phonon 2 runs on this Mac. Works without internet after setup."
         case .openRouter:
             let count = openRouterModels.count
             let noun = count == 1 ? "model" : "models"
@@ -1293,6 +1391,13 @@ final class DictatePreferences: ObservableObject {
 
         let modelID = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             $0.id == modelID
+    }
+
+    private static func storedAppleModelID(_ value: String?) -> String {
+        let modelID = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return DictateProviderCatalog.models(for: .apple).contains(where: {
+            $0.id == modelID
+        }) ? modelID : DictateProviderCatalog.appleSpeechTranscriber.id
     }
 
     private static func storedParakeetModelID(_ value: String?) -> String {
@@ -1431,10 +1536,17 @@ final class DictatePreferences: ObservableObject {
         static let cartesiaLanguage = "super.dictate.cartesia.language"
         static let assemblyAIModel = "super.dictate.assemblyai.model"
         static let assemblyAISyncModel = "super.dictate.assemblyai-sync.model"
+        static let appleModel = "super.dictate.apple.model"
+        static let appleLocale = "super.dictate.apple.locale"
         /// Shared by every provider; the key predates that, so words saved
         static let localRewriteEnabled = "super.dictate.local-rewrite.enabled"
-        static let cartesiaLocalRewriteEnabled = "super.dictate.cartesia.local-rewrite.enabled"
-        static let cartesiaCleanupModel = "super.dictate.cartesia.cleanup-model"
+        /// Cleanup was Cartesia-only first; its keys carry over unchanged.
+        static let cleanupModel = "super.dictate.cartesia.cleanup-model"
+        static func cleanupEnabled(for provider: DictateProvider) -> String {
+            provider == .cartesia
+                ? "super.dictate.cartesia.local-rewrite.enabled"
+                : "super.dictate.\(provider.rawValue).cleanup.enabled"
+        }
         static let groqScreenContextEnabled = "super.dictate.groq.screen-context.enabled"
         static let dictionaryEnabled = "super.dictate.dictionary.enabled"
         static let lastOnlineProvider = "super.dictate.last-online-provider"

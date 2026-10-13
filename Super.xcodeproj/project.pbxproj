@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		D10000010000000100000001 /* PhononCoreML in Frameworks */ = {isa = PBXBuildFile; productRef = D10000010000000100000003 /* PhononCoreML */; };
 		A1B2C3D40000000100000001 /* SuperFinderSync.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A1B2C3D40000000100000010 /* SuperFinderSync.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		A1B2C3D40000000200000001 /* Textual in Frameworks */ = {isa = PBXBuildFile; productRef = A1B2C3D40000000200000003 /* Textual */; };
 		C80000010000000100000001 /* SharedUI in Frameworks */ = {isa = PBXBuildFile; productRef = C80000010000000100000003 /* SharedUI */; };
@@ -154,6 +155,7 @@
 			files = (
 				A1B2C3D40000000200000001 /* Textual in Frameworks */,
 				C80000010000000100000001 /* SharedUI in Frameworks */,
+				D10000010000000100000001 /* PhononCoreML in Frameworks */,
 				B70000020000000100000001 /* SuperPrivilegedShared in Frameworks */,
 			);
 		};
@@ -228,6 +230,7 @@
 			packageProductDependencies = (
 				A1B2C3D40000000200000003 /* Textual */,
 				C80000010000000100000003 /* SharedUI */,
+				D10000010000000100000003 /* PhononCoreML */,
 			);
 			productName = Super;
 			productReference = 4EBE48482FE9A8CD00188242 /* Super.app */;
@@ -328,6 +331,7 @@
 			packageReferences = (
 				A1B2C3D40000000200000002 /* XCRemoteSwiftPackageReference "textual" */,
 				C80000010000000100000002 /* XCLocalSwiftPackageReference "Shared/SharedUI" */,
+				D10000010000000100000002 /* XCRemoteSwiftPackageReference "phonon-coreml" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 4EBE48492FE9A8CD00188242 /* Products */;
@@ -417,6 +421,11 @@
 /* End PBXTargetDependency section */
 
 /* Begin XCRemoteSwiftPackageReference section */
+		D10000010000000100000002 /* XCRemoteSwiftPackageReference "phonon-coreml" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/fermionresearch/phonon-coreml";
+			requirement = { kind = revision; revision = bf59e574639b060e30ee1a3f9c0e003fed5744c8; };
+		};
 		A1B2C3D40000000200000002 /* XCRemoteSwiftPackageReference "textual" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/gonzalezreal/textual";
@@ -435,6 +444,11 @@
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
+		D10000010000000100000003 /* PhononCoreML */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = D10000010000000100000002 /* XCRemoteSwiftPackageReference "phonon-coreml" */;
+			productName = PhononCoreML;
+		};
 		A1B2C3D40000000200000003 /* Textual */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = A1B2C3D40000000200000002 /* XCRemoteSwiftPackageReference "textual" */;

@@ -26,6 +26,8 @@ final class DictateController {
     private var assemblyAILiveUpload: DictateAssemblyAILiveUpload?
     /// Cartesia or Microsoft MAI realtime socket for the current hold.
     private var realtimeStream: DictateRealtimeStream?
+    private var appleSpeechStream: DictateAppleSpeechStream?
+    private var phononRecordingID: UUID?
     /// OCR of the screen, started at key-down for the Groq cleanup.
     private var screenContextTask: Task<DictateScreenContext.Snapshot?, Never>?
 
@@ -174,7 +176,7 @@ final class DictateController {
         warmPasteTargetAccessibility()
         startScreenContextCaptureIfNeeded()
         Self.ensureS1MiniIfNeeded()
-        Self.ensureParakeetIfNeeded()
+        ensureLocalTranscriptionIfNeeded(holdID: holdID)
         startTask?.cancel()
         startTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -214,14 +216,17 @@ final class DictateController {
             }
             var liveUpload: DictateAssemblyAILiveUpload?
             var realtime: DictateRealtimeStream?
+            var appleSpeech: DictateAppleSpeechStream?
             do {
                 // Created before capture so the tap hook handed to start()
                 // sees every buffer from the first tap.
                 liveUpload = Self.makeLiveUploadIfSupported()
                 realtime = Self.makeRealtimeStreamIfSupported()
+                appleSpeech = Self.makeAppleSpeechStreamIfSupported()
                 let tapHook: ((AVAudioPCMBuffer) -> Void)?
                         liveUpload?.appendTapBuffer(buffer)
                         realtime?.appendTapBuffer(buffer)
+                        appleSpeech?.appendTapBuffer(buffer)
                     }
                 } else {
                     tapHook = nil
@@ -230,6 +235,7 @@ final class DictateController {
                 guard activeHoldID == holdID else {
                     liveUpload?.cancel()
                     realtime?.cancel()
+                    appleSpeech?.cancel()
                     audioCapture.stopAndDiscard()
                     return
                 }
@@ -237,6 +243,10 @@ final class DictateController {
                 pillPresenter.connect(levelSource: capture.levelSource)
                 assemblyAILiveUpload = liveUpload
                 realtimeStream = realtime
+                appleSpeechStream = appleSpeech
+                if appleSpeech != nil {
+                    SuperLog.info("Dictate Apple speech stream started; audio transcribes on-device while recording")
+                }
                 if let realtime {
                     SuperLog.info(
                         "Dictate realtime stream started; provider=\(realtime.provider.rawValue); audio streams while recording"
@@ -253,6 +263,7 @@ final class DictateController {
             } catch {
                 liveUpload?.cancel()
                 realtime?.cancel()
+                appleSpeech?.cancel()
                 let failure = DictateOperationFailure(error)
                 SuperLog.error(
                     "Dictate microphone capture could not start; error=\(failure.message)"
@@ -338,6 +349,14 @@ final class DictateController {
         }
     }
 
+    /// Starts Apple's on-device analyzer so it transcribes while the user
+    /// speaks. Nil unless Apple is the provider.
+    private static func makeAppleSpeechStreamIfSupported() -> DictateAppleSpeechStream? {
+        let preferences = DictatePreferences.shared
+        guard preferences.provider == .apple else { return nil }
+        return DictateAppleSpeechStream(settings: preferences.appleSpeechSettings)
+    }
+
     /// Reads the screen at key-down, before the pill or any paste changes
     /// it, so the text is ready by key-up for the Groq cleanup.
     private func startScreenContextCaptureIfNeeded() {
@@ -367,15 +386,13 @@ final class DictateController {
     private static func ensureS1MiniIfNeeded() {
         let preferences = DictatePreferences.shared
         let provider = preferences.provider
-        if provider == .cartesia, preferences.cartesiaLocalRewriteEnabled {
-            // Loads S1-mini or opens the Groq connection while the user
-            // speaks, so cleanup at key-up starts on a warm path.
-            preferences.prepareCartesiaCleanup()
-        }
+        // Loads S1-mini or opens the Groq connection while the user
+        // speaks, so cleanup at key-up starts on a warm path.
+        preferences.prepareCleanup()
         let verbatimPipelineNeedsIt = preferences.localRewriteEnabled
             && (provider == .assemblyAISync
                 || provider == .localParakeet
-                || preferences.parakeetOfflineFallback)
+                || preferences.offlineFallbackActive)
         guard verbatimPipelineNeedsIt else { return }
         Task {
             await DictateS1MiniServer.shared.ensureReady()
@@ -384,14 +401,31 @@ final class DictateController {
 
     /// Preloads the on-device transcription model while recording runs, so
     /// a cold first hold still overlaps the load with speech. Only when
-    /// Parakeet is the provider or the offline fallback is enabled.
-    private static func ensureParakeetIfNeeded() {
+    /// A local model is the provider or the offline fallback is enabled.
+    private func ensureLocalTranscriptionIfNeeded(holdID: UUID) {
         let provider = DictatePreferences.shared.provider
         guard provider == .localParakeet
-            || DictatePreferences.shared.parakeetOfflineFallback else { return }
-        Task {
-            await DictateParakeetServer.shared.ensureReady()
+            || DictatePreferences.shared.offlineFallbackActive else { return }
+        let modelID = DictatePreferences.shared.parakeetModelID
+        let usesPhonon = provider == .localParakeet
+            && modelID == DictateProviderCatalog.phononLocal.id
+        if usesPhonon {
+            phononRecordingID = holdID
+            DictatePhonon.shared.beginRecording(id: holdID)
         }
+        Task {
+            if usesPhonon {
+                try? await DictatePhonon.shared.ensureReady()
+            } else {
+                await DictateParakeetServer.shared.ensureReady()
+            }
+        }
+    }
+
+    private func endLocalTranscriptionRecording() {
+        guard let id = phononRecordingID else { return }
+        phononRecordingID = nil
+        DictatePhonon.shared.endRecording(id: id)
     }
 
     /// Pays the target app's accessibility opt-in plus its tree-settle
@@ -407,6 +441,8 @@ final class DictateController {
 
     private func warmTranscriptionConnection() {
         let provider = DictatePreferences.shared.provider
+        // On-device: nothing to connect to.
+        guard provider != .apple && !provider.isLocal else { return }
         let startedAt = CACurrentMediaTime()
         if let lastConnectionWarmup,
            lastConnectionWarmup.provider == provider,
@@ -425,6 +461,7 @@ final class DictateController {
     }
 
     private func finishCurrentHold() {
+        defer { endLocalTranscriptionRecording() }
         guard activeHoldID != nil
                 || capturingHoldID != nil
                 || startTask != nil
@@ -450,11 +487,14 @@ final class DictateController {
         assemblyAILiveUpload = nil
         let realtime = realtimeStream
         realtimeStream = nil
+        let appleSpeech = appleSpeechStream
+        appleSpeechStream = nil
         let screenContext = screenContextTask
         screenContextTask = nil
         guard shouldProcess, var configuration else {
             liveUpload?.cancel()
             realtime?.cancel()
+            appleSpeech?.cancel()
             audioCapture.stopAndDiscard()
             pillPresenter.dismiss()
             SuperLog.info("Dictate ended without a valid recording")
@@ -465,6 +505,7 @@ final class DictateController {
               !recording.isEmpty else {
             liveUpload?.cancel()
             realtime?.cancel()
+            appleSpeech?.cancel()
             pillPresenter.dismiss()
             SuperLog.info("Dictate ended without recorded samples")
             return
@@ -473,6 +514,7 @@ final class DictateController {
         // flush it and send the finish command now, so the tail transcribes
         // while the WAV prepares instead of after.
         realtime?.endAudio()
+        appleSpeech?.endAudio()
         accessibilityWarmupTask?.cancel()
         accessibilityWarmupTask = nil
         SuperLog.info(
@@ -481,6 +523,7 @@ final class DictateController {
         guard recording.captureIsComplete, !recording.hasCaptureError else {
             liveUpload?.cancel()
             realtime?.cancel()
+            appleSpeech?.cancel()
             Self.discard(recording)
             reportCaptureFailure(DictateAudioCaptureError.captureStorageFailed)
             pillPresenter.dismiss()
@@ -489,6 +532,7 @@ final class DictateController {
         guard !recording.limitReached else {
             liveUpload?.cancel()
             realtime?.cancel()
+            appleSpeech?.cancel()
             Self.discard(recording)
             reportCaptureFailure(DictateAudioCaptureError.durationLimitReached)
             pillPresenter.dismiss()
@@ -496,7 +540,7 @@ final class DictateController {
         }
 
         let keepInClipboard = DictatePreferences.shared.copyTranscriptToClipboard
-        let offlineFallbackEnabled = DictatePreferences.shared.parakeetOfflineFallback
+        let offlineFallbackEnabled = DictatePreferences.shared.offlineFallbackActive
         pillPresenter.beginProcessing()
         // Sync streams live only within the server deadline budget; longer
         // recordings finalize a stream the server would 504 on arrival, so
@@ -530,6 +574,7 @@ final class DictateController {
             offlineFallbackEnabled: offlineFallbackEnabled,
             liveUpload: streamableUpload,
             realtimeStream: realtime,
+            appleSpeechStream: appleSpeech,
             screenContext: screenContext
         )
     }
@@ -542,6 +587,7 @@ final class DictateController {
     }
 
     private func cancelCurrentHold(immediate: Bool = false) {
+        defer { endLocalTranscriptionRecording() }
         guard activeHoldID != nil
                 || capturingHoldID != nil
                 || startTask != nil
@@ -558,6 +604,8 @@ final class DictateController {
         assemblyAILiveUpload = nil
         realtimeStream?.cancel()
         realtimeStream = nil
+        appleSpeechStream?.cancel()
+        appleSpeechStream = nil
         screenContextTask?.cancel()
         screenContextTask = nil
         accessibilityWarmupTask?.cancel()
@@ -578,6 +626,7 @@ final class DictateController {
         offlineFallbackEnabled: Bool,
         liveUpload: DictateAssemblyAILiveUpload? = nil,
         realtimeStream: DictateRealtimeStream? = nil,
+        appleSpeechStream: DictateAppleSpeechStream? = nil,
         screenContext: Task<DictateScreenContext.Snapshot?, Never>? = nil
     ) {
         let processingStartedAt = CACurrentMediaTime()
@@ -590,6 +639,8 @@ final class DictateController {
             uploadMode = liveUpload != nil ? "live" : "single"
         case .cartesia, .microsoftMAI:
             uploadMode = realtimeStream != nil ? "websocket" : "single"
+        case .apple:
+            uploadMode = appleSpeechStream != nil ? "on-device-stream" : "on-device-file"
         default:
             uploadMode = "single"
         }
@@ -619,6 +670,7 @@ final class DictateController {
                     prepareDuration = max(0, CACurrentMediaTime() - prepareStartedAt)
                     liveUpload?.cancel()
                     realtimeStream?.cancel()
+                    appleSpeechStream?.cancel()
                     throw error
                 }
                 prepareDuration = max(0, CACurrentMediaTime() - prepareStartedAt)
@@ -629,7 +681,7 @@ final class DictateController {
                 try Task.checkCancellation()
                 await self?.prepareClipboardForTranscription(operationID: operationID)
                 let networkStartedAt = CACurrentMediaTime()
-                let transcript: String
+                var transcript: String
                 do {
                     if configuration.provider == .assemblyAISync {
                         transcript = try await Self.transcribeSyncWithLocalRewrite(
@@ -641,18 +693,21 @@ final class DictateController {
                             configuration: configuration,
                         )
                     } else if configuration.provider == .localParakeet {
-                        transcript = try await Self.transcribeParakeetWithLocalRewrite(
-                            preparedAudio: preparedAudio
+                        transcript = try await Self.transcribeLocalWithRewrite(
+                            preparedAudio: preparedAudio,
+                            modelID: configuration.modelID
                         )
                     } else if configuration.provider == .cartesia {
-                        let verbatim = try await Self.transcribeRealtimeWithBatchFallback(
+                        transcript = try await Self.transcribeRealtimeWithBatchFallback(
                             preparedAudio: preparedAudio,
                             configuration: configuration,
                             liveStream: realtimeStream
                         )
-                        transcript = await Self.rewriteCartesiaIfEnabled(
-                            verbatim,
-                            screenContext: screenContext
+                    } else if configuration.provider == .apple {
+                        transcript = try await Self.transcribeAppleWithFileFallback(
+                            preparedAudio: preparedAudio,
+                            configuration: configuration,
+                            liveStream: appleSpeechStream
                         )
                     } else if configuration.provider == .microsoftMAI {
                         transcript = try await Self.transcribeRealtimeWithBatchFallback(
@@ -667,10 +722,16 @@ final class DictateController {
                             liveUpload: liveUpload
                         )
                     }
+                    transcript = await Self.cleanUpIfEnabled(
+                        transcript,
+                        configuration: configuration,
+                        screenContext: screenContext
+                    )
                 } catch {
                     networkDuration = max(0, CACurrentMediaTime() - networkStartedAt)
                     liveUpload?.cancel()
                     realtimeStream?.cancel()
+                    appleSpeechStream?.cancel()
                     // Offline fallback: the cloud was unreachable and the
                     // user opted into on-device transcription. The prepared
                     // WAV is ready, so retry locally instead of failing.
@@ -682,7 +743,7 @@ final class DictateController {
                             "Dictate cloud unreachable; falling back to on-device transcription"
                         )
                         do {
-                            transcript = try await Self.transcribeParakeetWithLocalRewrite(
+                            transcript = try await Self.transcribeLocalWithRewrite(
                                 preparedAudio: preparedAudio
                             )
                         } catch is CancellationError {
@@ -727,6 +788,7 @@ final class DictateController {
             } catch is CancellationError {
                 liveUpload?.cancel()
                 realtimeStream?.cancel()
+                appleSpeechStream?.cancel()
                 let metrics = DictateTranscriptionMetrics(
                     originalDuration: recording.duration,
                     trimmedDuration: preparedAudio?.processedDuration,
@@ -744,6 +806,7 @@ final class DictateController {
             } catch {
                 liveUpload?.cancel()
                 realtimeStream?.cancel()
+                appleSpeechStream?.cancel()
                 let failure = DictateOperationFailure(
                     error,
                     redacting: configuration.apiKey
@@ -873,29 +936,72 @@ final class DictateController {
         }
     }
 
-    /// Optional cleanup of a Cartesia transcript with the picked model
-    /// (S1-mini on this Mac or Qwen3.8 27B on Groq). Any problem (toggle
-    /// off, model not ready, missing key, error, empty result) pastes the
-    /// Cartesia text unchanged.
-    private static func rewriteCartesiaIfEnabled(
+    /// Apple fast path: the analyzer has been transcribing since key-down
+    /// and `endAudio()` ended its input at key-up, so this only waits for
+    /// the last results. A failed or blank stream retries on the finished
+    /// WAV; language and model-download problems are surfaced instead,
+    /// since the retry would hit them too.
+    private static func transcribeAppleWithFileFallback(
+        preparedAudio: DictatePreparedAudio,
+        configuration: DictateProviderConfiguration,
+        liveStream: DictateAppleSpeechStream?
+    ) async throws -> String {
+        func file() async throws -> String {
+            try await DictateTranscriptionClient.transcribe(
+                audioData: preparedAudio.data,
+                format: preparedAudio.format,
+                mimeType: preparedAudio.mimeType,
+                configuration: configuration
+            )
+        }
+        guard let liveStream else { return try await file() }
+        do {
+            let transcript = try await liveStream.finish()
+            guard !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                SuperLog.warning("Dictate Apple speech stream returned an empty transcript; retrying on the recording")
+                return try await file()
+            }
+            return transcript
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as DictateAppleSpeechError where error.isTerminal {
+            throw error
+        } catch {
+            SuperLog.warning(
+                "Dictate Apple speech stream failed; retrying on the recording; error=\(DictateOperationFailure(error).message)"
+            )
+            return try await file()
+        }
+    }
+
+    /// Optional LLM cleanup of a verbatim transcript with the picked model
+    /// (S1-mini on this Mac or Qwen3.8 27B on Groq), for models the catalog
+    /// marks `.optional`. Any problem (switch off, model not ready, missing
+    /// key, error, empty result) pastes the provider's text unchanged.
+    private static func cleanUpIfEnabled(
         _ verbatim: String,
+        configuration: DictateProviderConfiguration,
         screenContext: Task<DictateScreenContext.Snapshot?, Never>? = nil
     ) async -> String {
+        let provider = configuration.provider
+        guard DictateProviderCatalog.cleanup(provider: provider, modelID: configuration.modelID) == .optional else {
+            return verbatim
+        }
         // Full text, quoted and escaped onto one line, so raw and cleaned
         // dictations can be compared side by side in the log.
-        SuperLog.info("Dictate Cartesia raw transcript; chars=\(verbatim.count); text=\(String(reflecting: verbatim))")
+        SuperLog.info("Dictate raw transcript; provider=\(provider.rawValue); chars=\(verbatim.count); text=\(String(reflecting: verbatim))")
         let preferences = DictatePreferences.shared
-        guard preferences.cartesiaLocalRewriteEnabled else { return verbatim }
+        guard preferences.isCleanupEnabled(for: provider) else { return verbatim }
         let trimmed = verbatim.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return verbatim }
-        let model = preferences.cartesiaCleanupModel
+        let model = preferences.cleanupModel
         let rewriteStartedAt = CACurrentMediaTime()
         let result: (text: String, details: String)
         do {
             switch model {
             case .s1Mini:
                 guard let s1BaseURL = DictateS1MiniServer.shared.baseURL else {
-                    SuperLog.warning("Dictate Cartesia rewrite unavailable; S1-mini is not ready; using Cartesia text")
+                    SuperLog.warning("Dictate cleanup unavailable; provider=\(provider.rawValue); S1-mini is not ready; using raw text")
                     return verbatim
                 }
                 let rewrite = try await DictateS1MiniRewriter(baseURL: s1BaseURL).rewrite(trimmed)
@@ -903,7 +1009,7 @@ final class DictateController {
             case .groqQwen:
                 let apiKey = preferences.groqAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !apiKey.isEmpty else {
-                    SuperLog.warning("Dictate Cartesia rewrite unavailable; no Groq API key; using Cartesia text")
+                    SuperLog.warning("Dictate cleanup unavailable; provider=\(provider.rawValue); no Groq API key; using raw text")
                     return verbatim
                 }
                 var screenText: String?
@@ -918,16 +1024,16 @@ final class DictateController {
             }
         } catch {
             SuperLog.warning(
-                "Dictate Cartesia rewrite failed; model=\(model.rawValue); using Cartesia text; error=\(DictateOperationFailure(error).message)"
+                "Dictate cleanup failed; provider=\(provider.rawValue); model=\(model.rawValue); using raw text; error=\(DictateOperationFailure(error).message)"
             )
             return verbatim
         }
         SuperLog.info(
-            "Dictate Cartesia rewrite finished; model=\(model.rawValue); milliseconds=\(millisecondsDescription(max(0, CACurrentMediaTime() - rewriteStartedAt))); inputChars=\(trimmed.count); outputChars=\(result.text.count); \(result.details)"
+            "Dictate cleanup finished; provider=\(provider.rawValue); model=\(model.rawValue); milliseconds=\(millisecondsDescription(max(0, CACurrentMediaTime() - rewriteStartedAt))); inputChars=\(trimmed.count); outputChars=\(result.text.count); \(result.details)"
         )
         let cleaned = result.text.isEmpty ? verbatim : result.text
         SuperLog.info(
-            "Dictate Cartesia cleaned transcript; model=\(model.rawValue); chars=\(cleaned.count); keptRaw=\(result.text.isEmpty); text=\(String(reflecting: cleaned))"
+            "Dictate cleaned transcript; provider=\(provider.rawValue); model=\(model.rawValue); chars=\(cleaned.count); keptRaw=\(result.text.isEmpty); text=\(String(reflecting: cleaned))"
         )
         return cleaned
     }
@@ -1116,11 +1222,12 @@ final class DictateController {
         )
     }
 
-    /// On-device pipeline: Parakeet verbatim, then the S1-mini rewrite when
+    /// On-device pipeline: the selected local model, then S1-mini when
     /// its server is ready. Used as a primary provider and as the offline
     /// fallback. Rewrite failure degrades to verbatim, never to an error.
-    private static func transcribeParakeetWithLocalRewrite(
-        preparedAudio: DictatePreparedAudio
+    private static func transcribeLocalWithRewrite(
+        preparedAudio: DictatePreparedAudio,
+        modelID: String = DictateProviderCatalog.parakeetLocal.id
     ) async throws -> String {
         let verbatim: String
         do {
@@ -1130,7 +1237,7 @@ final class DictateController {
                 mimeType: preparedAudio.mimeType,
                 configuration: DictateProviderConfiguration(
                     provider: .localParakeet,
-                    modelID: DictateProviderCatalog.parakeetLocal.id,
+                    modelID: modelID,
                     apiKey: ""
                 )
             )
@@ -1145,7 +1252,7 @@ final class DictateController {
         guard DictatePreferences.shared.localRewriteEnabled,
               let s1BaseURL = DictateS1MiniServer.shared.baseURL else {
             SuperLog.info(
-                "Dictate on-device rewrite disabled or unavailable; using Parakeet verbatim"
+                "Dictate on-device rewrite disabled or unavailable; using local verbatim"
             )
             return verbatim
         }
@@ -1161,7 +1268,7 @@ final class DictateController {
             throw CancellationError()
         } catch {
             SuperLog.warning(
-                "Dictate on-device rewrite failed; using Parakeet verbatim; error=\(DictateOperationFailure(error).message)"
+                "Dictate on-device rewrite failed; using local verbatim; error=\(DictateOperationFailure(error).message)"
             )
             return verbatim
         }
