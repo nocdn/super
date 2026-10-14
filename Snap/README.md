@@ -12,7 +12,8 @@ A native macOS menu-bar design utility (PixelSnap-style) for measuring pixels, d
 - **Hold measurements** — pin distances/boxes on screen while you keep moving
 - **Screenshot** — capture clean assets or burn measurements into the image
 - **OCR selection** — drag an exact blue region and copy recognized text with configurable line-break and recognition behavior
-- **Selection recording** — press `⌘⇧7`, draw an exact purple region, and record it with the configured format, frame rate, scale, audio, and delivery defaults
+- **Selection recording** — press `⌘⇧8`, draw an exact purple region, and record it with the configured format, frame rate, scale, audio, and delivery defaults
+- **Full screen recording** — press `⌘⇧7` to record the whole screen, or `⌘⇧9` to open the capture toolbar
 - **Native settings** — autosaving measuring, recording, and OCR preferences in a standard tabbed macOS window
 - **Menu bar only** — no Dock icon; UI appears from the menu bar or while measuring
 
@@ -103,7 +104,9 @@ the total.
 | `⌥Z` | Pick an onscreen color → clipboard |
 | `Esc` | Exit |
 | `⌘⇧4` | Recognize text in an exact blue selection → clipboard |
-| `⌘⇧7` | Draw an exact purple selection → start recording |
+| `⌘⇧7` | Record the full screen |
+| `⌘⇧8` | Draw an exact purple selection → start recording |
+| `⌘⇧9` | Open the capture toolbar |
 | Click | Hold the visible ray measurement |
 | Drag | Smart selection that shrink-wraps to detected edges |
 | Hold `X` / `Y` | Show only the horizontal / vertical ray; click to hold it |

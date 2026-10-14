@@ -65,6 +65,7 @@ nonisolated enum SnapPreferenceKey {
     static let alternateRecordingFormatShortcut = "snap.shortcuts.alternate-recording-format"
     static let recognizeTextShortcut = "snap.shortcuts.recognize-text"
     static let pickColorShortcut = "snap.shortcuts.pick-color"
+    static let recordingShortcutDefaultsMoved = "snap.shortcuts.recording-defaults-moved"
 }
 
 nonisolated enum RecordingFormat: String, CaseIterable, Identifiable, Sendable {
@@ -671,15 +672,14 @@ final class AppSettings: ObservableObject {
         self.defaults = defaults
         Self.preserveExistingOptionZAssignment(in: defaults)
         Self.clearReservedMeasurementHistoryShortcuts(in: defaults)
+        Self.moveRecordingShortcutsToNewDefaults(in: defaults)
+        defaults.register(defaults: Self.shortcutDefaults.mapValues { Self.encodedShortcut($0) })
         defaults.register(defaults: [
             SnapPreferenceKey.restorePreviewAfterDrop: false,
             SnapPreferenceKey.dismissPreviewAfterPaste: true,
             SnapPreferenceKey.dismissPreviewAfterRename: true,
             SnapPreferenceKey.keepOriginalOnPreviewRename: false,
             SnapPreferenceKey.keepOriginalOnPreviewConversion: false,
-            SnapPreferenceKey.renamePreviewShortcut: Self.encodedShortcut(.defaultRenamePreview),
-            SnapPreferenceKey.openPreviewsInEditorShortcut: Self.encodedShortcut(.defaultOpenPreviewsInEditor),
-            SnapPreferenceKey.toggleCaptureToolbarShortcut: Self.encodedShortcut(.defaultToggleCaptureToolbar),
             SnapPreferenceKey.restorePreviousApplicationFocus: true,
             SnapPreferenceKey.lenientTolerance: 12,
             SnapPreferenceKey.mediumTolerance: 18,
@@ -715,24 +715,6 @@ final class AppSettings: ObservableObject {
             SnapPreferenceKey.colorPillDuration: ColorPillDisplayDuration.defaultValue.rawValue,
             SnapPreferenceKey.includeColorPickerLoupeInCaptures: true,
             SnapPreferenceKey.defaultColorPickerZoom: ColorPickerZoom.defaultValue.rawValue,
-            SnapPreferenceKey.measureShortcut: Self.encodedShortcut(.defaultMeasure),
-            SnapPreferenceKey.restoreLastMeasurementShortcut: Self.encodedShortcut(
-                .defaultRestoreLastMeasurement
-            ),
-            SnapPreferenceKey.screenshotScreenShortcut: Self.encodedShortcut(.defaultScreenshotScreen),
-            SnapPreferenceKey.screenshotSelectionShortcut: Self.encodedShortcut(.defaultScreenshotSelection),
-            SnapPreferenceKey.screenshotWindowShortcut: Self.encodedShortcut(.defaultScreenshotWindow),
-            SnapPreferenceKey.screenshotPageShortcut: Self.encodedShortcut(.defaultScreenshotPage),
-            SnapPreferenceKey.screenshotFullPageShortcut: Self.encodedShortcut(.defaultScreenshotFullPage),
-            SnapPreferenceKey.selectionRecordingShortcut: Self.encodedShortcut(
-                .defaultSelectionRecording
-            ),
-            SnapPreferenceKey.fullScreenRecordingShortcut: Self.encodedShortcut(nil),
-            SnapPreferenceKey.alternateRecordingFormatShortcut: Self.encodedShortcut(
-                .defaultAlternateRecordingFormat
-            ),
-            SnapPreferenceKey.recognizeTextShortcut: Self.encodedShortcut(.defaultRecognizeText),
-            SnapPreferenceKey.pickColorShortcut: Self.encodedShortcut(.defaultPickColor),
         ])
 
         restorePreviewAfterDrop = defaults.bool(
@@ -919,7 +901,7 @@ final class AppSettings: ObservableObject {
         fullScreenRecordingShortcut = Self.decodedShortcut(
             from: defaults,
             key: SnapPreferenceKey.fullScreenRecordingShortcut,
-            fallback: nil
+            fallback: .defaultFullScreenRecording
         )
         alternateRecordingFormatShortcut = Self.decodedShortcut(
             from: defaults,
@@ -1076,6 +1058,76 @@ final class AppSettings: ObservableObject {
                   let stored = try? JSONDecoder().decode(StoredAppShortcut.self, from: data),
                   stored.shortcut?.isMeasurementHistoryShortcut == true else { continue }
             defaults.set(encodedShortcut(nil), forKey: key)
+        }
+    }
+
+    private static let shortcutDefaults: [String: AppShortcut?] = [
+        SnapPreferenceKey.renamePreviewShortcut: .defaultRenamePreview,
+        SnapPreferenceKey.openPreviewsInEditorShortcut: .defaultOpenPreviewsInEditor,
+        SnapPreferenceKey.toggleCaptureToolbarShortcut: .defaultToggleCaptureToolbar,
+        SnapPreferenceKey.measureShortcut: .defaultMeasure,
+        SnapPreferenceKey.restoreLastMeasurementShortcut: .defaultRestoreLastMeasurement,
+        SnapPreferenceKey.screenshotScreenShortcut: .defaultScreenshotScreen,
+        SnapPreferenceKey.screenshotSelectionShortcut: .defaultScreenshotSelection,
+        SnapPreferenceKey.screenshotWindowShortcut: .defaultScreenshotWindow,
+        SnapPreferenceKey.screenshotPageShortcut: .defaultScreenshotPage,
+        SnapPreferenceKey.screenshotFullPageShortcut: .defaultScreenshotFullPage,
+        SnapPreferenceKey.selectionRecordingShortcut: .defaultSelectionRecording,
+        SnapPreferenceKey.fullScreenRecordingShortcut: .defaultFullScreenRecording,
+        SnapPreferenceKey.alternateRecordingFormatShortcut: .defaultAlternateRecordingFormat,
+        SnapPreferenceKey.recognizeTextShortcut: .defaultRecognizeText,
+        SnapPreferenceKey.pickColorShortcut: .defaultPickColor,
+    ]
+
+    /// Once, moves the recording shortcuts still saved on their earlier
+    /// defaults (area ⌘⇧7, full screen none, capture toolbar ⌘⇧8) to
+    /// ⌘⇧8, ⌘⇧7 and ⌘⇧9. One the user changed stays, and none moves onto
+    /// a shortcut another action ends up with.
+    private static func moveRecordingShortcutsToNewDefaults(in defaults: UserDefaults) {
+        guard !defaults.bool(forKey: SnapPreferenceKey.recordingShortcutDefaultsMoved) else { return }
+        defaults.set(true, forKey: SnapPreferenceKey.recordingShortcutDefaultsMoved)
+
+        let moves: [(key: String, previous: AppShortcut?)] = [
+            (SnapPreferenceKey.fullScreenRecordingShortcut, nil),
+            (SnapPreferenceKey.selectionRecordingShortcut, .previousDefaultSelectionRecording),
+            (SnapPreferenceKey.toggleCaptureToolbarShortcut, .previousDefaultToggleCaptureToolbar),
+        ]
+        func sameKeys(_ lhs: AppShortcut?, _ rhs: AppShortcut?) -> Bool {
+            lhs?.keyCode == rhs?.keyCode && lhs?.modifierFlagsRawValue == rhs?.modifierFlagsRawValue
+        }
+        func stored(_ key: String) -> AppShortcut?? {
+            guard let data = defaults.data(forKey: key),
+                  let stored = try? JSONDecoder().decode(StoredAppShortcut.self, from: data) else { return nil }
+            return .some(stored.shortcut)
+        }
+
+        // What each action ends up with: its saved shortcut, or its default.
+        var outcome = shortcutDefaults
+        for key in shortcutDefaults.keys {
+            if let saved = stored(key) { outcome.updateValue(saved, forKey: key) }
+        }
+        var moving = Set(moves.compactMap { move -> String? in
+            guard let saved = stored(move.key), sameKeys(saved, move.previous) else { return nil }
+            outcome.updateValue(shortcutDefaults[move.key] ?? nil, forKey: move.key)
+            return move.key
+        })
+        // Give up any move that clashes, until none do.
+        var changed = true
+        while changed {
+            changed = false
+            for move in moves where moving.contains(move.key) {
+                let next = outcome[move.key] ?? nil
+                let clashes = outcome.contains { key, value in
+                    key != move.key && value != nil && sameKeys(value, next)
+                }
+                guard clashes else { continue }
+                moving.remove(move.key)
+                outcome.updateValue(move.previous, forKey: move.key)
+                changed = true
+            }
+        }
+        for key in moving {
+            defaults.set(encodedShortcut(outcome[key] ?? nil), forKey: key)
         }
     }
 

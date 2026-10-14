@@ -135,6 +135,9 @@ extension AppShortcut {
         keyCode: UInt32(kVK_ANSI_R), modifiers: [], keyLabel: "R"
     )
     static let defaultToggleCaptureToolbar = AppShortcut(
+        keyCode: UInt32(kVK_ANSI_9), modifiers: [.command, .shift], keyLabel: "9"
+    )
+    static let previousDefaultToggleCaptureToolbar = AppShortcut(
         keyCode: UInt32(kVK_ANSI_8), modifiers: [.command, .shift], keyLabel: "8"
     )
     /// E for edit; only taken from other apps while previews are showing.
@@ -192,7 +195,17 @@ extension AppShortcut {
         modifiers: [.command, .shift],
         keyLabel: "6"
     )
+    static let defaultFullScreenRecording = AppShortcut(
+        keyCode: UInt32(kVK_ANSI_7),
+        modifiers: [.command, .shift],
+        keyLabel: "7"
+    )
     static let defaultSelectionRecording = AppShortcut(
+        keyCode: UInt32(kVK_ANSI_8),
+        modifiers: [.command, .shift],
+        keyLabel: "8"
+    )
+    static let previousDefaultSelectionRecording = AppShortcut(
         keyCode: UInt32(kVK_ANSI_7),
         modifiers: [.command, .shift],
         keyLabel: "7"

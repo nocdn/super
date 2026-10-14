@@ -1962,6 +1962,16 @@ private final class ScreenshotPreviewItemController {
                         presentationID: presentationID
                     )
                 },
+                onShare: { [weak self, weak previewWindow] in
+                    guard let self,
+                          let previewWindow,
+                          let action = self.previewAction else { return }
+                    self.share(
+                        action,
+                        previewWindow: previewWindow,
+                        presentationID: presentationID
+                    )
+                },
                 onQuickLook: { [weak self, weak previewWindow] in
                     guard let self,
                           let previewWindow,
@@ -3203,6 +3213,32 @@ private final class ScreenshotPreviewItemController {
         }
     }
 
+    /// The system share picker for the capture. The preview holds still
+    /// while it's up, and until the chosen service is done with the file.
+    private func share(
+        _ action: PreviewAction,
+        previewWindow: ScreenshotPreviewWindow,
+        presentationID: Int
+    ) {
+        guard self.presentationID == presentationID,
+              window === previewWindow,
+              let interactionWindow else { return }
+
+        do {
+            let itemURL = try fileURL(for: action)
+            setContextMenuOpen(true, previewWindow: previewWindow, presentationID: presentationID)
+            interactionWindow.showSharePicker(for: itemURL) { [weak self, weak previewWindow] in
+                guard let self, let previewWindow else { return }
+                self.setContextMenuOpen(false, previewWindow: previewWindow, presentationID: presentationID)
+            }
+        } catch {
+            SnapLog.error(
+                .capture,
+                "sharing preview item failed: \(error.localizedDescription)"
+            )
+        }
+    }
+
     private func fileURL(for action: PreviewAction) throws -> URL {
         if let savedFileURL { return savedFileURL }
         switch action {
@@ -3423,7 +3459,11 @@ private enum PreviewDismissalEdge {
 }
 
 @MainActor
-private final class ScreenshotThumbnailInteractionWindow: NSPanel, NSPopoverDelegate {
+private final class ScreenshotThumbnailInteractionWindow: NSPanel, NSPopoverDelegate,
+    NSSharingServicePickerDelegate, NSSharingServiceDelegate {
+    private var sharePicker: NSSharingServicePicker?
+    private var shareFocusRestoration: ApplicationFocusRestoration?
+    private var onShareFinish: (() -> Void)?
     private var renameView: PreviewRenameView?
     private var renamePopover: NSPopover?
     /// Where the rename popover comes out of: the save button, or the
@@ -3446,6 +3486,7 @@ private final class ScreenshotThumbnailInteractionWindow: NSPanel, NSPopoverDele
         onDownload: @escaping () -> Void,
         onMiddleClick: @escaping (Bool) -> Void,
         onOpenInPreview: @escaping () -> Void,
+        onShare: @escaping () -> Void,
         onQuickLook: @escaping () -> Void,
         onClose: @escaping () -> Void,
         isPinned: @escaping () -> Bool,
@@ -3472,6 +3513,7 @@ private final class ScreenshotThumbnailInteractionWindow: NSPanel, NSPopoverDele
             onDownload: onDownload,
             onMiddleClick: onMiddleClick,
             onOpenInPreview: onOpenInPreview,
+            onShare: onShare,
             onQuickLook: onQuickLook,
             onClose: onClose,
             isPinned: isPinned,
@@ -3595,6 +3637,62 @@ private final class ScreenshotThumbnailInteractionWindow: NSPanel, NSPopoverDele
         renameFocusRestoration = nil
     }
 
+    /// The system share picker (AirDrop, Messages, Mail and the rest) out of
+    /// the thumbnail. `onFinish` runs once it closes with nothing chosen, or
+    /// the chosen service has shared or given up.
+    func showSharePicker(for url: URL, onFinish: @escaping () -> Void) {
+        guard sharePicker == nil, let contentView else { return }
+        let picker = NSSharingServicePicker(items: [url])
+        picker.delegate = self
+        sharePicker = picker
+        onShareFinish = onFinish
+        shareFocusRestoration = ApplicationFocusRestoration.capture()
+        SnapApplicationActivation.activateForTransientUI(ignoringOtherApps: true)
+        let existingWindows = Set(NSApp.windows.map(ObjectIdentifier.init))
+        picker.show(relativeTo: contentView.bounds, of: contentView, preferredEdge: .maxY)
+        // Above the previews, as the rename popover is.
+        for window in NSApp.windows
+        where !existingWindows.contains(ObjectIdentifier(window)) && window.level < level {
+            window.level = level
+        }
+    }
+
+    func sharingServicePicker(
+        _ sharingServicePicker: NSSharingServicePicker,
+        delegateFor sharingService: NSSharingService
+    ) -> (any NSSharingServiceDelegate)? {
+        self
+    }
+
+    func sharingServicePicker(
+        _ sharingServicePicker: NSSharingServicePicker,
+        didChoose service: NSSharingService?
+    ) {
+        if service == nil { finishShare() }
+    }
+
+    func sharingService(_ sharingService: NSSharingService, didShareItems items: [Any]) {
+        finishShare()
+    }
+
+    func sharingService(
+        _ sharingService: NSSharingService,
+        didFailToShareItems items: [Any],
+        error: any Error
+    ) {
+        finishShare()
+    }
+
+    private func finishShare() {
+        guard sharePicker != nil else { return }
+        sharePicker = nil
+        shareFocusRestoration?.restore()
+        shareFocusRestoration = nil
+        let onFinish = onShareFinish
+        onShareFinish = nil
+        onFinish?()
+    }
+
     func showRenameError(_ message: String, highlightExtension: Bool) {
         renameView?.showError(message, highlightExtension: highlightExtension)
     }
@@ -3662,6 +3760,7 @@ private final class ScreenshotThumbnailClickView: NSView, NSMenuDelegate, NSDrag
     private let onDownload: () -> Void
     private let onMiddleClick: (Bool) -> Void
     private let onOpenInPreview: () -> Void
+    private let onShare: () -> Void
     private let onQuickLook: () -> Void
     private let onClose: () -> Void
     private let isPinned: () -> Bool
@@ -3690,6 +3789,7 @@ private final class ScreenshotThumbnailClickView: NSView, NSMenuDelegate, NSDrag
         onDownload: @escaping () -> Void,
         onMiddleClick: @escaping (Bool) -> Void,
         onOpenInPreview: @escaping () -> Void,
+        onShare: @escaping () -> Void,
         onQuickLook: @escaping () -> Void,
         onClose: @escaping () -> Void,
         isPinned: @escaping () -> Bool,
@@ -3709,6 +3809,7 @@ private final class ScreenshotThumbnailClickView: NSView, NSMenuDelegate, NSDrag
         self.onDownload = onDownload
         self.onMiddleClick = onMiddleClick
         self.onOpenInPreview = onOpenInPreview
+        self.onShare = onShare
         self.onQuickLook = onQuickLook
         self.onClose = onClose
         self.isPinned = isPinned
@@ -4020,6 +4121,14 @@ private final class ScreenshotThumbnailClickView: NSView, NSMenuDelegate, NSDrag
         openInPreviewItem.target = self
         menu.addItem(openInPreviewItem)
 
+        let shareItem = NSMenuItem(
+            title: "Share…",
+            action: #selector(shareFromMenu(_:)),
+            keyEquivalent: ""
+        )
+        shareItem.target = self
+        menu.addItem(shareItem)
+
         if let recordingConversionMenu {
             let formats = recordingConversionMenu.availableFormats()
             if !formats.isEmpty {
@@ -4111,6 +4220,12 @@ private final class ScreenshotThumbnailClickView: NSView, NSMenuDelegate, NSDrag
 
     @objc private func openInPreviewFromMenu(_ sender: NSMenuItem) {
         onOpenInPreview()
+    }
+
+    @objc private func shareFromMenu(_ sender: NSMenuItem) {
+        // After the context menu has fully closed, so its close doesn't
+        // release the preview's hold while the share picker is up.
+        DispatchQueue.main.async { [weak self] in self?.onShare() }
     }
 
     @objc private func convertRecordingFromMenu(_ sender: NSMenuItem) {
