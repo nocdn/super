@@ -332,13 +332,17 @@ final class AgentQuotaUsageController: NSObject, ObservableObject, NSPopoverDele
         refresh(reason: "popover")
 
         let host = NSHostingController(rootView: AgentQuotaUsageView(controller: self))
-        host.sizingOptions = .preferredContentSize
+        // Sized by hand. Letting SwiftUI animate the popover window to a new
+        // height (an error line appearing mid-refresh) overflowed the stack
+        // inside the popover's glass rendering and crashed Super.
+        host.sizingOptions = []
 
         let popover = NSPopover()
         popover.behavior = .transient
         popover.animates = true
         popover.delegate = self
         popover.contentViewController = host
+        popover.contentSize = NSSize(width: AgentQuotaUsageView.width, height: max(host.view.fittingSize.height, 1))
         self.popover = popover
 
         let frontmost = NSWorkspace.shared.frontmostApplication
@@ -375,6 +379,20 @@ final class AgentQuotaUsageController: NSObject, ObservableObject, NSPopoverDele
         if let keyMonitor {
             NSEvent.removeMonitor(keyMonitor)
             self.keyMonitor = nil
+        }
+    }
+
+    /// Follows the content's height outside SwiftUI's update pass and without
+    /// animating the popover window.
+    fileprivate func popoverContentHeightChanged(_ height: CGFloat) {
+        guard height.isFinite, height > 0 else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let popover = self?.popover, popover.isShown else { return }
+            let size = NSSize(width: AgentQuotaUsageView.width, height: height.rounded(.up))
+            guard popover.contentSize != size else { return }
+            popover.animates = false
+            popover.contentSize = size
+            popover.animates = true
         }
     }
 
@@ -445,6 +463,11 @@ private struct AgentQuotaUsageView: View {
         }
         .padding(Self.padding)
         .frame(width: Self.width)
+        .fixedSize(horizontal: false, vertical: true)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+            controller.popoverContentHeightChanged(height)
+        }
+        .frame(maxHeight: .infinity, alignment: .top)
     }
 
     private func updatedText(now: Date) -> String {
