@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import Combine
 import SwiftUI
 
@@ -26,7 +27,9 @@ final class AgentQuotaUsageController: NSObject, ObservableObject, NSPopoverDele
     @Published private(set) var lastUpdated: Date?
 
     private static let refreshInterval: TimeInterval = 2 * 60
-    private static let symbolName = "gauge.with.dots.needle.33percent"
+    /// Tabler's gauge, a template vector in Assets.xcassets.
+    private static let iconName = "AgentQuotaMenuBarIcon"
+    private static let iconSize = NSSize(width: 17, height: 17)
     /// Used when a 429 does not say how long to wait.
     private static let defaultRateLimitBackoff: TimeInterval = 60
 
@@ -39,7 +42,9 @@ final class AgentQuotaUsageController: NSObject, ObservableObject, NSPopoverDele
     private var wakeObserver: NSObjectProtocol?
     private var rateLimitRetryTimer: Timer?
     private var queuedRefreshTimer: Timer?
-    private var keyMonitor: Any?
+    private var outsideClickMonitor: Any?
+    private var appSwitchObserver: NSObjectProtocol?
+    private let popoverKeys = AgentQuotaPopoverKeys()
     private var refreshIsVisible = false
     private var refreshStartedAt: Date?
     private var lastRefreshDuration: TimeInterval = 0.6
@@ -47,6 +52,12 @@ final class AgentQuotaUsageController: NSObject, ObservableObject, NSPopoverDele
 
     private override init() {
         super.init()
+        popoverKeys.onKey = { [weak self] key in
+            switch key {
+            case .escape: self?.popover?.performClose(nil)
+            case .refresh: self?.refreshFromButton()
+            }
+        }
     }
 
     func setEnabled(_ enabled: Bool) {
@@ -278,15 +289,17 @@ final class AgentQuotaUsageController: NSObject, ObservableObject, NSPopoverDele
 
     private func installStatusItem() {
         guard statusItem == nil else { return }
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        // A touch narrower than a square item so the gauge sits snugly.
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusBar.system.thickness - 2)
         guard let button = item.button else {
             NSStatusBar.system.removeStatusItem(item)
             SuperLog.error("agent quota status item has no button")
             return
         }
-        let image = NSImage(systemSymbolName: Self.symbolName, accessibilityDescription: "Agent Quota Usage")?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 15, weight: .medium))
+        let image = NSImage(named: Self.iconName)?.copy() as? NSImage
+        image?.size = Self.iconSize
         image?.isTemplate = true
+        image?.accessibilityDescription = "Agent Quota Usage"
         button.image = image
         // Shares the feature-item identifier so Super's own popovers keep
         // anchoring to the main menu bar icon.
@@ -345,41 +358,52 @@ final class AgentQuotaUsageController: NSObject, ObservableObject, NSPopoverDele
         popover.contentSize = NSSize(width: AgentQuotaUsageView.width, height: max(host.view.fittingSize.height, 1))
         self.popover = popover
 
+        // Super stays in the background so the app being worked in keeps
+        // focus. Clicking inside the popover still activates Super, and
+        // closing it hands focus back.
         let frontmost = NSWorkspace.shared.frontmostApplication
         previousApplication = frontmost == NSRunningApplication.current ? nil : frontmost
-        // Super is a menu-bar accessory; activate it so Escape and outside
-        // clicks close the popover when it was opened from the shortcut.
-        NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        popover.contentViewController?.view.window?.makeKey()
         button.highlight(true)
-        installKeyMonitor()
+        installDismissalHandlers()
     }
 
-    /// R (or ⌘R) while the popover is open presses the refresh button.
-    private func installKeyMonitor() {
-        removeKeyMonitor()
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self,
-                  let popoverWindow = self.popover?.contentViewController?.view.window,
-                  event.window === popoverWindow,
-                  event.charactersIgnoringModifiers?.lowercased() == "r" else {
-                return event
+    /// While Super is in the background the popover never sees outside
+    /// clicks or keys, so watch for them and hold Escape and R as hotkeys.
+    private func installDismissalHandlers() {
+        removeDismissalHandlers()
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.popover?.performClose(nil)
             }
-            let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
-            guard modifiers.isEmpty || modifiers == .command else { return event }
-            if !event.isARepeat {
-                self.refreshFromButton()
-            }
-            return nil
         }
+        appSwitchObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            MainActor.assumeIsolated {
+                guard let self, let app, app != NSRunningApplication.current,
+                      app != self.previousApplication else { return }
+                self.popover?.performClose(nil)
+            }
+        }
+        popoverKeys.register()
     }
 
-    private func removeKeyMonitor() {
-        if let keyMonitor {
-            NSEvent.removeMonitor(keyMonitor)
-            self.keyMonitor = nil
+    private func removeDismissalHandlers() {
+        if let outsideClickMonitor {
+            NSEvent.removeMonitor(outsideClickMonitor)
+            self.outsideClickMonitor = nil
         }
+        if let appSwitchObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(appSwitchObserver)
+            self.appSwitchObserver = nil
+        }
+        popoverKeys.unregister()
     }
 
     /// Follows the content's height outside SwiftUI's update pass and without
@@ -400,9 +424,9 @@ final class AgentQuotaUsageController: NSObject, ObservableObject, NSPopoverDele
         guard popover === notification.object as? NSPopover else { return }
         popover = nil
         statusItem?.button?.highlight(false)
-        removeKeyMonitor()
-        // Hand focus back to whatever the user was in, unless they already
-        // clicked into another app to dismiss the popover.
+        removeDismissalHandlers()
+        // A click inside the popover activates Super; hand focus back to
+        // whatever the user was in, unless they already moved to another app.
         if NSApp.isActive, let previousApplication, !previousApplication.isTerminated {
             NSApp.yieldActivation(to: previousApplication)
             previousApplication.activate()
@@ -692,4 +716,101 @@ private struct AgentQuotaWindowRow: View {
         let day = date.formatted(.dateTime.weekday(.wide).day().month(.abbreviated))
         return "Resets \(day) at \(time)"
     }
+}
+
+// MARK: - Popover keys
+
+/// Escape and R (or ⌘R) as Carbon hotkeys while the popover is open, so they
+/// reach it without Super taking focus from the app being worked in.
+private final class AgentQuotaPopoverKeys {
+    enum Key: UInt32 {
+        case escape = 1
+        case refresh = 2
+    }
+
+    var onKey: ((Key) -> Void)?
+
+    private static let signature: OSType = "SQPK".utf8.reduce(0) { ($0 << 8) + OSType($1) }
+    private var eventHandler: EventHandlerRef?
+    private var hotKeys: [EventHotKeyRef] = []
+
+    func register() {
+        guard hotKeys.isEmpty else { return }
+        installEventHandlerIfNeeded()
+        let bindings: [(Key, Int, Int)] = [
+            (.escape, kVK_Escape, 0),
+            (.refresh, kVK_ANSI_R, 0),
+            (.refresh, kVK_ANSI_R, cmdKey),
+        ]
+        for (key, keyCode, modifiers) in bindings {
+            var hotKey: EventHotKeyRef?
+            let status = RegisterEventHotKey(
+                UInt32(keyCode),
+                UInt32(modifiers),
+                EventHotKeyID(signature: Self.signature, id: key.rawValue),
+                GetApplicationEventTarget(),
+                OptionBits(kEventHotKeyNoOptions),
+                &hotKey
+            )
+            if status == noErr, let hotKey {
+                hotKeys.append(hotKey)
+            } else {
+                SuperLog.warning("agent quota popover key unavailable; key=\(key); status=\(status)")
+            }
+        }
+    }
+
+    func unregister() {
+        for hotKey in hotKeys {
+            UnregisterEventHotKey(hotKey)
+        }
+        hotKeys.removeAll()
+    }
+
+    fileprivate func handle(_ event: EventRef?) -> OSStatus {
+        var hotKeyID = EventHotKeyID()
+        guard let event,
+              GetEventParameter(
+                  event,
+                  EventParamName(kEventParamDirectObject),
+                  EventParamType(typeEventHotKeyID),
+                  nil,
+                  MemoryLayout<EventHotKeyID>.size,
+                  nil,
+                  &hotKeyID
+              ) == noErr,
+              hotKeyID.signature == Self.signature,
+              let key = Key(rawValue: hotKeyID.id)
+        else {
+            return OSStatus(eventNotHandledErr)
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.onKey?(key)
+        }
+        return noErr
+    }
+
+    private func installEventHandlerIfNeeded() {
+        guard eventHandler == nil else { return }
+        var eventType = EventTypeSpec(
+            eventClass: OSType(kEventClassKeyboard),
+            eventKind: UInt32(kEventHotKeyPressed)
+        )
+        let status = InstallEventHandler(
+            GetApplicationEventTarget(),
+            agentQuotaPopoverKeyHandler,
+            1,
+            &eventType,
+            Unmanaged.passUnretained(self).toOpaque(),
+            &eventHandler
+        )
+        if status != noErr {
+            SuperLog.error("could not install agent quota popover key handler; status=\(status)")
+        }
+    }
+}
+
+private let agentQuotaPopoverKeyHandler: EventHandlerUPP = { _, event, userData in
+    guard let userData else { return OSStatus(eventNotHandledErr) }
+    return Unmanaged<AgentQuotaPopoverKeys>.fromOpaque(userData).takeUnretainedValue().handle(event)
 }
