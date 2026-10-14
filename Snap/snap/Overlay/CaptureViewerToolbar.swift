@@ -756,6 +756,11 @@ final class CaptureViewerToolbarView: NSView {
     private let toolPopover = CaptureViewerToolTip()
     private var optionsPopover: NSPopover?
     private var optionsTool: CaptureViewerTool?
+    /// Watches drags on the canvas while options are open: drawing on into
+    /// the popover's patch fades it out of the way until the mouse comes up.
+    private var optionsDragMonitor: Any?
+    private var isDraggingOnCanvas = false
+    private var optionsHiddenForDrag = false
 
     /// Called whenever the user picks or clears a tool, and again when a tool
     /// with options is picked while already selected, to reopen them.
@@ -981,11 +986,71 @@ final class CaptureViewerToolbarView: NSView {
         popover.show(relativeTo: frame, of: self, preferredEdge: .minY)
         optionsPopover = popover
         optionsTool = tool
+        watchCanvasDrags()
     }
 
     func closeOptions() {
+        stopWatchingCanvasDrags()
         optionsPopover?.close()
         optionsPopover = nil
+    }
+
+    private var optionsWindow: NSWindow? {
+        optionsPopover?.isShown == true ? optionsPopover?.contentViewController?.view.window : nil
+    }
+
+    private func watchCanvasDrags() {
+        guard optionsDragMonitor == nil else { return }
+        optionsDragMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
+        ) { [weak self] event in
+            MainActor.assumeIsolated { self?.followCanvasDrag(event) }
+            return event
+        }
+    }
+
+    private func stopWatchingCanvasDrags() {
+        if let optionsDragMonitor {
+            NSEvent.removeMonitor(optionsDragMonitor)
+        }
+        optionsDragMonitor = nil
+        isDraggingOnCanvas = false
+        if optionsHiddenForDrag {
+            setOptionsHiddenForDrag(false)
+        }
+    }
+
+    /// A drag that began in the viewer (not in the popover, whose own
+    /// sliders and tiles drag as usual) hides the popover once it reaches
+    /// it, and brings it back when the mouse comes up, to change again.
+    private func followCanvasDrag(_ event: NSEvent) {
+        guard let optionsWindow else { return }
+        switch event.type {
+        case .leftMouseDown:
+            isDraggingOnCanvas = event.window === window
+        case .leftMouseDragged:
+            guard isDraggingOnCanvas, !optionsHiddenForDrag,
+                  optionsWindow.frame.insetBy(dx: -8, dy: -8).contains(NSEvent.mouseLocation) else { return }
+            setOptionsHiddenForDrag(true)
+        case .leftMouseUp:
+            isDraggingOnCanvas = false
+            if optionsHiddenForDrag {
+                setOptionsHiddenForDrag(false)
+            }
+        default:
+            break
+        }
+    }
+
+    private func setOptionsHiddenForDrag(_ hidden: Bool) {
+        optionsHiddenForDrag = hidden
+        guard let optionsWindow = optionsPopover?.contentViewController?.view.window else { return }
+        optionsWindow.ignoresMouseEvents = hidden
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : (hidden ? 0.12 : 0.16)
+            context.timingFunction = CAMediaTimingFunction(name: hidden ? .easeIn : .easeOut)
+            optionsWindow.animator().alphaValue = hidden ? 0 : 1
+        }
     }
 
 
@@ -995,6 +1060,7 @@ final class CaptureViewerToolbarView: NSView {
     /// happen before the window animates to a new size.
     func dismissPopoversImmediately() {
         toolPopover.dismiss(animated: false)
+        stopWatchingCanvasDrags()
         if let optionsPopover {
             optionsPopover.animates = false
             optionsPopover.close()
