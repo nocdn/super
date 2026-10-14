@@ -145,28 +145,48 @@ final class FullScreenRecordingService: ObservableObject {
         recordedScreenFrame = nil
         preferredScreen = nil
 
-        var conversionToken: GIFConversionPreviewToken?
+        let previewPlacement = AppSettings.shared.recordingPreviewPlacement
+        let convertsToGIF = (outputFormat ?? RegionRecorder.shared.currentRecordingFormat) == .gif
+        let pendingPreview = RegionRecorder.shared.endTakingFrames()
+        var conversionToken: RecordingPreviewToken?
+        // Off to the corner at once, from the first frame; the file is
+        // finished (and delivered) behind it.
+        if previewPlacement != .disabled, let sourceFrame, let pendingPreview {
+            conversionToken = ScreenshotPreviewController.shared.presentPendingRecording(
+                pendingPreview.image,
+                duration: pendingPreview.duration,
+                from: sourceFrame,
+                on: screen,
+                placement: previewPlacement,
+                convertsToGIF: convertsToGIF
+            )
+        }
         do {
-            let previewPlacement = AppSettings.shared.recordingPreviewPlacement
             let outcome = try await RecordingDeliveryService.finish(
                 operationID: operationID,
                 destination: destination,
                 generatePreview: previewPlacement != .disabled,
                 outputFormat: outputFormat
             ) { preview, lease in
+                if let conversionToken {
+                    ScreenshotPreviewController.shared.attachRecordingPlayback(conversionToken, lease: lease)
+                    return
+                }
                 guard let sourceFrame else {
                     lease.markPreviewDismissed()
                     return
                 }
-                conversionToken = ScreenshotPreviewController.shared.presentConvertingGIF(
+                conversionToken = ScreenshotPreviewController.shared.presentPendingRecording(
                     preview.image,
-                    playbackLease: lease,
                     duration: preview.duration,
                     from: sourceFrame,
                     on: screen,
-                    placement: previewPlacement
+                    placement: previewPlacement,
+                    convertsToGIF: true
                 )
-                if conversionToken == nil {
+                if let conversionToken {
+                    ScreenshotPreviewController.shared.attachRecordingPlayback(conversionToken, lease: lease)
+                } else {
                     lease.markPreviewDismissed()
                 }
             }
@@ -188,7 +208,7 @@ final class FullScreenRecordingService: ObservableObject {
                 if outcome.didCopyToClipboard {
                     ScreenshotPreviewController.shared.markPreviewAsPasteDismissable(conversionToken)
                 }
-                _ = ScreenshotPreviewController.shared.completeGIFConversion(
+                _ = ScreenshotPreviewController.shared.completeRecordingPreview(
                     conversionToken,
                     finalURL: outcome.url,
                     showsSaveButton: !outcome.didSave
@@ -218,19 +238,17 @@ final class FullScreenRecordingService: ObservableObject {
         } catch {
             if let conversionToken {
                 if let deliveryError = error as? RecordingDeliveryService.DeliveryError {
-                    _ = ScreenshotPreviewController.shared.completeGIFConversion(
+                    _ = ScreenshotPreviewController.shared.completeRecordingPreview(
                         conversionToken,
                         finalURL: deliveryError.recoverableURL,
                         showsSaveButton: deliveryError.showsSaveButton
                     )
                     state.showToast(deliveryError.localizedDescription)
-                    SnapLog.error(.capture, "GIF delivery failed: \(error.localizedDescription)")
+                    SnapLog.error(.capture, "recording delivery failed: \(error.localizedDescription)")
                     return
                 }
-                ScreenshotPreviewController.shared.failGIFConversion(conversionToken)
-                state.showToast("Couldn't convert recording to GIF")
-                SnapLog.error(.capture, "GIF conversion failed: \(error.localizedDescription)")
-                return
+                // It flew before the file was finished; it goes with it.
+                ScreenshotPreviewController.shared.failRecordingPreview(conversionToken)
             }
             let settings = AppSettings.shared
             if destination == .automatic,

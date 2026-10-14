@@ -127,6 +127,12 @@ final class SelectionActionBarController {
                     key.start(with: options)
                     return
                 }
+                // Stopping a recording: its preview takes the bar along, on
+                // its own flight from the same moment.
+                if key.recordsArea, MeasurementSession.shared.isSelectionRecordingActive {
+                    key.start(with: options)
+                    return
+                }
                 // A key that ends the selection takes the bar with it at once,
                 // along the way its capture will fly, and only then starts
                 // (finishing a recording can keep Snap busy a moment).
@@ -136,6 +142,9 @@ final class SelectionActionBarController {
             onClose: {
                 SelectionActionBarController.shared.dismissForAction()
                 MeasurementSession.shared.handleEscape()
+            },
+            onExpand: {
+                SelectionActionBarController.shared.expand()
             }
         )
         self.barView = barView
@@ -149,12 +158,19 @@ final class SelectionActionBarController {
         if barView.isRecording, !MeasurementSession.shared.isSelectionRecordingActive {
             barView.setRecording(false, animated: true)
         }
-        let target = Self.frame(for: panel.frame.size, below: selection)
         if isShown {
-            panel.move(to: target)
+            panel.move(to: Self.frame(for: panel.frame.size, below: selection))
             return
         }
         isShown = true
+        // A small area gets the few keys that matter most, to open out from;
+        // one drawn to record (⌘⇧8) is recording at once, with nothing to
+        // open out to until it's done.
+        barView.setCompact(
+            selection.width < barView.fullBarWidth,
+            expandable: AppState.shared.selectionVisualStyle != .recording
+        )
+        let target = Self.frame(for: barView.frame.size, below: selection)
         // Coming down into place.
         panel.present(at: target, entranceOffset: CaptureToolbarPanel.entranceTravel)
         // Kept out of the selection's own captures, should it overlap.
@@ -186,6 +202,34 @@ final class SelectionActionBarController {
         dismiss(following: (selection, destination))
     }
 
+    /// A recording has stopped and its preview is flying from `source` to
+    /// `destination`, setting off at `beginTime` (media time): the bar goes
+    /// with it, on the same curve from the same moment.
+    func dismiss(flyingFrom source: CGRect, to destination: CGRect, beginningAt beginTime: CFTimeInterval) {
+        isDismissedForAction = true
+        dismiss(following: (source, destination), beginTime: beginTime)
+    }
+
+    /// The compact bar's Show All: the window widens to the whole bar's
+    /// place under the selection at once (unseen, as only the bar is drawn),
+    /// then the bar springs out within it.
+    func expand() {
+        guard isShown, let panel, let barView, barView.isCompact,
+              let selection = MeasurementSession.shared.committedSelectionRect else { return }
+        let shown = panel.frame
+        let size = barView.size(compact: false)
+        let target = Self.frame(for: size, below: selection)
+        panel.disableScreenUpdatesUntilFlush()
+        panel.setFrame(target, display: false)
+        barView.frame = CGRect(origin: .zero, size: size)
+        barView.expand(shiftingBy: CGVector(dx: shown.minX - target.minX, dy: shown.minY - target.minY))
+        panel.displayIfNeeded()
+        // The window's shadow follows the bar once it has settled.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak panel] in
+            panel?.invalidateShadow()
+        }
+    }
+
     /// The pressed key didn't end the selection after all.
     func reappear() {
         isDismissedForAction = false
@@ -201,10 +245,15 @@ final class SelectionActionBarController {
         barView?.setRecording(true, animated: true)
     }
 
-    private func dismiss(following flight: (from: CGRect, to: CGRect)? = nil) {
+    private func dismiss(
+        following flight: (from: CGRect, to: CGRect)? = nil,
+        beginTime: CFTimeInterval? = nil
+    ) {
         guard isShown, let panel else { return }
         isShown = false
-        panel.dismiss(following: flight) { [weak self] in
+        // Without a flight it's going with the selection (×, Escape), so it
+        // fades as the selection does.
+        panel.dismiss(following: flight, beginTime: beginTime, fadesWithSelection: flight == nil) { [weak self] in
             // Ready for the next selection.
             self?.barView?.setRecording(false, animated: false)
         }
@@ -326,21 +375,31 @@ private final class CaptureToolbarPanel: NSPanel {
     /// Fades out, drawn by Core Animation so it goes at once even while
     /// Snap is busy (finishing a recording). With a `flight` (a selection
     /// flying to a corner preview) it travels and shrinks with it, on the
-    /// same curve, gone long before it lands.
-    func dismiss(following flight: (from: CGRect, to: CGRect)? = nil, completion: (() -> Void)?) {
+    /// same curve, gone long before it lands. With a `beginTime` (media
+    /// time, shared with what it follows) it holds still until then.
+    /// `fadesWithSelection`: as the selection's own chrome fades (×, Escape),
+    /// at its rate and on its curve.
+    func dismiss(
+        following flight: (from: CGRect, to: CGRect)? = nil,
+        beginTime: CFTimeInterval? = nil,
+        fadesWithSelection: Bool = false,
+        completion: (() -> Void)?
+    ) {
         barView.dismissPopovers()
         guard let layer = barView.layer, isVisible else {
             orderOut(nil)
             completion?()
             return
         }
+        // The window's shadow is drawn from the bar as it last settled and
+        // wouldn't fade with it, lingering after the bar has gone.
+        hasShadow = false
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         var travel = CATransform3DIdentity
         var travelDuration: CFTimeInterval = 0
         if let flight, !reduceMotion, let screen = screen ?? NSScreen.main {
             // The whole screen, so the bar can travel within the window.
             let shown = frame
-            hasShadow = false
             setFrame(screen.frame, display: false)
             barView.setFrameOrigin(CGPoint(x: shown.minX - screen.frame.minX, y: shown.minY - screen.frame.minY))
             displayIfNeeded()
@@ -375,9 +434,21 @@ private final class CaptureToolbarPanel: NSPanel {
         let fade = CABasicAnimation(keyPath: #keyPath(CALayer.opacity))
         fade.fromValue = layer.presentation()?.opacity ?? 1
         fade.toValue = 0
-        fade.duration = Self.exitFade
-        fade.timingFunction = CAMediaTimingFunction(name: .easeIn)
-        layer.opacity = 0
+        if fadesWithSelection {
+            fade.duration = MotionSpec.chromeFade
+            fade.timingFunction = DisplayAnimationCurve.easeOut.mediaTimingFunction()
+        } else {
+            fade.duration = Self.exitFade
+            fade.timingFunction = CAMediaTimingFunction(name: .easeIn)
+        }
+        if let beginTime {
+            fade.beginTime = layer.convertTime(beginTime, from: nil)
+            fade.fillMode = .backwards
+        }
+        // Through the view, not just its layer: AppKit puts the layer back to
+        // the view's alpha when it next updates it (a closing tooltip will),
+        // which would flash the bar back in mid-fade.
+        barView.alphaValue = 0
         layer.add(fade, forKey: "bar-exit-fade")
         if travelDuration > 0 {
             let move = CABasicAnimation(keyPath: #keyPath(CALayer.transform))
@@ -386,8 +457,11 @@ private final class CaptureToolbarPanel: NSPanel {
             // As far as it gets while it's still to be seen.
             move.duration = travelDuration
             move.timingFunction = ScreenshotFeedbackStyle.animationTimingFunction()
-            move.fillMode = .forwards
+            move.fillMode = beginTime == nil ? .forwards : .both
             move.isRemovedOnCompletion = false
+            if let beginTime {
+                move.beginTime = layer.convertTime(beginTime, from: nil)
+            }
             layer.add(move, forKey: "bar-exit-flight")
         }
         CATransaction.commit()
@@ -402,7 +476,7 @@ private final class CaptureToolbarPanel: NSPanel {
         CATransaction.setDisableActions(true)
         layer.removeAnimation(forKey: "bar-exit-flight")
         layer.removeAnimation(forKey: "bar-exit-fade")
-        layer.opacity = 1
+        barView.alphaValue = 1
         CATransaction.commit()
         barView.setFrameOrigin(.zero)
         setContentSize(barView.frame.size)
@@ -443,6 +517,10 @@ private struct CaptureToolbarKey {
     /// Where what it makes now lands, flying from the selection to a corner
     /// preview (the bar goes along); `nil` when nothing flies.
     let flightPlacement: () -> PreviewPlacement?
+    /// One of the few keys a compact bar (under a small area) keeps.
+    let inCompactBar: Bool
+    /// Stays on while the area records (the rest step back).
+    let worksWhileRecording: Bool
     let run: () async -> Void
 
     init(
@@ -454,9 +532,13 @@ private struct CaptureToolbarKey {
         endsSelection: @escaping () -> Bool = { false },
         recordsArea: Bool = false,
         flightPlacement: @escaping () -> PreviewPlacement? = { nil },
+        inCompactBar: Bool = false,
+        worksWhileRecording: Bool = false,
         run: @escaping () async -> Void
     ) {
         self.flightPlacement = flightPlacement
+        self.inCompactBar = inCompactBar
+        self.worksWhileRecording = worksWhileRecording
         self.title = title
         self.symbol = symbol
         self.shortcut = { shortcut.flatMap { AppSettings.shared.shortcut(for: $0)?.displayString } ?? shortcutText }
@@ -482,6 +564,8 @@ private enum CaptureToolbarSlot {
     case key(CaptureToolbarKey)
     /// The saved settings for a group's keys.
     case settings(CaptureToolbarOptionsKind)
+    /// On a compact bar: opens it out into the whole bar.
+    case expand
     case close
 }
 
@@ -507,9 +591,16 @@ private final class CaptureToolbarView: NSView {
     private let popoverEdge: NSRectEdge
     private let performKey: (Key, CaptureOptions?) -> Void
     private let onClose: () -> Void
+    private let onExpand: (() -> Void)?
     private var tiles: [(tile: CaptureViewerOptionTile, key: Key?)] = []
     /// The tiles in their groups, for laying out.
     private var tileGroups: [[CaptureViewerOptionTile]] = []
+    /// Only the few keys that matter most (and ×), for a small area; it
+    /// opens out into the whole bar.
+    private(set) var isCompact = false
+    private var isExpandable = true
+    private var fullBarOnlyTiles: Set<ObjectIdentifier> = []
+    private var compactBarOnlyTiles: Set<ObjectIdentifier> = []
     /// The bar itself, drawn as a layer so it can spring wider with a key.
     private let backgroundLayer = CALayer()
     /// The key that records the area, and what it shows (an icon, or the
@@ -540,12 +631,14 @@ private final class CaptureToolbarView: NSView {
         groups: [[CaptureToolbarSlot]],
         popoverEdge: NSRectEdge,
         perform: @escaping (CaptureToolbarKey, CaptureOptions?) -> Void,
-        onClose: @escaping () -> Void
+        onClose: @escaping () -> Void,
+        onExpand: (() -> Void)? = nil
     ) {
         self.groups = groups
         self.popoverEdge = popoverEdge
         self.performKey = perform
         self.onClose = onClose
+        self.onExpand = onExpand
         super.init(frame: .zero)
         hint.preferredEdge = popoverEdge
         // A bar's popovers draw as active whether or not it has the keys.
@@ -617,12 +710,26 @@ private final class CaptureToolbarView: NSView {
                     symbol: "doc.on.doc",
                     shortcutText: "⌘C",
                     options: .areaPicture,
-                    endsSelection: { true },
-                    flightPlacement: { AppSettings.shared.picturePreviewPlacement }
+                    // While the area records, a picture of it now: the
+                    // recording, the selection and its bar carry on.
+                    endsSelection: { !session.isSelectionRecordingActive },
+                    flightPlacement: { AppSettings.shared.picturePreviewPlacement },
+                    inCompactBar: true,
+                    worksWhileRecording: true
                 ) {
-                    await session.captureSelectionToClipboard()
+                    if session.isSelectionRecordingActive {
+                        await session.copySelectionPictureWhileRecording()
+                    } else {
+                        await session.captureSelectionToClipboard()
+                    }
                 }),
-                .key(Key(title: "Save Screenshot", symbol: "square.and.arrow.down", shortcutText: "⌘S", options: .areaPicture, endsSelection: { true }) {
+                .key(Key(
+                    title: "Save Screenshot",
+                    symbol: "square.and.arrow.down",
+                    shortcutText: "⌘S",
+                    options: .areaPicture,
+                    endsSelection: { true }
+                ) {
                     await session.captureCurrent(style: .cleanAsset)
                 }),
                 .key(Key(title: "Save with Measurements", symbol: "ruler", shortcutText: "⇧⌘S", options: .areaPicture, endsSelection: { true }) {
@@ -638,7 +745,8 @@ private final class CaptureToolbarView: NSView {
                     options: .recording,
                     endsSelection: { session.isSelectionRecordingActive },
                     recordsArea: true,
-                    flightPlacement: { session.isSelectionRecordingActive ? AppSettings.shared.recordingPreviewPlacement : nil }
+                    flightPlacement: { session.isSelectionRecordingActive ? AppSettings.shared.recordingPreviewPlacement : nil },
+                    inCompactBar: true
                 ) {
                     if session.isSelectionRecordingActive {
                         await session.stopSelectionRecording()
@@ -666,7 +774,7 @@ private final class CaptureToolbarView: NSView {
                     CursorStatusPillPresenter.shared.show(text: "Copied \(size)")
                 }),
             ],
-            [.close],
+            [.expand, .close],
         ]
     }
 
@@ -688,6 +796,7 @@ private final class CaptureToolbarView: NSView {
                 switch slot {
                 case .key(let key):
                     tile = Self.makeTile(key.title, symbol: key.symbol, radii: (leading, trailing))
+                    if !key.inCompactBar { fullBarOnlyTiles.insert(ObjectIdentifier(tile)) }
                     tile.onPress = { [weak self] in self?.perform(key, with: nil) }
                     if key.options != nil {
                         tile.onSecondaryPress = { [weak self, weak tile] in
@@ -698,7 +807,12 @@ private final class CaptureToolbarView: NSView {
                     if key.recordsArea {
                         // Live, so it can turn into the stop key and timer.
                         let model = recordLabel
-                        tile.setLabel(model) { CaptureToolbarRecordLabel(model: model, symbol: key.symbol) }
+                        tile.setLabels(model) {
+                            Image(systemName: key.symbol)
+                                .font(.system(size: 14, weight: .medium))
+                        } alternate: {
+                            CaptureToolbarRecordLabel(model: model)
+                        }
                         recordTile = tile
                     }
                     tiles.append((tile, key))
@@ -712,6 +826,15 @@ private final class CaptureToolbarView: NSView {
                     // A right-click opens them too, as on the other keys.
                     tile.onSecondaryPress = tile.onPress
                     settingsTiles.append((tile, kind))
+                    fullBarOnlyTiles.insert(ObjectIdentifier(tile))
+                    tiles.append((tile, nil))
+                case .expand:
+                    tile = Self.makeTile("Show All", symbol: "ellipsis", radii: (leading, trailing))
+                    tile.onPress = { [weak self] in
+                        self?.hint.dismiss()
+                        self?.onExpand?()
+                    }
+                    compactBarOnlyTiles.insert(ObjectIdentifier(tile))
                     tiles.append((tile, nil))
                 case .close:
                     tile = Self.makeTile("Close", symbol: "xmark", radii: (leading, trailing))
@@ -729,41 +852,206 @@ private final class CaptureToolbarView: NSView {
             }
             tileGroups.append(groupTiles)
         }
-        // Room for the record key to grow into, so the window never resizes
-        // mid-spring; the bar is drawn centred within it.
-        let room = recordTile == nil ? 0 : Self.recordingKeyWidth - Self.keyWidth
-        frame = CGRect(x: 0, y: 0, width: contentWidth + room, height: Self.height)
-        layoutKeys(springs: false)
+        setCompact(false)
     }
 
     private func keyWidth(_ tile: CaptureViewerOptionTile) -> CGFloat {
         tile === recordTile && isRecording ? Self.recordingKeyWidth : Self.keyWidth
     }
 
+    private func isInBar(_ tile: CaptureViewerOptionTile, compact: Bool) -> Bool {
+        if compact, !isExpandable, compactBarOnlyTiles.contains(ObjectIdentifier(tile)) { return false }
+        return !(compact ? fullBarOnlyTiles : compactBarOnlyTiles).contains(ObjectIdentifier(tile))
+    }
+
+    /// The groups with their keys in the bar as it is (compact or whole);
+    /// a group left with none goes, its line with it.
+    private func barGroups(compact: Bool) -> [[CaptureViewerOptionTile]] {
+        tileGroups.map { $0.filter { isInBar($0, compact: compact) } }.filter { !$0.isEmpty }
+    }
+
+    private var visibleGroups: [[CaptureViewerOptionTile]] { barGroups(compact: isCompact) }
+
+    private func contentWidth(compact: Bool) -> CGFloat {
+        let groups = barGroups(compact: compact)
+        let keys = groups.joined().reduce(0) { $0 + keyWidth($1) }
+        let gaps = groups.reduce(0) { $0 + CGFloat(max(0, $1.count - 1)) * Self.keyGap }
+        return Self.padding * 2 + keys + gaps + CGFloat(max(0, groups.count - 1)) * Self.groupGap
+    }
+
     /// How wide the bar is drawn, its keys as they are now.
-    private var contentWidth: CGFloat {
-        let keys = tileGroups.joined().reduce(0) { $0 + keyWidth($1) }
-        let gaps = tileGroups.reduce(0) { $0 + CGFloat(max(0, $1.count - 1)) * Self.keyGap }
-        return Self.padding * 2 + keys + gaps + CGFloat(max(0, tileGroups.count - 1)) * Self.groupGap
+    private var contentWidth: CGFloat { contentWidth(compact: isCompact) }
+
+    /// The whole bar's width: an area narrower than it gets the compact bar.
+    var fullBarWidth: CGFloat { contentWidth(compact: false) }
+
+    /// The view's size for the bar, compact or whole, with room for the
+    /// record key to grow into, so the window never resizes mid-spring;
+    /// the bar is drawn centred within it.
+    func size(compact: Bool) -> CGSize {
+        let room = recordTile == nil ? 0 : Self.recordingKeyWidth - Self.keyWidth
+        return CGSize(width: contentWidth(compact: compact) + room, height: Self.height)
+    }
+
+    /// Compact (or whole) at once, sized to match, for a bar coming in.
+    /// Not `expandable` (no Show All): an area recording from the start,
+    /// whose other keys stay off until it's done.
+    func setCompact(_ compact: Bool, expandable: Bool = true) {
+        isCompact = compact
+        isExpandable = expandable
+        for (tile, _) in tiles {
+            tile.isHidden = !isInBar(tile, compact: compact)
+        }
+        frame = CGRect(origin: frame.origin, size: size(compact: compact))
+        layoutKeys(springs: false)
+    }
+
+    /// Opens a compact bar out into the whole one, the view already widened
+    /// to `size(compact: false)` and its window moved, so what's shown is
+    /// `shift` away from where it was drawn: the keys there and the bar
+    /// spring out to their places, the others springing up among them.
+    func expand(shiftingBy shift: CGVector) {
+        guard isCompact else { return }
+        hint.dismiss()
+        closeOptions()
+        let shownSeparators = visibleGroups.count - 1
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (tile, _) in tiles where !tile.isHidden {
+            tile.setFrame(tile.frame.offsetBy(dx: shift.dx, dy: shift.dy), springs: false)
+        }
+        for edge in [backgroundLayer, outlineLayer, highlightLayer] + separators {
+            edge.frame = edge.frame.offsetBy(dx: shift.dx, dy: shift.dy)
+        }
+        CATransaction.commit()
+        // The springs start from what's on screen: the shift, committed now
+        // (with the window's move, so it shows as no move at all).
+        CATransaction.flush()
+
+        isCompact = false
+        let layout = barLayout()
+        let appearing = layout.tiles.filter { fullBarOnlyTiles.contains(ObjectIdentifier($0.tile)) }
+        let leaving = tiles.map(\.tile).filter { compactBarOnlyTiles.contains(ObjectIdentifier($0)) }
+        // The new keys and lines start out in their places, to spring up there.
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (tile, frame) in appearing {
+            tile.isHidden = false
+            tile.setFrame(frame, springs: false)
+        }
+        for (index, frame) in layout.separators.enumerated() where index >= shownSeparators {
+            separators[index].frame = frame
+        }
+        CATransaction.commit()
+        layoutKeys(springs: true)
+
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            leaving.forEach { $0.isHidden = true }
+            return
+        }
+        CATransaction.begin()
+        CATransaction.setCompletionBlock {
+            MainActor.assumeIsolated {
+                for tile in leaving {
+                    tile.isHidden = true
+                    tile.layer?.removeAnimation(forKey: "bar-expand-leave-scale")
+                    tile.layer?.removeAnimation(forKey: "bar-expand-leave-opacity")
+                }
+            }
+        }
+        for tile in leaving {
+            guard let layer = tile.layer else { continue }
+            let shrink = CABasicAnimation(keyPath: #keyPath(CALayer.transform))
+            shrink.toValue = NSValue(caTransform3D: Self.scaleAboutMiddle(0.82, of: layer.bounds))
+            let fade = CABasicAnimation(keyPath: #keyPath(CALayer.opacity))
+            fade.toValue = 0
+            for animation in [shrink, fade] {
+                animation.duration = 0.14
+                animation.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                animation.fillMode = .forwards
+                animation.isRemovedOnCompletion = false
+            }
+            layer.add(shrink, forKey: "bar-expand-leave-scale")
+            layer.add(fade, forKey: "bar-expand-leave-opacity")
+        }
+        CATransaction.commit()
+        // One after another from the left, as the editor's keys come in.
+        let now = CACurrentMediaTime()
+        for (index, (tile, _)) in appearing.enumerated() {
+            guard let layer = tile.layer else { continue }
+            let begin = layer.convertTime(now, from: nil) + 0.06 + Double(index) * 0.022
+            let grow = CASpringAnimation(perceptualDuration: 0.32, bounce: 0.32)
+            grow.keyPath = #keyPath(CALayer.transform)
+            grow.fromValue = NSValue(caTransform3D: Self.scaleAboutMiddle(0.82, of: layer.bounds))
+            grow.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+            grow.duration = grow.settlingDuration
+            grow.beginTime = begin
+            grow.fillMode = .backwards
+            layer.add(grow, forKey: "bar-expand-grow")
+            let fade = CABasicAnimation(keyPath: #keyPath(CALayer.opacity))
+            fade.fromValue = 0
+            fade.toValue = 1
+            fade.duration = 0.16
+            fade.beginTime = begin
+            fade.fillMode = .backwards
+            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            layer.add(fade, forKey: "bar-expand-fade")
+        }
+        for line in separators.dropFirst(shownSeparators) {
+            let fade = CABasicAnimation(keyPath: #keyPath(CALayer.opacity))
+            fade.fromValue = 0
+            fade.toValue = 1
+            fade.duration = 0.2
+            fade.beginTime = line.convertTime(now, from: nil) + 0.06
+            fade.fillMode = .backwards
+            line.add(fade, forKey: "bar-expand-fade")
+        }
+    }
+
+    /// Scales by `scale` about the middle of `bounds` (a view's layer turns
+    /// about its corner).
+    private static func scaleAboutMiddle(_ scale: CGFloat, of bounds: CGRect) -> CATransform3D {
+        var transform = CATransform3DMakeTranslation(bounds.midX, bounds.midY, 0)
+        transform = CATransform3DScale(transform, scale, scale, 1)
+        return CATransform3DTranslate(transform, -bounds.midX, -bounds.midY, 0)
+    }
+
+    /// Where the bar (centred), its keys and the lines between its groups go.
+    private func barLayout() -> (bar: CGRect, tiles: [(tile: CaptureViewerOptionTile, frame: CGRect)], separators: [CGRect]) {
+        let width = contentWidth
+        let barFrame = CGRect(x: ((bounds.width - width) / 2).rounded(), y: 0, width: width, height: Self.height)
+        var x = barFrame.minX + Self.padding
+        var tileFrames: [(tile: CaptureViewerOptionTile, frame: CGRect)] = []
+        var separatorFrames: [CGRect] = []
+        for (groupIndex, group) in visibleGroups.enumerated() {
+            if groupIndex > 0 {
+                separatorFrames.append(CGRect(x: (x - Self.keyGap + Self.groupGap / 2).rounded() - 0.5, y: 16, width: 1, height: Self.height - 32))
+                x += Self.groupGap - Self.keyGap
+            }
+            for tile in group {
+                let width = keyWidth(tile)
+                tileFrames.append((tile, CGRect(x: x, y: Self.padding, width: width, height: Self.height - Self.padding * 2)))
+                x += width + Self.keyGap
+            }
+        }
+        return (barFrame, tileFrames, separatorFrames)
     }
 
     /// Places the bar (centred) and its keys, springing there as the
     /// editor's tool keys do when `springs`.
     private func layoutKeys(springs: Bool) {
-        let width = contentWidth
-        let barFrame = CGRect(x: ((bounds.width - width) / 2).rounded(), y: 0, width: width, height: Self.height)
-        var x = barFrame.minX + Self.padding
-        for (groupIndex, group) in tileGroups.enumerated() {
-            if groupIndex > 0 {
-                let line = separators[groupIndex - 1]
-                let frame = CGRect(x: (x - Self.keyGap + Self.groupGap / 2).rounded() - 0.5, y: 16, width: 1, height: Self.height - 32)
-                spring(line, to: frame, springs: springs)
-                x += Self.groupGap - Self.keyGap
-            }
-            for tile in group {
-                let width = keyWidth(tile)
-                tile.setFrame(CGRect(x: x, y: Self.padding, width: width, height: Self.height - Self.padding * 2), springs: springs)
-                x += width + Self.keyGap
+        let layout = barLayout()
+        let barFrame = layout.bar
+        for (tile, frame) in layout.tiles {
+            tile.setFrame(frame, springs: springs)
+        }
+        for (index, line) in separators.enumerated() {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            line.opacity = index < layout.separators.count ? 1 : 0
+            CATransaction.commit()
+            if index < layout.separators.count {
+                spring(line, to: layout.separators[index], springs: springs)
             }
         }
         let hairline = 1 / max(1, window?.backingScaleFactor ?? 2)
@@ -803,7 +1091,6 @@ private final class CaptureToolbarView: NSView {
         recordingTimer = nil
         recordingStarted = Date()
         recordLabel.text = Self.elapsedText(0)
-        recordLabel.isOn = recording
         recordTile?.setAccessibilityLabel(recording ? "Stop Recording" : "Record")
         if recording {
             let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
@@ -812,11 +1099,13 @@ private final class CaptureToolbarView: NSView {
             RunLoop.main.add(timer, forMode: .common)
             recordingTimer = timer
         }
-        for (tile, _) in tiles where tile !== recordTile && tile !== closeTile {
+        for (tile, key) in tiles where tile !== recordTile && tile !== closeTile && key?.worksWhileRecording != true {
             tile.setEnabled(!recording, animated: animated)
         }
         if recording { closeOptions() }
         layoutKeys(springs: animated)
+        // After the key has its new size, so each face swaps about its middle.
+        recordTile?.showAlternateLabel(recording, animated: animated)
         // The window's shadow follows the bar once it has settled.
         DispatchQueue.main.asyncAfter(deadline: .now() + (animated ? 0.6 : 0)) { [weak self] in
             self?.window?.invalidateShadow()
@@ -908,7 +1197,9 @@ private final class CaptureToolbarView: NSView {
             return
         }
         let title = key?.title ?? tile.accessibilityLabel() ?? ""
-        hint.hover((title, key?.shortcut(), tile))
+        // While recording, the key's shortcut (⌘C) stops it instead.
+        let shortcut = isRecording && key?.worksWhileRecording == true ? nil : key?.shortcut()
+        hint.hover((title, shortcut, tile))
     }
 
     /// `options` are for this capture only.
@@ -1136,34 +1427,23 @@ private final class CaptureToolbarView: NSView {
 
 /// The record key's face: its icon, or (recording) a red stop square and
 /// how long it's been going, the digits rolling as they change.
+/// The record key's face while recording: the stop square and how long
+/// it's been going. (The tile swaps it in for the record icon.)
 struct CaptureToolbarRecordLabel: View {
     static let squareSize: CGFloat = 9
     static let spacing: CGFloat = 6
 
     @ObservedObject var model: CaptureViewerTileLabelModel
-    let symbol: String
 
     var body: some View {
-        ZStack {
-            if model.isOn {
-                HStack(spacing: Self.spacing) {
-                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                        .fill(Color(nsColor: .systemRed))
-                        .frame(width: Self.squareSize, height: Self.squareSize)
-                    Text(model.text)
-                        .font(.system(size: NSFont.systemFontSize, weight: .medium).monospacedDigit())
-                        .contentTransition(.numericText())
-                        .animation(.snappy(duration: 0.3), value: model.text)
-                }
-                .transition(.captureViewerIconSwap)
-            } else {
-                Image(systemName: symbol)
-                    .font(.system(size: 14, weight: .medium))
-                    .transition(.captureViewerIconSwap)
-            }
+        HStack(spacing: Self.spacing) {
+            RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                .fill(Color(nsColor: .systemRed))
+                .frame(width: Self.squareSize, height: Self.squareSize)
+            Text(model.text)
+                .font(.system(size: NSFont.systemFontSize, weight: .medium).monospacedDigit())
+                .contentTransition(.numericText())
+                .animation(.snappy(duration: 0.3), value: model.text)
         }
-        // The whole key for both faces, so neither resizes the other mid-swap.
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .animation(.spring(duration: MotionSpec.videoPlaybackIcon, bounce: 0), value: model.isOn)
     }
 }

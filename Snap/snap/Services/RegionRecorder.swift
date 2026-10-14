@@ -14,6 +14,7 @@ import CoreMedia
 import CoreVideo
 import Foundation
 @preconcurrency import ScreenCaptureKit
+import VideoToolbox
 
 @MainActor
 final class RegionRecorder: NSObject, ObservableObject {
@@ -980,6 +981,15 @@ final class RegionRecorder: NSObject, ObservableObject {
         }
     }
 
+    /// Stop was asked for: no more frames from now, and the first frame
+    /// written with the recording's length, so its preview can fly to the
+    /// corner before the file is finished (`stop` then finishes it).
+    /// Doesn't wait on the writer queue, which can be behind.
+    func endTakingFrames() -> RecordedVideoPreview? {
+        sampleHandler.stopAcceptingSamples()
+        return sampleHandler.pendingPreview()
+    }
+
     /// Best-effort stop when tearing down measure mode.
     func stopIfNeeded() async {
         if let startingOperationID {
@@ -1087,13 +1097,25 @@ private final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate, @
     private var isFinishing = false
     private var isPaused = false
     private var isPointerTransitioning = false
-    private var acceptsSamples = true
+    /// What stopping touches from the main thread without waiting for the
+    /// writer queue: whether frames are still taken, and the early preview.
+    private let stopLock = NSLock()
+    private var acceptsSamplesStorage = true
+    private var acceptsSamples: Bool {
+        get { stopLock.withLock { acceptsSamplesStorage } }
+        set { stopLock.withLock { acceptsSamplesStorage = newValue } }
+    }
     private var isAwaitingResumeAnchor = false
     private var frameDuration = CMTime(value: 1, timescale: 60)
     private var frameTimeline = RecordingFrameTimeline(framesPerSecond: 60)
     private var accumulatedPauseDuration = CMTime.zero
     private var resumeSourceTime: CMTime?
     private var lastVideoSourceTime: CMTime?
+    /// A copy of the first frame written (not the pool's buffer, which the
+    /// writer reuses) and the length so far, for `pendingPreview()`; under
+    /// `stopLock`.
+    private var firstFrameImage: CGImage?
+    private var recordedLength: TimeInterval = 0
     /// Recorded region in AppKit-global points and its display, for drawing
     /// held measurements into outgoing frames. Set once per recording.
     private var measurementCompositing: (
@@ -1330,6 +1352,10 @@ private final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate, @
         accumulatedPauseDuration = .zero
         resumeSourceTime = nil
         lastVideoSourceTime = nil
+        stopLock.withLock {
+            firstFrameImage = nil
+            recordedLength = 0
+        }
         measurementCompositing = nil
     }
 
@@ -1403,7 +1429,40 @@ private final class SampleHandler: NSObject, SCStreamOutput, SCStreamDelegate, @
         }
         if adaptor.append(outputBuffer, withPresentationTime: pts) {
             frameCount += 1
+            let needsFirstFrame = stopLock.withLock { firstFrameImage == nil }
+            let firstFrame = needsFirstFrame ? Self.copiedImage(of: outputBuffer) : nil
+            let length = firstPTS.map {
+                CMTimeGetSeconds(CMTimeAdd(CMTimeSubtract(pts, $0), frameDuration))
+            } ?? 0
+            stopLock.withLock {
+                if let firstFrame { firstFrameImage = firstFrame }
+                if length.isFinite { recordedLength = max(0, length) }
+            }
         }
+    }
+
+    func pendingPreview() -> RecordedVideoPreview? {
+        stopLock.withLock {
+            firstFrameImage.map { RecordedVideoPreview(image: $0, duration: recordedLength) }
+        }
+    }
+
+    private static func copiedImage(of pixelBuffer: CVPixelBuffer) -> CGImage? {
+        var frame: CGImage?
+        VTCreateCGImageFromCVPixelBuffer(pixelBuffer, options: nil, imageOut: &frame)
+        guard let frame,
+              let context = CGContext(
+                  data: nil,
+                  width: frame.width,
+                  height: frame.height,
+                  bitsPerComponent: 8,
+                  bytesPerRow: 0,
+                  space: frame.colorSpace ?? CGColorSpaceCreateDeviceRGB(),
+                  bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
+                      | CGBitmapInfo.byteOrder32Little.rawValue
+              ) else { return nil }
+        context.draw(frame, in: CGRect(x: 0, y: 0, width: frame.width, height: frame.height))
+        return context.makeImage()
     }
 
     private func appendAudioSample(_ sampleBuffer: CMSampleBuffer, to input: AVAssetWriterInput?) {

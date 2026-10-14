@@ -1076,7 +1076,6 @@ final class HotkeyManager {
                 isLiveMeasurementActive: MeasurementSession.shared.isLiveMeasurementActive
             ) else { return false }
             MeasurementSession.shared.forceRefreshScreenBuffer()
-            state.showToast("Screen refreshed")
             return true
         }
 

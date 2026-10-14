@@ -501,11 +501,28 @@ final class MeasurementSession: NSObject, ObservableObject {
             await stopSelectionRecording(destination: .copy)
             return
         }
+        guard await copySelectionPicture() else { return }
+        // Match stop-recording: hand off to the preview and exit measure mode
+        // so measuring does not resume under the thumbnail.
+        state.stopMeasuring()
+    }
+
+    /// While the area records (the bar's Copy key): a picture of it as it is
+    /// now, copied and off to its preview, the recording carrying on.
+    func copySelectionPictureWhileRecording() async {
+        guard AppState.shared.isRecordingSelection else { return }
+        await copySelectionPicture()
+    }
+
+    /// Captures the selection, copies it and hands it to its preview.
+    @discardableResult
+    private func copySelectionPicture() async -> Bool {
+        let state = AppState.shared
         guard let rect = currentSelectionRect(),
               let image = await ScreenshotService.capture(rect: rect, style: .cleanAsset) else {
             state.showToast("Nothing to capture")
             SnapLog.warning(.session, "clipboard capture aborted — no rect/image")
-            return
+            return false
         }
         state.rememberMeasurementSelection(rect)
         guard let cgImage = image.cgImage(
@@ -515,7 +532,7 @@ final class MeasurementSession: NSObject, ObservableObject {
         ) else {
             state.showToast("Couldn't copy screenshot")
             SnapLog.error(.session, "clipboard capture failed — could not resolve CGImage")
-            return
+            return false
         }
         do {
             try await ScreenshotDeliveryService.deliver(
@@ -528,13 +545,10 @@ final class MeasurementSession: NSObject, ObservableObject {
         } catch {
             state.showToast("Couldn't copy screenshot")
             SnapLog.error(.session, "clipboard capture failed — \(error.localizedDescription)")
-            return
+            return false
         }
-
-        // Match stop-recording: hand off to the preview and exit measure mode
-        // so measuring does not resume under the thumbnail.
-        state.stopMeasuring()
         SnapLog.info(.session, "copied selection \(Int(rect.width.rounded()))×\(Int(rect.height.rounded())) to clipboard")
+        return true
     }
 
     func startSelectionRecording(format: RecordingFormat? = nil) async {
@@ -631,27 +645,60 @@ final class MeasurementSession: NSObject, ObservableObject {
 
         requestOverlayRender()
 
-        var conversionToken: GIFConversionPreviewToken?
+        let previewPlacement = AppSettings.shared.recordingPreviewPlacement
+        let convertsToGIF = (outputFormat ?? RegionRecorder.shared.currentRecordingFormat) == .gif
+        let pendingPreview = RegionRecorder.shared.endTakingFrames()
+        var conversionToken: RecordingPreviewToken?
+        // Off to the corner at once, as the bar went, from the first frame;
+        // the file is finished (and delivered) behind it.
+        if previewPlacement != .disabled, let recordedRegion, let pendingPreview {
+            // One start for the preview and the bar going with it, set off now.
+            let flightBeginTime = CACurrentMediaTime() + ScreenshotFeedbackStyle.flashLeadInDuration
+            conversionToken = ScreenshotPreviewController.shared.presentPendingRecording(
+                pendingPreview.image,
+                duration: pendingPreview.duration,
+                from: recordedRegion,
+                placement: previewPlacement,
+                convertsToGIF: convertsToGIF,
+                flightBeginTime: flightBeginTime
+            )
+            if let conversionToken {
+                SelectionActionBarController.shared.dismiss(
+                    flyingFrom: recordedRegion,
+                    to: conversionToken.landingFrame,
+                    beginningAt: flightBeginTime
+                )
+                state.stopMeasuring()
+            }
+        }
+        if conversionToken == nil {
+            // No early preview to go with: out of the way at once, as before.
+            SelectionActionBarController.shared.dismissForAction(flyingTo: previewPlacement)
+        }
         do {
-            let previewPlacement = AppSettings.shared.recordingPreviewPlacement
             let outcome = try await RecordingDeliveryService.finish(
                 operationID: operationID,
                 destination: destination,
                 generatePreview: previewPlacement != .disabled,
                 outputFormat: outputFormat
             ) { preview, lease in
+                if let conversionToken {
+                    ScreenshotPreviewController.shared.attachRecordingPlayback(conversionToken, lease: lease)
+                    return
+                }
                 guard let recordedRegion else {
                     lease.markPreviewDismissed()
                     return
                 }
-                conversionToken = ScreenshotPreviewController.shared.presentConvertingGIF(
+                conversionToken = ScreenshotPreviewController.shared.presentPendingRecording(
                     preview.image,
-                    playbackLease: lease,
                     duration: preview.duration,
                     from: recordedRegion,
-                    placement: previewPlacement
+                    placement: previewPlacement,
+                    convertsToGIF: true
                 )
-                if conversionToken != nil {
+                if let conversionToken {
+                    ScreenshotPreviewController.shared.attachRecordingPlayback(conversionToken, lease: lease)
                     state.stopMeasuring()
                 } else {
                     lease.markPreviewDismissed()
@@ -686,7 +733,7 @@ final class MeasurementSession: NSObject, ObservableObject {
                 if outcome.didCopyToClipboard {
                     ScreenshotPreviewController.shared.markPreviewAsPasteDismissable(conversionToken)
                 }
-                _ = ScreenshotPreviewController.shared.completeGIFConversion(
+                _ = ScreenshotPreviewController.shared.completeRecordingPreview(
                     conversionToken,
                     finalURL: outcome.url,
                     showsSaveButton: !outcome.didSave
@@ -761,24 +808,23 @@ final class MeasurementSession: NSObject, ObservableObject {
         } catch {
             if let conversionToken {
                 if let deliveryError = error as? RecordingDeliveryService.DeliveryError {
-                    _ = ScreenshotPreviewController.shared.completeGIFConversion(
+                    _ = ScreenshotPreviewController.shared.completeRecordingPreview(
                         conversionToken,
                         finalURL: deliveryError.recoverableURL,
                         showsSaveButton: deliveryError.showsSaveButton
                     )
                     state.showToast(deliveryError.localizedDescription)
-                    SnapLog.error(.session, "GIF delivery failed: \(error.localizedDescription)")
+                    SnapLog.error(.session, "recording delivery failed: \(error.localizedDescription)")
                     return
                 }
-                ScreenshotPreviewController.shared.failGIFConversion(conversionToken)
-                state.showToast("Couldn't convert recording to GIF")
-                SnapLog.error(.session, "GIF conversion failed: \(error.localizedDescription)")
-                return
+                // It flew before the file was finished; it goes with it.
+                ScreenshotPreviewController.shared.failRecordingPreview(conversionToken)
             }
-            let shouldReportError = isCurrentRecordingFinalization(
-                operationID: operationID,
-                sessionRevision: recordingSessionRevision
-            )
+            let shouldReportError = conversionToken != nil
+                || isCurrentRecordingFinalization(
+                    operationID: operationID,
+                    sessionRevision: recordingSessionRevision
+                )
             restoreAfterFailedRecordingStop(
                 selection: recordedRegion,
                 sessionRevision: recordingSessionRevision,

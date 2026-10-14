@@ -15,8 +15,10 @@ import QuickLookUI
 import SharedUI
 import SwiftUI
 
-struct GIFConversionPreviewToken: Equatable, Sendable {
+struct RecordingPreviewToken: Equatable, Sendable {
     fileprivate let id: UUID
+    /// Where its flight ends (global coordinates), for what flies with it.
+    let landingFrame: CGRect
 }
 
 @MainActor
@@ -147,7 +149,7 @@ final class ScreenshotPreviewController {
         return item.controller.dismissIfPresented()
     }
 
-    func markPreviewAsPasteDismissable(_ token: GIFConversionPreviewToken) {
+    func markPreviewAsPasteDismissable(_ token: RecordingPreviewToken) {
         guard items.contains(where: { $0.id == token.id }) else { return }
         markPasteDismissable(token.id)
     }
@@ -280,14 +282,19 @@ final class ScreenshotPreviewController {
         }
     }
 
-    func presentConvertingGIF(
+    /// A recording's preview flying to its corner the moment it stops, from
+    /// its first frame, while its file is still being finished (and, with
+    /// `convertsToGIF`, converted). It does nothing until
+    /// `completeRecordingPreview`, or goes with `failRecordingPreview`.
+    func presentPendingRecording(
         _ thumbnail: CGImage,
-        playbackLease: RecordingPreviewFileLease,
         duration: TimeInterval,
         from sourceFrame: CGRect,
         on preferredScreen: NSScreen? = nil,
-        placement: PreviewPlacement = .defaultValue
-    ) -> GIFConversionPreviewToken? {
+        placement: PreviewPlacement = .defaultValue,
+        convertsToGIF: Bool,
+        flightBeginTime: CFTimeInterval? = nil
+    ) -> RecordingPreviewToken? {
         guard let corner = placement.stackCorner else { return nil }
         let aspectRatio = CGFloat(thumbnail.width) / CGFloat(max(1, thumbnail.height))
         guard let transition = ScreenshotFeedbackStyle.transition(
@@ -296,38 +303,54 @@ final class ScreenshotPreviewController {
             on: preferredScreen
         ) else { return nil }
 
+        var landingFrame = transition.destinationFrame
         let id = addItem(
             naturalFrame: transition.destinationFrame,
             screen: transition.screen,
             corner: corner,
             dismissOnPaste: false
         ) { item, destinationFrame in
-            item.presentConvertingGIF(
+            landingFrame = destinationFrame
+            item.presentPendingRecording(
                 thumbnail,
-                playbackLease: playbackLease,
                 duration: duration,
                 from: sourceFrame,
                 on: transition.screen,
-                destinationFrame: destinationFrame
+                destinationFrame: destinationFrame,
+                convertsToGIF: convertsToGIF,
+                flightBeginTime: flightBeginTime
             )
         }
-        return GIFConversionPreviewToken(id: id)
+        return RecordingPreviewToken(id: id, landingFrame: landingFrame)
+    }
+
+    /// A pending GIF's finished MP4, to play while the GIF is made. The
+    /// lease is let go at once if the preview has already gone.
+    func attachRecordingPlayback(
+        _ token: RecordingPreviewToken,
+        lease: RecordingPreviewFileLease
+    ) {
+        guard let item = items.first(where: { $0.id == token.id }),
+              item.controller.attachRecordingPlayback(lease: lease) else {
+            lease.markPreviewDismissed()
+            return
+        }
     }
 
     @discardableResult
-    func completeGIFConversion(
-        _ token: GIFConversionPreviewToken,
+    func completeRecordingPreview(
+        _ token: RecordingPreviewToken,
         finalURL: URL,
         showsSaveButton: Bool
     ) -> Bool {
         guard let item = items.first(where: { $0.id == token.id }) else { return false }
-        return item.controller.completeGIFConversion(
+        return item.controller.completeRecordingPreview(
             finalURL: finalURL,
             showsSaveButton: showsSaveButton
         )
     }
 
-    func failGIFConversion(_ token: GIFConversionPreviewToken) {
+    func failRecordingPreview(_ token: RecordingPreviewToken) {
         guard let item = items.first(where: { $0.id == token.id }) else { return }
         _ = item.controller.dismissIfPresented()
     }
@@ -1218,7 +1241,10 @@ private final class ScreenshotPreviewItemController {
     private var isUserManipulating = false
     private var activeDragReleaseBehavior: PreviewDragReleaseBehavior = .screenCorners
     private var previewAction: PreviewAction?
-    private var isGIFConverting = false
+    private var isRecordingPending = false
+    /// A pending recording that finished before its interaction window was
+    /// made: whether that window gets a save button.
+    private var completedRecordingShowsSaveButton: Bool?
     private var isPreviewFormatConverting = false
     private var playbackFileLease: RecordingPreviewFileLease?
     private var fileDragImage: CGImage?
@@ -1531,37 +1557,53 @@ private final class ScreenshotPreviewItemController {
         )
     }
 
-    func presentConvertingGIF(
+    func presentPendingRecording(
         _ thumbnail: CGImage,
-        playbackLease: RecordingPreviewFileLease,
         duration: TimeInterval,
         from sourceFrame: CGRect,
         on preferredScreen: NSScreen? = nil,
-        destinationFrame: CGRect? = nil
+        destinationFrame: CGRect? = nil,
+        convertsToGIF: Bool,
+        flightBeginTime: CFTimeInterval?
     ) {
         presentContent(
             thumbnail,
             action: nil,
-            playbackURL: playbackLease.url,
+            playbackURL: nil,
             videoDuration: duration,
             from: sourceFrame,
             on: preferredScreen,
             destinationFrame: destinationFrame,
             showsSaveButton: false,
-            isGIFConverting: true,
-            playbackFileLease: playbackLease
+            isRecordingPending: true,
+            pendingLabel: convertsToGIF ? "Converting to gif" : nil,
+            flightBeginTime: flightBeginTime
         )
     }
 
+    /// False when this preview isn't waiting on a recording any more.
+    func attachRecordingPlayback(lease: RecordingPreviewFileLease) -> Bool {
+        guard isRecordingPending, let previewWindow = window else { return false }
+        playbackFileLease?.markPreviewDismissed()
+        playbackFileLease = lease
+        previewWindow.attachPlayback(lease.url)
+        return true
+    }
+
     @discardableResult
-    func completeGIFConversion(finalURL: URL, showsSaveButton: Bool) -> Bool {
-        guard isGIFConverting, let previewWindow = window else { return false }
-        isGIFConverting = false
+    func completeRecordingPreview(finalURL: URL, showsSaveButton: Bool) -> Bool {
+        guard isRecordingPending, let previewWindow = window else { return false }
+        isRecordingPending = false
+        completedRecordingShowsSaveButton = showsSaveButton
+        // A GIF plays from its MP4 (attached while it converted), not itself.
+        if finalURL.pathExtension.lowercased() != RecordingFormat.gif.rawValue {
+            previewWindow.attachPlayback(finalURL)
+        }
         previewAction = .video(finalURL)
         savedFileURL = showsSaveButton ? nil : finalURL
         cachedFileDragURL = nil
         interactionWindow?.setDownloadEnabled(showsSaveButton)
-        previewWindow.completeGIFConversion(showsSaveButton: showsSaveButton)
+        previewWindow.completeRecordingPreview(showsSaveButton: showsSaveButton)
         DispatchQueue.main.asyncAfter(
             deadline: .now() + ScreenshotFeedbackStyle.previewControlFadeDuration
         ) { [weak self, weak previewWindow] in
@@ -1597,8 +1639,9 @@ private final class ScreenshotPreviewItemController {
         destinationFrame: CGRect?,
         showsSaveButton: Bool,
         savedFileURL: URL? = nil,
-        isGIFConverting: Bool = false,
-        playbackFileLease: RecordingPreviewFileLease? = nil,
+        isRecordingPending: Bool = false,
+        pendingLabel: String? = nil,
+        flightBeginTime: CFTimeInterval? = nil,
         feedbackTrace: ScreenshotFeedbackTrace? = nil
     ) {
         let normalizedSourceFrame = sourceFrame.standardized
@@ -1622,10 +1665,11 @@ private final class ScreenshotPreviewItemController {
         didNotifyDismissal = false
         previewAction = action
         self.savedFileURL = savedFileURL
-        self.isGIFConverting = isGIFConverting
+        self.isRecordingPending = isRecordingPending
+        completedRecordingShowsSaveButton = nil
         isPreviewFormatConverting = false
         self.playbackFileLease?.markPreviewDismissed()
-        self.playbackFileLease = playbackFileLease
+        self.playbackFileLease = nil
         fileDragImage = image
         cachedFileDragURL = nil
         isFileDragVisualActive = false
@@ -1641,7 +1685,8 @@ private final class ScreenshotPreviewItemController {
             sourceFrame: transition.sourceFrame,
             videoURL: playbackURL,
             videoDuration: videoDuration,
-            isGIFConverting: isGIFConverting
+            isRecordingPending: isRecordingPending,
+            pendingLabel: pendingLabel
         )
         if !showsSaveButton {
             previewWindow.fadeOutDownloadButton()
@@ -1656,6 +1701,15 @@ private final class ScreenshotPreviewItemController {
         }
         window = previewWindow
         previewWindow.orderFrontRegardless()
+        // Set off now for a shared start time, held on the flashed source
+        // frame until then.
+        if let flightBeginTime {
+            previewWindow.animate(
+                to: settledFrame,
+                duration: transition.duration,
+                beginTime: flightBeginTime
+            )
+        }
         // Wait until AppKit has committed the flashed source frame so the
         // transition is visible from its first frame.
         DispatchQueue.main.asyncAfter(
@@ -1665,10 +1719,12 @@ private final class ScreenshotPreviewItemController {
                   let previewWindow,
                   self.presentationID == currentPresentationID else { return }
             feedbackTrace?.mark(.cornerAnimationStart)
-            previewWindow.animate(
-                to: settledFrame,
-                duration: transition.duration
-            )
+            if flightBeginTime == nil {
+                previewWindow.animate(
+                    to: settledFrame,
+                    duration: transition.duration
+                )
+            }
             self.scheduleInteractionWindow(
                 over: settledFrame,
                 after: 0,
@@ -1711,7 +1767,7 @@ private final class ScreenshotPreviewItemController {
               !isStackInteractionActive,
               !isPreviewManipulating,
               !isPreviewFormatConverting,
-              !isGIFConverting else {
+              !isRecordingPending else {
             dismissalTask = nil
             return
         }
@@ -1734,7 +1790,7 @@ private final class ScreenshotPreviewItemController {
                   !self.isPreviewPinned,
                   !self.isContextMenuOpen,
                   !self.isPreviewFormatConverting,
-                  !self.isGIFConverting else {
+                  !self.isRecordingPending else {
                 self.dismissalTask = nil
                 return
             }
@@ -1873,7 +1929,7 @@ private final class ScreenshotPreviewItemController {
                               let previewWindow,
                               self.presentationID == presentationID,
                               self.window === previewWindow else { return false }
-                        return !self.isGIFConverting
+                        return !self.isRecordingPending
                             && !self.isPreviewFormatConverting
                     },
                     isPlaying: { [weak self, weak previewWindow] in
@@ -1893,7 +1949,7 @@ private final class ScreenshotPreviewItemController {
                                   let previewWindow,
                                   self.presentationID == presentationID,
                                   self.window === previewWindow,
-                                  !self.isGIFConverting,
+                                  !self.isRecordingPending,
                                   !self.isPreviewFormatConverting,
                                   let currentFormat = self.previewAction?
                                     .recordingFormat else { return [] }
@@ -2036,7 +2092,7 @@ private final class ScreenshotPreviewItemController {
                     )
                 }
             )
-            if !showsSaveButton {
+            if !(self.completedRecordingShowsSaveButton ?? showsSaveButton) {
                 interactionWindow.setDownloadEnabled(false)
             }
             self.interactionWindow = interactionWindow
@@ -2063,7 +2119,7 @@ private final class ScreenshotPreviewItemController {
     ) {
         guard self.presentationID == presentationID,
               window === previewWindow,
-              !isGIFConverting,
+              !isRecordingPending,
               !isPreviewFormatConverting,
               case .video(let sourceURL) = previewAction,
               previewAction?.recordingFormat != targetFormat else { return }
@@ -2906,7 +2962,7 @@ private final class ScreenshotPreviewItemController {
 
     @discardableResult
     func beginRename() -> Bool {
-        guard !isRenaming, !isGIFConverting, !isPreviewFormatConverting,
+        guard !isRenaming, !isRecordingPending, !isPreviewFormatConverting,
               !isPreviewManipulating, !isFileDragVisualActive,
               let action = previewAction, let previewWindow = window,
               let interactionWindow, interactionWindow.canShowRename else { return false }
@@ -4471,7 +4527,8 @@ private final class ScreenshotPreviewWindow: NSPanel {
         sourceFrame: CGRect,
         videoURL: URL?,
         videoDuration: TimeInterval?,
-        isGIFConverting: Bool
+        isRecordingPending: Bool,
+        pendingLabel: String?
     ) {
         let localSourceFrame = sourceFrame.offsetBy(
             dx: -screen.frame.minX,
@@ -4484,7 +4541,8 @@ private final class ScreenshotPreviewWindow: NSPanel {
             sourceFrame: localSourceFrame,
             videoURL: videoURL,
             videoDuration: videoDuration,
-            isGIFConverting: isGIFConverting
+            isRecordingPending: isRecordingPending,
+            pendingLabel: pendingLabel
         )
 
         super.init(
@@ -4502,9 +4560,9 @@ private final class ScreenshotPreviewWindow: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
-    func animate(to globalFrame: CGRect, duration: CFTimeInterval) {
+    func animate(to globalFrame: CGRect, duration: CFTimeInterval, beginTime: CFTimeInterval? = nil) {
         let localFrame = globalFrame.offsetBy(dx: -frame.minX, dy: -frame.minY)
-        previewView.animate(to: localFrame, duration: duration)
+        previewView.animate(to: localFrame, duration: duration, beginTime: beginTime)
     }
 
     func movePreview(to globalFrame: CGRect) {
@@ -4550,8 +4608,12 @@ private final class ScreenshotPreviewWindow: NSPanel {
         previewView.previewShadowPreferenceDidChange()
     }
 
-    func completeGIFConversion(showsSaveButton: Bool) {
-        previewView.completeGIFConversion(showsSaveButton: showsSaveButton)
+    func completeRecordingPreview(showsSaveButton: Bool) {
+        previewView.completeRecordingPreview(showsSaveButton: showsSaveButton)
+    }
+
+    func attachPlayback(_ url: URL) {
+        previewView.attachPlayback(url)
     }
 
     func beginFormatConversion(to format: RecordingFormat) {
@@ -4597,6 +4659,9 @@ private final class ScreenshotPreviewView: NSView {
     private var playbackInvalidated = false
     private var previewControlsVisible = false
     private var isConverting: Bool
+    /// Off while a recording's file is only being finished: that's quick
+    /// enough to need no label.
+    private var showsConversionPill: Bool
     private var hidesDownloadWhileConverting: Bool
     private var downloadButtonAvailable = true
     private var hoverControlsFit = true
@@ -4624,14 +4689,15 @@ private final class ScreenshotPreviewView: NSView {
         sourceFrame: CGRect,
         videoURL: URL?,
         videoDuration: TimeInterval?,
-        isGIFConverting: Bool
+        isRecordingPending: Bool,
+        pendingLabel: String?
     ) {
         shadowInset = 1 / max(1, scale)
-        let player = videoURL.map { url in
-            let player = AVPlayer(url: url)
-            player.automaticallyWaitsToMinimizeStalling = true
-            return player
-        }
+        // A pending recording gets an empty player, its file attached once
+        // it's finished (`attachPlayback`).
+        let player: AVPlayer? = videoURL.map { AVPlayer(url: $0) }
+            ?? (isRecordingPending ? AVPlayer() : nil)
+        player?.automaticallyWaitsToMinimizeStalling = true
         self.player = player
         playerLayer = player.map { AVPlayerLayer(player: $0) }
         self.videoDuration = videoDuration
@@ -4644,11 +4710,10 @@ private final class ScreenshotPreviewView: NSView {
                 VideoPlaybackIconView(size: $0.intrinsicContentSize.height)
             }
         }
-        conversionPillView = PreviewTextPillView(
-            text: isGIFConverting ? "Converting to gif" : "Converting"
-        )
-        self.isConverting = isGIFConverting
-        hidesDownloadWhileConverting = isGIFConverting
+        conversionPillView = PreviewTextPillView(text: pendingLabel ?? "Converting")
+        showsConversionPill = !isRecordingPending || pendingLabel != nil
+        self.isConverting = isRecordingPending
+        hidesDownloadWhileConverting = isRecordingPending
         downloadButtonView = PreviewControlButtonView(
             systemSymbolName: "arrow.down",
             accessibilityDescription: "Save preview to Downloads",
@@ -4751,7 +4816,7 @@ private final class ScreenshotPreviewView: NSView {
     }
 
     func togglePlayback() {
-        guard !isConverting, let player, !playbackInvalidated else { return }
+        guard !isConverting, let player, player.currentItem != nil, !playbackInvalidated else { return }
 
         if isPlaying {
             player.pause()
@@ -4843,16 +4908,7 @@ private final class ScreenshotPreviewView: NSView {
             }
         }
 
-        playbackEndObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime,
-            object: player.currentItem,
-            queue: .main
-        ) { [weak self] _ in
-            guard let view = self else { return }
-            Task { @MainActor [view] in
-                view.playbackDidEnd()
-            }
-        }
+        observePlaybackEnd()
 
         timeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.2, preferredTimescale: 600),
@@ -4867,8 +4923,32 @@ private final class ScreenshotPreviewView: NSView {
         }
     }
 
+    /// The end of the player's item; none yet for a pending recording (a nil
+    /// object would hear every item in the app end).
+    private func observePlaybackEnd() {
+        guard let item = player?.currentItem else { return }
+        playbackEndObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            guard let view = self else { return }
+            Task { @MainActor [view] in
+                view.playbackDidEnd()
+            }
+        }
+    }
+
+    /// A pending recording's file, now it's finished.
+    func attachPlayback(_ url: URL) {
+        guard let player, player.currentItem == nil, !playbackInvalidated else { return }
+        player.replaceCurrentItem(with: AVPlayerItem(url: url))
+        observePlaybackEnd()
+        playerStatusDidChange(player.status)
+    }
+
     private func playerStatusDidChange(_ status: AVPlayer.Status) {
-        guard let player, !playbackInvalidated else { return }
+        guard let player, player.currentItem != nil, !playbackInvalidated else { return }
         switch status {
         case .readyToPlay:
             // Apple documents preroll as the way to prime the media pipeline.
@@ -4933,7 +5013,11 @@ private final class ScreenshotPreviewView: NSView {
         onPlaybackStateChange?(playing)
     }
 
-    func animate(to frame: CGRect, duration: CFTimeInterval) {
+    /// With a `beginTime` (media time) the flight is set off for then, held
+    /// at its start until it comes, and put on screen now: something else
+    /// flying with it (the selection's bar) shares that time, so a busy main
+    /// thread can't set them apart.
+    func animate(to frame: CGRect, duration: CFTimeInterval, beginTime: CFTimeInterval? = nil) {
         let startBounds = previewLayer.bounds
         let startPosition = previewLayer.position
         let startShadowBounds = shadowLayer.bounds
@@ -4946,9 +5030,15 @@ private final class ScreenshotPreviewView: NSView {
 
         layoutChrome(in: frame)
         applySettledLayerState(bounds: targetBounds, position: targetPosition)
+        func timed(_ animation: CAAnimation, on layer: CALayer) -> CAAnimation {
+            guard let beginTime else { return animation }
+            animation.beginTime = layer.convertTime(beginTime, from: nil)
+            animation.fillMode = .backwards
+            return animation
+        }
 
         shadowLayer.add(
-            transitionAnimation(
+            timed(transitionAnimation(
                 fromBounds: startShadowBounds,
                 fromPosition: startShadowPosition,
                 toBounds: shadowBounds(for: targetBounds),
@@ -4958,22 +5048,22 @@ private final class ScreenshotPreviewView: NSView {
                 shadowFadesIn: true,
                 fromCornerRadius: startShadowCornerRadius,
                 toCornerRadius: max(0, targetCornerRadius - shadowInset)
-            ),
+            ), on: shadowLayer),
             forKey: "screenshot-shadow-to-thumbnail"
         )
         previewLayer.add(
-            transitionAnimation(
+            timed(transitionAnimation(
                 fromBounds: startBounds,
                 fromPosition: startPosition,
                 toBounds: targetBounds,
                 toPosition: targetPosition,
                 duration: duration,
                 timing: timing
-            ),
+            ), on: previewLayer),
             forKey: "screenshot-to-thumbnail"
         )
         flashLayer.add(
-            transitionAnimation(
+            timed(transitionAnimation(
                 fromBounds: startBounds,
                 fromPosition: startPosition,
                 toBounds: targetBounds,
@@ -4981,20 +5071,23 @@ private final class ScreenshotPreviewView: NSView {
                 duration: duration,
                 timing: timing,
                 fadesOut: true
-            ),
+            ), on: flashLayer),
             forKey: "screenshot-flash-to-thumbnail"
         )
         hoverTintLayer.add(
-            transitionAnimation(
+            timed(transitionAnimation(
                 fromBounds: startBounds,
                 fromPosition: startPosition,
                 toBounds: targetBounds,
                 toPosition: targetPosition,
                 duration: duration,
                 timing: timing
-            ),
+            ), on: hoverTintLayer),
             forKey: "screenshot-hover-to-thumbnail"
         )
+        if beginTime != nil {
+            CATransaction.flush()
+        }
     }
 
     func movePreview(to frame: CGRect) {
@@ -5041,7 +5134,7 @@ private final class ScreenshotPreviewView: NSView {
 
     private func layoutChrome(in frame: CGRect) {
         let previouslyFitHoverControls = hoverControlsFit
-        let playbackChromeSize = isConverting
+        let playbackChromeSize = isConverting && showsConversionPill
             ? conversionPillView.intrinsicContentSize
             : playIconView?.intrinsicContentSize
         let layout = PreviewChromeLayout.calculate(
@@ -5076,7 +5169,7 @@ private final class ScreenshotPreviewView: NSView {
                 playIconView.isHidden = true
             }
         }
-        if isConverting, let playbackFrame = layout.playbackButton {
+        if isConverting, showsConversionPill, let playbackFrame = layout.playbackButton {
             conversionPillView.frame = playbackFrame
             conversionPillView.isHidden = false
         } else {
@@ -5214,7 +5307,7 @@ private final class ScreenshotPreviewView: NSView {
         animateDownloadButton(to: previewControlsVisible ? 1 : 0)
     }
 
-    func completeGIFConversion(showsSaveButton: Bool) {
+    func completeRecordingPreview(showsSaveButton: Bool) {
         guard isConverting else { return }
         isConverting = false
         hidesDownloadWhileConverting = false
@@ -5234,6 +5327,7 @@ private final class ScreenshotPreviewView: NSView {
     func beginFormatConversion(to format: RecordingFormat) {
         guard !isConverting else { return }
         isConverting = true
+        showsConversionPill = true
         hidesDownloadWhileConverting = false
         conversionPillView.setText(
             "Converting to \(format.rawValue)",

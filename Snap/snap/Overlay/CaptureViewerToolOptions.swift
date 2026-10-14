@@ -14,6 +14,7 @@
 import AppKit
 import QuartzCore
 import Combine
+import CoreImage
 import SwiftUI
 
 // MARK: - Settings
@@ -950,7 +951,8 @@ final class CaptureViewerOptionTile: NSView {
             frame = newFrame
             return
         }
-        let moving = [layer, contentLayer, fillLayer, glyphLayer] + [label?.view.layer].compactMap { $0 }
+        let moving = [layer, contentLayer, fillLayer, glyphLayer]
+            + [label?.view.layer, alternateLabel?.view.layer].compactMap { $0 }
         let before = moving.map { ($0.presentation()?.bounds ?? $0.bounds, $0.presentation()?.position ?? $0.position) }
         let fromPath = fillLayer.presentation()?.path ?? fillLayer.path
         frame = newFrame
@@ -960,6 +962,90 @@ final class CaptureViewerOptionTile: NSView {
             moved.add(captureViewerKeySpring(#keyPath(CALayer.position), from: NSValue(point: position), to: NSValue(point: moved.position)), forKey: "tile-spring-position")
         }
         fillLayer.add(captureViewerKeySpring("path", from: fromPath, to: fillLayer.path), forKey: "tile-spring-path")
+    }
+
+    /// A second face sharing the label's model (colour, press, fade), shown
+    /// in its place by `showAlternateLabel`. The swap is drawn by Core
+    /// Animation, so it runs smoothly however busy the main thread is.
+    private var alternateLabel: CaptureViewerTileLabel?
+    private var showsAlternateLabel = false
+    private static let faceBlurKeyPath = "filters.faceBlur.inputRadius"
+
+    /// Shows `primary`, and later (`showAlternateLabel`) `alternate`, both
+    /// SwiftUI reading `model`, instead of a glyph.
+    func setLabels<Primary: View, Alternate: View>(
+        _ model: CaptureViewerTileLabelModel,
+        @ViewBuilder primary: () -> Primary,
+        @ViewBuilder alternate: () -> Alternate
+    ) {
+        setLabel(model, content: primary)
+        let alternateLabel = CaptureViewerTileLabel(model: model, content: alternate())
+        self.alternateLabel?.view.removeFromSuperview()
+        self.alternateLabel = alternateLabel
+        addSubview(alternateLabel.view)
+        for face in [label?.view, alternateLabel.view].compactMap({ $0 }) {
+            face.wantsLayer = true
+            face.layerUsesCoreImageFilters = true
+            let blur = CIFilter(name: "CIGaussianBlur")
+            blur?.name = "faceBlur"
+            blur?.setValue(0, forKey: kCIInputRadiusKey)
+            face.layer?.filters = blur.map { [$0] }
+        }
+        showsAlternateLabel = false
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+        applyFaces(animated: false)
+    }
+
+    /// Swaps to the alternate face (or back): the one going shrinks, blurs
+    /// and fades as the other grows in from small and blurred.
+    func showAlternateLabel(_ shown: Bool, animated: Bool) {
+        guard alternateLabel != nil, shown != showsAlternateLabel else { return }
+        showsAlternateLabel = shown
+        applyFaces(animated: animated && window != nil && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+    }
+
+    private func applyFaces(animated: Bool) {
+        let faces = [(label?.view, !showsAlternateLabel), (alternateLabel?.view, showsAlternateLabel)]
+        for case let (view?, visible) in faces {
+            guard let layer = view.layer else { continue }
+            let bounds = layer.bounds
+            var hidden = CATransform3DMakeTranslation(bounds.midX, bounds.midY, 0)
+            hidden = CATransform3DScale(hidden, 0.25, 0.25, 1)
+            hidden = CATransform3DTranslate(hidden, -bounds.midX, -bounds.midY, 0)
+            let transform = visible ? CATransform3DIdentity : hidden
+            let opacity: Float = visible ? 1 : 0
+            let radius: CGFloat = visible ? 0 : 4
+            let presentation = layer.presentation()
+            // From where it is mid-swap; otherwise from its other state at
+            // the key's size now (it may have been hidden at another size).
+            let isSwapping = layer.animation(forKey: "face-swap-\(#keyPath(CALayer.transform))") != nil
+            let fromTransform = isSwapping
+                ? presentation?.transform ?? layer.transform
+                : (visible ? hidden : CATransform3DIdentity)
+            let from: [(String, Any?)] = [
+                (#keyPath(CALayer.transform), NSValue(caTransform3D: fromTransform)),
+                (#keyPath(CALayer.opacity), presentation?.opacity ?? layer.opacity),
+                (Self.faceBlurKeyPath, presentation?.value(forKeyPath: Self.faceBlurKeyPath)
+                    ?? layer.value(forKeyPath: Self.faceBlurKeyPath)),
+            ]
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.transform = transform
+            layer.opacity = opacity
+            layer.setValue(radius, forKeyPath: Self.faceBlurKeyPath)
+            CATransaction.commit()
+            guard animated else { continue }
+            let to: [Any] = [NSValue(caTransform3D: transform), opacity, radius]
+            for ((keyPath, fromValue), toValue) in zip(from, to) {
+                let spring = CASpringAnimation(perceptualDuration: MotionSpec.videoPlaybackIcon, bounce: 0)
+                spring.keyPath = keyPath
+                spring.fromValue = fromValue
+                spring.toValue = toValue
+                spring.duration = spring.settlingDuration
+                layer.add(spring, forKey: "face-swap-\(keyPath)")
+            }
+        }
     }
 
     /// Shows `content` (SwiftUI, reading `model`) instead of a glyph.
@@ -976,6 +1062,7 @@ final class CaptureViewerOptionTile: NSView {
     override func layout() {
         super.layout()
         label?.view.frame = bounds
+        alternateLabel?.view.frame = bounds
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         contentLayer.bounds = bounds
