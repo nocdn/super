@@ -292,7 +292,7 @@ private final class CaptureViewerTabView: NSView {
         isHovered = hovered
         isCloseHovered = closeHovered
         if !hovered { isHeld = false }
-        applyState(duration: 0.12)
+        applyState(duration: nil)
     }
 
     override func mouseEntered(with event: NSEvent) { updateHover(event) }
@@ -301,7 +301,7 @@ private final class CaptureViewerTabView: NSView {
     override func mouseExited(with event: NSEvent) {
         isHovered = false
         isCloseHovered = false
-        applyState(duration: 0.12)
+        applyState(duration: nil)
     }
 
     private func updateHover(_ event: NSEvent) {
@@ -310,7 +310,7 @@ private final class CaptureViewerTabView: NSView {
         guard !isHovered || closeHovered != isCloseHovered else { return }
         isHovered = true
         isCloseHovered = closeHovered
-        applyState(duration: 0.12)
+        applyState(duration: nil)
     }
 
     override func mouseDown(with event: NSEvent) {

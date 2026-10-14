@@ -58,7 +58,7 @@ final class CaptureToolbarController {
             onEscape: { _ = CaptureToolbarController.shared.handleEscape() }
         )
         self.panel = panel
-        let size = panel.frame.size
+        let size = panel.barSize
         let visible = screen.visibleFrame
         panel.present(
             at: CGRect(
@@ -159,7 +159,7 @@ final class SelectionActionBarController {
             barView.setRecording(false, animated: true)
         }
         if isShown {
-            panel.move(to: Self.frame(for: panel.frame.size, below: selection))
+            panel.move(to: Self.frame(for: panel.barSize, below: selection))
             return
         }
         isShown = true
@@ -216,12 +216,12 @@ final class SelectionActionBarController {
     func expand() {
         guard isShown, let panel, let barView, barView.isCompact,
               let selection = MeasurementSession.shared.committedSelectionRect else { return }
-        let shown = panel.frame
+        let shown = panel.barFrame
         let size = barView.size(compact: false)
         let target = Self.frame(for: size, below: selection)
         panel.disableScreenUpdatesUntilFlush()
-        panel.setFrame(target, display: false)
-        barView.frame = CGRect(origin: .zero, size: size)
+        panel.setFrame(panel.windowFrame(forBar: target), display: false)
+        barView.frame = CGRect(origin: CGPoint(x: 0, y: CaptureToolbarPanel.motionRoom), size: size)
         barView.expand(shiftingBy: CGVector(dx: shown.minX - target.minX, dy: shown.minY - target.minY))
         panel.displayIfNeeded()
         // The window's shadow follows the bar once it has settled.
@@ -289,15 +289,18 @@ private final class CaptureToolbarPanel: NSPanel {
         self.barView = barView
         self.takesKeys = takesKeys
         self.onEscape = onEscape
+        let windowSize = CGSize(width: barView.frame.width, height: barView.frame.height + Self.motionRoom * 2)
         super.init(
-            contentRect: CGRect(origin: .zero, size: barView.frame.size),
+            contentRect: CGRect(origin: .zero, size: windowSize),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
-        // Held in a plain view, so it can move within the window on its way out.
-        let container = NSView(frame: CGRect(origin: .zero, size: barView.frame.size))
+        // Held in a plain view, so it can move within the window on its way
+        // in and out.
+        let container = NSView(frame: CGRect(origin: .zero, size: windowSize))
         container.wantsLayer = true
+        barView.setFrameOrigin(CGPoint(x: 0, y: Self.motionRoom))
         container.addSubview(barView)
         contentView = container
         var policy = OverlayWindowPolicy.interactive
@@ -319,38 +322,88 @@ private final class CaptureToolbarPanel: NSPanel {
         onEscape?()
     }
 
-    /// Shows the bar at `target`, coming in from `entranceOffset` points
-    /// up (positive) or down (negative) of it as it grows and fades in.
+    /// Clear room above and below the bar in its window, for it to travel
+    /// in on its way in and out without being cut off.
+    static let motionRoom: CGFloat = 8
+
+    /// Where the bar itself is (its window has `motionRoom` around it).
+    var barFrame: CGRect { frame.insetBy(dx: 0, dy: Self.motionRoom) }
+    var barSize: CGSize { barView.frame.size }
+
+    func windowFrame(forBar barFrame: CGRect) -> CGRect {
+        barFrame.insetBy(dx: 0, dy: -Self.motionRoom)
+    }
+
+    /// Shows the bar at `target` (the bar's own frame), coming in from
+    /// `entranceOffset` points up (positive) or down (negative) of it as it
+    /// grows and fades in.
     func present(at target: CGRect, entranceOffset: CGFloat) {
-        // Shown again mid-exit: the exit stands down.
+        let windowTarget = windowFrame(forBar: target)
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let duration: CFTimeInterval = reduceMotion ? 0.15 : 0.24
+        let timing = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.3, 1)
+        // Shown again while fading out where it is now: it turns around from
+        // just as it is on screen, so it can be toggled as fast as you like.
+        let reversesExit = isExiting && isExitingWhole && isVisible && frame == windowTarget
         if isExiting {
             dismissalGeneration += 1
             isExiting = false
-            resetAfterDismissal()
-            orderOut(nil)
+            if !reversesExit {
+                resetAfterDismissal()
+                orderOut(nil)
+            }
         }
         barView.refresh()
-        barView.setFrameOrigin(.zero)
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        lastEntranceOffset = entranceOffset
+        if reversesExit {
+            ignoresMouseEvents = false
+            if let layer = barView.layer {
+                let shown = layer.presentation()?.transform ?? CATransform3DIdentity
+                layer.removeAnimation(forKey: "bar-exit-away")
+                if !reduceMotion {
+                    barView.travel(from: shown, duration: duration, timing: timing)
+                }
+            }
+            if takesKeys {
+                makeKey()
+            }
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = duration
+                context.timingFunction = timing
+                animator().alphaValue = 1
+            } completionHandler: { [weak self] in
+                MainActor.assumeIsolated { self?.invalidateShadow() }
+            }
+            return
+        }
+        barView.setFrameOrigin(CGPoint(x: 0, y: Self.motionRoom))
         let isAppearing = !isVisible || alphaValue < 1
+        // The window goes straight to its place; the bar travels within it,
+        // drawn by Core Animation in fractions of a pixel. (Moving the window
+        // itself goes in whole pixels, so the curve's slow end showed as a
+        // last 1px jump.)
         if isAppearing {
-            setFrame(reduceMotion ? target : target.offsetBy(dx: 0, dy: entranceOffset), display: false)
+            setFrame(windowTarget, display: false)
             alphaValue = 0
+            if !reduceMotion {
+                barView.travel(
+                    from: Self.offsetAndScaled(dy: entranceOffset, scale: Self.entranceScale, in: barView.bounds),
+                    duration: duration,
+                    timing: timing
+                )
+            }
         }
         orderFrontRegardless()
         if takesKeys {
             makeKey()
         }
         invalidateShadow()
-        let duration: CFTimeInterval = reduceMotion ? 0.15 : 0.24
-        let timing = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.3, 1)
-        if isAppearing, !reduceMotion {
-            barView.growIn(from: Self.entranceScale, duration: duration, timing: timing)
-        }
         NSAnimationContext.runAnimationGroup { context in
             context.duration = duration
             context.timingFunction = timing
-            animator().setFrame(target, display: true)
+            if !isAppearing {
+                animator().setFrame(windowTarget, display: true)
+            }
             animator().alphaValue = 1
         } completionHandler: { [weak self] in
             MainActor.assumeIsolated { self?.invalidateShadow() }
@@ -360,16 +413,34 @@ private final class CaptureToolbarPanel: NSPanel {
     /// How far it travels, and how small it starts, as it comes in.
     static let entranceTravel: CGFloat = 6
     private static let entranceScale: CGFloat = 0.95
+    /// On its way out (not with a flight): quicker, back a little of the
+    /// way it came, and only a touch smaller.
+    private static let exitDuration: CFTimeInterval = 0.09
+    private static let exitTravelFraction: CGFloat = 0.5
+    private static let exitScale: CGFloat = 0.98
+    private var lastEntranceOffset: CGFloat = 0
+
+    /// Moved by `dy` and scaled by `scale` about the middle of `bounds` (a
+    /// view's layer turns about its corner).
+    private static func offsetAndScaled(dy: CGFloat, scale: CGFloat, in bounds: CGRect) -> CATransform3D {
+        var transform = CATransform3DMakeTranslation(bounds.midX, bounds.midY + dy, 0)
+        transform = CATransform3DScale(transform, scale, scale, 1)
+        return CATransform3DTranslate(transform, -bounds.midX, -bounds.midY, 0)
+    }
 
     /// Follows what it belongs to (a selection being resized), at once.
     func move(to target: CGRect) {
-        guard frame != target else { return }
-        setFrame(target, display: true)
+        let windowTarget = windowFrame(forBar: target)
+        guard frame != windowTarget else { return }
+        setFrame(windowTarget, display: true)
     }
 
     /// How long it takes to fade on its way out.
     static let exitFade: CFTimeInterval = 0.16
     private var isExiting = false
+    /// The exit under way is the whole-window fade (not a flight), which
+    /// `present` can turn around where it is.
+    private var isExitingWhole = false
     private var dismissalGeneration = 0
 
     /// Fades out, drawn by Core Animation so it goes at once even while
@@ -391,15 +462,19 @@ private final class CaptureToolbarPanel: NSPanel {
             completion?()
             return
         }
-        // The window's shadow is drawn from the bar as it last settled and
-        // wouldn't fade with it, lingering after the bar has gone.
-        hasShadow = false
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        guard flight != nil, !reduceMotion else {
+            fadeOutWhole(fadesWithSelection: fadesWithSelection, completion: completion)
+            return
+        }
+        // The window's shadow is drawn from the bar as it last settled and
+        // can't travel with it.
+        hasShadow = false
         var travel = CATransform3DIdentity
         var travelDuration: CFTimeInterval = 0
         if let flight, !reduceMotion, let screen = screen ?? NSScreen.main {
             // The whole screen, so the bar can travel within the window.
-            let shown = frame
+            let shown = barFrame
             setFrame(screen.frame, display: false)
             barView.setFrameOrigin(CGPoint(x: shown.minX - screen.frame.minX, y: shown.minY - screen.frame.minY))
             displayIfNeeded()
@@ -419,6 +494,7 @@ private final class CaptureToolbarPanel: NSPanel {
         // Nothing to click on its way out.
         ignoresMouseEvents = true
         isExiting = true
+        isExitingWhole = false
         dismissalGeneration += 1
         let generation = dismissalGeneration
         CATransaction.begin()
@@ -469,6 +545,54 @@ private final class CaptureToolbarPanel: NSPanel {
         CATransaction.flush()
     }
 
+    /// Fades out as it came in: the whole window, its shadow with it, so it
+    /// goes as one (fading only the bar left the window's shadow behind),
+    /// the bar slipping a little back the way it came and shrinking a touch.
+    /// It starts from just as it is, even partway in, and `present` can turn
+    /// it around partway out.
+    private func fadeOutWhole(fadesWithSelection: Bool, completion: (() -> Void)?) {
+        ignoresMouseEvents = true
+        isExiting = true
+        isExitingWhole = true
+        dismissalGeneration += 1
+        let generation = dismissalGeneration
+        let duration = fadesWithSelection ? MotionSpec.chromeFade : Self.exitDuration
+        let timing = fadesWithSelection
+            ? DisplayAnimationCurve.easeOut.mediaTimingFunction()
+            : CAMediaTimingFunction(name: .easeIn)
+        if let layer = barView.layer {
+            let shown = layer.presentation()?.transform ?? CATransform3DIdentity
+            layer.removeAnimation(forKey: "capture-toolbar-entrance")
+            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                let away = CABasicAnimation(keyPath: #keyPath(CALayer.transform))
+                away.fromValue = NSValue(caTransform3D: shown)
+                away.toValue = NSValue(caTransform3D: Self.offsetAndScaled(
+                    dy: lastEntranceOffset * Self.exitTravelFraction,
+                    scale: Self.exitScale,
+                    in: barView.bounds
+                ))
+                away.duration = duration
+                away.timingFunction = timing
+                away.fillMode = .forwards
+                away.isRemovedOnCompletion = false
+                layer.add(away, forKey: "bar-exit-away")
+            }
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = duration
+            context.timingFunction = timing
+            animator().alphaValue = 0
+        } completionHandler: { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.dismissalGeneration == generation else { return }
+                self.isExiting = false
+                self.orderOut(nil)
+                self.resetAfterDismissal()
+                completion?()
+            }
+        }
+    }
+
     /// Back as it was, for next time.
     private func resetAfterDismissal() {
         guard let layer = barView.layer else { return }
@@ -476,10 +600,11 @@ private final class CaptureToolbarPanel: NSPanel {
         CATransaction.setDisableActions(true)
         layer.removeAnimation(forKey: "bar-exit-flight")
         layer.removeAnimation(forKey: "bar-exit-fade")
+        layer.removeAnimation(forKey: "bar-exit-away")
         barView.alphaValue = 1
         CATransaction.commit()
-        barView.setFrameOrigin(.zero)
-        setContentSize(barView.frame.size)
+        barView.setFrameOrigin(CGPoint(x: 0, y: Self.motionRoom))
+        setContentSize(CGSize(width: barView.frame.width, height: barView.frame.height + Self.motionRoom * 2))
         hasShadow = true
         ignoresMouseEvents = false
     }
@@ -1151,14 +1276,9 @@ private final class CaptureToolbarView: NSView {
         CATransaction.commit()
     }
 
-    /// Grows from `scale` to full size about its middle, as it comes in.
-    func growIn(from scale: CGFloat, duration: CFTimeInterval, timing: CAMediaTimingFunction) {
+    /// Comes in from `start` (moved and shrunk) to where it belongs.
+    func travel(from start: CATransform3D, duration: CFTimeInterval, timing: CAMediaTimingFunction) {
         guard let layer else { return }
-        // A view's layer turns about its corner; turn this one about the middle.
-        let middle = CGPoint(x: bounds.midX, y: bounds.midY)
-        var start = CATransform3DMakeTranslation(middle.x, middle.y, 0)
-        start = CATransform3DScale(start, scale, scale, 1)
-        start = CATransform3DTranslate(start, -middle.x, -middle.y, 0)
         let grow = CABasicAnimation(keyPath: #keyPath(CALayer.transform))
         grow.fromValue = NSValue(caTransform3D: start)
         grow.toValue = NSValue(caTransform3D: CATransform3DIdentity)

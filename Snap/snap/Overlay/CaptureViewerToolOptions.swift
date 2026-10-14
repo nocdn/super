@@ -473,32 +473,39 @@ extension NSPopover {
     }
 }
 
-/// A small popover above an option tile explaining it, shown after the
-/// pointer rests on it a moment, like the tool keys' names. (The capture
-/// toolbar names its keys with it too.)
+/// A native popover naming what's under the pointer (a key, a tile), with
+/// its shortcut quieter beside it. It waits a moment before first
+/// appearing, then follows the pointer from one to the next straight away,
+/// like system tooltips (and the web's), sized each time to its own words.
+/// Shared by the editor's tool keys, the capture bars and option tiles.
 @MainActor
-final class CaptureViewerOptionHint {
+final class CaptureViewerHoverHint {
     private static let showDelay: TimeInterval = 0.5
-    /// Which side of the tile it opens on (above, unless a bar says not).
+    /// Leaving one key keeps the name up this long, so going on to the next
+    /// moves it there rather than closing and opening again.
+    private static let hideGrace: TimeInterval = 0.15
+
+    /// Which side it opens on (above, unless a bar says not).
     var preferredEdge: NSRectEdge = .maxY
     /// Takes the keys as it shows, so it draws as active from a bar that
-    /// doesn't have them (the editor's hints leave the keys with it).
+    /// doesn't have them (the editor's leave the keys where they are).
     var takesKeys = false
 
     private let popover = NSPopover()
     private let label = NSTextField(labelWithString: "")
-    private var pending: DispatchWorkItem?
+    private var pendingShow: DispatchWorkItem?
+    private var pendingHide: DispatchWorkItem?
+    private weak var anchorView: NSView?
 
     init() {
         let container = NSView()
-        label.font = .systemFont(ofSize: NSFont.systemFontSize)
         label.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(label)
         NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 10),
-            label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
-            label.topAnchor.constraint(equalTo: container.topAnchor, constant: 6),
-            label.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -6),
+            label.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: Self.padding.width),
+            label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -Self.padding.width),
+            label.topAnchor.constraint(equalTo: container.topAnchor, constant: Self.padding.height),
+            label.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -Self.padding.height),
         ])
         let controller = NSViewController()
         controller.view = container
@@ -507,40 +514,121 @@ final class CaptureViewerOptionHint {
         popover.animates = true
     }
 
-    /// The text (and key) for the tile under the pointer, or `nil` once
-    /// it leaves. The key is quieter, as on the tool keys' names.
-    func hover(_ target: (text: String, shortcut: String?, tile: NSView)?) {
-        pending?.cancel()
-        pending = nil
+    private static let padding = CGSize(width: 10, height: 6)
+
+    /// Title and shortcut share one font; only the shortcut's colour is
+    /// quieter, so it reads as secondary.
+    static func text(_ parts: [(title: String, shortcut: String?)]) -> NSAttributedString {
+        let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        let text = NSMutableAttributedString()
+        for (index, part) in parts.enumerated() {
+            text.append(NSAttributedString(
+                string: (index == 0 ? "" : "     ") + part.title,
+                attributes: [.font: font, .foregroundColor: NSColor.labelColor]
+            ))
+            if let shortcut = part.shortcut {
+                text.append(NSAttributedString(
+                    string: "  " + shortcut,
+                    attributes: [.font: font, .foregroundColor: NSColor.secondaryLabelColor]
+                ))
+            }
+        }
+        return text
+    }
+
+    /// `target` is what to say and where (`rect` in `view`), or `nil` once
+    /// the pointer is over nothing to name.
+    func hover(_ target: (text: NSAttributedString, rect: CGRect, view: NSView)?) {
         guard let target else {
-            dismiss()
+            pendingShow?.cancel()
+            pendingShow = nil
+            guard popover.isShown, pendingHide == nil else { return }
+            let hide = DispatchWorkItem { [weak self] in self?.dismiss() }
+            pendingHide = hide
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.hideGrace, execute: hide)
             return
         }
-        let show = DispatchWorkItem { [weak self, weak tile = target.tile] in
-            guard let self, let tile, tile.window != nil else { return }
-            self.pending = nil
-            let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
-            let text = NSMutableAttributedString(string: target.text, attributes: [.font: font, .foregroundColor: NSColor.labelColor])
-            if let shortcut = target.shortcut {
-                text.append(NSAttributedString(string: "  " + shortcut, attributes: [.font: font, .foregroundColor: NSColor.secondaryLabelColor]))
-            }
-            self.label.attributedStringValue = text
-            self.popover.contentViewController?.preferredContentSize = self.popover.contentViewController?.view.fittingSize ?? .zero
-            self.popover.show(relativeTo: tile.bounds, of: tile, preferredEdge: self.preferredEdge)
-            if self.takesKeys {
-                self.popover.takeKeys()
-            }
+        pendingHide?.cancel()
+        pendingHide = nil
+        if popover.isShown {
+            show(target)
+            return
         }
-        pending = show
+        pendingShow?.cancel()
+        let show = DispatchWorkItem { [weak self, weak view = target.view] in
+            guard let self, let view, view.window != nil else { return }
+            self.pendingShow = nil
+            self.show((target.text, target.rect, view))
+        }
+        pendingShow = show
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.showDelay, execute: show)
     }
 
-    func dismiss() {
-        pending?.cancel()
-        pending = nil
+    func dismiss(animated: Bool = true) {
+        pendingShow?.cancel()
+        pendingShow = nil
+        pendingHide?.cancel()
+        pendingHide = nil
         if popover.isShown {
+            popover.animates = animated
             popover.close()
+            popover.animates = true
         }
+    }
+
+    private func show(_ target: (text: NSAttributedString, rect: CGRect, view: NSView)) {
+        if !label.attributedStringValue.isEqual(to: target.text) {
+            label.attributedStringValue = target.text
+        }
+        // Measured from the words alone: the content view's own fitting size
+        // is held at the popover's current width while it's up, so a
+        // shorter name would keep a longer one's width.
+        let words = label.intrinsicContentSize
+        popover.contentSize = CGSize(
+            width: ceil(words.width) + Self.padding.width * 2,
+            height: ceil(words.height) + Self.padding.height * 2
+        )
+        if popover.isShown, anchorView === target.view {
+            popover.positioningRect = target.rect
+        } else {
+            anchorView = target.view
+            popover.show(relativeTo: target.rect, of: target.view, preferredEdge: preferredEdge)
+            if takesKeys {
+                popover.takeKeys()
+            }
+        }
+    }
+}
+
+/// A hint above an option tile (or a bar's key) naming it.
+@MainActor
+final class CaptureViewerOptionHint {
+    private let hint = CaptureViewerHoverHint()
+
+    var preferredEdge: NSRectEdge {
+        get { hint.preferredEdge }
+        set { hint.preferredEdge = newValue }
+    }
+    var takesKeys: Bool {
+        get { hint.takesKeys }
+        set { hint.takesKeys = newValue }
+    }
+
+    /// The text (and key) for the tile under the pointer, or `nil` once
+    /// it leaves. Placed by the tiles' shared view, so moving from tile to
+    /// tile slides it along rather than opening it afresh.
+    func hover(_ target: (text: String, shortcut: String?, tile: NSView)?) {
+        guard let target else {
+            hint.hover(nil)
+            return
+        }
+        let view = target.tile.superview ?? target.tile
+        let rect = target.tile.superview == nil ? target.tile.bounds : target.tile.frame
+        hint.hover((CaptureViewerHoverHint.text([(target.text, target.shortcut)]), rect, view))
+    }
+
+    func dismiss() {
+        hint.dismiss()
     }
 }
 
@@ -1188,7 +1276,8 @@ final class CaptureViewerOptionTile: NSView {
     private func setHovered(_ hovered: Bool) {
         guard isHovered != hovered, isEnabled || !hovered else { return }
         isHovered = hovered
-        applyState(duration: 0.12)
+        // Hover lights up at once; presses still animate.
+        applyState(duration: nil)
     }
 
     private func setHeld(_ held: Bool) {
@@ -1325,8 +1414,8 @@ final class CaptureViewerSwatchView: NSView {
         ))
     }
 
-    override func mouseEntered(with event: NSEvent) { isHovered = true; applyState(duration: 0.12) }
-    override func mouseExited(with event: NSEvent) { isHovered = false; applyState(duration: 0.12) }
+    override func mouseEntered(with event: NSEvent) { isHovered = true; applyState(duration: nil) }
+    override func mouseExited(with event: NSEvent) { isHovered = false; applyState(duration: nil) }
 
     override func mouseDown(with event: NSEvent) { isHeld = true; applyState(duration: 0.06) }
 

@@ -588,7 +588,8 @@ final class CaptureViewerToolKeyLayer: CALayer {
     func setHovered(_ hovered: Bool) {
         guard isHovered != hovered else { return }
         isHovered = hovered
-        applyState(duration: 0.12)
+        // Hover lights up at once; presses still animate.
+        applyState(duration: nil)
     }
 
     /// Held while the mouse is down on the key: a quick press-in that
@@ -1112,101 +1113,20 @@ final class CaptureViewerToolbarView: NSView {
 /// key to key straight away, like system tooltips do.
 @MainActor
 private final class CaptureViewerToolTip {
-    private static let showDelay: TimeInterval = 0.5
-    private static let hideGrace: TimeInterval = 0.15
-
-    private let popover = NSPopover()
-    private let controller = NSViewController()
-    private let label = NSTextField(labelWithString: "")
-    private var pendingShow: DispatchWorkItem?
-    private var pendingHide: DispatchWorkItem?
-    private var shownTool: CaptureViewerTool?
-
-    init() {
-        let container = NSView()
-        label.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(label)
-        NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 10),
-            label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
-            label.topAnchor.constraint(equalTo: container.topAnchor, constant: 6),
-            label.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -6),
-        ])
-        controller.view = container
-        popover.contentViewController = controller
-        popover.behavior = .applicationDefined
-        popover.animates = true
-    }
+    private let hint = CaptureViewerHoverHint()
 
     /// `target` is the hovered tool and its key frame in `view`, or `nil`
     /// when the pointer is not over a key.
     func hover(over target: (tool: CaptureViewerTool, frame: CGRect)?, of view: NSView) {
         guard let target else {
-            pendingShow?.cancel()
-            pendingShow = nil
-            guard popover.isShown, pendingHide == nil else { return }
-            let hide = DispatchWorkItem { [weak self] in self?.dismiss() }
-            pendingHide = hide
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.hideGrace, execute: hide)
+            hint.hover(nil)
             return
         }
-        pendingHide?.cancel()
-        pendingHide = nil
-        if popover.isShown {
-            show(target.tool, at: target.frame, of: view)
-            return
-        }
-        pendingShow?.cancel()
-        let show = DispatchWorkItem { [weak self, weak view] in
-            guard let self, let view, view.window != nil else { return }
-            self.pendingShow = nil
-            self.show(target.tool, at: target.frame, of: view)
-        }
-        pendingShow = show
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.showDelay, execute: show)
+        let text = CaptureViewerHoverHint.text(target.tool.hints.map { ($0.title, $0.shortcut) })
+        hint.hover((text, target.frame, view))
     }
 
     func dismiss(animated: Bool = true) {
-        pendingShow?.cancel()
-        pendingShow = nil
-        pendingHide?.cancel()
-        pendingHide = nil
-        shownTool = nil
-        if popover.isShown {
-            popover.animates = animated
-            popover.close()
-            popover.animates = true
-        }
-    }
-
-    private func show(_ tool: CaptureViewerTool, at frame: CGRect, of view: NSView) {
-        if shownTool != tool {
-            shownTool = tool
-            label.attributedStringValue = Self.text(for: tool)
-            controller.preferredContentSize = controller.view.fittingSize
-        }
-        if popover.isShown {
-            popover.positioningRect = frame
-        } else {
-            popover.show(relativeTo: frame, of: view, preferredEdge: .maxY)
-        }
-    }
-
-    /// Title and shortcut share one font; only the shortcut's colour is
-    /// quieter, so it reads as secondary.
-    private static func text(for tool: CaptureViewerTool) -> NSAttributedString {
-        let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
-        let text = NSMutableAttributedString()
-        for (index, hint) in tool.hints.enumerated() {
-            text.append(NSAttributedString(
-                string: (index == 0 ? "" : "     ") + hint.title,
-                attributes: [.font: font, .foregroundColor: NSColor.labelColor]
-            ))
-            text.append(NSAttributedString(
-                string: "  " + hint.shortcut,
-                attributes: [.font: font, .foregroundColor: NSColor.secondaryLabelColor]
-            ))
-        }
-        return text
+        hint.dismiss(animated: animated)
     }
 }
