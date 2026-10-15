@@ -330,6 +330,7 @@ final class SuperAppState: ObservableObject {
             self?.requestPrivilegedHelperInstallIfReady()
             FinderSyncExtensionSupport.enableIfNeeded()
             ContextMenuAirDropService.shared.start()
+            ContextMenuTranscribeService.shared.start()
             FeatureStatusItems.shared.start()
             if let self {
                 AgentQuotaUsageController.shared.setEnabled(self.agentQuotaUsageEnabled)

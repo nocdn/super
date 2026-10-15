@@ -12,13 +12,16 @@ nonisolated enum ContextMenuPreferences {
     static let finderSyncBundleID = "bartoszbak.org.Super.FinderSync"
     static let airDropRequestNotification = "bartoszbak.org.Super.context-menu.airdrop-request"
     static let airDropPathsKey = "paths"
+    static let transcribeRequestNotification = "bartoszbak.org.Super.context-menu.transcribe-request"
 
     static let airDropEnabled = "super.context-menu.airdrop"
     static let dimensionsEnabled = "super.context-menu.dimensions"
+    static let transcribeEnabled = "super.context-menu.transcribe"
 
     private static let supportDirectoryName = "Super"
     private static let preferencesFileName = "context-menu-preferences.plist"
     private static let airDropRequestFileName = "pending-airdrop-request.plist"
+    private static let transcribeRequestFileName = "pending-transcribe-request.plist"
 
     /// Real home directory for the current user (not a sandbox container).
     static var realHomeDirectory: URL {
@@ -62,6 +65,17 @@ nonisolated enum ContextMenuPreferences {
         boolValue(for: dimensionsEnabled)
     }
 
+    static func writeTranscribeEnabled(_ isEnabled: Bool) {
+        var values = loadValues()
+        values[transcribeEnabled] = isEnabled
+        saveValues(values)
+    }
+
+    /// On unless turned off in settings.
+    static func isTranscribeEnabled() -> Bool {
+        boolValue(for: transcribeEnabled, default: true)
+    }
+
     /// Writes selected file paths for the host app to AirDrop, then posts a notification.
     static func requestAirDrop(for urls: [URL]) {
         let paths = urls.map(\.path)
@@ -94,7 +108,15 @@ nonisolated enum ContextMenuPreferences {
 
     /// Reads and clears a pending AirDrop request written by the Finder Sync extension.
     static func consumeAirDropRequestPaths() -> [String] {
-        let url = airDropRequestFileURL
+        consumeRequestPaths(at: airDropRequestFileURL)
+    }
+
+    /// Reads and clears a pending Transcribe request from the Finder Sync extension.
+    static func consumeTranscribeRequestPaths() -> [String] {
+        consumeRequestPaths(at: supportDirectoryURL.appendingPathComponent(transcribeRequestFileName))
+    }
+
+    private static func consumeRequestPaths(at url: URL) -> [String] {
         guard FileManager.default.fileExists(atPath: url.path),
               let data = try? Data(contentsOf: url),
               let object = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
@@ -111,9 +133,9 @@ nonisolated enum ContextMenuPreferences {
         return []
     }
 
-    private static func boolValue(for key: String) -> Bool {
+    private static func boolValue(for key: String, default defaultValue: Bool = false) -> Bool {
         guard let value = loadValues()[key] else {
-            return false
+            return defaultValue
         }
         if let bool = value as? Bool {
             return bool

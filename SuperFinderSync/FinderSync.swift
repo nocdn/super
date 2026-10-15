@@ -36,6 +36,18 @@ final class FinderSync: FIFinderSync {
             airDropItem.representedObject = selectedURLs
         }
 
+        if ContextMenuPreferences.isTranscribeEnabled(),
+           selectedURLs.allSatisfy(Self.isAudioFile) {
+            let transcribeItem = menu.addItem(
+                withTitle: "Transcribe",
+                action: #selector(transcribeSelected(_:)),
+                keyEquivalent: ""
+            )
+            transcribeItem.target = self
+            transcribeItem.toolTip = "Transcribe with Dictate and copy the text"
+            transcribeItem.representedObject = selectedURLs
+        }
+
         if ContextMenuPreferences.isDimensionsEnabled(),
            selectedURLs.count == 1,
            let url = selectedURLs.first {
@@ -77,6 +89,26 @@ final class FinderSync: FIFinderSync {
         // Hand off to Super (host) so AirDrop UI runs in a full app process.
         // Finder Sync extensions are a limited UI host for NSSharingService.
         ContextMenuPreferences.requestAirDrop(for: urls)
+    }
+
+    private static let audioExtensions: Set<String> = [
+        "mp3", "wav", "wave", "m4a", "aac", "flac", "aiff", "aif",
+        "caf", "ogg", "oga", "opus",
+    ]
+
+    private static func isAudioFile(_ url: URL) -> Bool {
+        audioExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    @objc private func transcribeSelected(_ sender: Any?) {
+        let urls = (sender as? NSMenuItem)?.representedObject as? [URL]
+            ?? FIFinderSyncController.default().selectedItemURLs() ?? []
+        guard !urls.isEmpty else {
+            NSSound.beep()
+            return
+        }
+        // Super transcribes with Dictate's provider, which lives in the app.
+        ContextMenuPreferences.requestTranscription(for: urls)
     }
 
     @objc private func copyDimensions(_ sender: Any?) {

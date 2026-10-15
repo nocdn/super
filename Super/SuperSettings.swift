@@ -12,6 +12,7 @@ nonisolated enum SuperPreferenceKey {
     static let purePasteConvertHEICImages = "super.pure-paste.convert-heic-images"
     static let contextMenuAirDrop = ContextMenuPreferences.airDropEnabled
     static let contextMenuDimensions = ContextMenuPreferences.dimensionsEnabled
+    static let contextMenuTranscribe = ContextMenuPreferences.transcribeEnabled
     static let clipboardJSScript = "super.clipboard-js.script"
     static let miniBrowserShortcut = "super.shortcuts.mini-browser"
     static let brightScreenShortcut = "super.shortcuts.bright-screen"
@@ -145,6 +146,18 @@ final class SuperSettings: ObservableObject {
         }
     }
 
+    /// When enabled, Finder’s context menu for audio files offers Transcribe,
+    /// which copies a Dictate transcript of them.
+    @Published var contextMenuTranscribeEnabled: Bool {
+        didSet {
+            defaults.set(
+                contextMenuTranscribeEnabled,
+                forKey: SuperPreferenceKey.contextMenuTranscribe
+            )
+            ContextMenuPreferences.writeTranscribeEnabled(contextMenuTranscribeEnabled)
+        }
+    }
+
     @Published var clipboardJSScript: String {
         didSet {
             defaults.set(
@@ -225,6 +238,7 @@ final class SuperSettings: ObservableObject {
             SuperPreferenceKey.purePasteConvertHEICImages: false,
             SuperPreferenceKey.contextMenuAirDrop: false,
             SuperPreferenceKey.contextMenuDimensions: false,
+            SuperPreferenceKey.contextMenuTranscribe: true,
             SuperPreferenceKey.clipboardJSScript: Self.defaultClipboardJSScript,
             SuperPreferenceKey.miniBrowserShortcut: Self.encodedShortcut(.defaultMiniBrowser),
             SuperPreferenceKey.brightScreenShortcut: Self.encodedShortcut(.defaultBrightScreen),
@@ -261,12 +275,16 @@ final class SuperSettings: ObservableObject {
         contextMenuDimensionsEnabled = defaults.object(
             forKey: SuperPreferenceKey.contextMenuDimensions
         ) as? Bool ?? ContextMenuPreferences.isDimensionsEnabled()
+        contextMenuTranscribeEnabled = defaults.object(
+            forKey: SuperPreferenceKey.contextMenuTranscribe
+        ) as? Bool ?? ContextMenuPreferences.isTranscribeEnabled()
         clipboardJSScript = defaults.string(forKey: SuperPreferenceKey.clipboardJSScript)
             ?? Self.defaultClipboardJSScript
 
         // Seed the shared Application Support plist used by the Finder Sync extension.
         ContextMenuPreferences.writeAirDropEnabled(contextMenuAirDropEnabled)
         ContextMenuPreferences.writeDimensionsEnabled(contextMenuDimensionsEnabled)
+        ContextMenuPreferences.writeTranscribeEnabled(contextMenuTranscribeEnabled)
         miniBrowserShortcut = Self.decodedShortcut(
             from: defaults,
             key: SuperPreferenceKey.miniBrowserShortcut,

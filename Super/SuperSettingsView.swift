@@ -1587,6 +1587,12 @@ private struct ContextMenuSettingsView: View {
                 title: "Dimensions",
                 subtitle: "Shows image or video pixel size (for example 2455 × 681). Choosing it copies the size to the clipboard."
             )
+
+            SwitchSettingRow(
+                isOn: $settings.contextMenuTranscribeEnabled,
+                title: "Transcribe",
+                subtitle: "Shows Transcribe for audio files. It uses Dictate’s current provider and model, without cleanup, and copies the transcript to the clipboard."
+            )
         }
     }
 }

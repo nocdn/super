@@ -9,13 +9,16 @@ import Foundation
 nonisolated enum ContextMenuPreferences {
     static let airDropRequestNotification = "bartoszbak.org.Super.context-menu.airdrop-request"
     static let airDropPathsKey = "paths"
+    static let transcribeRequestNotification = "bartoszbak.org.Super.context-menu.transcribe-request"
 
     static let airDropEnabled = "super.context-menu.airdrop"
     static let dimensionsEnabled = "super.context-menu.dimensions"
+    static let transcribeEnabled = "super.context-menu.transcribe"
 
     private static let supportDirectoryName = "Super"
     private static let preferencesFileName = "context-menu-preferences.plist"
     private static let airDropRequestFileName = "pending-airdrop-request.plist"
+    private static let transcribeRequestFileName = "pending-transcribe-request.plist"
 
     static var realHomeDirectory: URL {
         if let passwd = getpwuid(getuid()), let home = passwd.pointee.pw_dir {
@@ -46,9 +49,25 @@ nonisolated enum ContextMenuPreferences {
         boolValue(for: dimensionsEnabled)
     }
 
+    /// On unless turned off in Super's settings.
+    static func isTranscribeEnabled() -> Bool {
+        boolValue(for: transcribeEnabled, default: true)
+    }
+
     static func requestAirDrop(for urls: [URL]) {
+        writeRequest(for: urls, fileName: airDropRequestFileName, notification: airDropRequestNotification)
+    }
+
+    /// Asks Super to transcribe the audio files with Dictate's current
+    /// provider and copy the transcript.
+    static func requestTranscription(for urls: [URL]) {
+        writeRequest(for: urls, fileName: transcribeRequestFileName, notification: transcribeRequestNotification)
+    }
+
+    private static func writeRequest(for urls: [URL], fileName: String, notification: String) {
         let paths = urls.map(\.path)
         guard !paths.isEmpty else { return }
+        let requestFileURL = supportDirectoryURL.appendingPathComponent(fileName)
 
         let payload: [String: Any] = [airDropPathsKey: paths]
         do {
@@ -61,23 +80,23 @@ nonisolated enum ContextMenuPreferences {
                 format: .xml,
                 options: 0
             )
-            try data.write(to: airDropRequestFileURL, options: .atomic)
+            try data.write(to: requestFileURL, options: .atomic)
         } catch {
-            NSLog("Super Finder Sync AirDrop request write failed: \(error.localizedDescription)")
+            NSLog("Super Finder Sync request write failed: \(error.localizedDescription)")
             return
         }
 
         DistributedNotificationCenter.default().postNotificationName(
-            Notification.Name(airDropRequestNotification),
+            Notification.Name(notification),
             object: nil,
             userInfo: nil,
             deliverImmediately: true
         )
     }
 
-    private static func boolValue(for key: String) -> Bool {
+    private static func boolValue(for key: String, default defaultValue: Bool = false) -> Bool {
         guard let value = loadValues()[key] else {
-            return false
+            return defaultValue
         }
         if let bool = value as? Bool {
             return bool
