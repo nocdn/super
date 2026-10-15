@@ -1311,6 +1311,8 @@ private final class CaptureViewerContentView: NSView {
     /// of the image the well shows right now (all of it while cropping).
     private var appliedCrop = CaptureViewerCropGeometry.full
     private var cropAtToolStart = CaptureViewerCropGeometry.full
+    /// The frame for the crop tool to open with, undoing an applied crop.
+    private var cropToReopen: CGRect?
     private var measureTask: Task<Void, Never>?
     private var shownRect = CaptureViewerCropGeometry.full
     /// The part whose size the window is laid out for: what shows, except
@@ -2817,6 +2819,12 @@ private final class CaptureViewerContentView: NSView {
             start = videoCrop(for: target)
         }
         cropAtToolStart = start
+        // Reopened by undoing a crop: its frame is drawn again, while Escape
+        // still leaves the image as it is now (uncropped).
+        if videoEditor == nil, let reopen = cropToReopen {
+            cropToReopen = nil
+            start = reopen
+        }
         cropView.setCropRect(start, animated: false)
         cropView.aspectRatio = cropRatio(current: start)
         annotationView.unitBounds = CaptureViewerCropGeometry.full
@@ -2867,11 +2875,12 @@ private final class CaptureViewerContentView: NSView {
     }
 
     /// Sets the crop as one undoable step. While cropping it just moves the
-    /// frame; otherwise the window reshapes around the new crop.
+    /// frame; otherwise the window reshapes around the new crop. Undoing it
+    /// reopens the tool with this frame drawn, to adjust and apply again.
     private func applyCrop(_ crop: CGRect) {
         let previous = appliedCrop
         appliedCrop = crop
-        undoManager?.registerUndo(withTarget: self) { $0.applyCrop(previous) }
+        undoManager?.registerUndo(withTarget: self) { $0.unapplyCrop(crop, previous: previous) }
         undoManager?.setActionName("Crop")
         onCropChange?(crop)
         updateSaveButton()
@@ -2882,6 +2891,42 @@ private final class CaptureViewerContentView: NSView {
             annotationView.unitBounds = crop
             transition(to: crop)
         }
+    }
+
+    /// Undo of an applied crop: the image goes back to `previous`, and the
+    /// crop tool opens again with the frame where it was (`crop`), rather
+    /// than the frame being lost. Redo applies it again.
+    private func unapplyCrop(_ crop: CGRect, previous: CGRect) {
+        appliedCrop = previous
+        undoManager?.registerUndo(withTarget: self) { $0.reapplyCrop(crop) }
+        undoManager?.setActionName("Crop")
+        onCropChange?(previous)
+        updateSaveButton()
+        if isCropping {
+            cropView.setCropRect(crop, animated: true)
+            toolOptions[.crop]?.refresh()
+            return
+        }
+        cropToReopen = crop
+        toolbarView.selectTool(.crop)
+        guard isCropping else {
+            // The tool couldn't open (not for this media): just uncrop.
+            cropToReopen = nil
+            annotationView.unitBounds = previous
+            transition(to: previous)
+            return
+        }
+    }
+
+    /// Redo of an applied crop: the frame goes back to it and the tool
+    /// closes, applying it as Return would.
+    private func reapplyCrop(_ crop: CGRect) {
+        guard isCropping else {
+            applyCrop(crop)
+            return
+        }
+        cropView.setCropRect(crop, animated: false)
+        closeCropTool()
     }
 
     /// Escape while cropping puts the crop back as the tool found it.
@@ -3840,12 +3885,6 @@ private final class CaptureViewerImageView: NSView {
         applyZoom()
     }
 
-    override func resetCursorRects() {
-        if zoom.isZoomed {
-            addCursorRect(bounds, cursor: dragLocation == nil ? .openHand : .closedHand)
-        }
-    }
-
     // MARK: Input
 
     override func scrollWheel(with event: NSEvent) {
@@ -3891,9 +3930,9 @@ private final class CaptureViewerImageView: NSView {
             return
         }
         settleZoomAnimation()
+        // The pointer stays an arrow: a hand would promise a drag that the
+        // tools above (Select's marquee, drawing) mostly take for themselves.
         dragLocation = convert(event.locationInWindow, from: nil)
-        window?.invalidateCursorRects(for: self)
-        NSCursor.closedHand.set()
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -3912,7 +3951,6 @@ private final class CaptureViewerImageView: NSView {
             return
         }
         dragLocation = nil
-        window?.invalidateCursorRects(for: self)
     }
 
     // MARK: Zoom
