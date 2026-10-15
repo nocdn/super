@@ -28,6 +28,12 @@ nonisolated enum FinderMediaConversionService {
         case flac
         case aiff
         case jpg
+        case png
+        case heic
+        case avif
+        case webp
+        case jxl
+        case tiff
 
         var kind: MediaKind {
             switch self {
@@ -35,12 +41,16 @@ nonisolated enum FinderMediaConversionService {
                 return .video
             case .mp3, .wav, .m4a, .aac, .flac, .aiff:
                 return .audio
-            case .jpg:
+            case .jpg, .png, .heic, .avif, .webp, .jxl, .tiff:
                 return .image
             }
         }
 
         var displayName: String { ".\(rawValue)" }
+
+        var imageTarget: FinderImageConversionService.Target? {
+            FinderImageConversionService.Target(rawValue: rawValue)
+        }
     }
 
     struct Outcome: Sendable {
@@ -55,6 +65,20 @@ nonisolated enum FinderMediaConversionService {
         "mp3", "wav", "wave", "m4a", "aac", "flac", "aiff", "aif",
         "caf", "ogg", "oga", "opus", "wma",
     ]
+    /// Photos macOS can read. (GIFs count as video: they're animations.)
+    private static let imageSourceExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "heic", "heif", "tif", "tiff", "bmp", "webp", "avif", "jxl",
+    ]
+
+    /// One name for formats with two spellings, so .jpeg isn't offered .jpg.
+    private static func canonicalExtension(_ pathExtension: String) -> String {
+        switch pathExtension.lowercased() {
+        case "jpeg": return "jpg"
+        case "tif": return "tiff"
+        case "heif": return "heic"
+        case let other: return other
+        }
+    }
 
     static func kind(for sourceURL: URL) -> MediaKind? {
         let pathExtension = sourceURL.pathExtension.lowercased()
@@ -64,7 +88,7 @@ nonisolated enum FinderMediaConversionService {
         if audioSourceExtensions.contains(pathExtension) {
             return .audio
         }
-        if pathExtension == "heic" {
+        if imageSourceExtensions.contains(pathExtension) {
             return .image
         }
         return nil
@@ -72,7 +96,7 @@ nonisolated enum FinderMediaConversionService {
 
     static func targetFormats(for sourceURL: URL) -> [Format] {
         guard let kind = kind(for: sourceURL) else { return [] }
-        let sourceExtension = sourceURL.pathExtension.lowercased()
+        let sourceExtension = canonicalExtension(sourceURL.pathExtension)
         return Format.allCases.filter {
             let compatible = $0.kind == kind || (kind == .video && $0.kind == .audio)
             return compatible && $0.rawValue != sourceExtension
@@ -104,7 +128,7 @@ nonisolated enum FinderMediaConversionService {
             throw ConversionError.incompatibleTargetFormat
         }
         if options == nil {
-            guard source.pathExtension.lowercased() != targetFormat.rawValue else {
+            guard canonicalExtension(source.pathExtension) != targetFormat.rawValue else {
                 throw ConversionError.sameFormat
             }
         }
@@ -113,10 +137,11 @@ nonisolated enum FinderMediaConversionService {
             beside: source,
             pathExtension: targetFormat.rawValue
         )
-        if targetFormat == .jpg {
+        if let imageTarget = targetFormat.imageTarget {
             try await Task.detached(priority: .userInitiated) {
-                try FinderImageConversionService.convertHEICToJPEG(
+                try FinderImageConversionService.convert(
                     sourceURL: source,
+                    to: imageTarget,
                     destinationURL: destination
                 )
             }.value
@@ -269,7 +294,7 @@ nonisolated enum FinderMediaConversionService {
             arguments += ["-vn", "-c:a", "flac"]
         case .aiff:
             arguments += ["-vn", "-c:a", "pcm_s16be"]
-        case .jpg:
+        case .jpg, .png, .heic, .avif, .webp, .jxl, .tiff:
             throw ConversionError.unsupportedConversion
         }
 
@@ -289,7 +314,7 @@ nonisolated enum FinderMediaConversionService {
         options: FinderConversionOptions?
     ) async throws {
         switch targetFormat {
-        case .jpg:
+        case .jpg, .png, .heic, .avif, .webp, .jxl, .tiff:
             throw ConversionError.unsupportedConversion
         case .gif:
             _ = try await GIFRecordingExporter.convert(

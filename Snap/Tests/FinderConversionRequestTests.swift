@@ -67,15 +67,20 @@ private enum FinderConversionRequestTests {
             ),
             equals: nil
         )
-        for extensions in [["heic"], ["HEIC"], ["heic", "HEIC"]] {
+        for extensions in [["heic"], ["HEIC"], ["heic", "HEIF"]] {
             let configuration = FinderConversionMenuCatalog.configuration(
                 forPathExtensions: extensions
             )
+            expect(configuration?.allTargets, equals: ["jpg", "png", "avif", "webp", "jxl", "tiff"])
             expect(configuration?.directActionTitle, equals: "Convert to JPEG")
-            expect(configuration?.allTargets, equals: ["jpg"])
+            expect(configuration?.directActionTarget, equals: "jpg")
+            expect(configuration?.offersCustomConversion, equals: false)
             expect(configuration?.includesAudioExtraction, equals: false)
         }
-        for extensions in [[String](), ["heic", "mp4"], ["HEIC", "jpg"]] {
+        let mixedImages = FinderConversionMenuCatalog.configuration(forPathExtensions: ["PNG", "jpeg"])
+        expect(mixedImages?.allTargets, equals: ["heic", "avif", "webp", "jxl", "tiff"])
+        expect(mixedImages?.directActionTitle, equals: nil)
+        for extensions in [[String](), ["heic", "mp4"], ["gif", "png"]] {
             expect(
                 FinderConversionMenuCatalog.configuration(forPathExtensions: extensions),
                 equals: nil

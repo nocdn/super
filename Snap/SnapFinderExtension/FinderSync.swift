@@ -37,15 +37,16 @@ final class FinderSync: FIFinderSync {
             menu.addItem(markupItem)
         }
         guard let menuConfiguration else { return menu }
-        if let title = menuConfiguration.directActionTitle {
+        // The one-click item, then Convert to for the rest.
+        if let title = menuConfiguration.directActionTitle,
+           let target = menuConfiguration.directActionTarget {
             let directMenu = NSMenu(title: "")
-            addFormatItems(menuConfiguration.primaryTargets, to: directMenu)
+            addFormatItems([target], to: directMenu)
             if let item = directMenu.items.first {
                 directMenu.removeItem(item)
                 item.title = title
                 menu.addItem(item)
             }
-            return menu
         }
 
         let submenu = NSMenu(title: "Convert to")
@@ -59,13 +60,15 @@ final class FinderSync: FIFinderSync {
             submenu.addItem(audioItem)
         }
 
-        let customItem = NSMenuItem(
-            title: "Custom…",
-            action: #selector(convertCustom(_:)),
-            keyEquivalent: ""
-        )
-        customItem.target = self
-        submenu.addItem(customItem)
+        if menuConfiguration.offersCustomConversion {
+            let customItem = NSMenuItem(
+                title: "Custom…",
+                action: #selector(convertCustom(_:)),
+                keyEquivalent: ""
+            )
+            customItem.target = self
+            submenu.addItem(customItem)
+        }
 
         let convertItem = NSMenuItem(title: "Convert to", action: nil, keyEquivalent: "")
         convertItem.submenu = submenu
@@ -98,7 +101,7 @@ final class FinderSync: FIFinderSync {
     @objc private func convertCustom(_ sender: NSMenuItem) {
         guard let selectedURLs = FIFinderSyncController.default().selectedItemURLs(),
               let menuConfiguration = Self.menuConfiguration(for: selectedURLs),
-              menuConfiguration.directActionTitle == nil else {
+              menuConfiguration.offersCustomConversion else {
             return
         }
         openConversionRequest(

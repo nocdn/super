@@ -31,7 +31,33 @@ private enum FinderImageConversionTests {
         try reject(root, "corrupt", Data([0x00, 0x01, 0xFF, 0xD8]))
         try rejectRenamedJPEG(root)
         try flattenAlpha(root)
+        try convertToOtherFormats(image, root)
         print("Finder image conversion tests passed")
+    }
+
+    /// AVIF through ImageIO and JPEG XL through cjxl (when installed): turned
+    /// upright, and none of the fixture's private metadata carried over.
+    private static func convertToOtherFormats(_ image: CGImage, _ root: URL) throws {
+        let sourceURL = root.appendingPathComponent("other.heic")
+        try writeHEIC(image, sourceURL, 6)
+        var targets: [FinderImageConversionService.Target] = [.avif]
+        if FinderImageConversionService.Tool.cjxl.url != nil {
+            targets.append(.jxl)
+        } else {
+            print("cjxl not installed; skipping JPEG XL")
+        }
+        for target in targets {
+            let destinationURL = root.appendingPathComponent("other.\(target.rawValue)")
+            try FinderImageConversionService.convert(sourceURL: sourceURL, to: target, destinationURL: destinationURL)
+            let converted = properties(destinationURL)
+            let orientation = converted[kCGImagePropertyOrientation as String] as? Int
+            check(orientation == nil || orientation == 1, "\(target) orientation not baked in")
+            check(converted[kCGImagePropertyGPSDictionary as String] == nil, "\(target) GPS leaked")
+            let exif = converted[kCGImagePropertyExifDictionary as String] as? [String: Any]
+            check(exif?[kCGImagePropertyExifUserComment as String] == nil, "\(target) EXIF leaked")
+            assertQuadrants(decode(destinationURL), height, width, blue, red, yellow, green)
+            assertClean(root, missing: nil)
+        }
     }
 
     private static func convert(
