@@ -89,6 +89,10 @@ nonisolated struct DictateS1MiniRewriter: Sendable {
         let promptTokens: Int?
         let completionTokens: Int?
         let tokensPerSecond: Double?
+        /// Tokens the server drafted and accepted by speculation; nil when
+        /// it reports none (speculation off).
+        let draftTokens: Int?
+        let acceptedDraftTokens: Int?
     }
 
     func rewrite(_ transcript: String) async throws -> Result {
@@ -124,6 +128,8 @@ nonisolated struct DictateS1MiniRewriter: Sendable {
         var promptTokens: Int?
         var completionTokens: Int?
         var tokensPerSecond: Double?
+        var draftTokens: Int?
+        var acceptedDraftTokens: Int?
         if let usage = json["usage"] as? [String: Any] {
             promptTokens = usage["prompt_tokens"] as? Int
             completionTokens = usage["completion_tokens"] as? Int
@@ -134,11 +140,17 @@ nonisolated struct DictateS1MiniRewriter: Sendable {
            predicted > 0, predictedMS > 0 {
             tokensPerSecond = predicted / (predictedMS / 1000)
         }
+        if let timings = json["timings"] as? [String: Any] {
+            draftTokens = (timings["draft_n"] as? NSNumber)?.intValue
+            acceptedDraftTokens = (timings["draft_n_accepted"] as? NSNumber)?.intValue
+        }
         return Result(
             text: content.trimmingCharacters(in: .whitespacesAndNewlines),
             promptTokens: promptTokens,
             completionTokens: completionTokens,
-            tokensPerSecond: tokensPerSecond
+            tokensPerSecond: tokensPerSecond,
+            draftTokens: draftTokens,
+            acceptedDraftTokens: acceptedDraftTokens
         )
     }
 
@@ -158,6 +170,15 @@ nonisolated struct DictateS1MiniRewriter: Sendable {
     /// Liveness probe that also exercises the full template path.
     func warmup() async throws {
         _ = try await rewrite("um")
+    }
+
+    /// Whether the server really speculates: a clean sentence is copied
+    /// almost verbatim, so n-gram drafts must be proposed and accepted.
+    func speculationIsActive() async -> Bool {
+        let result = try? await rewrite(
+            "Okay, so the thing I want to do today is go through the settings window and check that everything still works the way it did yesterday."
+        )
+        return (result?.acceptedDraftTokens ?? 0) > 0
     }
 
     private func postJSON(
@@ -209,7 +230,17 @@ final class DictateS1MiniServer {
     nonisolated static let port = 17_870
     private static let healthPollInterval: Duration = .milliseconds(250)
     private static let healthDeadline: Duration = .seconds(90)
-    private static let modelFileName = "s1-mini-q4_k_m.gguf"    /// The GGUF repo carries no version tag, so pinning to `main` is the
+    private static let modelFileName = "s1-mini-q4_k_m.gguf"
+    /// n-gram speculation: a cleanup mostly copies the transcript, so after
+    /// a 4-token match the server drafts up to 32 tokens from the prompt and
+    /// verifies them in one pass. Same greedy output, about 1.5x faster on
+    /// 150 real dictations (median 172 to 105 ms; 2026-10-15).
+    private static let speculationArguments = [
+        "--spec-type", "ngram-simple",
+        "--spec-ngram-simple-size-n", "4",
+        "--spec-ngram-simple-size-m", "32",
+    ]
+    /// The GGUF repo carries no version tag, so pinning to `main` is the
     /// only option; the weights are content-checked by size on arrival.
     private static let modelDownloadURLs = [
         URL(
@@ -235,6 +266,8 @@ final class DictateS1MiniServer {
     }
 
     private(set) var status: Status = .idle
+    /// Set once the serving llama-server has drafted and accepted tokens.
+    private(set) var speculationVerified = false
     private var process: Process?
     private var startTask: Task<Void, Never>?
 
@@ -262,7 +295,9 @@ final class DictateS1MiniServer {
         case .warmingUp:
             return "Local rewrite is warming up…"
         case .ready:
-            return "Local rewrite is ready (S1-mini by Superwhisper, on-device)."
+            return speculationVerified
+                ? "Local rewrite is ready (S1-mini by Superwhisper, on-device) · speculative decoding on."
+                : "Local rewrite is ready (S1-mini by Superwhisper, on-device)."
         case let .failed(message):
             return "Local rewrite unavailable: \(message)"
         }
@@ -289,6 +324,7 @@ final class DictateS1MiniServer {
     }
 
     func stop() {
+        speculationVerified = false
         startTask?.cancel()
         startTask = nil
         process?.terminate()
@@ -315,7 +351,8 @@ final class DictateS1MiniServer {
         // A resident server from an older app instance may already serve
         // the port: adopt it when it serves our model instead of burning a
         // full load on a child that can never bind.
-        if await adoptedServerServesS1Mini() {
+        if await adoptedServerServesS1Mini(),
+           await !Self.retireResidentServerWithOutdatedArguments() {
             SuperLog.info(
                 "Dictate local rewrite adopted the resident server"
             )
@@ -330,6 +367,7 @@ final class DictateS1MiniServer {
                 setStatus(.failed("Local rewrite warmup failed."))
                 return
             }
+            await verifySpeculation()
             setStatus(.ready)
             return
         }
@@ -364,7 +402,7 @@ final class DictateS1MiniServer {
             "-c", "2048",
             "--load-mode", "mlock",
             "--parallel", "1",
-        ]
+        ] + Self.speculationArguments
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
@@ -424,7 +462,15 @@ final class DictateS1MiniServer {
             setStatus(.failed("Local rewrite warmup failed."))
             return
         }
+        await verifySpeculation()
         setStatus(.ready)
+    }
+
+    private func verifySpeculation() async {
+        speculationVerified = await DictateS1MiniRewriter(
+            baseURL: Self.loopbackBaseURL
+        ).speculationIsActive()
+        SuperLog.info("Dictate local rewrite speculative decoding; verified=\(speculationVerified)")
     }
 
     private func waitForHealth() async -> Bool {
@@ -475,6 +521,54 @@ final class DictateS1MiniServer {
         } catch {
             return false
         }
+    }
+
+    /// A resident llama-server from an older app instance keeps the flags
+    /// it was launched with. When it serves our model without the current
+    /// speculation flags, stop it so this instance launches a current one.
+    /// Its /props does not report the speculation type, so the launch
+    /// command line is checked instead. Returns true once it has exited.
+    private static func retireResidentServerWithOutdatedArguments() async -> Bool {
+        let expected = speculationArguments.joined(separator: " ")
+        let modelFileName = modelFileName
+        let retired = await Task.detached(priority: .userInitiated) { () -> Bool in
+            guard let pidText = commandOutput(
+                      "/usr/sbin/lsof", ["-nP", "-t", "-iTCP:\(port)", "-sTCP:LISTEN"]
+                  )?.split(separator: "\n").first,
+                  let pid = pid_t(pidText),
+                  let command = commandOutput("/bin/ps", ["-o", "command=", "-p", String(pid)]),
+                  command.contains("llama-server"),
+                  command.contains(modelFileName),
+                  !command.contains(expected) else { return false }
+            return kill(pid, SIGTERM) == 0
+        }.value
+        guard retired else { return false }
+        SuperLog.info("Dictate local rewrite stopped a resident server launched without the current speculation flags")
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(5))
+        while clock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(100))
+            if await !shared.isHealthy() { return true }
+        }
+        return true
+    }
+
+    private nonisolated static func commandOutput(_ executable: String, _ arguments: [String]) -> String? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { return nil }
+        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func locateServerBinary() -> String? {

@@ -55,6 +55,8 @@ private enum DictateTextInserterTests {
         try await unavailablePasteTargetLeavesTranscriptOnClipboard()
         try await pasteDispatchNotificationPrecedesVerification()
         try await rejectedPasteLeavesTranscriptOnClipboard()
+        try await slowShortVerificationIsConfirmedBeforeFallback()
+        try await rejectedShortVerificationStillFallsBack()
         try await unknownPasteLeavesTranscriptOnClipboard()
         try await restorationStartsOnlyAfterPositiveVerification()
         try await transactionAcquisitionFailureDoesNotBlockFutureOperations()
@@ -1267,6 +1269,46 @@ private enum DictateTextInserterTests {
         precondition(!coordinator.isActive(for: pasteboard.name))
     }
 
+    /// An Electron renderer can lag the paste by more than the short
+    /// tripwire: its .rejected escalates to full verification, which then
+    /// sees the paste land.
+    @MainActor
+    private static func slowShortVerificationIsConfirmedBeforeFallback() async throws {
+        let pasteboard = makePasteboard()
+        defer { pasteboard.releaseGlobally() }
+        writeString("original", to: pasteboard)
+        let checker = StubPasteTargetChecker(
+            acceptances: [.rejected, .rejected, .rejected, .accepted],
+            shortPollLimit: 2
+        )
+        let inserter = makeInserter(
+            pasteboard: pasteboard,
+            restorationDelay: .milliseconds(1),
+            pasteTargetChecker: checker
+        )
+        let outcome = try await inserter.insert("late transcript", keepInClipboard: false)
+        precondition(outcome == .inserted, "a late paste must not fall back")
+        precondition(checker.escalationCount == 1)
+        precondition(checker.verifyCount == 4)
+    }
+
+    @MainActor
+    private static func rejectedShortVerificationStillFallsBack() async throws {
+        let pasteboard = makePasteboard()
+        defer { pasteboard.releaseGlobally() }
+        writeString("original", to: pasteboard)
+        let checker = StubPasteTargetChecker(acceptance: .rejected, shortPollLimit: 2)
+        let inserter = makeInserter(
+            pasteboard: pasteboard,
+            restorationDelay: .milliseconds(1),
+            pasteTargetChecker: checker
+        )
+        let outcome = try await inserter.insert("failed transcript", keepInClipboard: false)
+        precondition(outcome == .copiedToClipboard(.pasteNotObserved))
+        precondition(checker.escalationCount == 1)
+        precondition(checker.verifyCount > 2, "full verification must run after the tripwire")
+    }
+
     @MainActor
     private static func unknownPasteLeavesTranscriptOnClipboard() async throws {
         let pasteboard = makePasteboard()
@@ -2429,8 +2471,10 @@ private final class StubPasteTargetChecker: DictatePasteTargetChecking {
     private let onPrepare: @MainActor () -> Void
     private let onVerify: @MainActor () -> Void
     private let onPrepareAccessibility: @MainActor () -> Void
+    private var shortPollLimit: Int?
     private(set) var prepareCount = 0
     private(set) var verifyCount = 0
+    private(set) var escalationCount = 0
 
     init(
         isAvailable: Bool = true,
@@ -2438,8 +2482,10 @@ private final class StubPasteTargetChecker: DictatePasteTargetChecking {
         acceptances: [DictatePasteAcceptance]? = nil,
         onPrepare: @escaping @MainActor () -> Void = {},
         onVerify: @escaping @MainActor () -> Void = {},
-        onPrepareAccessibility: @escaping @MainActor () -> Void = {}
+        onPrepareAccessibility: @escaping @MainActor () -> Void = {},
+        shortPollLimit: Int? = nil
     ) {
+        self.shortPollLimit = shortPollLimit
         self.isAvailable = isAvailable
         self.acceptances = acceptances?.isEmpty == false ? acceptances! : [acceptance]
         self.onPrepare = onPrepare
@@ -2462,6 +2508,15 @@ private final class StubPasteTargetChecker: DictatePasteTargetChecking {
         let index = min(verifyCount, acceptances.count - 1)
         verifyCount += 1
         return acceptances[index]
+    }
+
+    var verificationAttemptLimitOverride: Int? { shortPollLimit }
+
+    func escalateRejectedShortVerification() -> Bool {
+        guard shortPollLimit != nil else { return false }
+        shortPollLimit = nil
+        escalationCount += 1
+        return true
     }
 
     func reset() {}

@@ -28,6 +28,11 @@ final class DictateController {
     /// Cartesia or Microsoft MAI realtime socket for the current hold.
     private var realtimeStream: DictateRealtimeStream?
     private var appleSpeechStream: DictateAppleSpeechStream?
+    private var localChunks: DictateLocalChunkedTranscription?
+    private var releaseSpeculation: DictateReleaseSpeculation?
+    /// When the trigger was physically released. The hold itself ends after
+    /// the toggle grace, but latency is measured from the release.
+    private var releaseGraceStartedAt: CFTimeInterval?
     private var phononRecordingID: UUID?
     /// OCR of the screen, started at key-down for the Groq cleanup.
     private var screenContextTask: Task<DictateScreenContext.Snapshot?, Never>?
@@ -53,6 +58,14 @@ final class DictateController {
         }
         holdMonitor.onHoldEnded = { [weak self] reason in
             self?.endHold(reason: reason)
+        }
+        holdMonitor.onReleaseGraceBegan = { [weak self] in
+            self?.releaseGraceStartedAt = CACurrentMediaTime()
+            self?.startReleaseSpeculation()
+        }
+        holdMonitor.onReleaseGraceCancelled = { [weak self] in
+            self?.releaseGraceStartedAt = nil
+            self?.cancelReleaseSpeculation(reason: "pressed again or cancelled")
         }
         holdMonitor.onCancellationRequested = { [weak self] in
             self?.cancelCurrentHold(immediate: true)
@@ -175,6 +188,7 @@ final class DictateController {
         let holdID = UUID()
         activeHoldID = holdID
         capturingHoldID = nil
+        releaseGraceStartedAt = nil
         guard pillPresenter.showWaiting(triggerTimestamp: triggerTimestamp) else {
             activeHoldID = nil
             holdMonitor.cancelUntilRelease()
@@ -227,12 +241,14 @@ final class DictateController {
             var liveUpload: DictateAssemblyAILiveUpload?
             var realtime: DictateRealtimeStream?
             var appleSpeech: DictateAppleSpeechStream?
+            var localChunks: DictateLocalChunkedTranscription?
             do {
                 // Created before capture so the tap hook handed to start()
                 // sees every buffer from the first tap.
                 liveUpload = Self.makeLiveUploadIfSupported()
                 realtime = Self.makeRealtimeStreamIfSupported()
                 appleSpeech = Self.makeAppleSpeechStreamIfSupported()
+                localChunks = Self.makeLocalChunksIfEnabled()
                 let tapHook: ((AVAudioPCMBuffer) -> Void)?
                         liveUpload?.appendTapBuffer(buffer)
                         realtime?.appendTapBuffer(buffer)
@@ -241,11 +257,17 @@ final class DictateController {
                 } else {
                     tapHook = nil
                 }
-                let capture = try await audioCapture.start(tapHook: tapHook)
+                let capture = try await audioCapture.start(
+                    tapHook: tapHook,
+                    targetSampleSink: localChunks.map { chunks in
+                        { @Sendable [weak chunks] samples in chunks?.append(samples) }
+                    }
+                )
                 guard activeHoldID == holdID else {
                     liveUpload?.cancel()
                     realtime?.cancel()
                     appleSpeech?.cancel()
+                    localChunks?.cancel()
                     audioCapture.stopAndDiscard()
                     return
                 }
@@ -254,6 +276,10 @@ final class DictateController {
                 assemblyAILiveUpload = liveUpload
                 realtimeStream = realtime
                 appleSpeechStream = appleSpeech
+                self.localChunks = localChunks
+                if localChunks != nil {
+                    SuperLog.info("Dictate local block transcription started; audio transcribes on-device while recording")
+                }
                 if appleSpeech != nil {
                     SuperLog.info("Dictate Apple speech stream started; audio transcribes on-device while recording")
                 }
@@ -274,11 +300,13 @@ final class DictateController {
                 liveUpload?.cancel()
                 realtime?.cancel()
                 appleSpeech?.cancel()
+                localChunks?.cancel()
                 return
             } catch {
                 liveUpload?.cancel()
                 realtime?.cancel()
                 appleSpeech?.cancel()
+                localChunks?.cancel()
                 let failure = DictateOperationFailure(error)
                 SuperLog.error(
                     "Dictate microphone capture could not start; error=\(failure.message)"
@@ -366,6 +394,112 @@ final class DictateController {
 
     /// Starts Apple's on-device analyzer so it transcribes while the user
     /// speaks. Nil unless Apple is the provider.
+    /// The trigger was released: transcribe the untranscribed tail and run
+    /// the cleanup now, during the toggle grace, instead of after it. Used
+    /// at hold end only if nothing was said after the release.
+    private func startReleaseSpeculation() {
+        cancelReleaseSpeculation(reason: nil)
+        guard let chunks = localChunks,
+              capturingHoldID != nil,
+              let rate = audioCapture.captureSampleRate else { return }
+        let configuration = DictatePreferences.shared.configuration()
+        guard configuration.provider == .localParakeet else { return }
+        let target = Double(DictateLocalChunkedTranscription.sampleRate)
+        let point = chunks.speculationPoint()
+        let nativeStart = Int((Double(point.sample) * rate / target).rounded(.down))
+        guard let recent = audioCapture.recentSamples(from: nativeStart) else { return }
+        let coveredSample = point.sample + Int((Double(recent.samples.count) * target / rate).rounded())
+        let screenContext = screenContextTask
+        let targetApp = targetAppName
+        let samples = recent.samples
+        let task = Task.detached(priority: .userInitiated) { () -> String? in
+            guard let tail = DictateLocalChunkedTranscription.resample(samples, from: rate) else { return nil }
+            do {
+                let transcript = try await chunks.speculativeTranscript(at: point, tail: tail)
+                try Task.checkCancellation()
+                guard !transcript.isEmpty else { return nil }
+                let cleaned = await Self.cleanUpIfEnabled(
+                    transcript,
+                    configuration: configuration,
+                    screenContext: screenContext,
+                    targetApp: targetApp
+                )
+                try Task.checkCancellation()
+                return cleaned
+            } catch {
+                return nil
+            }
+        }
+        releaseSpeculation = DictateReleaseSpeculation(
+            task: task,
+            coveredSample: coveredSample,
+            startedAt: CACurrentMediaTime()
+        )
+        SuperLog.info(
+            "Dictate release speculation started; queuedBlocks=\(point.blocks); tailSeconds=\(String(format: "%.2f", Double(samples.count) / rate))"
+        )
+    }
+
+    private func cancelReleaseSpeculation(reason: String?) {
+        guard let speculation = releaseSpeculation else { return }
+        releaseSpeculation = nil
+        speculation.cancel()
+        if let reason {
+            SuperLog.info("Dictate release speculation discarded; reason=\(reason)")
+        }
+    }
+
+    /// The early result, when nothing was said after the release. Call
+    /// after the recording's `prepare()` returned, so the blocks hold
+    /// every sample.
+    private static func releaseSpeculationResult(
+        _ speculation: DictateReleaseSpeculation?,
+        blocks: DictateLocalChunkedTranscription?
+    ) async -> String? {
+        guard let speculation else { return nil }
+        guard let blocks, !blocks.hasSpeech(from: speculation.coveredSample) else {
+            speculation.cancel()
+            SuperLog.info("Dictate release speculation discarded; reason=speech after release")
+            return nil
+        }
+        guard let text = await speculation.task.value else {
+            SuperLog.info("Dictate release speculation discarded; reason=early transcription failed")
+            return nil
+        }
+        blocks.cancel()
+        SuperLog.info(
+            "Dictate release speculation used; millisecondsSinceRelease=\(Int((CACurrentMediaTime() - speculation.startedAt) * 1000))"
+        )
+        return text
+    }
+
+    /// Transcribes local-model dictations in blocks while recording when
+    /// "Transcribe while you speak" is on, through the same local path as a
+    /// whole recording.
+    private static func makeLocalChunksIfEnabled() -> DictateLocalChunkedTranscription? {
+        let preferences = DictatePreferences.shared
+        guard preferences.provider == .localParakeet,
+              preferences.localChunkedTranscriptionEnabled else { return nil }
+        let configuration = DictateProviderConfiguration(
+            provider: .localParakeet,
+            modelID: preferences.parakeetModelID,
+            apiKey: ""
+        )
+        return DictateLocalChunkedTranscription { wav in
+            do {
+                return try await DictateTranscriptionClient.transcribe(
+                    audioData: wav,
+                    format: "wav",
+                    mimeType: "audio/wav",
+                    configuration: configuration
+                )
+            } catch DictateTranscriptionError.emptyTranscript {
+                // A block of breath or noise; the rest still counts.
+                return ""
+            }
+        }
+    }
+
     private static func makeAppleSpeechStreamIfSupported() -> DictateAppleSpeechStream? {
         let preferences = DictatePreferences.shared
         guard preferences.provider == .apple else { return nil }
@@ -471,7 +605,10 @@ final class DictateController {
     }
 
     private func finishCurrentHold() {
-        let processingStartedAt = CACurrentMediaTime()
+        // Latency starts at the physical release, before the toggle grace;
+        // a hands-free session ends on the press itself.
+        let processingStartedAt = releaseGraceStartedAt ?? CACurrentMediaTime()
+        releaseGraceStartedAt = nil
         defer {
             endLocalTranscriptionRecording()
             if transcriptionID == nil { discardClipboardPreparation() }
@@ -503,6 +640,10 @@ final class DictateController {
         realtimeStream = nil
         let appleSpeech = appleSpeechStream
         appleSpeechStream = nil
+        let localChunks = self.localChunks
+        self.localChunks = nil
+        let releaseSpeculation = self.releaseSpeculation
+        self.releaseSpeculation = nil
         let screenContext = screenContextTask
         screenContextTask = nil
         let targetApp = targetAppName
@@ -511,6 +652,8 @@ final class DictateController {
             liveUpload?.cancel()
             realtime?.cancel()
             appleSpeech?.cancel()
+            localChunks?.cancel()
+            releaseSpeculation?.cancel()
             audioCapture.stopAndDiscard()
             pillPresenter.dismiss()
             SuperLog.info("Dictate ended without a valid recording")
@@ -522,6 +665,8 @@ final class DictateController {
             liveUpload?.cancel()
             realtime?.cancel()
             appleSpeech?.cancel()
+            localChunks?.cancel()
+            releaseSpeculation?.cancel()
             pillPresenter.dismiss()
             SuperLog.info("Dictate ended without recorded samples")
             return
@@ -540,6 +685,8 @@ final class DictateController {
             liveUpload?.cancel()
             realtime?.cancel()
             appleSpeech?.cancel()
+            localChunks?.cancel()
+            releaseSpeculation?.cancel()
             Self.discard(recording)
             reportCaptureFailure(DictateAudioCaptureError.captureStorageFailed)
             pillPresenter.dismiss()
@@ -549,6 +696,8 @@ final class DictateController {
             liveUpload?.cancel()
             realtime?.cancel()
             appleSpeech?.cancel()
+            localChunks?.cancel()
+            releaseSpeculation?.cancel()
             Self.discard(recording)
             reportCaptureFailure(DictateAudioCaptureError.durationLimitReached)
             pillPresenter.dismiss()
@@ -592,6 +741,8 @@ final class DictateController {
             liveUpload: streamableUpload,
             realtimeStream: realtime,
             appleSpeechStream: appleSpeech,
+            localChunks: localChunks,
+            releaseSpeculation: releaseSpeculation,
             screenContext: screenContext,
             targetApp: targetApp
         )
@@ -624,6 +775,10 @@ final class DictateController {
         realtimeStream = nil
         appleSpeechStream?.cancel()
         appleSpeechStream = nil
+        localChunks?.cancel()
+        localChunks = nil
+        cancelReleaseSpeculation(reason: "hold cancelled")
+        releaseGraceStartedAt = nil
         screenContextTask?.cancel()
         screenContextTask = nil
         targetAppName = nil
@@ -647,6 +802,8 @@ final class DictateController {
         liveUpload: DictateAssemblyAILiveUpload? = nil,
         realtimeStream: DictateRealtimeStream? = nil,
         appleSpeechStream: DictateAppleSpeechStream? = nil,
+        localChunks: DictateLocalChunkedTranscription? = nil,
+        releaseSpeculation: DictateReleaseSpeculation? = nil,
         screenContext: Task<DictateScreenContext.Snapshot?, Never>? = nil,
         targetApp: String? = nil
     ) {
@@ -661,6 +818,8 @@ final class DictateController {
             uploadMode = realtimeStream != nil ? "websocket" : "single"
         case .apple:
             uploadMode = appleSpeechStream != nil ? "on-device-stream" : "on-device-file"
+        case .localParakeet:
+            uploadMode = localChunks != nil ? "on-device-blocks" : "on-device-file"
         default:
             uploadMode = "single"
         }
@@ -691,6 +850,8 @@ final class DictateController {
                     liveUpload?.cancel()
                     realtimeStream?.cancel()
                     appleSpeechStream?.cancel()
+                    localChunks?.cancel()
+                    releaseSpeculation?.cancel()
                     throw error
                 }
                 prepareDuration = max(0, CACurrentMediaTime() - prepareStartedAt)
@@ -702,6 +863,7 @@ final class DictateController {
                 await self?.prepareClipboardForTranscription(operationID: operationID)
                 let networkStartedAt = CACurrentMediaTime()
                 var transcript: String
+                var alreadyCleanedUp = false
                 do {
                     if configuration.provider == .assemblyAISync {
                         transcript = try await Self.transcribeSync(
@@ -713,10 +875,19 @@ final class DictateController {
                             configuration: configuration,
                         )
                     } else if configuration.provider == .localParakeet {
-                        transcript = try await Self.transcribeLocal(
-                            preparedAudio: preparedAudio,
-                            modelID: configuration.modelID
-                        )
+                        if let early = await Self.releaseSpeculationResult(
+                            releaseSpeculation,
+                            blocks: localChunks
+                        ) {
+                            transcript = early
+                            alreadyCleanedUp = true
+                        } else {
+                            transcript = try await Self.transcribeLocal(
+                                preparedAudio: preparedAudio,
+                                modelID: configuration.modelID,
+                                blocks: localChunks
+                            )
+                        }
                     } else if configuration.provider == .cartesia {
                         transcript = try await Self.transcribeRealtimeWithBatchFallback(
                             preparedAudio: preparedAudio,
@@ -742,17 +913,21 @@ final class DictateController {
                             liveUpload: liveUpload
                         )
                     }
-                    transcript = await Self.cleanUpIfEnabled(
-                        transcript,
-                        configuration: configuration,
-                        screenContext: screenContext,
-                        targetApp: targetApp
-                    )
+                    if !alreadyCleanedUp {
+                        transcript = await Self.cleanUpIfEnabled(
+                            transcript,
+                            configuration: configuration,
+                            screenContext: screenContext,
+                            targetApp: targetApp
+                        )
+                    }
                 } catch {
                     networkDuration = max(0, CACurrentMediaTime() - networkStartedAt)
                     liveUpload?.cancel()
                     realtimeStream?.cancel()
                     appleSpeechStream?.cancel()
+                    localChunks?.cancel()
+                    releaseSpeculation?.cancel()
                     // Offline fallback: the cloud was unreachable and the
                     // user opted into on-device transcription. The prepared
                     // WAV is ready, so retry locally instead of failing.
@@ -823,6 +998,8 @@ final class DictateController {
                 liveUpload?.cancel()
                 realtimeStream?.cancel()
                 appleSpeechStream?.cancel()
+                localChunks?.cancel()
+                releaseSpeculation?.cancel()
                 let metrics = DictateTranscriptionMetrics(
                     originalDuration: recording.duration,
                     trimmedDuration: preparedAudio?.processedDuration,
@@ -841,6 +1018,8 @@ final class DictateController {
                 liveUpload?.cancel()
                 realtimeStream?.cancel()
                 appleSpeechStream?.cancel()
+                localChunks?.cancel()
+                releaseSpeculation?.cancel()
                 let failure = DictateOperationFailure(
                     error,
                     redacting: configuration.apiKey
@@ -1075,7 +1254,7 @@ final class DictateController {
                     return verbatim
                 }
                 let rewrite = try await DictateS1MiniRewriter(baseURL: s1BaseURL).rewrite(trimmed)
-                result = (rewrite.text, "completionTokens=\(rewrite.completionTokens.map(String.init) ?? "unavailable"); tokensPerSecond=\(rewrite.tokensPerSecond.map { String(format: "%.0f", $0) } ?? "unavailable")")
+                result = (rewrite.text, "completionTokens=\(rewrite.completionTokens.map(String.init) ?? "unavailable"); tokensPerSecond=\(rewrite.tokensPerSecond.map { String(format: "%.0f", $0) } ?? "unavailable"); draftTokens=\(rewrite.draftTokens.map(String.init) ?? "none"); acceptedDraftTokens=\(rewrite.acceptedDraftTokens.map(String.init) ?? "none")")
             }
         } catch {
             SuperLog.warning(
@@ -1247,8 +1426,28 @@ final class DictateController {
     /// the offline fallback.
     private static func transcribeLocal(
         preparedAudio: DictatePreparedAudio,
-        modelID: String
+        modelID: String,
+        blocks: DictateLocalChunkedTranscription? = nil
     ) async throws -> String {
+        if let blocks {
+            if blocks.hasBlocks {
+                do {
+                    let transcript = try await blocks.finish()
+                    if !transcript.isEmpty { return transcript }
+                    SuperLog.warning("Dictate local blocks were empty; transcribing the whole recording")
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    SuperLog.warning(
+                        "Dictate local block transcription failed; transcribing the whole recording; error=\(DictateOperationFailure(error).message)"
+                    )
+                }
+            } else {
+                // Short dictation: no block was cut, so the trimmed recording
+                // transcribes exactly as before.
+                blocks.cancel()
+            }
+        }
         do {
             return try await DictateTranscriptionClient.transcribe(
                 audioData: preparedAudio.data,
@@ -1808,7 +2007,8 @@ private final class TemporaryMicrophoneCaptureController {
     /// the hook itself, never actor state; pass a closure that captures a
     /// Sendable session weakly.
     func start(
-        tapHook: ((AVAudioPCMBuffer) -> Void)? = nil
+        tapHook: ((AVAudioPCMBuffer) -> Void)? = nil,
+        targetSampleSink: DictateTargetSampleSink? = nil
     ) async throws -> CaptureSession {
         stopAndDiscard()
         // A rapid new hold waits for the previous engine to finish closing.
@@ -1831,7 +2031,8 @@ private final class TemporaryMicrophoneCaptureController {
         let levelSource = DictateAudioLevelSource()
         let accumulator = DictateAudioAccumulator(
             sampleRate: format.sampleRate,
-            preparesIncrementally: true
+            preparesIncrementally: true,
+            targetSampleSink: targetSampleSink
         )
         SuperLog.info(
             "Dictate microphone capture starting; defaultInput=\(Self.defaultAudioInputName() ?? "none"); format=\(format)"
@@ -1893,6 +2094,15 @@ private final class TemporaryMicrophoneCaptureController {
 
         return CaptureSession(levelSource: levelSource, format: format)
     }
+
+    /// Native-rate samples captured so far from `start` on, without stopping
+    /// capture, plus their sample rate.
+    func recentSamples(from start: Int) -> (samples: [Float], sampleRate: Double)? {
+        guard let accumulator else { return nil }
+        return (accumulator.copyWrittenSamples(from: start), accumulator.sampleRate)
+    }
+
+    var captureSampleRate: Double? { accumulator?.sampleRate }
 
     func stopAndTakeRecording() -> DictateAudioAccumulator.SealedCapture? {
         let recording = accumulator?.seal()
@@ -2601,5 +2811,18 @@ private final class DictateWaveformView: NSView, DictatePillContentView {
 
     private func updateChromeForCurrentAppearance() {
         needsDisplay = true
+    }
+}
+
+/// Early transcription and cleanup started when the trigger is released,
+/// used only if nothing was said after the release.
+nonisolated struct DictateReleaseSpeculation: Sendable {
+    let task: Task<String?, Never>
+    /// 16 kHz sample the early transcript covers up to.
+    let coveredSample: Int
+    let startedAt: CFTimeInterval
+
+    func cancel() {
+        task.cancel()
     }
 }

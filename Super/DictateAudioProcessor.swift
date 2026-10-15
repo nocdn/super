@@ -455,6 +455,7 @@ nonisolated final class DictateAudioAccumulator: @unchecked Sendable {
         sampleRate: Double,
         maximumDuration: TimeInterval = DictateAudioAccumulator.defaultMaximumDuration,
         preparesIncrementally: Bool = false,
+        targetSampleSink: DictateTargetSampleSink? = nil,
         testingHooks: TestingHooks = TestingHooks()
     ) {
         self.sampleRate = sampleRate
@@ -489,6 +490,7 @@ nonisolated final class DictateAudioAccumulator: @unchecked Sendable {
                 sourceSampleRate: sampleRate,
                 inputChunkCapacity: chunkSampleCapacity,
                 maximumChunkCount: maximumChunkCount,
+                targetSampleSink: targetSampleSink,
                 testingHooks: testingHooks
             )
         }
@@ -753,6 +755,37 @@ nonisolated final class DictateAudioAccumulator: @unchecked Sendable {
         }
     }
 
+    /// Copies the samples written so far from `start` on while capture
+    /// continues; the release grace period transcribes them early. Holds
+    /// the append lock only for the copy (well under a millisecond for the
+    /// few seconds a tail spans).
+    func copyWrittenSamples(from start: Int) -> [Float] {
+        appendLock.lock()
+        defer { appendLock.unlock() }
+        let start = max(0, start)
+        let end = writtenSampleCount
+        guard !storageIsSealed, chunkSampleCapacity > 0, start < end else { return [] }
+        return [Float](unsafeUninitializedCapacity: end - start) { destination, initializedCount in
+            guard let base = destination.baseAddress else {
+                initializedCount = 0
+                return
+            }
+            var copied = 0
+            var chunkIndex = start / chunkSampleCapacity
+            var offset = start % chunkSampleCapacity
+            while copied < end - start, chunkIndex < chunks.count {
+                let chunk = chunks[chunkIndex]
+                let count = min(chunk.count - offset, end - start - copied)
+                guard count > 0 else { break }
+                chunk.copySamples(to: base.advanced(by: copied), sourceOffset: offset, count: count)
+                copied += count
+                chunkIndex += 1
+                offset = 0
+            }
+            initializedCount = copied
+        }
+    }
+
     /// Stops future appends and transfers chunk ownership without flattening.
     /// This is intentionally cheap enough for capture teardown on MainActor.
     func seal() -> SealedCapture {
@@ -859,6 +892,7 @@ private nonisolated final class DictateIncrementalAudioPreparation: @unchecked S
 
     private let sourceSampleRate: Double
     private let inputChunkCapacity: Int
+    private let targetSampleSink: DictateTargetSampleSink?
     private let testingHooks: DictateAudioAccumulator.TestingHooks
     private let condition = NSCondition()
     private let queue: DispatchQueue
@@ -884,10 +918,12 @@ private nonisolated final class DictateIncrementalAudioPreparation: @unchecked S
         sourceSampleRate: Double,
         inputChunkCapacity: Int,
         maximumChunkCount: Int,
+        targetSampleSink: DictateTargetSampleSink?,
         testingHooks: DictateAudioAccumulator.TestingHooks
     ) {
         self.sourceSampleRate = sourceSampleRate
         self.inputChunkCapacity = inputChunkCapacity
+        self.targetSampleSink = targetSampleSink
         self.testingHooks = testingHooks
         chunks = [SampleChunk?](
             repeating: nil,
@@ -1143,6 +1179,7 @@ private nonisolated final class DictateIncrementalAudioPreparation: @unchecked S
         let processor = try DictateStreamingAudioProcessor(
             sourceSampleRate: sourceSampleRate,
             inputChunkCapacity: inputChunkCapacity,
+            sampleSink: targetSampleSink,
             cancellationCheck: { [weak self] in
                 guard let self, !self.isCancellationRequested else {
                     throw CancellationError()
@@ -1208,6 +1245,11 @@ private nonisolated final class DictateIncrementalAudioPreparation: @unchecked S
         }
     }
 }
+
+/// Receives the final 16 kHz samples in order as the incremental
+/// preparation commits them, on its worker queue, ending with the last run
+/// before `prepare()` returns. The buffer is only valid during the call.
+typealias DictateTargetSampleSink = @Sendable (UnsafeBufferPointer<Float>) -> Void
 
 nonisolated struct DictatePreparedAudio: Sendable {
     let data: Data
@@ -1567,6 +1609,7 @@ private nonisolated final class DictateStreamingAudioProcessor {
     init(
         sourceSampleRate: Double,
         inputChunkCapacity: Int,
+        sampleSink: DictateTargetSampleSink? = nil,
         cancellationCheck: @escaping () throws -> Void
     ) throws {
         guard DictateAudioAccumulator.supportsCaptureSampleRate(sourceSampleRate),
@@ -1591,6 +1634,7 @@ private nonisolated final class DictateStreamingAudioProcessor {
         self.cancellationCheck = cancellationCheck
         self.inputBuffer = inputBuffer
         collector = DictateTargetPCMCollector(
+            sampleSink: sampleSink,
             cancellationCheck: cancellationCheck
         )
 
@@ -1900,6 +1944,7 @@ private nonisolated final class DictateTargetPCMCollector {
             * DictateAudioProcessor.targetSampleRate
     )
 
+    private let sampleSink: DictateTargetSampleSink?
     private let cancellationCheck: () throws -> Void
     private var pcmData = Data()
     private var pendingTail: [Float] = []
@@ -1911,7 +1956,11 @@ private nonisolated final class DictateTargetPCMCollector {
     private var committedSampleCount = 0
     private var didFinish = false
 
-    init(cancellationCheck: @escaping () throws -> Void) {
+    init(
+        sampleSink: DictateTargetSampleSink?,
+        cancellationCheck: @escaping () throws -> Void
+    ) {
+        self.sampleSink = sampleSink
         self.cancellationCheck = cancellationCheck
         pcmData.reserveCapacity(32_000)
         pendingTail.reserveCapacity(Self.normalizationTailSampleCount + 16_384)
@@ -2042,6 +2091,9 @@ private nonisolated final class DictateTargetPCMCollector {
         committedSampleCount += samples.count
         guard committedSampleCount <= Self.maximumTargetSampleCount else {
             throw DictateAudioProcessorError.recordingTooLong
+        }
+        if let sampleSink {
+            samples.withUnsafeBufferPointer(sampleSink)
         }
     }
 

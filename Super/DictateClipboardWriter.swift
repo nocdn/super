@@ -886,8 +886,28 @@ final class DictateTextInserter {
             ?? pasteVerificationAttemptLimit
         let settle = pasteTargetChecker.verificationSettleDelayOverride
             ?? pasteSettleDelay
+        let latest = try await pollPasteTarget(of: text, attempts: limit, settle: settle)
+        // A tripwire .rejected ~30 ms after posting is usually an app that
+        // has not reflected the paste yet: confirm with the full window
+        // before falling back. Accepted pastes never reach this.
+        guard latest == .rejected,
+              pasteTargetChecker.escalateRejectedShortVerification() else {
+            return latest
+        }
+        return try await pollPasteTarget(
+            of: text,
+            attempts: pasteVerificationAttemptLimit,
+            settle: pasteSettleDelay
+        )
+    }
+
+    private func pollPasteTarget(
+        of text: String,
+        attempts: Int,
+        settle: Duration
+    ) async throws -> DictatePasteAcceptance {
         var latest = DictatePasteAcceptance.unknown
-        for _ in 0..<limit {
+        for _ in 0..<attempts {
             try await sleep(settle)
             try Task.checkCancellation()
             latest = pasteTargetChecker.verifyPaste(of: text)

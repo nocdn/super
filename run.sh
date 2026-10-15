@@ -46,6 +46,8 @@ Usage: ./run.sh [super|snap|ecosystem|both|all] [--reset]
 
 Environment:
   CONFIG            Xcode configuration (default: Debug)
+  OPTIMIZE          Set to 0 to build Debug without optimization, for
+                    debugging (default: 1, optimized like Release).
   INSTALL_DIR       Install directory (default: /Applications)
   DEVELOPMENT_TEAM  Apple Team ID (default: 7CAU3XFRLQ).
   ALLOW_ADHOC       Set to 1 to explicitly allow unstable ad-hoc signing when
@@ -95,6 +97,12 @@ BUILD_ARGS=(
   -configuration "${CONFIG}"
   -destination 'platform=macOS'
 )
+# Debug keeps its DEBUG-only conveniences but compiles optimized, packages
+# included: Phonon's decoder runs as Swift on the CPU and is 6-8x slower at
+# -Onone (7 s of speech: 98 ms vs 15 ms). OPTIMIZE=0 restores -Onone.
+if [[ "${OPTIMIZE:-1}" == 1 ]]; then
+  BUILD_ARGS+=(SWIFT_OPTIMIZATION_LEVEL=-O GCC_OPTIMIZATION_LEVEL=s)
+fi
 
 # Prefer a real Apple identity so TCC keys grants to Team ID + bundle ID.
 # Ad-hoc (-) changes identity every binary rewrite and forces re-prompts.

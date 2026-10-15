@@ -21,6 +21,11 @@ final class RightOptionHoldMonitor {
     var onHoldBegan: ((CFTimeInterval) -> Void)?
     var onHoldLatched: (() -> Void)?
     var onHoldEnded: ((RightOptionHoldState.EndReason) -> Void)?
+    /// The trigger was released; the hold ends after the toggle grace
+    /// unless the trigger is pressed again first.
+    var onReleaseGraceBegan: (() -> Void)?
+    /// A pending release was withdrawn (pressed again, or cancelled).
+    var onReleaseGraceCancelled: (() -> Void)?
     var onCancellationRequested: (() -> Void)?
 
     private static let supportedModifierFlags: [DictateModifierFlags] = [
@@ -442,8 +447,10 @@ final class RightOptionHoldMonitor {
                 SuperLog.info("Dictate shortcut release grace began")
                 cancelWatchdogTask()
                 scheduleEndAfterToggleGrace()
+                onReleaseGraceBegan?()
             case .cancelScheduledEnd:
                 cancelScheduledEndTask()
+                onReleaseGraceCancelled?()
                 if state.isRightOptionDown, state.isActive {
                     startWatchdog()
                 }

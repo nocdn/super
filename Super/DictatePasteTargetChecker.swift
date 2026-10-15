@@ -352,10 +352,16 @@ protocol DictatePasteTargetChecking: AnyObject {
     /// than observed evidence.
     var lastAcceptanceWasConclusive: Bool { get }
     func noteRunVerdict(_ verdict: DictatePasteVerificationOutcome)
+    /// Called when the short tripwire ends on .rejected. Switches this run
+    /// to full verification and returns true, so a renderer that is just
+    /// slow to update its accessibility tree gets the full settle window
+    /// before the transcript falls back to the clipboard.
+    func escalateRejectedShortVerification() -> Bool
 }
 
 extension DictatePasteTargetChecking {
     func prepareAccessibility() async {}
+    func escalateRejectedShortVerification() -> Bool { false }
     var verificationAttemptLimitOverride: Int? { nil }
     var verificationSettleDelayOverride: Duration? { nil }
     var lastAcceptanceWasConclusive: Bool { true }
@@ -420,6 +426,7 @@ final class DictateAccessibilityPasteTargetChecker: DictatePasteTargetChecking {
     private var unverifiedTracker = DictateUnverifiedAcceptanceTracker()
     private var memory: DictateAppVerificationMemory
     private var warmGate = DictateAccessibilityWarmGate()
+    private var inFlightWarmup: (id: UUID, processID: pid_t, task: Task<Void, Never>)?
     private var currentBundleID: String?
     private var skippingVerification = false
     private var skipPollCounter = DictateSkipPollCounter()
@@ -456,11 +463,27 @@ final class DictateAccessibilityPasteTargetChecker: DictatePasteTargetChecking {
     func prepareAccessibility() async {
         guard !Task.isCancelled, AXIsProcessTrusted(),
               let processID = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
+        // Key-down warms from two places at once; the second caller waits
+        // for the first opt-in (and its settle) instead of repeating it.
+        if let inFlight = inFlightWarmup, inFlight.processID == processID {
+            await inFlight.task.value
+            return
+        }
         guard warmGate.shouldWarm(pid: processID) else { return }
+        let id = UUID()
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            guard let self else { return }
+            await self.enableAccessibility(for: processID)
+        }
+        inFlightWarmup = (id, processID, task)
+        await task.value
+        if inFlightWarmup?.id == id { inFlightWarmup = nil }
+    }
+
+    private func enableAccessibility(for processID: pid_t) async {
         let enabled = await Task.detached(priority: .userInitiated) {
             DictateAXElementResolver.enableManualAccessibility(for: processID)
         }.value
-        guard !Task.isCancelled else { return }
         // Already enabled counts as warm too; only a failed opt-in retries.
         warmGate.noteWarmed(pid: processID)
         guard enabled else { return }
@@ -579,6 +602,16 @@ final class DictateAccessibilityPasteTargetChecker: DictatePasteTargetChecking {
             return .accepted
         }
         return .unknown
+    }
+
+    func escalateRejectedShortVerification() -> Bool {
+        guard skippingVerification else { return false }
+        skippingVerification = false
+        shortCircuitFired = false
+        unverifiedTracker.reset()
+        skipPollCounter.reset()
+        log("Dictate short verification saw no change yet; confirming with full verification")
+        return true
     }
 
     func reset() {

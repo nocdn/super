@@ -1069,6 +1069,14 @@ private struct DictateSettingsView: View {
                 )
             }
 
+            if preferences.provider == .localParakeet {
+                SwitchSettingRow(
+                    isOn: $preferences.localChunkedTranscriptionEnabled,
+                    title: "Transcribe while you speak",
+                    subtitle: "Works through the recording in blocks of about 6 seconds, cut at pauses, so letting go only finishes the last few seconds."
+                )
+            }
+
             if preferences.provider == .localParakeet,
                preferences.currentModelID == DictateProviderCatalog.phononLocal.id {
                 HStack {

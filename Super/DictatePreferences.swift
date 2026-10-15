@@ -735,6 +735,16 @@ final class DictatePreferences: ObservableObject {
             )
         }
     }
+    /// Local models transcribe the audio in blocks while recording, so
+    /// release only finishes the tail. On by default.
+    @Published var localChunkedTranscriptionEnabled: Bool {
+        didSet {
+            defaults.set(
+                localChunkedTranscriptionEnabled,
+                forKey: PreferenceKey.localChunkedTranscriptionEnabled
+            )
+        }
+    }
     /// (the formatter's LLM context). Off by default; when off, only the
     /// frontmost app identity goes out and no window text ever leaves.
         didSet {
@@ -916,6 +926,9 @@ final class DictatePreferences: ObservableObject {
         })
         parakeetOfflineFallback = defaults.object(
             forKey: PreferenceKey.parakeetOfflineFallback
+        ) as? Bool ?? true
+        localChunkedTranscriptionEnabled = defaults.object(
+            forKey: PreferenceKey.localChunkedTranscriptionEnabled
         ) as? Bool ?? true
         ) as? Bool ?? false
         let storedLastOnline = DictateProvider(
@@ -1587,6 +1600,7 @@ final class DictatePreferences: ObservableObject {
         static let lastOnlineProvider = "super.dictate.last-online-provider"
         static let parakeetModel = "super.dictate.parakeet.model"
         static let parakeetOfflineFallback = "super.dictate.parakeet.offline-fallback"
+        static let localChunkedTranscriptionEnabled = "super.dictate.local.chunked-transcription.enabled"
         static let copyTranscriptToClipboard = "super.dictate.copy-to-clipboard"
         static let pillPosition = "super.dictate.pill-position"
     }

@@ -16,6 +16,7 @@ private enum DictateAudioProcessorTests {
         try wavHeaderUsesPCM16AndClipsSamples()
         try trimsOnlyEdgeSilenceAndProducesReadableWAV()
         try await incrementalMatchesOfflineAcrossAwkwardBoundaries()
+        copiesWrittenSamplesWhileCapturing()
         await incrementalSilenceIsRejected()
         await cancellationReleasesIncrementalWorkerSafely()
         rejectsShortTransient()
@@ -522,10 +523,12 @@ private enum DictateAudioProcessorTests {
             let offline = try DictateAudioProcessor.prepare(
                 DictateRawAudio(samples: samples, sampleRate: sourceSampleRate)
             )
+            let sink = TargetSampleRecorder()
             let accumulator = DictateAudioAccumulator(
                 sampleRate: sourceSampleRate,
                 maximumDuration: 3,
-                preparesIncrementally: true
+                preparesIncrementally: true,
+                targetSampleSink: { sink.record($0) }
             )
             let appendSizes = [997, 4_093, 511, 8_192, 1_307, 2_003]
             var offset = 0
@@ -558,7 +561,37 @@ private enum DictateAudioProcessorTests {
             precondition(
                 incremental.originalDuration == offline.originalDuration
             )
+            precondition(
+                sink.count == expectedTargetCount,
+                "the sample sink must see every 16 kHz sample by the time prepare() returns"
+            )
         }
+    }
+
+    private static func copiesWrittenSamplesWhileCapturing() {
+        let sampleRate = 48_000.0
+        let accumulator = DictateAudioAccumulator(
+            sampleRate: sampleRate,
+            maximumDuration: 3,
+            preparesIncrementally: true
+        )
+        let samples = (0..<Int(sampleRate * 2.1)).map { Float($0 % 1_000) / 1_000 }
+        var offset = 0
+        while offset < samples.count {
+            let count = min(997, samples.count - offset)
+            precondition(!accumulator.append(from: makeMonoBuffer(
+                samples: samples[offset..<(offset + count)],
+                sampleRate: sampleRate
+            )))
+            offset += count
+        }
+        for start in [0, 1, 35_999, 36_000, 50_123, samples.count - 5] {
+            let copy = accumulator.copyWrittenSamples(from: start)
+            precondition(copy == Array(samples[start...]), "live copy from \(start) must match")
+        }
+        precondition(accumulator.copyWrittenSamples(from: samples.count).isEmpty)
+        _ = accumulator.seal()
+        precondition(accumulator.copyWrittenSamples(from: 0).isEmpty, "no copies after sealing")
     }
 
     private static func incrementalSilenceIsRejected() async {
@@ -928,5 +961,22 @@ private enum DictateAudioProcessorTests {
             sum += Double(sample * sample)
         }
         return sqrt(sum / Double(end - start))
+    }
+}
+
+private final class TargetSampleRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedCount = 0
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedCount
+    }
+
+    func record(_ samples: UnsafeBufferPointer<Float>) {
+        lock.lock()
+        storedCount += samples.count
+        lock.unlock()
     }
 }
