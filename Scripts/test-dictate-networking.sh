@@ -22,7 +22,7 @@ xcrun swiftc \
   "${ROOT}/Super/DictateAudioProcessor.swift" \
   "${ROOT}/Super/DictateAssemblyAILiveUpload.swift" \
   "${ROOT}/Super/DictateRealtimeStream.swift" \
-  "${ROOT}/Super/DictateGroqCleanup.swift" \
+  "${ROOT}/Super/DictateCloudCleanup.swift" \
   "${ROOT}/Super/DictateS1Mini.swift" \
   "${ROOT}/Super/DictateParakeet.swift" \
   "${ROOT}/Super/DictatePhonon.swift" \

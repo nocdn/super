@@ -31,6 +31,8 @@ final class DictateController {
     private var phononRecordingID: UUID?
     /// OCR of the screen, started at key-down for the Groq cleanup.
     private var screenContextTask: Task<DictateScreenContext.Snapshot?, Never>?
+    /// The app being dictated into, read at key-down for the cleanup prompt.
+    private var targetAppName: String?
 
     init() {
         textInserter = DictateTextInserter(pasteTargetChecker: DictateAccessibilityPasteTargetChecker(
@@ -87,7 +89,12 @@ final class DictateController {
             return
         }
         isEnabled = enabled
-        if !enabled {
+        if enabled {
+            // Loads the screen text recognizer at launch, not mid-dictation.
+            if DictatePreferences.shared.shouldCaptureScreenContext {
+                DictateScreenContext.warmUpRecognition()
+            }
+        } else {
             connectionWarmupTask?.cancel()
             connectionWarmupTask = nil
             lastConnectionWarmup = nil
@@ -177,6 +184,7 @@ final class DictateController {
         warmPasteTargetAccessibility()
         prepareClipboardForRecording(holdID: holdID)
         startScreenContextCaptureIfNeeded()
+        targetAppName = NSWorkspace.shared.frontmostApplication?.localizedName
         Self.ensureS1MiniIfNeeded()
         ensureLocalTranscriptionIfNeeded(holdID: holdID)
         startTask?.cancel()
@@ -377,7 +385,7 @@ final class DictateController {
         screenContextTask = Task.detached(priority: .userInitiated) {
             do {
                 let snapshot = try await DictateScreenContext.capture()
-                    "Dictate screen context captured; chars=\(snapshot.text.count); lines=\(snapshot.lineCount); truncated=\(snapshot.truncated); captureMilliseconds=\(snapshot.captureMilliseconds); ocrMilliseconds=\(snapshot.ocrMilliseconds)"
+                    "Dictate screen context captured; chars=\(snapshot.text.count); lines=\(snapshot.lineCount); truncated=\(snapshot.truncated); captureMilliseconds=\(snapshot.captureMilliseconds); ocrMilliseconds=\(snapshot.ocrMilliseconds); text=\(String(reflecting: snapshot.text))"
                 )
                 return snapshot
             } catch {
@@ -386,21 +394,16 @@ final class DictateController {
         }
     }
 
-    /// Starts (or reuses) the resident S1-mini server while recording runs,
-    /// so the local rewrite is hot when a transcript arrives. Only when
-    /// cleanup is enabled and a verbatim pipeline may need it (Sync,
-    /// Parakeet, or the offline fallback); startup never blocks dictation.
+    /// Loads S1-mini or opens the Groq connection while the user speaks,
+    /// so cleanup at key-up starts on a warm path. The offline fallback
+    /// cleans up as Parakeet does, so S1-mini also loads when it may need
+    /// it. Startup never blocks dictation.
     private static func ensureS1MiniIfNeeded() {
         let preferences = DictatePreferences.shared
-        let provider = preferences.provider
-        // Loads S1-mini or opens the Groq connection while the user
-        // speaks, so cleanup at key-up starts on a warm path.
         preferences.prepareCleanup()
-        let verbatimPipelineNeedsIt = preferences.localRewriteEnabled
-            && (provider == .assemblyAISync
-                || provider == .localParakeet
-                || preferences.offlineFallbackActive)
-        guard verbatimPipelineNeedsIt else { return }
+        guard preferences.offlineFallbackActive,
+              preferences.isCleanupEnabled(for: .localParakeet),
+              preferences.cleanupModel == .s1Mini else { return }
         Task {
             await DictateS1MiniServer.shared.ensureReady()
         }
@@ -502,6 +505,8 @@ final class DictateController {
         appleSpeechStream = nil
         let screenContext = screenContextTask
         screenContextTask = nil
+        let targetApp = targetAppName
+        targetAppName = nil
         guard shouldProcess, var configuration else {
             liveUpload?.cancel()
             realtime?.cancel()
@@ -587,7 +592,8 @@ final class DictateController {
             liveUpload: streamableUpload,
             realtimeStream: realtime,
             appleSpeechStream: appleSpeech,
-            screenContext: screenContext
+            screenContext: screenContext,
+            targetApp: targetApp
         )
     }
 
@@ -620,6 +626,7 @@ final class DictateController {
         appleSpeechStream = nil
         screenContextTask?.cancel()
         screenContextTask = nil
+        targetAppName = nil
         accessibilityWarmupTask?.cancel()
         accessibilityWarmupTask = nil
         audioCapture.stopAndDiscard()
@@ -640,7 +647,8 @@ final class DictateController {
         liveUpload: DictateAssemblyAILiveUpload? = nil,
         realtimeStream: DictateRealtimeStream? = nil,
         appleSpeechStream: DictateAppleSpeechStream? = nil,
-        screenContext: Task<DictateScreenContext.Snapshot?, Never>? = nil
+        screenContext: Task<DictateScreenContext.Snapshot?, Never>? = nil,
+        targetApp: String? = nil
     ) {
         let operationID = UUID()
         transcriptionID = operationID
@@ -696,7 +704,7 @@ final class DictateController {
                 var transcript: String
                 do {
                     if configuration.provider == .assemblyAISync {
-                        transcript = try await Self.transcribeSyncWithLocalRewrite(
+                        transcript = try await Self.transcribeSync(
                             preparedAudio: preparedAudio,
                             configuration: configuration,
                             liveUpload: liveUpload
@@ -705,7 +713,7 @@ final class DictateController {
                             configuration: configuration,
                         )
                     } else if configuration.provider == .localParakeet {
-                        transcript = try await Self.transcribeLocalWithRewrite(
+                        transcript = try await Self.transcribeLocal(
                             preparedAudio: preparedAudio,
                             modelID: configuration.modelID
                         )
@@ -737,7 +745,8 @@ final class DictateController {
                     transcript = await Self.cleanUpIfEnabled(
                         transcript,
                         configuration: configuration,
-                        screenContext: screenContext
+                        screenContext: screenContext,
+                        targetApp: targetApp
                     )
                 } catch {
                     networkDuration = max(0, CACurrentMediaTime() - networkStartedAt)
@@ -755,8 +764,21 @@ final class DictateController {
                             "Dictate cloud unreachable; falling back to on-device transcription"
                         )
                         do {
-                            transcript = try await Self.transcribeLocalWithRewrite(
-                                preparedAudio: preparedAudio
+                            let fallbackModelID = DictateProviderCatalog.parakeetLocal.id
+                            transcript = try await Self.transcribeLocal(
+                                preparedAudio: preparedAudio,
+                                modelID: fallbackModelID
+                            )
+                            // Cleaned up as a Parakeet dictation would be.
+                            transcript = await Self.cleanUpIfEnabled(
+                                transcript,
+                                configuration: DictateProviderConfiguration(
+                                    provider: .localParakeet,
+                                    modelID: fallbackModelID,
+                                    apiKey: ""
+                                ),
+                                screenContext: screenContext,
+                                targetApp: targetApp
                             )
                         } catch is CancellationError {
                             throw CancellationError()
@@ -987,13 +1009,15 @@ final class DictateController {
     }
 
     /// Optional LLM cleanup of a verbatim transcript with the picked model
-    /// (S1-mini on this Mac or Qwen3.8 27B on Groq), for models the catalog
-    /// marks `.optional`. Any problem (switch off, model not ready, missing
+    /// (S1-mini on this Mac, or Qwen3.8 27B on Groq or Cerebras with the
+    /// dictionary and screen text), for models the catalog marks `.optional`. Every
+    /// verbatim pipeline, cloud or on-device, cleans up only here. Any problem (switch off, model not ready, missing
     /// key, error, empty result) pastes the provider's text unchanged.
     private static func cleanUpIfEnabled(
         _ verbatim: String,
         configuration: DictateProviderConfiguration,
-        screenContext: Task<DictateScreenContext.Snapshot?, Never>? = nil
+        screenContext: Task<DictateScreenContext.Snapshot?, Never>? = nil,
+        targetApp: String? = nil
     ) async -> String {
         let provider = configuration.provider
         guard DictateProviderCatalog.cleanup(provider: provider, modelID: configuration.modelID) == .optional else {
@@ -1010,18 +1034,10 @@ final class DictateController {
         let rewriteStartedAt = CACurrentMediaTime()
         let result: (text: String, details: String)
         do {
-            switch model {
-            case .s1Mini:
-                guard let s1BaseURL = DictateS1MiniServer.shared.baseURL else {
-                    SuperLog.warning("Dictate cleanup unavailable; provider=\(provider.rawValue); S1-mini is not ready; using raw text")
-                    return verbatim
-                }
-                let rewrite = try await DictateS1MiniRewriter(baseURL: s1BaseURL).rewrite(trimmed)
-                result = (rewrite.text, "completionTokens=\(rewrite.completionTokens.map(String.init) ?? "unavailable"); tokensPerSecond=\(rewrite.tokensPerSecond.map { String(format: "%.0f", $0) } ?? "unavailable")")
-            case .groqQwen:
-                let apiKey = preferences.groqAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let service = model.service {
+                let apiKey = preferences.cleanupAPIKey(for: service).trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !apiKey.isEmpty else {
-                    SuperLog.warning("Dictate cleanup unavailable; provider=\(provider.rawValue); no Groq API key; using raw text")
+                    SuperLog.warning("Dictate cleanup unavailable; provider=\(provider.rawValue); no \(service.displayName) API key; using raw text")
                     return verbatim
                 }
                 var screenText: String?
@@ -1031,8 +1047,35 @@ final class DictateController {
                     screenText = snapshot?.text
                     screenDetails = "screenContextChars=\(snapshot?.text.count ?? 0); screenContextWaitMilliseconds=\(waited); screenContextReady=\(snapshot != nil)"
                 }
-                let rewrite = try await DictateGroqCleanup.cleanup(trimmed, screenText: screenText, apiKey: apiKey)
-                result = (rewrite.text, "\(screenDetails); completionTokens=\(rewrite.completionTokens.map(String.init) ?? "unavailable"); groqServerMilliseconds=\(rewrite.serverMilliseconds.map(String.init) ?? "unavailable")")
+                let dictionary = preferences.cleanupDictionaryTerms
+                let prompt = preferences.cloudCleanupPrompt
+                let context = DictateCloudCleanup.PromptContext(
+                    dictionary: dictionary,
+                    screen: screenText,
+                    app: targetApp
+                )
+                // The exact prompt and message sent, logged once the reply is
+                // in; resolving the prompt again takes well under a millisecond.
+                defer {
+                    SuperLog.info(
+                        "Dictate cleanup request; provider=\(provider.rawValue); service=\(service.id); model=\(service.model); app=\(String(reflecting: targetApp ?? "")); system=\(String(reflecting: DictateCloudCleanup.resolvePrompt(prompt, context: context))); user=\(String(reflecting: DictateCloudCleanup.userMessage(trimmed)))"
+                    )
+                }
+                let rewrite = try await DictateCloudCleanup.cleanup(
+                    trimmed,
+                    service: service,
+                    prompt: prompt,
+                    context: context,
+                    apiKey: apiKey
+                )
+                result = (rewrite.text, "\(screenDetails); dictionaryTerms=\(dictionary.count); completionTokens=\(rewrite.completionTokens.map(String.init) ?? "unavailable"); serverMilliseconds=\(rewrite.serverMilliseconds.map(String.init) ?? "unavailable")")
+            } else {
+                guard let s1BaseURL = DictateS1MiniServer.shared.baseURL else {
+                    SuperLog.warning("Dictate cleanup unavailable; provider=\(provider.rawValue); S1-mini is not ready; using raw text")
+                    return verbatim
+                }
+                let rewrite = try await DictateS1MiniRewriter(baseURL: s1BaseURL).rewrite(trimmed)
+                result = (rewrite.text, "completionTokens=\(rewrite.completionTokens.map(String.init) ?? "unavailable"); tokensPerSecond=\(rewrite.tokensPerSecond.map { String(format: "%.0f", $0) } ?? "unavailable")")
             }
         } catch {
             SuperLog.warning(
@@ -1119,11 +1162,10 @@ final class DictateController {
     }
 
     /// Sync pipeline: verbatim transcript from the chunked (or fallback
-    /// single-POST) Sync upload, then the on-device S1-mini rewrite. Any
-    /// rewrite failure degrades to verbatim — the dictation is never lost
-    /// to the local stage. A Sync transport failure retries once against
-    /// the Dictation endpoint before surfacing.
-    private static func transcribeSyncWithLocalRewrite(
+    /// single-POST) Sync upload; the shared cleanup runs after it. A Sync
+    /// transport failure retries once against the Dictation endpoint before
+    /// surfacing.
+    private static func transcribeSync(
         preparedAudio: DictatePreparedAudio,
         configuration: DictateProviderConfiguration,
         liveUpload: DictateAssemblyAILiveUpload?
@@ -1150,41 +1192,7 @@ final class DictateController {
         guard !trimmedVerbatim.isEmpty else {
             throw DictateTranscriptionError.emptyTranscript(.assemblyAISync)
         }
-        guard DictatePreferences.shared.localRewriteEnabled else {
-            SuperLog.info("Dictate local rewrite disabled; using Sync verbatim")
-            return trimmedVerbatim
-        }
-        guard let s1BaseURL = DictateS1MiniServer.shared.baseURL else {
-            SuperLog.warning(
-                "Dictate local rewrite unavailable; using Sync verbatim"
-            )
-            return trimmedVerbatim
-        }
-        let rewriteStartedAt = CACurrentMediaTime()
-        do {
-            let result = try await DictateS1MiniRewriter(baseURL: s1BaseURL)
-                .rewrite(trimmedVerbatim)
-            let milliseconds = max(
-                0,
-                CACurrentMediaTime() - rewriteStartedAt
-            )
-            SuperLog.info(
-                "Dictate local rewrite finished; milliseconds=\(millisecondsDescription(milliseconds)); promptTokens=\(result.promptTokens.map(String.init) ?? "unavailable"); completionTokens=\(result.completionTokens.map(String.init) ?? "unavailable"); tokensPerSecond=\(result.tokensPerSecond.map { String(format: "%.0f", $0) } ?? "unavailable")"
-            )
-            guard !result.text.isEmpty else {
-                // Filler-only input rewrites to "": keep the verbatim so
-                // content is never lost to the cleanup stage.
-                return trimmedVerbatim
-            }
-            return result.text
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            SuperLog.warning(
-                "Dictate local rewrite failed; using Sync verbatim; error=\(DictateOperationFailure(error).message)"
-            )
-            return trimmedVerbatim
-        }
+        return trimmedVerbatim
     }
 
     /// Verbatim Sync transcript with the same live-then-single fallback
@@ -1234,16 +1242,15 @@ final class DictateController {
         )
     }
 
-    /// On-device pipeline: the selected local model, then S1-mini when
-    /// its server is ready. Used as a primary provider and as the offline
-    /// fallback. Rewrite failure degrades to verbatim, never to an error.
-    private static func transcribeLocalWithRewrite(
+    /// On-device pipeline: the selected local model's verbatim transcript;
+    /// the shared cleanup runs after it. Used as a primary provider and as
+    /// the offline fallback.
+    private static func transcribeLocal(
         preparedAudio: DictatePreparedAudio,
-        modelID: String = DictateProviderCatalog.parakeetLocal.id
+        modelID: String
     ) async throws -> String {
-        let verbatim: String
         do {
-            verbatim = try await DictateTranscriptionClient.transcribe(
+            return try await DictateTranscriptionClient.transcribe(
                 audioData: preparedAudio.data,
                 format: preparedAudio.format,
                 mimeType: preparedAudio.mimeType,
@@ -1260,29 +1267,6 @@ final class DictateController {
                 "Dictate on-device transcription failed; error=\(DictateOperationFailure(error).message)"
             )
             throw error
-        }
-        guard DictatePreferences.shared.localRewriteEnabled,
-              let s1BaseURL = DictateS1MiniServer.shared.baseURL else {
-            SuperLog.info(
-                "Dictate on-device rewrite disabled or unavailable; using local verbatim"
-            )
-            return verbatim
-        }
-        let rewriteStartedAt = CACurrentMediaTime()
-        do {
-            let result = try await DictateS1MiniRewriter(baseURL: s1BaseURL)
-                .rewrite(verbatim)
-            SuperLog.info(
-                "Dictate on-device rewrite finished; milliseconds=\(millisecondsDescription(max(0, CACurrentMediaTime() - rewriteStartedAt))); completionTokens=\(result.completionTokens.map(String.init) ?? "unavailable")"
-            )
-            return result.text.isEmpty ? verbatim : result.text
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            SuperLog.warning(
-                "Dictate on-device rewrite failed; using local verbatim; error=\(DictateOperationFailure(error).message)"
-            )
-            return verbatim
         }
     }
 

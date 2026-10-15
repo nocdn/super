@@ -286,19 +286,19 @@ nonisolated enum DictateAssemblyAIMode: String, CaseIterable, Identifiable, Send
         switch self {
         case .dictation: return "Dictation API"
         case .sync: return "Sync"
-        case .syncLocal: return "Sync + Local"
+        case .syncLocal: return "Sync + cleanup"
         }
     }
 
     static func current(
         provider: DictateProvider,
-        localRewriteEnabled: Bool
+        cleanupEnabled: Bool
     ) -> Self? {
         switch provider {
         case .assemblyAI:
             return .dictation
         case .assemblyAISync:
-            return localRewriteEnabled ? .syncLocal : .sync
+            return cleanupEnabled ? .syncLocal : .sync
         default:
             return nil
         }
@@ -306,7 +306,7 @@ nonisolated enum DictateAssemblyAIMode: String, CaseIterable, Identifiable, Send
 
     /// Provider plus the cleanup flag to store. Dictation leaves the flag
     /// alone (nil) since cloud cleanup is inherent to it.
-    func applied() -> (provider: DictateProvider, localRewriteEnabled: Bool?) {
+    func applied() -> (provider: DictateProvider, cleanupEnabled: Bool?) {
         switch self {
         case .dictation:
             return (.assemblyAI, nil)
@@ -339,8 +339,6 @@ nonisolated enum DictatePillPosition: String, CaseIterable, Identifiable, Sendab
 nonisolated enum DictateCleanupSupport: Sendable {
     /// The provider already returns cleaned-up text.
     case builtIn
-    /// Has its own S1-mini rewrite switch (Sync + Local, Parakeet).
-    case onDeviceRewrite
     /// Verbatim text; the optional LLM cleanup can run over it.
     case optional
 }
@@ -398,8 +396,8 @@ nonisolated enum DictateProviderCatalog {
     )
     static let assemblySyncLocal = DictateModel(
         id: "sync-s1mini",
-        displayName: "Sync + S1-mini rewrite (local)",
-        cleanup: .onDeviceRewrite
+        displayName: "Sync",
+        cleanup: .optional
     )
         id: "dictation-formatted",
         displayName: "Dictation (formatted)",
@@ -424,13 +422,13 @@ nonisolated enum DictateProviderCatalog {
     static let parakeetLocal = DictateModel(
         id: "parakeet-tdt-0.6b-v3",
         displayName: "Parakeet TDT 0.6B v3 (on-device)",
-        cleanup: .onDeviceRewrite
+        cleanup: .optional
     )
 
     static let phononLocal = DictateModel(
         id: "phonon-2",
         displayName: "Phonon 2 (Neural Engine, English)",
-        cleanup: .onDeviceRewrite
+        cleanup: .optional
     )
 
     static func models(for provider: DictateProvider) -> [DictateModel] {
@@ -611,17 +609,8 @@ final class DictatePreferences: ObservableObject {
             defaults.set(pillPosition.rawValue, forKey: PreferenceKey.pillPosition)
         }
     }
-    @Published var localRewriteEnabled: Bool {
-        didSet {
-            defaults.set(
-                localRewriteEnabled,
-                forKey: PreferenceKey.localRewriteEnabled
-            )
-        }
-    }
     /// Providers whose verbatim models get the LLM cleanup before pasting.
-    /// Off by default for each. Separate from `localRewriteEnabled`, which
-    /// is S1-mini only and also picks the AssemblyAI Sync mode.
+    /// Off by default for each. Also picks the AssemblyAI Sync mode.
     @Published private(set) var cleanupEnabledProviders: Set<DictateProvider>
 
     func isCleanupEnabled(for provider: DictateProvider) -> Bool {
@@ -657,50 +646,78 @@ final class DictatePreferences: ObservableObject {
             prepareCleanup()
         }
     }
-    /// Sends on-screen text (OCR at key-down) with Groq cleanups so it can
-    /// fix misheard names and terms that are visible on screen.
-    @Published var groqScreenContextEnabled: Bool {
+    /// Sends on-screen text (OCR at key-down) with cloud cleanups so they
+    /// can fix misheard names and terms that are visible on screen.
+    @Published var screenContextEnabled: Bool {
         didSet {
-            defaults.set(groqScreenContextEnabled, forKey: PreferenceKey.groqScreenContextEnabled)
+            defaults.set(screenContextEnabled, forKey: PreferenceKey.screenContextEnabled)
             // Same calls as DictateScreenContext; CoreGraphics keeps this
             // file free of the capture and OCR frameworks.
-            if groqScreenContextEnabled, !CGPreflightScreenCaptureAccess() {
+            if screenContextEnabled, !CGPreflightScreenCaptureAccess() {
                 CGRequestScreenCaptureAccess()
             }
         }
     }
-    @Published private(set) var groqAPIKey: String
-    @Published private(set) var groqAPIKeyStorageError: String?
+    /// The cloud cleanup's prompt template, shared by Groq and Cerebras.
+    /// Stored only once edited, so an unedited prompt follows the built-in
+    /// default as it improves.
+    @Published var cloudCleanupPrompt: String {
+        didSet {
+            if cloudCleanupPrompt == DictateCloudCleanup.defaultPromptTemplate {
+                defaults.removeObject(forKey: PreferenceKey.cloudCleanupPrompt)
+            } else {
+                defaults.set(cloudCleanupPrompt, forKey: PreferenceKey.cloudCleanupPrompt)
+            }
+        }
+    }
+    /// Each cleanup service's API key, by service id.
+    @Published private(set) var cleanupAPIKeys: [String: String]
+    @Published private(set) var cleanupAPIKeyStorageErrors: [String: String]
 
-    func setGroqAPIKey(_ apiKey: String) {
-        guard apiKey != groqAPIKey || groqAPIKeyStorageError != nil else { return }
-        groqAPIKey = apiKey
+    func cleanupAPIKey(for service: DictateCloudCleanup.Service) -> String {
+        cleanupAPIKeys[service.id] ?? ""
+    }
+
+    func setCleanupAPIKey(_ apiKey: String, for service: DictateCloudCleanup.Service) {
+        guard apiKey != cleanupAPIKey(for: service)
+            || cleanupAPIKeyStorageErrors[service.id] != nil else { return }
+        cleanupAPIKeys[service.id] = apiKey
         do {
-            try keyStore.setAPIKey(apiKey, account: DictateGroqCleanup.keychainAccount)
-            groqAPIKeyStorageError = nil
+            try keyStore.setAPIKey(apiKey, account: service.keychainAccount)
+            cleanupAPIKeyStorageErrors[service.id] = nil
         } catch {
-            groqAPIKeyStorageError = error.localizedDescription
+            cleanupAPIKeyStorageErrors[service.id] = error.localizedDescription
         }
     }
 
-    /// Whether this dictation should read the screen for the Groq cleanup.
+    /// The cloud service the next dictation is cleaned up on, if any.
+    var activeCloudCleanupService: DictateCloudCleanup.Service? {
+        cleanupActive ? cleanupModel.service : nil
+    }
+
+    /// Whether this dictation should read the screen for the cloud cleanup.
     var shouldCaptureScreenContext: Bool {
-        cleanupActive
-            && cleanupModel == .groqQwen
-            && groqScreenContextEnabled
+        activeCloudCleanupService != nil && screenContextEnabled
+    }
+
+    /// Dictionary words sent with cloud cleanups, so models with no
+    /// dictionary input of their own (Parakeet, Phonon) still get them.
+    var cleanupDictionaryTerms: [String] {
+        dictionaryEnabled ? DictateCloudCleanup.dictionaryTerms(dictionaryWords) : []
     }
 
     /// Gets the picked cleanup model ready ahead of the next dictation:
-    /// loads S1-mini, or opens the Groq connection.
+    /// loads S1-mini, or opens the cloud service's connection.
     func prepareCleanup() {
         guard cleanupActive else { return }
-        switch cleanupModel {
-        case .s1Mini:
+        guard let service = cleanupModel.service else {
             Task { await DictateS1MiniServer.shared.ensureReady() }
-        case .groqQwen:
-            let apiKey = groqAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !apiKey.isEmpty else { return }
-            Task.detached(priority: .utility) { await DictateGroqCleanup.warmConnection(apiKey: apiKey) }
+            return
+        }
+        let apiKey = cleanupAPIKey(for: service).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !apiKey.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            await DictateCloudCleanup.warmConnection(service: service, apiKey: apiKey)
         }
     }
 
@@ -871,27 +888,29 @@ final class DictatePreferences: ObservableObject {
         pillPosition = DictatePillPosition(
             rawValue: defaults.string(forKey: PreferenceKey.pillPosition) ?? ""
         ) ?? .defaultPosition
-        localRewriteEnabled = defaults.object(
-            forKey: PreferenceKey.localRewriteEnabled
-        ) as? Bool ?? false
         dictionaryEnabled = defaults.object(
             forKey: PreferenceKey.dictionaryEnabled
         ) as? Bool ?? true
         cleanupModel = DictateCleanupModel(
             rawValue: defaults.string(forKey: PreferenceKey.cleanupModel) ?? ""
         ) ?? .s1Mini
-        var loadedGroqAPIKey = ""
-        var loadedGroqAPIKeyError: String?
-        do {
-            loadedGroqAPIKey = try keyStore.apiKey(account: DictateGroqCleanup.keychainAccount)
-        } catch {
-            loadedGroqAPIKeyError = error.localizedDescription
+        var loadedCleanupAPIKeys: [String: String] = [:]
+        var loadedCleanupAPIKeyErrors: [String: String] = [:]
+        for service in DictateCloudCleanup.Service.all {
+            do {
+                loadedCleanupAPIKeys[service.id] = try keyStore.apiKey(account: service.keychainAccount)
+            } catch {
+                loadedCleanupAPIKeyErrors[service.id] = error.localizedDescription
+            }
         }
-        groqAPIKey = loadedGroqAPIKey
-        groqScreenContextEnabled = defaults.object(
-            forKey: PreferenceKey.groqScreenContextEnabled
+        cleanupAPIKeys = loadedCleanupAPIKeys
+        cleanupAPIKeyStorageErrors = loadedCleanupAPIKeyErrors
+        cloudCleanupPrompt = defaults.string(forKey: PreferenceKey.cloudCleanupPrompt)
+            ?? DictateCloudCleanup.defaultPromptTemplate
+        screenContextEnabled = defaults.object(
+            forKey: PreferenceKey.screenContextEnabled
         ) as? Bool ?? true
-        groqAPIKeyStorageError = loadedGroqAPIKeyError
+        Self.migrateLocalRewriteSwitch(defaults)
         cleanupEnabledProviders = Set(DictateProvider.allCases.filter {
             defaults.bool(forKey: PreferenceKey.cleanupEnabled(for: $0))
         })
@@ -1204,6 +1223,19 @@ final class DictatePreferences: ObservableObject {
 
     var useOnlineModels: Bool {
         !provider.isLocal
+    }
+
+    /// Parakeet and AssemblyAI Sync had their own S1-mini-only cleanup
+    /// switch; carry it over to their entries in the shared one.
+    private static func migrateLocalRewriteSwitch(_ defaults: UserDefaults) {
+        guard let enabled = defaults.object(forKey: PreferenceKey.legacyLocalRewriteEnabled) as? Bool else {
+            return
+        }
+        for provider in [DictateProvider.localParakeet, .assemblyAISync]
+        where defaults.object(forKey: PreferenceKey.cleanupEnabled(for: provider)) == nil {
+            defaults.set(enabled, forKey: PreferenceKey.cleanupEnabled(for: provider))
+        }
+        defaults.removeObject(forKey: PreferenceKey.legacyLocalRewriteEnabled)
     }
 
     /// The Parakeet fallback covers unreachable clouds; Apple's on-device
@@ -1539,7 +1571,8 @@ final class DictatePreferences: ObservableObject {
         static let appleModel = "super.dictate.apple.model"
         static let appleLocale = "super.dictate.apple.locale"
         /// Shared by every provider; the key predates that, so words saved
-        static let localRewriteEnabled = "super.dictate.local-rewrite.enabled"
+        /// The old S1-mini-only switch, read once by the migration.
+        static let legacyLocalRewriteEnabled = "super.dictate.local-rewrite.enabled"
         /// Cleanup was Cartesia-only first; its keys carry over unchanged.
         static let cleanupModel = "super.dictate.cartesia.cleanup-model"
         static func cleanupEnabled(for provider: DictateProvider) -> String {
@@ -1547,7 +1580,9 @@ final class DictatePreferences: ObservableObject {
                 ? "super.dictate.cartesia.local-rewrite.enabled"
                 : "super.dictate.\(provider.rawValue).cleanup.enabled"
         }
-        static let groqScreenContextEnabled = "super.dictate.groq.screen-context.enabled"
+        /// Both were Groq-only first; their keys carry over unchanged.
+        static let screenContextEnabled = "super.dictate.groq.screen-context.enabled"
+        static let cloudCleanupPrompt = "super.dictate.groq.cleanup-prompt"
         static let dictionaryEnabled = "super.dictate.dictionary.enabled"
         static let lastOnlineProvider = "super.dictate.last-online-provider"
         static let parakeetModel = "super.dictate.parakeet.model"

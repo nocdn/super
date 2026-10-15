@@ -171,7 +171,7 @@ private enum DictateNetworkingTests {
     }
 
     private static func groqCleanupRequestsQwenWithoutReasoning() {
-        let request = DictateGroqCleanup.request(transcript: "um hi", apiKey: "gsk_test")
+        let request = DictateCloudCleanup.request(service: .groq, transcript: "um hi", apiKey: "gsk_test")
         expect(request.url?.absoluteString == "https://api.groq.com/openai/v1/chat/completions", "Groq cleanup uses chat completions")
         expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer gsk_test", "Groq cleanup uses bearer auth")
         guard let body = request.httpBody,
@@ -184,22 +184,49 @@ private enum DictateNetworkingTests {
         expect(object["temperature"] as? Int == 0, "Groq cleanup is deterministic")
         expect(messages.first?["role"] == "system" && messages.last?["content"] == "<transcript>\num hi\n</transcript>", "the transcript is wrapped in tags")
 
-        let decoded = try? DictateGroqCleanup.decode(Data(#"{"choices":[{"message":{"content":"<think></think>\n Hi. "}}],"usage":{"completion_tokens":3,"total_time":0.081}}"#.utf8))
+        let decoded = try? DictateCloudCleanup.decode(Data(#"{"choices":[{"message":{"content":"<think></think>\n Hi. "}}],"usage":{"completion_tokens":3,"total_time":0.081}}"#.utf8))
         expect(decoded?.text == "Hi.", "stray reasoning tags and whitespace are stripped")
         expect(decoded?.serverMilliseconds == 81, "Groq server time is reported")
 
-        let withScreen = DictateGroqCleanup.request(transcript: "use grock", screenText: "Groq API keys", apiKey: "k")
-        guard let screenBody = withScreen.httpBody,
-              let screenObject = try? JSONSerialization.jsonObject(with: screenBody) as? [String: Any],
-              let screenMessages = screenObject["messages"] as? [[String: String]] else {
-            preconditionFailure("Groq cleanup body with screen text must decode")
-        }
-        expect(screenMessages[0]["content"]?.contains("<screen> block") == true, "screen text adds the screen instructions")
-        expect(
-            screenMessages[1]["content"] == "<screen>\nGroq API keys\n</screen>\n\n<transcript>\nuse grock\n</transcript>",
-            "screen text goes before the transcript in its own tags"
+        let cerebras = DictateCloudCleanup.request(service: .cerebras, transcript: "um hi", apiKey: "csk_test")
+        expect(cerebras.url?.absoluteString == "https://api.cerebras.ai/v1/chat/completions", "Cerebras cleanup uses its chat completions")
+        expect(cerebras.value(forHTTPHeaderField: "Authorization") == "Bearer csk_test", "Cerebras cleanup uses bearer auth")
+        let cerebrasObject = cerebras.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        expect(cerebrasObject?["model"] as? String == "qwen-3.8-27b", "Cerebras cleanup uses its Qwen3.8 27B")
+        expect(cerebrasObject?["reasoning_effort"] as? String == "none", "Cerebras cleanup turns reasoning off")
+        let cerebrasDecoded = try? DictateCloudCleanup.decode(Data(#"{"choices":[{"message":{"content":"Hi."}}],"usage":{"completion_tokens":2},"time_info":{"total_time":0.132}}"#.utf8))
+        expect(cerebrasDecoded?.serverMilliseconds == 132, "Cerebras server time is reported")
+        expect(DictateCleanupModel.cerebrasQwen.service == .cerebras && DictateCleanupModel.s1Mini.service == nil, "each cleanup model maps to its service")
+
+        let manyWords = (0..<500).map { "word\($0)" }
+        expect(DictateCloudCleanup.dictionaryTerms(manyWords).count == 200, "a long dictionary is capped for the cleanup prompt")
+
+        let full = DictateCloudCleanup.request(
+            service: .groq,
+            transcript: "use grock with bar tech",
+            context: DictateCloudCleanup.PromptContext(dictionary: ["Bartek", "Kumo/Kit"], screen: "Groq API keys", app: "Notes"),
+            apiKey: "k"
         )
-        expect(messages.first?["content"]?.contains("<screen> block") == false, "no screen instructions without screen text")
+        guard let fullBody = full.httpBody,
+              let fullObject = try? JSONSerialization.jsonObject(with: fullBody) as? [String: Any],
+              let fullMessages = fullObject["messages"] as? [[String: String]],
+              let fullSystem = fullMessages.first?["content"] else {
+            preconditionFailure("Groq cleanup body with context must decode")
+        }
+        expect(fullSystem.contains("The speaker's own words and names: Bartek, Kumo/Kit"), "the dictionary fills its placeholder")
+        expect(fullSystem.contains("<screen>\nGroq API keys\n</screen>"), "screen text fills its placeholder")
+        expect(!fullSystem.contains("{#") && !fullSystem.contains("{/") && !fullSystem.contains("{dictionary}"), "no section markers or tokens are left behind")
+        expect(fullMessages[1]["content"] == "<transcript>\nuse grock with bar tech\n</transcript>", "the transcript alone is the user message")
+
+        let plainSystem = messages.first?["content"] ?? ""
+        expect(!plainSystem.contains("Dictionary:") && !plainSystem.contains("Screen context:"), "empty values drop their sections")
+        expect(plainSystem.hasSuffix("Output only the cleaned transcript."), "dropped sections leave no trailing blank lines")
+
+        let custom = DictateCloudCleanup.resolvePrompt(
+            "Fix this for {app}.{#screen} Screen: {screen}{/screen}{#dictionary} Words: {dictionary}{/dictionary}",
+            context: DictateCloudCleanup.PromptContext(dictionary: [], screen: "a {dictionary} b", app: "Mail")
+        )
+        expect(custom == "Fix this for Mail. Screen: a {dictionary} b", "a custom prompt resolves, and text inside values is not read as a token")
     }
 
     private static func sessionFactoryUsesIsolatedEphemeralConfiguration() {
@@ -974,56 +1001,56 @@ private enum DictateNetworkingTests {
         // Derivation: Dictation ignores the flag, Sync splits on it.
         expect(
             DictateAssemblyAIMode.current(
-                provider: .assemblyAI, localRewriteEnabled: false
+                provider: .assemblyAI, cleanupEnabled: false
             ) == .dictation,
             "Dictation API must show regardless of the cleanup flag"
         )
         expect(
             DictateAssemblyAIMode.current(
-                provider: .assemblyAI, localRewriteEnabled: true
+                provider: .assemblyAI, cleanupEnabled: true
             ) == .dictation,
             "Dictation API must show regardless of the cleanup flag"
         )
         expect(
             DictateAssemblyAIMode.current(
-                provider: .assemblyAISync, localRewriteEnabled: false
+                provider: .assemblyAISync, cleanupEnabled: false
             ) == .sync,
             "Sync without cleanup must show Sync"
         )
         expect(
             DictateAssemblyAIMode.current(
-                provider: .assemblyAISync, localRewriteEnabled: true
+                provider: .assemblyAISync, cleanupEnabled: true
             ) == .syncLocal,
             "Sync with cleanup must show Sync + Local"
         )
         expect(
             DictateAssemblyAIMode.current(
-                provider: .deepgram, localRewriteEnabled: true
+                provider: .deepgram, cleanupEnabled: true
             ) == nil,
             "non-AssemblyAI providers must hide the mode row"
         )
         // Application: Sync choices set the flag, Dictation leaves it.
         let sync = DictateAssemblyAIMode.sync.applied()
         expect(
-            sync.provider == .assemblyAISync && sync.localRewriteEnabled == false,
+            sync.provider == .assemblyAISync && sync.cleanupEnabled == false,
             "picking Sync must disable cleanup"
         )
         let syncLocal = DictateAssemblyAIMode.syncLocal.applied()
         expect(
-            syncLocal.provider == .assemblyAISync && syncLocal.localRewriteEnabled == true,
+            syncLocal.provider == .assemblyAISync && syncLocal.cleanupEnabled == true,
             "picking Sync + Local must enable cleanup"
         )
         let dictation = DictateAssemblyAIMode.dictation.applied()
         expect(
-            dictation.provider == .assemblyAI && dictation.localRewriteEnabled == nil,
+            dictation.provider == .assemblyAI && dictation.cleanupEnabled == nil,
             "picking Dictation API must leave the cleanup flag alone"
         )
         // Round trips.
         for mode in DictateAssemblyAIMode.allCases {
             let applied = mode.applied()
-            let flag = applied.localRewriteEnabled ?? false
+            let flag = applied.cleanupEnabled ?? false
             let back = DictateAssemblyAIMode.current(
-                provider: applied.provider, localRewriteEnabled: flag
+                provider: applied.provider, cleanupEnabled: flag
             )
             // Dictation round-trips under either flag value by construction.
             if mode == .dictation {
@@ -1922,7 +1949,9 @@ private enum DictateNetworkingTests {
         expect(cleanup(.cartesia, DictateProviderCatalog.cartesiaInk2) == .optional, "Cartesia is verbatim")
         expect(cleanup(.deepgram, DictateProviderCatalog.nova2) == .optional, "Deepgram is verbatim")
         expect(cleanup(.assemblyAI, DictateProviderCatalog.assemblyDictation) == .builtIn, "AssemblyAI Dictation cleans up itself")
-        expect(cleanup(.localParakeet, DictateProviderCatalog.parakeetLocal) == .onDeviceRewrite, "Parakeet keeps its S1-mini switch")
+        expect(cleanup(.localParakeet, DictateProviderCatalog.parakeetLocal) == .optional, "Parakeet uses the shared cleanup")
+        expect(cleanup(.localParakeet, DictateProviderCatalog.phononLocal) == .optional, "Phonon uses the shared cleanup")
+        expect(cleanup(.assemblyAISync, DictateProviderCatalog.assemblySyncLocal) == .optional, "AssemblyAI Sync uses the shared cleanup")
         expect(
             DictateProviderCatalog.cleanup(provider: .openRouter, modelID: "vendor/discovered-model") == .optional,
             "discovered OpenRouter models are verbatim"

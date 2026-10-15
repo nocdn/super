@@ -1,6 +1,8 @@
 import AppKit
 import CoreGraphics
+import CoreText
 import Foundation
+import os
 @preconcurrency import ScreenCaptureKit
 import Vision
 
@@ -127,23 +129,92 @@ nonisolated enum DictateScreenContext {
     }
 
     /// Awaits a capture started at key-down, but no longer than the release
-    /// budget past key-up.
+    /// budget past key-up. A task group would not do: it waits for every
+    /// child before returning, so a slow OCR held the cleanup until it
+    /// finished. Here whichever comes first resumes, and a late capture
+    /// finishes in the background with nobody waiting on it.
     static func awaitSnapshot(
         _ task: Task<Snapshot?, Never>
     ) async -> (snapshot: Snapshot?, waitedMilliseconds: Int) {
         let startedAt = Date()
-        let snapshot: Snapshot? = await withTaskGroup(of: Snapshot?.self) { group in
-            group.addTask { await task.value }
-            group.addTask {
-                try? await Task.sleep(for: releaseWaitBudget)
-                return nil
+        let snapshot: Snapshot? = await withCheckedContinuation { continuation in
+            let race = FirstResult(continuation)
+            let timeout = Task {
+                // No timer coalescing: every late millisecond delays the paste.
+                try? await Task.sleep(for: releaseWaitBudget, tolerance: .zero)
+                race.resume(nil)
             }
-            // Whichever finishes first; a timeout yields nil.
-            let first = await group.next()
-            group.cancelAll()
-            return first.flatMap { $0 }
+            Task {
+                let snapshot = await task.value
+                timeout.cancel()
+                race.resume(snapshot)
+            }
         }
         return (snapshot, milliseconds(startedAt, Date()))
+    }
+
+    /// Resumes its continuation with the first value only.
+    private final class FirstResult: Sendable {
+        private let continuation: OSAllocatedUnfairLock<CheckedContinuation<Snapshot?, Never>?>
+
+        init(_ continuation: CheckedContinuation<Snapshot?, Never>) {
+            self.continuation = OSAllocatedUnfairLock(initialState: continuation)
+        }
+
+        func resume(_ snapshot: Snapshot?) {
+            let pending = continuation.withLock { pending in
+                defer { pending = nil }
+                return pending
+            }
+            pending?.resume(returning: snapshot)
+        }
+    }
+
+    private static let warmUpStarted = OSAllocatedUnfairLock(initialState: false)
+
+    /// The recognizer's first run after launch loads its models and has taken
+    /// close to a minute, so run it once on a small drawn sample in the
+    /// background instead of during the first dictation.
+    static func warmUpRecognition() {
+        let alreadyStarted = warmUpStarted.withLock { started in
+            defer { started = true }
+            return started
+        }
+        guard !alreadyStarted else { return }
+        Task.detached(priority: .utility) {
+            let startedAt = Date()
+            guard let image = recognitionSample() else { return }
+            let lines = (try? recognizeLines(in: image)) ?? []
+                "Dictate screen text recognizer warmed; milliseconds=\(milliseconds(startedAt, Date())); lines=\(lines.count)"
+            )
+        }
+    }
+
+    /// A line of black text on white, drawn without AppKit so it is safe
+    /// off the main thread.
+    private static func recognitionSample() -> CGImage? {
+        let width = 480
+        let height = 96
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let font = CTFontCreateUIFontForLanguage(.system, 36, nil)
+        let attributes: [NSAttributedString.Key: Any] = [
+            NSAttributedString.Key(kCTFontAttributeName as String): font as Any,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(red: 0, green: 0, blue: 0, alpha: 1),
+        ]
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: "Super Dictate 2026", attributes: attributes))
+        context.textPosition = CGPoint(x: 24, y: 32)
+        CTLineDraw(line, context)
+        return context.makeImage()
     }
 
     private static func milliseconds(_ start: Date, _ end: Date) -> Int {

@@ -541,6 +541,49 @@ private struct QuickChatSettingsView: View {
     }
 }
 
+/// The cloud cleanup's editable prompt, with Quick Chat's placeholder
+/// highlighting and help.
+private struct CloudCleanupPromptSetting: View {
+    @Binding var text: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                SettingLabel(
+                    title: "Cleanup prompt",
+                    subtitle: "Sent to Groq or Cerebras as the system prompt; the transcript follows as the message."
+                )
+                Spacer()
+                if text != DictateCloudCleanup.defaultPromptTemplate {
+                    Button("Reset") {
+                        text = DictateCloudCleanup.defaultPromptTemplate
+                    }
+                }
+                PlaceholderHelpButton(
+                    items: Self.helpItems,
+                    footer: "Placeholders resolve on each dictation. Text between {#name} and {/name} is left out when that value is empty, so instructions about the screen or dictionary only go out when there is something to send.",
+                    tokenWidth: 154,
+                    accessibilityLabel: "Show available cleanup prompt placeholders"
+                )
+            }
+
+            SettingsPlaceholderTextEditor(
+                text: $text,
+                accessibilityLabel: "Cleanup prompt",
+                style: .knownTokens(DictateCloudCleanup.promptPlaceholders)
+            )
+            .settingsTextArea(accessibilityLabel: "Cleanup prompt")
+        }
+    }
+
+    private static let helpItems = [
+        PlaceholderHelpItem(token: "{dictionary}", description: "Your dictionary words, comma-separated; empty when the dictionary is off"),
+        PlaceholderHelpItem(token: "{screen}", description: "Screen text read when you started dictating; empty when Use screen text is off or not ready in time"),
+        PlaceholderHelpItem(token: "{app}", description: "The app you were dictating into"),
+        PlaceholderHelpItem(token: "{#name} … {/name}", description: "A section kept only when that placeholder has a value, e.g. {#screen} … {/screen}"),
+    ]
+}
+
 private struct PromptTemplateSetting: View {
     @Binding var text: String
     let title: String
@@ -667,7 +710,78 @@ private struct DictateSettingsView: View {
                 return base + " Deepgram only uses it with Nova-3."
             }
             return base + " Deepgram uses the first 100 terms, up to about 500 tokens."
+        case .openRouter, .smallestAI, .localParakeet, .microsoftMAI, .apple:
+            return base + " Here it goes to the cloud cleanup, which spells these words as written."
             return base
+        }
+    }
+
+    /// API key, screen text, dictionary and prompt for a cloud cleanup;
+    /// Groq and Cerebras share everything but the key.
+    @ViewBuilder
+    private func cloudCleanupSettings(_ service: DictateCloudCleanup.Service) -> some View {
+        SettingsAPIKeyRow(
+            title: "\(service.displayName) API Key",
+            apiKey: Binding(
+                get: { preferences.cleanupAPIKey(for: service) },
+                set: { preferences.setCleanupAPIKey($0, for: service) }
+            ),
+            onSubmit: { preferences.prepareCleanup() }
+        )
+        if let error = preferences.cleanupAPIKeyStorageErrors[service.id] {
+            inlineError(error)
+        }
+        SwitchSettingRow(
+            isOn: $preferences.screenContextEnabled,
+            title: "Use screen text",
+            subtitle: "Reads your screen with on-device OCR when you start dictating and sends the text with the cleanup, so names and terms on screen are spelled right. Screen text is sent to \(service.displayName)."
+        )
+        // Loads the recognizer as soon as it will be used.
+        .task(id: preferences.shouldCaptureScreenContext) {
+            if preferences.shouldCaptureScreenContext {
+                DictateScreenContext.warmUpRecognition()
+            }
+        }
+        // Models with no dictionary input of their own get
+        // it only through this cleanup.
+        if DictateDictionary.limits(for: preferences.provider) == nil {
+            dictionaryEditor
+        }
+        CloudCleanupPromptSetting(text: $preferences.cloudCleanupPrompt)
+        if preferences.screenContextEnabled, !DictateScreenContext.hasPermission {
+            HStack {
+                SettingLabel(
+                    title: "Screen Recording permission",
+                    subtitle: "Needed to read the screen. Turn on Super in System Settings, then quit and reopen Super."
+                )
+                Spacer()
+                Button("Open Settings") {
+                    DictateScreenContext.requestPermission()
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+            }
+        }
+    }
+
+    /// The shared dictionary: under the provider when its API takes one,
+    /// otherwise in the cloud cleanup section.
+    private var dictionaryEditor: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            SwitchSettingRow(
+                isOn: $preferences.dictionaryEnabled,
+                title: "Dictionary",
+                subtitle: dictionarySubtitle
+            )
+            SettingsPlaceholderTextEditor(
+                text: $preferences.dictionaryInput,
+                accessibilityLabel: "Dictate dictionary",
+                style: .plain,
+                invalidText: !preferences.dictionaryIsValid
+            )
+            .settingsTextArea(accessibilityLabel: "Dictate dictionary")
+            .disabled(!preferences.dictionaryEnabled)
         }
     }
 
@@ -708,19 +822,19 @@ private struct DictateSettingsView: View {
                 || preferences.provider == .assemblyAISync {
                 SettingsMenuRow(
                     title: "AssemblyAI mode",
-                    subtitle: "Dictation API cleans up in the cloud. Sync is fastest verbatim; Sync + Local adds on-device cleanup.",
+                    subtitle: "Dictation API cleans up in the cloud. Sync is fastest verbatim; Sync + cleanup adds the transcript cleanup below.",
                     selection: Binding(
                         get: {
                             DictateAssemblyAIMode.current(
                                 provider: preferences.provider,
-                                localRewriteEnabled: preferences.localRewriteEnabled
+                                cleanupEnabled: preferences.isCleanupEnabled(for: .assemblyAISync)
                             ) ?? .dictation
                         },
                         set: {
                             let applied = $0.applied()
                             preferences.provider = applied.provider
-                            if let localRewriteEnabled = applied.localRewriteEnabled {
-                                preferences.localRewriteEnabled = localRewriteEnabled
+                            if let cleanupEnabled = applied.cleanupEnabled {
+                                preferences.setCleanupEnabled(cleanupEnabled, for: .assemblyAISync)
                             }
                         }
                     ),
@@ -897,21 +1011,7 @@ private struct DictateSettingsView: View {
             }
 
             if DictateDictionary.limits(for: preferences.provider) != nil {
-                VStack(alignment: .leading, spacing: 6) {
-                    SwitchSettingRow(
-                        isOn: $preferences.dictionaryEnabled,
-                        title: "Dictionary",
-                        subtitle: dictionarySubtitle
-                    )
-                    SettingsPlaceholderTextEditor(
-                        text: $preferences.dictionaryInput,
-                        accessibilityLabel: "Dictate dictionary",
-                        style: .plain,
-                        invalidText: !preferences.dictionaryIsValid
-                    )
-                    .settingsTextArea(accessibilityLabel: "Dictate dictionary")
-                    .disabled(!preferences.dictionaryEnabled)
-                }
+                dictionaryEditor
             }
             } else {
                 modelPicker
@@ -934,9 +1034,9 @@ private struct DictateSettingsView: View {
                 if preferences.cleanupActive {
                     SettingsMenuRow(
                         title: "Cleanup model",
-                        subtitle: preferences.cleanupModel == .s1Mini
-                            ? "S1-mini by Superwhisper runs on this Mac; transcripts never leave it."
-                            : "Qwen3.8 27B on Groq, reasoning off. Catches more, but the transcript is sent to Groq.",
+                        subtitle: preferences.cleanupModel.service.map {
+                            "Qwen3.8 27B on \($0.displayName), reasoning off. Catches more, but the transcript is sent to \($0.displayName)."
+                        } ?? "S1-mini by Superwhisper runs on this Mac; transcripts never leave it.",
                         selection: $preferences.cleanupModel,
                         menuWidth: 200
                     ) {
@@ -945,8 +1045,9 @@ private struct DictateSettingsView: View {
                         }
                     }
 
-                    switch preferences.cleanupModel {
-                    case .s1Mini:
+                    if let service = preferences.cleanupModel.service {
+                        cloudCleanupSettings(service)
+                    } else {
                         HStack {
                             SettingLabel(
                                 title: "Local rewrite status",
@@ -956,59 +1057,6 @@ private struct DictateSettingsView: View {
                             Text(preferences.s1MiniStatusText)
                                 .foregroundStyle(.secondary)
                         }
-                    case .groqQwen:
-                        SettingsAPIKeyRow(
-                            title: "Groq API Key",
-                            apiKey: Binding(
-                                get: { preferences.groqAPIKey },
-                                set: { preferences.setGroqAPIKey($0) }
-                            ),
-                            onSubmit: { preferences.prepareCleanup() }
-                        )
-                        if let error = preferences.groqAPIKeyStorageError {
-                            inlineError(error)
-                        }
-                        SwitchSettingRow(
-                            isOn: $preferences.groqScreenContextEnabled,
-                            title: "Use screen text",
-                            subtitle: "Reads your screen with on-device OCR when you start dictating and sends the text with the cleanup, so names and terms on screen are spelled right. Screen text is sent to Groq."
-                        )
-                        if preferences.groqScreenContextEnabled, !DictateScreenContext.hasPermission {
-                            HStack {
-                                SettingLabel(
-                                    title: "Screen Recording permission",
-                                    subtitle: "Needed to read the screen. Turn on Super in System Settings, then quit and reopen Super."
-                                )
-                                Spacer()
-                                Button("Open Settings") {
-                                    DictateScreenContext.requestPermission()
-                                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-                                        NSWorkspace.shared.open(url)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if preferences.provider == .assemblyAISync
-                || preferences.provider == .localParakeet {
-                SwitchSettingRow(
-                    isOn: $preferences.localRewriteEnabled,
-                    title: "Clean up transcript",
-                    subtitle: "On-device cleanup with S1-mini by Superwhisper. Off pastes the verbatim transcript."
-                )
-
-                if preferences.localRewriteEnabled {
-                    HStack {
-                        SettingLabel(
-                            title: "Local rewrite status",
-                            subtitle: "S1-mini by Superwhisper runs on this Mac; transcripts never leave it for cleanup."
-                        )
-                        Spacer()
-                        Text(preferences.s1MiniStatusText)
-                            .foregroundStyle(.secondary)
                     }
                 }
             }
