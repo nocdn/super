@@ -68,6 +68,7 @@ nonisolated enum AgentQuotaError: Error, Equatable, Sendable {
 nonisolated enum AgentQuotaUsageClient {
     private static let requestTimeout: TimeInterval = 10
     private static let keychainTimeout: TimeInterval = 5
+    private static let loginRenewalTimeout: TimeInterval = 60
 
     static func fetch(_ provider: AgentQuotaProvider) async throws -> AgentQuotaUsage {
         switch provider {
@@ -248,6 +249,60 @@ nonisolated enum AgentQuotaUsageClient {
             timeout.cancel()
             return process.terminationStatus == 0 ? data : nil
         }.value
+    }
+
+    /// Claude Code renews its own expired login before any request, so a
+    /// one-word headless prompt (Haiku, no tools, no saved session, and safe
+    /// mode so no hooks, MCP servers, plugins or CLAUDE.md load) refreshes the
+    /// stored token for a sliver of quota. Returns whether the run succeeded.
+    static func renewClaudeLogin() async -> Bool {
+        guard let executable = claudeExecutableURL() else {
+            return false
+        }
+        return await Task.detached(priority: .utility) { () -> Bool in
+            let process = Process()
+            process.executableURL = executable
+            process.arguments = [
+                "-p", "Reply with just: ok",
+                "--model", "haiku",
+                "--tools", "",
+                "--no-session-persistence",
+                "--safe-mode",
+                "--max-budget-usd", "0.01",
+            ]
+            process.currentDirectoryURL = FileManager.default.temporaryDirectory
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            do {
+                try process.run()
+            } catch {
+                return false
+            }
+            let timeout = DispatchWorkItem { [process] in
+                if process.isRunning {
+                    process.terminate()
+                }
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + loginRenewalTimeout, execute: timeout)
+            process.waitUntilExit()
+            timeout.cancel()
+            return process.terminationReason == .exit && process.terminationStatus == 0
+        }.value
+    }
+
+    /// Super starts without the shell's PATH, so look where the installers put it.
+    private static func claudeExecutableURL() -> URL? {
+        let home = NSHomeDirectory() as NSString
+        let candidates = [
+            home.appendingPathComponent(".local/bin/claude"),
+            home.appendingPathComponent(".claude/local/claude"),
+            "/opt/homebrew/bin/claude",
+            "/usr/local/bin/claude",
+        ]
+        return candidates
+            .first { FileManager.default.isExecutableFile(atPath: $0) }
+            .map { URL(fileURLWithPath: $0) }
     }
 
     private static func parseClaudeCredentials(_ data: Data) -> ClaudeCredentials? {
