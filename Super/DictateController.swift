@@ -1,6 +1,7 @@
 import Accelerate
 import AppKit
 @preconcurrency import AVFoundation
+import Carbon.HIToolbox
 import QuartzCore
 import SharedUI
 
@@ -170,6 +171,40 @@ final class DictateController {
                 isProcessing: isProcessingTranscription
             )
         )
+        setProcessingEscapeMonitored(isProcessingTranscription)
+    }
+
+    /// The shortcut monitor (and its Escape) is off while a transcription
+    /// processes, so Escape is listened for on its own then: it discards
+    /// the dictation however long the work is taking (a model still
+    /// loading, say). A late result is ignored, as for any discarded one.
+    private var processingEscapeMonitors: [Any] = []
+
+    private func setProcessingEscapeMonitored(_ monitored: Bool) {
+        guard monitored != !processingEscapeMonitors.isEmpty else { return }
+        guard monitored else {
+            processingEscapeMonitors.forEach(NSEvent.removeMonitor)
+            processingEscapeMonitors = []
+            return
+        }
+        let handle: (NSEvent) -> Void = { [weak self] event in
+            guard event.keyCode == UInt16(kVK_Escape), !event.isARepeat else { return }
+            // After the event, so the monitor isn't removed from inside its own handler.
+            Task { @MainActor in
+                guard let self, self.isProcessingTranscription else { return }
+                SuperLog.info("Dictate discarded; reason=escape while processing")
+                self.cancelCurrentHold(immediate: true)
+            }
+        }
+        if let global = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: handle) {
+            processingEscapeMonitors.append(global)
+        }
+        if let local = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { event in
+            handle(event)
+            return event
+        }) {
+            processingEscapeMonitors.append(local)
+        }
     }
 
     private func beginHold(triggerTimestamp: CFTimeInterval) {
