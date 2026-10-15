@@ -427,6 +427,7 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
         }
         window.onSave = { [weak self] in self?.viewerView.save() ?? false }
         window.onCopy = { [weak self] in self?.viewerView.copy() ?? false }
+        window.onRename = { [weak self] in self?.viewerView.beginRenaming() ?? false }
         // Copy what's there (or the crop being drawn) and go, without saving:
         // the tab closes, or the window with its last.
         window.onCopyAndClose = { [weak self] in
@@ -1213,6 +1214,9 @@ private final class CaptureViewerWindow: NSWindow {
     var onCloseTab: (() -> Bool)?
     /// ⌘O and the tabs' +.
     var onOpenFile: (() -> Void)?
+    /// ⌘R: the name in the title bar, ready to type over, as a click on
+    /// it does; whether there was one to edit.
+    var onRename: (() -> Bool)?
     /// ⌃Tab and ⌘⇧] (1), ⌃⇧Tab and ⌘⇧[ (-1); whether there was another tab.
     var onSwitchTab: ((Int) -> Bool)?
 
@@ -1286,6 +1290,8 @@ private final class CaptureViewerWindow: NSWindow {
                 return true
             case "s":
                 if onSave?() == true { return true }
+            case "r":
+                if onRename?() == true { return true }
             default:
                 break
             }
@@ -2535,6 +2541,11 @@ private final class CaptureViewerContentView: NSView {
     /// A new extension converts it (showing Converting), edits and all, in
     /// place of the original.
     @discardableResult
+    /// ⌘R: the file's name in the title bar, editable.
+    func beginRenaming() -> Bool {
+        titlebarDragView.beginRenaming()
+    }
+
     func save() -> Bool {
         // A name still being typed counts, as if Return was pressed.
         titlebarDragView.endEditingTitle()
@@ -4195,6 +4206,12 @@ private final class CaptureViewerTitlebarDragView: NSView, NSTextFieldDelegate {
     }
 
     // MARK: Editing the name
+
+    /// ⌘R: as a click on the name does. Whether it's now being edited.
+    func beginRenaming() -> Bool {
+        beginEditingTitle()
+        return isEditingTitle
+    }
 
     /// The title becomes editable where it is, looking just the same, with
     /// the name selected (not its extension).

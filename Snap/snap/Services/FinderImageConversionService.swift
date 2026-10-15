@@ -100,26 +100,42 @@ nonisolated enum FinderImageConversionService {
             let stagedURL = destinationURL.deletingLastPathComponent()
                 .appendingPathComponent(".snap-\(UUID().uuidString).\(target.rawValue)")
             defer { try? fileManager.removeItem(at: stagedURL) }
-
-            switch target.encoder {
-            case .imageIO(let type, let quality) where target == .jpg:
-                try writeJPEG(image, type: type, quality: quality ?? 0.95, to: stagedURL)
-            case .imageIO(let type, let quality):
-                try write(image, type: type, quality: quality, to: stagedURL)
-            case .tool(let tool):
-                guard let toolURL = tool.url else {
-                    throw ConversionError.encoderMissing(tool: tool.name, formula: tool.formula)
-                }
-                // The encoders read PNG well; giving them one made here keeps
-                // the orientation baked in and the metadata out.
-                let inputURL = destinationURL.deletingLastPathComponent()
-                    .appendingPathComponent(".snap-\(UUID().uuidString).png")
-                defer { try? fileManager.removeItem(at: inputURL) }
-                try write(image, type: UTType.png.identifier, quality: nil, to: inputURL)
-                try run(toolURL, arguments: tool.arguments(inputURL.path, stagedURL.path))
-            }
+            try encode(image, as: target, to: stagedURL)
             // moveItem refuses to overwrite a destination created during encoding.
             try fileManager.moveItem(at: stagedURL, to: destinationURL)
+        }
+    }
+
+    /// Whether `target` can be written here (its encoder, if not ImageIO, is
+    /// installed).
+    static func canEncode(_ target: Target) -> Bool {
+        switch target.encoder {
+        case .imageIO(let type, _):
+            return (CGImageDestinationCopyTypeIdentifiers() as? [String] ?? []).contains(type)
+        case .tool(let tool):
+            return tool.url != nil
+        }
+    }
+
+    /// Writes `image` as `target` at `url` (over nothing there yet), with
+    /// no metadata beyond its colour profile.
+    static func encode(_ image: CGImage, as target: Target, to url: URL) throws {
+        switch target.encoder {
+        case .imageIO(let type, let quality) where target == .jpg:
+            try writeJPEG(image, type: type, quality: quality ?? 0.95, to: url)
+        case .imageIO(let type, let quality):
+            try write(image, type: type, quality: quality, to: url)
+        case .tool(let tool):
+            guard let toolURL = tool.url else {
+                throw ConversionError.encoderMissing(tool: tool.name, formula: tool.formula)
+            }
+            // The encoders read PNG well; giving them one made here keeps
+            // the orientation baked in and the metadata out.
+            let inputURL = url.deletingLastPathComponent()
+                .appendingPathComponent(".snap-\(UUID().uuidString).png")
+            defer { try? FileManager.default.removeItem(at: inputURL) }
+            try write(image, type: UTType.png.identifier, quality: nil, to: inputURL)
+            try run(toolURL, arguments: tool.arguments(inputURL.path, url.path))
         }
     }
 
