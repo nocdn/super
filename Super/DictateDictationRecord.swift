@@ -1,3 +1,4 @@
+import AVFoundation
 import AppKit
 import Foundation
 
@@ -16,6 +17,7 @@ nonisolated final class DictateDictationContext: @unchecked Sendable {
         var raw: String
         var cleaned: String
         var model: String
+        var milliseconds: Int
     }
 
     let id = UUID()
@@ -28,6 +30,7 @@ nonisolated final class DictateDictationContext: @unchecked Sendable {
     let focus: Task<Focus, Never>
     private let lock = NSLock()
     private var cleanupResult: Cleanup?
+    private var preparedAudio: DictatePreparedAudio?
 
     init(app: String?, bundleID: String?, processID: pid_t?, dictionary: [String], recent: [String]) {
         self.app = app
@@ -50,8 +53,17 @@ nonisolated final class DictateDictationContext: @unchecked Sendable {
         lock.withLock { cleanupResult }
     }
 
-    func recordCleanup(raw: String, cleaned: String, model: String) {
-        lock.withLock { cleanupResult = Cleanup(raw: raw, cleaned: cleaned, model: model) }
+    func recordCleanup(raw: String, cleaned: String, model: String, milliseconds: Int) {
+        lock.withLock { cleanupResult = Cleanup(raw: raw, cleaned: cleaned, model: model, milliseconds: milliseconds) }
+    }
+
+    /// The 16 kHz mono audio the recognizer was given (silence trimmed).
+    var audio: DictatePreparedAudio? {
+        lock.withLock { preparedAudio }
+    }
+
+    func recordAudio(_ audio: DictatePreparedAudio) {
+        lock.withLock { preparedAudio = audio }
     }
 
     func promptContext(screen: String?) async -> DictateSuperCleanupModel.PromptContext {
@@ -67,10 +79,12 @@ nonisolated final class DictateDictationContext: @unchecked Sendable {
     }
 }
 
-/// Super Cleanup's training data, collected from real use: every pasted
-/// dictation with everything its cleanup saw, and what the field held once
+/// Super Cleanup's training data, collected from real use: every dictation
+/// with everything its cleanup saw, its audio, and what the field held once
 /// the user finished with it (their edits). One JSON object per line in
-/// `super-cleanup-data/dictations.jsonl`; it never leaves this Mac.
+/// `super-cleanup-data/dictations.jsonl`, audio in `super-cleanup-data/audio`;
+/// it never leaves this Mac. The format is documented in
+/// Docs/super-cleanup-training-plan.md.
 final class DictateDictationLog {
     static let shared = DictateDictationLog()
 
@@ -83,13 +97,16 @@ final class DictateDictationLog {
     private var recentByApp: [String: [(date: Date, text: String)]] = [:]
     private let writer = DispatchQueue(label: "bartoszbak.org.Super.dictation-log", qos: .utility)
 
-    nonisolated static func fileURL() -> URL {
+    nonisolated static func dataDirectory() -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let bundleID = Bundle.main.bundleIdentifier ?? "bartoszbak.org.Super"
         return base
             .appendingPathComponent(bundleID, isDirectory: true)
             .appendingPathComponent("super-cleanup-data", isDirectory: true)
-            .appendingPathComponent("dictations.jsonl")
+    }
+
+    nonisolated static func fileURL() -> URL {
+        dataDirectory().appendingPathComponent("dictations.jsonl")
     }
 
     /// The user's last dictations into this app within `recentInterval`,
@@ -102,23 +119,28 @@ final class DictateDictationLog {
     }
 
     /// Notes a pasted dictation for later prompts and, when the user keeps
-    /// training data, saves it and watches the field for their edits.
+    /// training data, saves it with its audio and, when it was pasted into
+    /// a field, watches that field for their edits.
     func recordPaste(
         _ pasted: String,
         context: DictateDictationContext,
         provider: String,
         transcriptionModel: String,
+        insertion: String,
         screen: Task<DictateScreenContext.Snapshot?, Never>?
     ) {
         let text = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        if let key = context.bundleID ?? context.app {
+        if insertion == "inserted", let key = context.bundleID ?? context.app {
             let cutoff = Date().addingTimeInterval(-Self.recentInterval)
             var entries = (recentByApp[key] ?? []).filter { $0.date > cutoff }
             entries.append((Date(), text))
             recentByApp[key] = Array(entries.suffix(DictateSuperCleanupModel.maximumRecentDictations))
         }
-        guard DictatePreferences.shared.saveDictationsForTraining else { return }
+        let preferences = DictatePreferences.shared
+        guard preferences.saveDictationsForTraining else { return }
+        let saveAudio = preferences.saveDictationAudio
+        let superCleanupVersion = DictateSuperCleanupModel.version(in: DictateSuperCleanup.modelDirectory())
         let writer = writer
         Task.detached(priority: .utility) {
             let focus = await context.focus.value
@@ -142,14 +164,26 @@ final class DictateDictationLog {
                 "recent": context.recent,
                 "field": focus.field ?? "",
                 "pasted": text,
+                "insertion": insertion,
             ]
             if let cleanup {
                 record["raw"] = cleanup.raw
                 record["cleaned"] = cleanup.cleaned
                 record["cleanupModel"] = cleanup.model
+                record["cleanupMilliseconds"] = cleanup.milliseconds
+                if cleanup.model == DictateCleanupModel.superCleanup.rawValue {
+                    record["superCleanupVersion"] = superCleanupVersion ?? ""
+                }
+            }
+            if let audio = context.audio {
+                record["audioSeconds"] = (audio.processedDuration * 100).rounded() / 100
+                record["recordedSeconds"] = (audio.originalDuration * 100).rounded() / 100
+                if saveAudio, let path = Self.saveAudio(audio.data, id: context.id) {
+                    record["audio"] = path
+                }
             }
             Self.append(record, on: writer)
-            guard let processID = context.processID,
+            guard insertion == "inserted", let processID = context.processID,
                   let edit = await Self.watchEdits(processID: processID, pasted: text) else { return }
             Self.append([
                 "id": context.id.uuidString,
@@ -160,6 +194,38 @@ final class DictateDictationLog {
                 "changed": edit.afterPaste != edit.final,
                 "seconds": edit.seconds,
             ], on: writer)
+        }
+    }
+
+    /// Encodes the dictation's 16 kHz WAV as AAC in `audio/<id>.m4a` (about
+    /// 0.4 MB a minute); the path relative to the data folder, or nil.
+    private nonisolated static func saveAudio(_ wav: Data, id: UUID) -> String? {
+        let fileManager = FileManager.default
+        let relative = "audio/\(id.uuidString).m4a"
+        let target = dataDirectory().appendingPathComponent(relative)
+        let source = fileManager.temporaryDirectory.appendingPathComponent("super-dictation-\(id.uuidString).wav")
+        defer { try? fileManager.removeItem(at: source) }
+        do {
+            try fileManager.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try wav.write(to: source)
+            let input = try AVAudioFile(forReading: source)
+            let format = input.processingFormat
+            let output = try AVAudioFile(forWriting: target, settings: [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: format.sampleRate,
+                AVNumberOfChannelsKey: format.channelCount,
+                AVEncoderBitRateKey: 32_000,
+            ])
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16_384) else { return nil }
+            while input.framePosition < input.length {
+                try input.read(into: buffer)
+                guard buffer.frameLength > 0 else { break }
+                try output.write(from: buffer)
+            }
+            return relative
+        } catch {
+            try? fileManager.removeItem(at: target)
+            return nil
         }
     }
 

@@ -1121,6 +1121,13 @@ private struct DictateSettingsView: View {
                 title: "Save dictations for training",
                 subtitle: "Keeps each dictation with its app, window title, field and screen text, and your edits after pasting, in a file on this Mac to train Super Cleanup. Nothing leaves this Mac."
             )
+            if preferences.saveDictationsForTraining {
+                SwitchSettingRow(
+                    isOn: $preferences.saveDictationAudio,
+                    title: "Save dictation audio",
+                    subtitle: "Also keeps each dictation's audio (about 0.4 MB a minute), so it can be transcribed again more accurately for training. Nothing leaves this Mac."
+                )
+            }
 
             if preferences.useOnlineModels && preferences.provider != .apple {
                 SwitchSettingRow(

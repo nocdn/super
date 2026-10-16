@@ -665,6 +665,13 @@ final class DictatePreferences: ObservableObject {
             defaults.set(saveDictationsForTraining, forKey: PreferenceKey.saveDictationsForTraining)
         }
     }
+    /// Also saves each saved dictation's audio (16 kHz AAC, about 0.4 MB a
+    /// minute) to super-cleanup-data/audio, to re-transcribe it for training.
+    @Published var saveDictationAudio: Bool {
+        didSet {
+            defaults.set(saveDictationAudio, forKey: PreferenceKey.saveDictationAudio)
+        }
+    }
     /// The cloud cleanup's prompt template, shared by Groq and Cerebras.
     /// Stored only once edited, so an unedited prompt follows the built-in
     /// default as it improves.
@@ -937,6 +944,9 @@ final class DictatePreferences: ObservableObject {
         ) as? Bool ?? true
         saveDictationsForTraining = defaults.object(
             forKey: PreferenceKey.saveDictationsForTraining
+        ) as? Bool ?? true
+        saveDictationAudio = defaults.object(
+            forKey: PreferenceKey.saveDictationAudio
         ) as? Bool ?? true
         Self.migrateLocalRewriteSwitch(defaults)
         cleanupEnabledProviders = Set(DictateProvider.allCases.filter {
@@ -1619,6 +1629,7 @@ final class DictatePreferences: ObservableObject {
         /// Both were Groq-only first; their keys carry over unchanged.
         static let screenContextEnabled = "super.dictate.groq.screen-context.enabled"
         static let saveDictationsForTraining = "super.dictate.save-dictations-for-training"
+        static let saveDictationAudio = "super.dictate.save-dictation-audio"
         static let cloudCleanupPrompt = "super.dictate.groq.cleanup-prompt"
         static let dictionaryEnabled = "super.dictate.dictionary.enabled"
         static let lastOnlineProvider = "super.dictate.last-online-provider"

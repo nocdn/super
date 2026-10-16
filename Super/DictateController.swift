@@ -966,6 +966,7 @@ final class DictateController {
                 guard let preparedAudio else {
                     throw DictateAudioProcessorError.invalidAudio
                 }
+                dictation?.recordAudio(preparedAudio)
                 try Task.checkCancellation()
                 await self?.prepareClipboardForTranscription(operationID: operationID)
                 let networkStartedAt = CACurrentMediaTime()
@@ -1317,7 +1318,15 @@ final class DictateController {
         // What was pasted and by which model, for the saved training example;
         // every early return pastes the raw text.
         var recorded = (cleaned: verbatim, model: "none")
-        defer { dictation?.recordCleanup(raw: verbatim, cleaned: recorded.cleaned, model: recorded.model) }
+        let cleanupStartedAt = CACurrentMediaTime()
+        defer {
+            dictation?.recordCleanup(
+                raw: verbatim,
+                cleaned: recorded.cleaned,
+                model: recorded.model,
+                milliseconds: Int((CACurrentMediaTime() - cleanupStartedAt) * 1000)
+            )
+        }
         // Full text, quoted and escaped onto one line, so raw and cleaned
         // dictations can be compared side by side in the log.
         SuperLog.info("Dictate raw transcript; provider=\(provider.rawValue); chars=\(verbatim.count); text=\(String(reflecting: verbatim))")
@@ -1675,6 +1684,17 @@ final class DictateController {
         guard transcriptionID == operationID else { return }
         var metrics = metrics
         let insertionStartedAt = CACurrentMediaTime()
+        func recordForTraining(_ text: String, insertion: String) {
+            guard let dictation else { return }
+            DictateDictationLog.shared.recordPaste(
+                text,
+                context: dictation,
+                provider: configuration.provider.rawValue,
+                transcriptionModel: configuration.modelID,
+                insertion: insertion,
+                screen: screenContext
+            )
+        }
         let insertionOutcome: DictateTextInsertionOutcome
 
         do {
@@ -1734,19 +1754,12 @@ final class DictateController {
         switch insertionOutcome {
         case .inserted:
             DictatePreferences.shared.clearRuntimeError()
-            if let dictation {
-                DictateDictationLog.shared.recordPaste(
-                    transcript,
-                    context: dictation,
-                    provider: configuration.provider.rawValue,
-                    transcriptionModel: configuration.modelID,
-                    screen: screenContext
-                )
-            }
+            recordForTraining(transcript, insertion: "inserted")
             SuperLog.info(
                 "Dictate transcription succeeded; insertionOutcome=inserted; \(Self.logDescription(configuration: configuration, metrics: metrics))"
             )
         case let .copiedToClipboard(reason):
+            recordForTraining(transcript, insertion: "clipboard")
             DictatePreferences.shared.setRuntimeErrorMessage(reason.message)
             SuperLog.warning(
                 "Dictate transcription succeeded with clipboard fallback; insertionOutcome=clipboard-fallback; reason=\(reason.rawValue); \(Self.logDescription(configuration: configuration, metrics: metrics))"

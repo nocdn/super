@@ -47,6 +47,14 @@ nonisolated enum DictateSuperCleanupModel {
 
     static let v5Sections: [Section] = [.app, .dictionary, .screen, .field]
 
+    /// The model's version name from `directory/super-cleanup.json` ("v6"),
+    /// recorded with each saved dictation; nil when the folder has none.
+    static func version(in directory: URL) -> String? {
+        struct Manifest: Decodable { let version: String? }
+        guard let data = try? Data(contentsOf: directory.appendingPathComponent("super-cleanup.json")) else { return nil }
+        return (try? JSONDecoder().decode(Manifest.self, from: data))?.version
+    }
+
     /// The sections listed in `directory/super-cleanup.json`, or the v5 set.
     static func sections(in directory: URL) -> [Section] {
         struct Manifest: Decodable { let sections: [Section] }
