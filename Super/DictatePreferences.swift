@@ -695,23 +695,28 @@ final class DictatePreferences: ObservableObject {
         cleanupActive ? cleanupModel.service : nil
     }
 
-    /// Whether this dictation should read the screen for the cloud cleanup.
+    /// Whether this dictation should read the screen for the cleanup.
     var shouldCaptureScreenContext: Bool {
-        activeCloudCleanupService != nil && screenContextEnabled
+        guard cleanupActive, screenContextEnabled else { return false }
+        return cleanupModel.service != nil || cleanupModel == .superCleanup
     }
 
-    /// Dictionary words sent with cloud cleanups, so models with no
+    /// Dictionary words given to the cleanup, so models with no
     /// dictionary input of their own (Parakeet, Phonon) still get them.
     var cleanupDictionaryTerms: [String] {
         dictionaryEnabled ? DictateCloudCleanup.dictionaryTerms(dictionaryWords) : []
     }
 
     /// Gets the picked cleanup model ready ahead of the next dictation:
-    /// loads S1-mini, or opens the cloud service's connection.
+    /// loads S1-mini or Super Cleanup, or opens the cloud service's connection.
     func prepareCleanup() {
         guard cleanupActive else { return }
         guard let service = cleanupModel.service else {
-            Task { await DictateS1MiniServer.shared.ensureReady() }
+            if cleanupModel == .superCleanup {
+                Task { try? await DictateSuperCleanup.shared.ensureReady() }
+            } else {
+                Task { await DictateS1MiniServer.shared.ensureReady() }
+            }
             return
         }
         let apiKey = cleanupAPIKey(for: service).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -807,6 +812,7 @@ final class DictatePreferences: ObservableObject {
     @Published private(set) var cartesiaAPIKey: String
     @Published private(set) var assemblyAIAPIKey: String
     @Published private(set) var s1MiniStatusText: String
+    @Published private(set) var superCleanupStatusText: String
     @Published private(set) var parakeetStatusText: String
     private(set) var lastOnlineProvider: DictateProvider
 
@@ -966,6 +972,7 @@ final class DictatePreferences: ObservableObject {
         assemblyAIAPIKey = loadedAssemblyAIAPIKey
         apiKeyStorageErrors = keyStoreErrors
         s1MiniStatusText = "Local rewrite is not running."
+        superCleanupStatusText = "Super Cleanup is not loaded."
         parakeetStatusText = "On-device transcription is not running."
 
         if defaults.string(forKey: PreferenceKey.smallestAIModel)
@@ -1454,6 +1461,10 @@ final class DictatePreferences: ObservableObject {
 
     func setS1MiniStatusText(_ text: String) {
         s1MiniStatusText = text
+    }
+
+    func setSuperCleanupStatusText(_ text: String) {
+        superCleanupStatusText = text
     }
 
     /// Selection is stored verbatim (possibly empty); an empty picker

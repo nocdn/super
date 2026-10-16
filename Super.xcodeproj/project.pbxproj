@@ -10,6 +10,9 @@
 		D10000010000000100000001 /* PhononCoreML in Frameworks */ = {isa = PBXBuildFile; productRef = D10000010000000100000003 /* PhononCoreML */; };
 		A1B2C3D40000000100000001 /* SuperFinderSync.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A1B2C3D40000000100000010 /* SuperFinderSync.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		A1B2C3D40000000200000001 /* Textual in Frameworks */ = {isa = PBXBuildFile; productRef = A1B2C3D40000000200000003 /* Textual */; };
+		E20000010000000100000001 /* MLXLLM in Frameworks */ = {isa = PBXBuildFile; productRef = E20000010000000100000003 /* MLXLLM */; };
+		E20000010000000100000004 /* MLXLMCommon in Frameworks */ = {isa = PBXBuildFile; productRef = E20000010000000100000005 /* MLXLMCommon */; };
+		E20000020000000100000001 /* Tokenizers in Frameworks */ = {isa = PBXBuildFile; productRef = E20000020000000100000003 /* Tokenizers */; };
 		C80000010000000100000001 /* SharedUI in Frameworks */ = {isa = PBXBuildFile; productRef = C80000010000000100000003 /* SharedUI */; };
 		B700000100000001000000F0 /* bartoszbak.org.Super.PrivilegedHelper.plist in Copy LaunchDaemons */ = {isa = PBXBuildFile; fileRef = B700000100000001000000E0 /* bartoszbak.org.Super.PrivilegedHelper.plist */; };
 		B70000010000000100000100 /* SuperPrivilegedHelper in Embed Privileged Helper */ = {isa = PBXBuildFile; fileRef = B70000010000000100000010 /* SuperPrivilegedHelper */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
@@ -156,6 +159,9 @@
 				A1B2C3D40000000200000001 /* Textual in Frameworks */,
 				C80000010000000100000001 /* SharedUI in Frameworks */,
 				D10000010000000100000001 /* PhononCoreML in Frameworks */,
+				E20000010000000100000001 /* MLXLLM in Frameworks */,
+				E20000010000000100000004 /* MLXLMCommon in Frameworks */,
+				E20000020000000100000001 /* Tokenizers in Frameworks */,
 				B70000020000000100000001 /* SuperPrivilegedShared in Frameworks */,
 			);
 		};
@@ -231,6 +237,9 @@
 				A1B2C3D40000000200000003 /* Textual */,
 				C80000010000000100000003 /* SharedUI */,
 				D10000010000000100000003 /* PhononCoreML */,
+				E20000010000000100000003 /* MLXLLM */,
+				E20000010000000100000005 /* MLXLMCommon */,
+				E20000020000000100000003 /* Tokenizers */,
 			);
 			productName = Super;
 			productReference = 4EBE48482FE9A8CD00188242 /* Super.app */;
@@ -332,6 +341,8 @@
 				A1B2C3D40000000200000002 /* XCRemoteSwiftPackageReference "textual" */,
 				C80000010000000100000002 /* XCLocalSwiftPackageReference "Shared/SharedUI" */,
 				D10000010000000100000002 /* XCRemoteSwiftPackageReference "phonon-coreml" */,
+				E20000010000000100000002 /* XCRemoteSwiftPackageReference "mlx-swift-lm" */,
+				E20000020000000100000002 /* XCRemoteSwiftPackageReference "swift-transformers" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 4EBE48492FE9A8CD00188242 /* Products */;
@@ -434,6 +445,22 @@
 				minimumVersion = 0.5.0;
 			};
 		};
+		E20000010000000100000002 /* XCRemoteSwiftPackageReference "mlx-swift-lm" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/ml-explore/mlx-swift-lm";
+			requirement = {
+				kind = exactVersion;
+				version = 3.32.3;
+			};
+		};
+		E20000020000000100000002 /* XCRemoteSwiftPackageReference "swift-transformers" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/huggingface/swift-transformers";
+			requirement = {
+				kind = upToNextMinorVersion;
+				minimumVersion = 1.3.5;
+			};
+		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCLocalSwiftPackageReference section */
@@ -458,6 +485,21 @@
 			isa = XCSwiftPackageProductDependency;
 			package = C80000010000000100000002 /* XCLocalSwiftPackageReference "Shared/SharedUI" */;
 			productName = SharedUI;
+		};
+		E20000010000000100000003 /* MLXLLM */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = E20000010000000100000002 /* XCRemoteSwiftPackageReference "mlx-swift-lm" */;
+			productName = MLXLLM;
+		};
+		E20000010000000100000005 /* MLXLMCommon */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = E20000010000000100000002 /* XCRemoteSwiftPackageReference "mlx-swift-lm" */;
+			productName = MLXLMCommon;
+		};
+		E20000020000000100000003 /* Tokenizers */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = E20000020000000100000002 /* XCRemoteSwiftPackageReference "swift-transformers" */;
+			productName = Tokenizers;
 		};
 /* End XCSwiftPackageProductDependency section */
 

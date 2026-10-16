@@ -711,7 +711,9 @@ private struct DictateSettingsView: View {
             }
             return base + " Deepgram uses the first 100 terms, up to about 500 tokens."
         case .openRouter, .smallestAI, .localParakeet, .microsoftMAI, .apple:
-            return base + " Here it goes to the cloud cleanup, which spells these words as written."
+            return base + (preferences.cleanupModel == .superCleanup
+                ? " Here it goes to Super Cleanup, which spells these words as written."
+                : " Here it goes to the cloud cleanup, which spells these words as written.")
             return base
         }
     }
@@ -731,10 +733,25 @@ private struct DictateSettingsView: View {
         if let error = preferences.cleanupAPIKeyStorageErrors[service.id] {
             inlineError(error)
         }
+        screenTextSettings(
+            subtitle: "Reads your screen with on-device OCR when you start dictating and sends the text with the cleanup, so names and terms on screen are spelled right. Screen text is sent to \(service.displayName)."
+        )
+        // Models with no dictionary input of their own get
+        // it only through this cleanup.
+        if DictateDictionary.limits(for: preferences.provider) == nil {
+            dictionaryEditor
+        }
+        CloudCleanupPromptSetting(text: $preferences.cloudCleanupPrompt)
+    }
+
+    /// The screen text switch, shared by the cloud cleanups and Super
+    /// Cleanup, with the permission prompt it needs.
+    @ViewBuilder
+    private func screenTextSettings(subtitle: String) -> some View {
         SwitchSettingRow(
             isOn: $preferences.screenContextEnabled,
             title: "Use screen text",
-            subtitle: "Reads your screen with on-device OCR when you start dictating and sends the text with the cleanup, so names and terms on screen are spelled right. Screen text is sent to \(service.displayName)."
+            subtitle: subtitle
         )
         // Loads the recognizer as soon as it will be used.
         .task(id: preferences.shouldCaptureScreenContext) {
@@ -742,12 +759,6 @@ private struct DictateSettingsView: View {
                 DictateScreenContext.warmUpRecognition()
             }
         }
-        // Models with no dictionary input of their own get
-        // it only through this cleanup.
-        if DictateDictionary.limits(for: preferences.provider) == nil {
-            dictionaryEditor
-        }
-        CloudCleanupPromptSetting(text: $preferences.cloudCleanupPrompt)
         if preferences.screenContextEnabled, !DictateScreenContext.hasPermission {
             HStack {
                 SettingLabel(
@@ -1036,7 +1047,9 @@ private struct DictateSettingsView: View {
                         title: "Cleanup model",
                         subtitle: preferences.cleanupModel.service.map {
                             "Qwen3.8 27B on \($0.displayName), reasoning off. Catches more, but the transcript is sent to \($0.displayName)."
-                        } ?? "S1-mini by Superwhisper runs on this Mac; transcripts never leave it.",
+                        } ?? (preferences.cleanupModel == .superCleanup
+                            ? "Super's own Qwen3.5-2B fine-tune runs on this Mac with MLX, with the app, dictionary and screen text as context; transcripts never leave it."
+                            : "S1-mini by Superwhisper runs on this Mac; transcripts never leave it."),
                         selection: $preferences.cleanupModel,
                         menuWidth: 200
                     ) {
@@ -1047,6 +1060,22 @@ private struct DictateSettingsView: View {
 
                     if let service = preferences.cleanupModel.service {
                         cloudCleanupSettings(service)
+                    } else if preferences.cleanupModel == .superCleanup {
+                        HStack {
+                            SettingLabel(
+                                title: "Local rewrite status",
+                                subtitle: "Super Cleanup stays loaded while Super runs."
+                            )
+                            Spacer()
+                            Text(preferences.superCleanupStatusText)
+                                .foregroundStyle(.secondary)
+                        }
+                        screenTextSettings(
+                            subtitle: "Reads your screen with on-device OCR when you start dictating, so Super Cleanup spells names and terms on screen right. The text never leaves this Mac."
+                        )
+                        if DictateDictionary.limits(for: preferences.provider) == nil {
+                            dictionaryEditor
+                        }
                     } else {
                         HStack {
                             SettingLabel(

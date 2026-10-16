@@ -9,6 +9,9 @@
 /// transcribed in order by the same local model path as a whole recording.
 nonisolated final class DictateLocalChunkedTranscription: @unchecked Sendable {
     typealias BlockTranscriber = @Sendable (Data) async throws -> String
+    /// The transcript of every block so far, after each block cut while
+    /// recording (not the tail cut at release).
+    typealias ProgressHandler = @Sendable (String) -> Void
 
     static let sampleRate = Int(DictateAudioProcessor.targetSampleRate)
     /// A block is cut once this much audio is pending and a pause is found.
@@ -31,6 +34,7 @@ nonisolated final class DictateLocalChunkedTranscription: @unchecked Sendable {
         let index: Int
         let range: Range<Int>
         let wav: Data
+        var isTail = false
     }
 
     private let lock = NSLock()
@@ -48,7 +52,7 @@ nonisolated final class DictateLocalChunkedTranscription: @unchecked Sendable {
     private let transcribe: BlockTranscriber
     private let progress = Progress()
 
-    init(transcribe: @escaping BlockTranscriber) {
+    init(transcribe: @escaping BlockTranscriber, onProgress: ProgressHandler? = nil) {
         let (stream, continuation) = AsyncStream<Block>.makeStream()
         blockContinuation = continuation
         self.transcribe = transcribe
@@ -70,6 +74,7 @@ nonisolated final class DictateLocalChunkedTranscription: @unchecked Sendable {
                     }
                     texts.append(text)
                     progress.completed(text)
+                    if !block.isTail { onProgress?(Self.join(texts)) }
                 }
             } catch {
                 progress.fail(error)
@@ -330,7 +335,9 @@ nonisolated final class DictateLocalChunkedTranscription: @unchecked Sendable {
         isClosed = true
         let tail = blockStart..<samples.count
         guard tail.count >= Self.sampleRate / 10, containsSpeech(tail) else { return nil }
-        return makeBlock(tail)
+        var block = makeBlock(tail)
+        block.isTail = true
+        return block
     }
 
     // MARK: - Locked helpers

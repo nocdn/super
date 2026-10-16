@@ -4,6 +4,8 @@ import Foundation
 nonisolated enum DictateCleanupModel: String, CaseIterable, Identifiable, Sendable {
     /// Superwhisper's S1-mini on this Mac.
     case s1Mini = "s1-mini"
+    /// Super's own Qwen3.5-2B fine-tune on this Mac, run with MLX.
+    case superCleanup = "super-cleanup"
     /// Qwen3.8 27B on Groq, reasoning off.
     case groqQwen = "groq-qwen3.8-27b"
     /// The same Qwen3.8 27B on Cerebras, reasoning off.
@@ -14,15 +16,16 @@ nonisolated enum DictateCleanupModel: String, CaseIterable, Identifiable, Sendab
     var displayName: String {
         switch self {
         case .s1Mini: return "S1-mini (on-device)"
+        case .superCleanup: return "Super Cleanup (on-device)"
         case .groqQwen: return "Qwen3.8 27B (Groq)"
         case .cerebrasQwen: return "Qwen3.8 27B (Cerebras)"
         }
     }
 
-    /// The cloud service behind the model; nil for S1-mini.
+    /// The cloud service behind the model; nil for the on-device models.
     var service: DictateCloudCleanup.Service? {
         switch self {
-        case .s1Mini: return nil
+        case .s1Mini, .superCleanup: return nil
         case .groqQwen: return .groq
         case .cerebrasQwen: return .cerebras
         }

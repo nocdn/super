@@ -1,0 +1,159 @@
+import Foundation
+import MLX
+import MLXLLM
+import MLXLMCommon
+import QuartzCore
+
+// Standalone checks of Super Cleanup decoding: no app preferences, Keychain or
+// cloud clients are linked. Reads only the model folder and, optionally, a
+// JSON array of {"transcript", "app"} objects to time.
+//
+// usage: Checks [MODEL_DIRECTORY] [TRANSCRIPTS_JSON]
+@main
+private enum DictateSuperCleanupDecoderTests {
+    struct Item: Decodable {
+        let transcript: String
+        let app: String?
+    }
+
+    static let samples = [
+        Item(transcript: "Um, so can you, like, move the the settings button to the left edge? Actually, no, the right edge.", app: "Codex"),
+        Item(transcript: "Okay, and also when I hover over the tab it should show the popover with the GitHub PRs and GitLab MRs, you know, like we did for the other one.", app: "T3 Code"),
+        Item(transcript: "Yeah sounds good, see you at three.", app: "Messages"),
+        Item(transcript: "And then in this sort of nice style that we've got going on with the uh you know with this kind of editor menu. Please make a timeline, like following the same kind of UI styles and things like that. instead of them being for the uh", app: "Codex"),
+    ]
+
+    static func main() async throws {
+        let arguments = CommandLine.arguments
+        let directory = arguments.count > 1
+            ? URL(fileURLWithPath: arguments[1])
+            : FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("bartoszbak.org.Super/super-cleanup-qwen3.5-2b")
+        let items = arguments.count > 2
+            ? try JSONDecoder().decode([Item].self, from: Data(contentsOf: URL(fileURLWithPath: arguments[2])))
+            : samples
+
+        let context = try await LLMModelFactory.shared.load(from: directory, using: DictateSuperCleanupTokenizerLoader())
+        var stops = context.configuration.eosTokenIds
+        if let eos = context.tokenizer.eosTokenId { stops.insert(eos) }
+        if let end = context.tokenizer.convertTokenToId("<|im_end|>") { stops.insert(end) }
+        let emptyCache = try context.model.newCache(parameters: nil)
+        precondition(DictateSuperCleanupModel.canRewind(emptyCache), "Qwen3.5 caches must be rewindable")
+
+        // Field text: the end of the field, from a word start, trimmed.
+        precondition(DictateSuperCleanupModel.fieldContext("  \u{200B} \n") == nil)
+        precondition(DictateSuperCleanupModel.fieldContext("Make the popover ") == "Make the popover")
+        let longField = DictateSuperCleanupModel.fieldContext(String(repeating: "word ", count: 200) + "end")!
+        precondition(longField.count <= DictateSuperCleanupModel.maximumFieldCharacters && longField.hasPrefix("word") && longField.hasSuffix("end"))
+
+        // Loop detection: three repeats of a 6+ token run, not two.
+        let run = Array(1...7)
+        precondition(DictateSuperCleanupModel.endsInLoop(run + run + run))
+        precondition(!DictateSuperCleanupModel.endsInLoop([0, 0, 0] + run + run))
+
+        /// A block finished while speaking: the transcript up to the word
+        /// boundary nearest 60% of it, or nil for short dictations.
+        func firstBlock(_ transcript: String) -> String? {
+            let words = transcript.split(separator: " ", omittingEmptySubsequences: false)
+            guard words.count >= 30 else { return nil }
+            return words.prefix(words.count * 3 / 5).joined(separator: " ")
+        }
+
+        func clean(_ item: Item, speculative: Bool, staged: Bool = false, screen: String? = nil) throws -> (text: String, decoded: DictateSuperCleanupModel.Decoded, milliseconds: Double, afterRelease: Int) {
+            let full = try DictateSuperCleanupModel.promptTokens(context.tokenizer, app: item.app, dictionary: [], screen: screen, field: nil, transcript: item.transcript)
+            // As in the app: the context is prefilled at key-down, and each
+            // block finished while speaking extends it.
+            let prompt = try DictateSuperCleanupModel.PrefilledPrompt(model: context.model, tokenizer: context.tokenizer, app: item.app, dictionary: [], screen: screen, field: nil)
+            if staged, let block = firstBlock(item.transcript) {
+                let added = try prompt.extend(model: context.model, tokenizer: context.tokenizer, transcriptSoFar: block)
+                precondition(added > 0, "a block must extend the prefill")
+            }
+            guard let length = prompt.rewind(toPrefixOf: full) else { preconditionFailure("the prefill must be a prefix of the prompt") }
+            let source = context.tokenizer.encode(text: item.transcript, addSpecialTokens: false)
+            let input = Array(full[length...])
+            let started = CACurrentMediaTime()
+            let decoded = speculative
+                ? DictateSuperCleanupModel.decodeSpeculative(model: context.model, input: input, cache: prompt.cache, source: source, stopTokens: stops, maxTokens: source.count * 3 / 2 + 32)
+                : try DictateSuperCleanupModel.decodeGreedy(model: context.model, input: input, cache: prompt.cache, stopTokens: stops, maxTokens: source.count * 3 / 2 + 32)
+            let milliseconds = (CACurrentMediaTime() - started) * 1000
+            return (context.tokenizer.decode(tokenIds: decoded.tokens, skipSpecialTokens: true), decoded, milliseconds, input.count)
+        }
+
+        // Staged prefill: rewinding restores a stage exactly, and a final
+        // transcript that differs from a block falls back to the context.
+        if let long = items.first(where: { firstBlock($0.transcript) != nil }), let block = firstBlock(long.transcript) {
+            let prompt = try DictateSuperCleanupModel.PrefilledPrompt(model: context.model, tokenizer: context.tokenizer, app: long.app, dictionary: [], screen: nil, field: nil)
+            let contextLength = prompt.tokens.count
+            try prompt.extend(model: context.model, tokenizer: context.tokenizer, transcriptSoFar: block)
+            let stagedLength = prompt.tokens.count
+            let full = try DictateSuperCleanupModel.promptTokens(context.tokenizer, app: long.app, dictionary: [], screen: nil, field: nil, transcript: long.transcript)
+            precondition(prompt.rewind(toPrefixOf: full) == stagedLength)
+            let source = context.tokenizer.encode(text: long.transcript, addSpecialTokens: false)
+            func run() -> [Int] {
+                let mark = DictateSuperCleanupModel.CacheSnapshot(prompt.cache)
+                defer { mark.restore(prompt.cache) }
+                return DictateSuperCleanupModel.decodeSpeculative(model: context.model, input: Array(full[stagedLength...]), cache: prompt.cache,
+                                                                  source: source, stopTokens: stops, maxTokens: source.count * 2).tokens
+            }
+            precondition(run() == run(), "a rewound cache must give the same output again")
+            let diverged = try DictateSuperCleanupModel.promptTokens(context.tokenizer, app: long.app, dictionary: [], screen: nil, field: nil, transcript: "Different words. " + long.transcript)
+            precondition(prompt.rewind(toPrefixOf: diverged) == contextLength, "a diverging transcript must fall back to the context")
+            precondition(prompt.tokens.count == contextLength)
+        }
+
+        for item in items.prefix(3) {
+            _ = try clean(item, speculative: false)
+            _ = try clean(item, speculative: true)
+        }
+        var greedyTimes: [Double] = [], speculativeTimes: [Double] = []
+        var identical = 0, tokens = 0, passes = 0, drafted = 0, accepted = 0
+        for item in items {
+            let greedy = try clean(item, speculative: false)
+            let speculative = try clean(item, speculative: true)
+            precondition(speculative.decoded.stop != .tokenLimit || greedy.decoded.stop == .tokenLimit, "Speculation ran past the limit: \(item.transcript)")
+            greedyTimes.append(greedy.milliseconds)
+            speculativeTimes.append(speculative.milliseconds)
+            identical += greedy.text == speculative.text ? 1 : 0
+            tokens += speculative.decoded.tokens.count
+            passes += speculative.decoded.passes
+            drafted += speculative.decoded.draftedTokens
+            accepted += speculative.decoded.acceptedDraftTokens
+            if items.count <= 10 {
+                print("greedy      \(Int(greedy.milliseconds)) ms: \(greedy.text)")
+                print("speculative \(Int(speculative.milliseconds)) ms: \(speculative.text)\n")
+            }
+        }
+
+        // Release cost with and without the finished block prefilled.
+        var unstagedTimes: [Double] = [], stagedTimes: [Double] = [], unstagedTokens = 0, stagedTokens = 0, stagedSame = 0
+        let long = items.filter { firstBlock($0.transcript) != nil }
+        for item in long {
+            let unstaged = try clean(item, speculative: true)
+            let staged = try clean(item, speculative: true, staged: true)
+            unstagedTimes.append(unstaged.milliseconds)
+            stagedTimes.append(staged.milliseconds)
+            unstagedTokens += unstaged.afterRelease
+            stagedTokens += staged.afterRelease
+            stagedSame += unstaged.text == staged.text ? 1 : 0
+        }
+
+        // An unprefilled long screen goes through the chunked first pass.
+        let screen = (0..<120).map { "Line \($0) of window text with GitHub, Groq and Tailscale" }.joined(separator: "\n")
+        let longPrompt = try clean(items[0], speculative: true, screen: screen)
+        precondition(longPrompt.decoded.stop == .endOfText && !longPrompt.text.isEmpty)
+
+        func median(_ values: [Double]) -> Int { Int(values.sorted()[values.count / 2]) }
+        func p90(_ values: [Double]) -> Int { Int(values.sorted()[min(values.count - 1, values.count * 9 / 10)]) }
+        print("items \(items.count); identical to greedy \(identical)")
+        print("greedy      median \(median(greedyTimes)) ms; p90 \(p90(greedyTimes)) ms; total \(Int(greedyTimes.reduce(0, +))) ms")
+        print("speculative median \(median(speculativeTimes)) ms; p90 \(p90(speculativeTimes)) ms; total \(Int(speculativeTimes.reduce(0, +))) ms")
+        print(String(format: "tokens per pass %.2f; draft acceptance %.0f%%", Double(tokens) / Double(max(1, passes)), 100 * Double(accepted) / Double(max(1, drafted))))
+        if !long.isEmpty {
+            print("long items \(long.count): prompt tokens after release \(unstagedTokens / long.count) -> \(stagedTokens / long.count); identical \(stagedSame)")
+            print("context prefilled only median \(median(unstagedTimes)) ms; p90 \(p90(unstagedTimes)) ms")
+            print("finished block prefilled  median \(median(stagedTimes)) ms; p90 \(p90(stagedTimes)) ms")
+        }
+        precondition(identical * 10 >= items.count * 8, "Speculation should match greedy on most items")
+        precondition(speculativeTimes.reduce(0, +) < greedyTimes.reduce(0, +), "Speculation should be faster")
+    }
+}

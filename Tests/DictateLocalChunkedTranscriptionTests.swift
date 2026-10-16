@@ -9,6 +9,7 @@ private enum DictateLocalChunkedTranscriptionTests {
 
     static func main() async throws {
         try await cutsAtPausesAndKeepsOrder()
+        try await reportsProgressForRecordedBlocksOnly()
         try await forcesCutWithoutPauses()
         try await shortDictationHasNoBlocks()
         try await failedBlockSurfacesFromFinish()
@@ -52,6 +53,31 @@ private enum DictateLocalChunkedTranscriptionTests {
         }
         let expected = (1...lengths.count).map { "block\($0)" }.joined(separator: " ")
         precondition(text == expected, "\(text) != \(expected)")
+    }
+
+    /// Each block cut while recording reports the transcript so far, in
+    /// order; the tail cut at release does not.
+    private static func reportsProgressForRecordedBlocksOnly() async throws {
+        let audio = speech(phrases: 9, phrase: 2.5, pause: 0.4)
+        let recorder = BlockRecorder()
+        let reports = Reports()
+        let chunks = DictateLocalChunkedTranscription(
+            transcribe: { wav in recorder.transcribe(wav) },
+            onProgress: { reports.append($0) }
+        )
+        feed(audio, to: chunks)
+        let text = try await chunks.finish()
+        let blocks = recorder.blockSampleCounts.count
+        let expected = (1..<blocks).map { (1...$0).map { "block\($0)" }.joined(separator: " ") }
+        precondition(reports.values == expected, "\(reports.values) != \(expected)")
+        precondition(text.hasPrefix(expected.last ?? ""), "the final text must continue the last report")
+    }
+
+    private final class Reports: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: [String] = []
+        var values: [String] { lock.withLock { stored } }
+        func append(_ value: String) { lock.withLock { stored.append(value) } }
     }
 
     /// Continuous speech without pauses (after a quiet lead-in that sets

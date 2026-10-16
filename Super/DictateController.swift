@@ -35,8 +35,10 @@ final class DictateController {
     /// the toggle grace, but latency is measured from the release.
     private var releaseGraceStartedAt: CFTimeInterval?
     private var phononRecordingID: UUID?
-    /// OCR of the screen, started at key-down for the Groq cleanup.
+    /// OCR of the screen, started at key-down for the cleanup.
     private var screenContextTask: Task<DictateScreenContext.Snapshot?, Never>?
+    /// The focused field's text before the cursor at key-down, for Super Cleanup.
+    private var fieldContextTask: Task<String?, Never>?
     /// The app being dictated into, read at key-down for the cleanup prompt.
     private var targetAppName: String?
 
@@ -233,8 +235,10 @@ final class DictateController {
         warmPasteTargetAccessibility()
         prepareClipboardForRecording(holdID: holdID)
         startScreenContextCaptureIfNeeded()
+        startFieldContextCaptureIfNeeded()
         targetAppName = NSWorkspace.shared.frontmostApplication?.localizedName
         Self.ensureS1MiniIfNeeded()
+        Self.prefillSuperCleanupIfNeeded(app: targetAppName, screenContext: screenContextTask, fieldContext: fieldContextTask)
         ensureLocalTranscriptionIfNeeded(holdID: holdID)
         startTask?.cancel()
         startTask = Task { @MainActor [weak self] in
@@ -445,6 +449,7 @@ final class DictateController {
         guard let recent = audioCapture.recentSamples(from: nativeStart) else { return }
         let coveredSample = point.sample + Int((Double(recent.samples.count) * target / rate).rounded())
         let screenContext = screenContextTask
+        let fieldContext = fieldContextTask
         let targetApp = targetAppName
         let samples = recent.samples
         let task = Task.detached(priority: .userInitiated) { () -> String? in
@@ -457,6 +462,7 @@ final class DictateController {
                     transcript,
                     configuration: configuration,
                     screenContext: screenContext,
+                    fieldContext: fieldContext,
                     targetApp: targetApp
                 )
                 try Task.checkCancellation()
@@ -520,19 +526,32 @@ final class DictateController {
             modelID: preferences.parakeetModelID,
             apiKey: ""
         )
-        return DictateLocalChunkedTranscription { wav in
-            do {
-                return try await DictateTranscriptionClient.transcribe(
-                    audioData: wav,
-                    format: "wav",
-                    mimeType: "audio/wav",
-                    configuration: configuration
-                )
-            } catch DictateTranscriptionError.emptyTranscript {
-                // A block of breath or noise; the rest still counts.
-                return ""
+        // Super Cleanup prefills each finished block while the user speaks,
+        // so release leaves only the last block's tokens to process.
+        var onProgress: DictateLocalChunkedTranscription.ProgressHandler?
+        if preferences.cleanupActive,
+           preferences.cleanupModel == .superCleanup,
+           preferences.isCleanupEnabled(for: .localParakeet) {
+            onProgress = { transcript in
+                Task { await DictateSuperCleanup.shared.extendPrefill(transcriptSoFar: transcript) }
             }
         }
+        return DictateLocalChunkedTranscription(
+            transcribe: { wav in
+                do {
+                    return try await DictateTranscriptionClient.transcribe(
+                        audioData: wav,
+                        format: "wav",
+                        mimeType: "audio/wav",
+                        configuration: configuration
+                    )
+                } catch DictateTranscriptionError.emptyTranscript {
+                    // A block of breath or noise; the rest still counts.
+                    return ""
+                }
+            },
+            onProgress: onProgress
+        )
     }
 
     private static func makeAppleSpeechStreamIfSupported() -> DictateAppleSpeechStream? {
@@ -542,7 +561,7 @@ final class DictateController {
     }
 
     /// Reads the screen at key-down, before the pill or any paste changes
-    /// it, so the text is ready by key-up for the Groq cleanup.
+    /// it, so the text is ready by key-up for the cleanup.
     private func startScreenContextCaptureIfNeeded() {
         screenContextTask?.cancel()
         screenContextTask = nil
@@ -563,6 +582,26 @@ final class DictateController {
         }
     }
 
+    /// Reads the focused field's text before the cursor at key-down, off the
+    /// main thread, for Super Cleanup only: it continues a sentence already
+    /// typed there and spells names the field already holds.
+    private func startFieldContextCaptureIfNeeded() {
+        fieldContextTask?.cancel()
+        fieldContextTask = nil
+        let preferences = DictatePreferences.shared
+        guard preferences.cleanupActive,
+              preferences.cleanupModel == .superCleanup,
+              preferences.isCleanupEnabled(for: preferences.provider),
+              let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
+        fieldContextTask = Task.detached(priority: .userInitiated) {
+            let started = CACurrentMediaTime()
+            let field = DictateSuperCleanupModel.fieldContext(text)
+                "Dictate field context captured; chars=\(field?.count ?? 0); milliseconds=\(Int((CACurrentMediaTime() - started) * 1000)); text=\(String(reflecting: field ?? ""))"
+            )
+            return field
+        }
+    }
+
     /// Loads S1-mini or opens the Groq connection while the user speaks,
     /// so cleanup at key-up starts on a warm path. The offline fallback
     /// cleans up as Parakeet does, so S1-mini also loads when it may need
@@ -572,9 +611,35 @@ final class DictateController {
         preferences.prepareCleanup()
         guard preferences.offlineFallbackActive,
               preferences.isCleanupEnabled(for: .localParakeet),
-              preferences.cleanupModel == .s1Mini else { return }
+              preferences.cleanupModel.service == nil else { return }
         Task {
-            await DictateS1MiniServer.shared.ensureReady()
+            if preferences.cleanupModel == .superCleanup {
+                try? await DictateSuperCleanup.shared.ensureReady()
+            } else {
+                await DictateS1MiniServer.shared.ensureReady()
+            }
+        }
+    }
+
+    /// Runs Super Cleanup's prompt up to the transcript while the user
+    /// speaks: the app, dictionary, screen and field text are known within
+    /// a moment of key-down, so key-up only pays for the transcript. Skipped
+    /// unless this dictation will use it.
+    private static func prefillSuperCleanupIfNeeded(
+        app: String?,
+        screenContext: Task<DictateScreenContext.Snapshot?, Never>?,
+        fieldContext: Task<String?, Never>?
+    ) {
+        let preferences = DictatePreferences.shared
+        guard preferences.cleanupActive,
+              preferences.cleanupModel == .superCleanup,
+              preferences.isCleanupEnabled(for: preferences.provider) else { return }
+        let dictionary = preferences.cleanupDictionaryTerms
+        Task.detached(priority: .userInitiated) {
+            // The OCR takes about half a second, well within most dictations.
+            let screen = await screenContext?.value?.text
+            let field = await fieldContext?.value
+            await DictateSuperCleanup.shared.prefill(app: app, dictionary: dictionary, screen: screen, field: field)
         }
     }
 
@@ -681,6 +746,8 @@ final class DictateController {
         self.releaseSpeculation = nil
         let screenContext = screenContextTask
         screenContextTask = nil
+        let fieldContext = fieldContextTask
+        fieldContextTask = nil
         let targetApp = targetAppName
         targetAppName = nil
         guard shouldProcess, var configuration else {
@@ -779,6 +846,7 @@ final class DictateController {
             localChunks: localChunks,
             releaseSpeculation: releaseSpeculation,
             screenContext: screenContext,
+            fieldContext: fieldContext,
             targetApp: targetApp
         )
     }
@@ -816,6 +884,8 @@ final class DictateController {
         releaseGraceStartedAt = nil
         screenContextTask?.cancel()
         screenContextTask = nil
+        fieldContextTask?.cancel()
+        fieldContextTask = nil
         targetAppName = nil
         accessibilityWarmupTask?.cancel()
         accessibilityWarmupTask = nil
@@ -840,6 +910,7 @@ final class DictateController {
         localChunks: DictateLocalChunkedTranscription? = nil,
         releaseSpeculation: DictateReleaseSpeculation? = nil,
         screenContext: Task<DictateScreenContext.Snapshot?, Never>? = nil,
+        fieldContext: Task<String?, Never>? = nil,
         targetApp: String? = nil
     ) {
         let operationID = UUID()
@@ -953,6 +1024,7 @@ final class DictateController {
                             transcript,
                             configuration: configuration,
                             screenContext: screenContext,
+                            fieldContext: fieldContext,
                             targetApp: targetApp
                         )
                     }
@@ -988,6 +1060,7 @@ final class DictateController {
                                     apiKey: ""
                                 ),
                                 screenContext: screenContext,
+                                fieldContext: fieldContext,
                                 targetApp: targetApp
                             )
                         } catch is CancellationError {
@@ -1223,7 +1296,7 @@ final class DictateController {
     }
 
     /// Optional LLM cleanup of a verbatim transcript with the picked model
-    /// (S1-mini on this Mac, or Qwen3.8 27B on Groq or Cerebras with the
+    /// (S1-mini or Super Cleanup on this Mac, or Qwen3.8 27B on Groq or Cerebras with the
     /// dictionary and screen text), for models the catalog marks `.optional`. Every
     /// verbatim pipeline, cloud or on-device, cleans up only here. Any problem (switch off, model not ready, missing
     /// key, error, empty result) pastes the provider's text unchanged.
@@ -1231,6 +1304,7 @@ final class DictateController {
         _ verbatim: String,
         configuration: DictateProviderConfiguration,
         screenContext: Task<DictateScreenContext.Snapshot?, Never>? = nil,
+        fieldContext: Task<String?, Never>? = nil,
         targetApp: String? = nil
     ) async -> String {
         let provider = configuration.provider
@@ -1283,6 +1357,24 @@ final class DictateController {
                     apiKey: apiKey
                 )
                 result = (rewrite.text, "\(screenDetails); dictionaryTerms=\(dictionary.count); completionTokens=\(rewrite.completionTokens.map(String.init) ?? "unavailable"); serverMilliseconds=\(rewrite.serverMilliseconds.map(String.init) ?? "unavailable")")
+            } else if model == .superCleanup {
+                var screenText: String?
+                var screenDetails = "screenContext=off"
+                if let screenContext {
+                    let (snapshot, waited) = await DictateScreenContext.awaitSnapshot(screenContext)
+                    screenText = snapshot?.text
+                    screenDetails = "screenContextChars=\(snapshot?.text.count ?? 0); screenContextWaitMilliseconds=\(waited); screenContextReady=\(snapshot != nil)"
+                }
+                let dictionary = preferences.cleanupDictionaryTerms
+                let field = await fieldContext?.value
+                let rewrite = try await DictateSuperCleanup.shared.rewrite(
+                    trimmed,
+                    app: targetApp,
+                    dictionary: dictionary,
+                    screen: screenText,
+                    field: field
+                )
+                result = (rewrite.text, "app=\(String(reflecting: targetApp ?? "")); \(screenDetails); fieldChars=\(field?.count ?? 0); dictionaryTerms=\(dictionary.count); promptTokens=\(rewrite.promptTokens); prefilledTokens=\(rewrite.prefilledTokens); completionTokens=\(rewrite.completionTokens); modelPasses=\(rewrite.modelPasses); draftTokens=\(rewrite.draftedTokens); acceptedDraftTokens=\(rewrite.acceptedDraftTokens); decodeMilliseconds=\(Int(rewrite.decodeMilliseconds))")
             } else {
                 guard let s1BaseURL = DictateS1MiniServer.shared.baseURL else {
                     SuperLog.warning("Dictate cleanup unavailable; provider=\(provider.rawValue); S1-mini is not ready; using raw text")
