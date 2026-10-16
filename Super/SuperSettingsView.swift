@@ -640,6 +640,7 @@ private struct DictateSettingsView: View {
     @ObservedObject private var preferences = DictatePreferences.shared
     @ObservedObject private var shortcutPreferences = DictateShortcutPreferences.shared
     @ObservedObject private var appleSpeechAssets = DictateAppleSpeechAssets.shared
+    @ObservedObject private var superCleanupDownload = DictateSuperCleanupDownload.shared
     @ObservedObject private var phonon = DictatePhonon.shared
     @State private var handledInitialAppearance = false
 
@@ -742,6 +743,13 @@ private struct DictateSettingsView: View {
             dictionaryEditor
         }
         CloudCleanupPromptSetting(text: $preferences.cloudCleanupPrompt)
+    }
+
+    private var superCleanupDownloadTitle: String {
+        if case let .downloading(fraction) = superCleanupDownload.state {
+            return "Downloading \(Int(fraction * 100))%"
+        }
+        return "Download"
     }
 
     /// The screen text switch, shared by the cloud cleanups and Super
@@ -1064,11 +1072,29 @@ private struct DictateSettingsView: View {
                         HStack {
                             SettingLabel(
                                 title: "Local rewrite status",
-                                subtitle: "Super Cleanup stays loaded while Super runs."
+                                subtitle: superCleanupDownload.isInstalled
+                                    ? "Super Cleanup stays loaded while Super runs."
+                                    : "Downloads Super Cleanup (about 850 MB) from Hugging Face once; it then runs on this Mac."
                             )
                             Spacer()
-                            Text(preferences.superCleanupStatusText)
-                                .foregroundStyle(.secondary)
+                            if superCleanupDownload.isInstalled {
+                                Text(preferences.superCleanupStatusText)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Button {
+                                    superCleanupDownload.start()
+                                } label: {
+                                    // Wide enough for both labels, so it doesn't resize mid-download.
+                                    Text(superCleanupDownloadTitle)
+                                        .monospacedDigit()
+                                        .frame(width: 130)
+                                }
+                                .disabled(superCleanupDownload.isDownloading)
+                            }
+                        }
+                        .task { superCleanupDownload.refresh() }
+                        if case let .failed(message) = superCleanupDownload.state {
+                            inlineError("Download failed: \(message)")
                         }
                         screenTextSettings(
                             subtitle: "Reads your screen with on-device OCR when you start dictating, so Super Cleanup spells names and terms on screen right. The text never leaves this Mac."
