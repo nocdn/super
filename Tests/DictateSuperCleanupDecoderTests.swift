@@ -37,6 +37,8 @@ private enum DictateSuperCleanupDecoderTests {
         var stops = context.configuration.eosTokenIds
         if let eos = context.tokenizer.eosTokenId { stops.insert(eos) }
         if let end = context.tokenizer.convertTokenToId("<|im_end|>") { stops.insert(end) }
+        let sections = DictateSuperCleanupModel.sections(in: directory)
+        print("prompt sections: \(sections.map(\.rawValue).joined(separator: ", "))")
         let emptyCache = try context.model.newCache(parameters: nil)
         precondition(DictateSuperCleanupModel.canRewind(emptyCache), "Qwen3.5 caches must be rewindable")
 
@@ -45,6 +47,19 @@ private enum DictateSuperCleanupDecoderTests {
         precondition(DictateSuperCleanupModel.fieldContext("Make the popover ") == "Make the popover")
         let longField = DictateSuperCleanupModel.fieldContext(String(repeating: "word ", count: 200) + "end")!
         precondition(longField.count <= DictateSuperCleanupModel.maximumFieldCharacters && longField.hasPrefix("word") && longField.hasSuffix("end"))
+
+        // Prompt layout: the v5 sections give exactly the v5 prompt, and the
+        // v6 ones add the window title and recent dictations, one per line.
+        let sample = DictateSuperCleanupModel.PromptContext(
+            app: "Codex", windowTitle: "Fix tabs\nNightly", dictionary: ["Groq", "Vite"], screen: "Menu\nText",
+            recent: ["First one.", "Second\none.", "Third."], field: "Make the "
+        )
+        precondition(DictateSuperCleanupModel.userPrompt(sample, sections: DictateSuperCleanupModel.v5Sections, transcript: "hi")
+            == "App: Codex\nDictionary: Groq, Vite\nScreen:\nMenu\nText\n\nField:\nMake the\n\nTranscript:\nhi")
+        precondition(DictateSuperCleanupModel.userPrompt(sample, sections: DictateSuperCleanupModel.Section.allCases, transcript: "hi")
+            == "App: Codex\nWindow: Fix tabs Nightly\nDictionary: Groq, Vite\nScreen:\nMenu\nText\n\nRecent:\n- Second one.\n- Third.\n\nField:\nMake the\n\nTranscript:\nhi")
+        precondition(DictateSuperCleanupModel.userPrompt(.init(), sections: DictateSuperCleanupModel.Section.allCases, transcript: "hi")
+            == "App: Unknown\nWindow: (none)\nDictionary: \nScreen:\n(none)\n\nRecent:\n(none)\n\nField:\n(none)\n\nTranscript:\nhi")
 
         // Loop detection: three repeats of a 6+ token run, not two.
         let run = Array(1...7)
@@ -60,10 +75,10 @@ private enum DictateSuperCleanupDecoderTests {
         }
 
         func clean(_ item: Item, speculative: Bool, staged: Bool = false, screen: String? = nil) throws -> (text: String, decoded: DictateSuperCleanupModel.Decoded, milliseconds: Double, afterRelease: Int) {
-            let full = try DictateSuperCleanupModel.promptTokens(context.tokenizer, app: item.app, dictionary: [], screen: screen, field: nil, transcript: item.transcript)
+            let full = try DictateSuperCleanupModel.promptTokens(context.tokenizer, context: .init(app: item.app, screen: screen), sections: sections, transcript: item.transcript)
             // As in the app: the context is prefilled at key-down, and each
             // block finished while speaking extends it.
-            let prompt = try DictateSuperCleanupModel.PrefilledPrompt(model: context.model, tokenizer: context.tokenizer, app: item.app, dictionary: [], screen: screen, field: nil)
+            let prompt = try DictateSuperCleanupModel.PrefilledPrompt(model: context.model, tokenizer: context.tokenizer, context: .init(app: item.app, screen: screen), sections: sections)
             if staged, let block = firstBlock(item.transcript) {
                 let added = try prompt.extend(model: context.model, tokenizer: context.tokenizer, transcriptSoFar: block)
                 precondition(added > 0, "a block must extend the prefill")
@@ -82,11 +97,11 @@ private enum DictateSuperCleanupDecoderTests {
         // Staged prefill: rewinding restores a stage exactly, and a final
         // transcript that differs from a block falls back to the context.
         if let long = items.first(where: { firstBlock($0.transcript) != nil }), let block = firstBlock(long.transcript) {
-            let prompt = try DictateSuperCleanupModel.PrefilledPrompt(model: context.model, tokenizer: context.tokenizer, app: long.app, dictionary: [], screen: nil, field: nil)
+            let prompt = try DictateSuperCleanupModel.PrefilledPrompt(model: context.model, tokenizer: context.tokenizer, context: .init(app: long.app), sections: sections)
             let contextLength = prompt.tokens.count
             try prompt.extend(model: context.model, tokenizer: context.tokenizer, transcriptSoFar: block)
             let stagedLength = prompt.tokens.count
-            let full = try DictateSuperCleanupModel.promptTokens(context.tokenizer, app: long.app, dictionary: [], screen: nil, field: nil, transcript: long.transcript)
+            let full = try DictateSuperCleanupModel.promptTokens(context.tokenizer, context: .init(app: long.app), sections: sections, transcript: long.transcript)
             precondition(prompt.rewind(toPrefixOf: full) == stagedLength)
             let source = context.tokenizer.encode(text: long.transcript, addSpecialTokens: false)
             func run() -> [Int] {
@@ -96,7 +111,7 @@ private enum DictateSuperCleanupDecoderTests {
                                                                   source: source, stopTokens: stops, maxTokens: source.count * 2).tokens
             }
             precondition(run() == run(), "a rewound cache must give the same output again")
-            let diverged = try DictateSuperCleanupModel.promptTokens(context.tokenizer, app: long.app, dictionary: [], screen: nil, field: nil, transcript: "Different words. " + long.transcript)
+            let diverged = try DictateSuperCleanupModel.promptTokens(context.tokenizer, context: .init(app: long.app), sections: sections, transcript: "Different words. " + long.transcript)
             precondition(prompt.rewind(toPrefixOf: diverged) == contextLength, "a diverging transcript must fall back to the context")
             precondition(prompt.tokens.count == contextLength)
         }

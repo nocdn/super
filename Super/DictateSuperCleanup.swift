@@ -7,9 +7,9 @@ import QuartzCore
 /// Super Cleanup: a Qwen3.5-2B full fine-tune on this user's dictations,
 /// with its vocabulary trimmed from 248K to 53K tokens and 4-bit weights,
 /// run in-process with MLX. Everything before the transcript (system prompt,
-/// app, dictionary, screen text, the field's text) is the same for the whole
-/// dictation, so it is prefilled while the user speaks; key-up pays only for
-/// the transcript and the reply.
+/// app, window title, dictionary, screen text, recent dictations, the field's
+/// text) is the same for the whole dictation, so it is prefilled while the
+/// user speaks; key-up pays only for the transcript and the reply.
 /// MLX decodes this hybrid model about 1.6x faster than llama.cpp, and
 /// prompt-lookup speculation halves the decode again (see
 /// `DictateSuperCleanupModel.decodeSpeculative`).
@@ -50,6 +50,8 @@ actor DictateSuperCleanup {
     private var loadTask: Task<Void, Error>?
     /// The current dictation's prefilled prompt.
     private var prepared: DictateSuperCleanupModel.PrefilledPrompt?
+    /// The prompt sections the loaded model was trained with.
+    private var sections = DictateSuperCleanupModel.v5Sections
 
     nonisolated static func modelDirectory() -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -75,14 +77,14 @@ actor DictateSuperCleanup {
     /// Runs the prompt up to the transcript through the model, so the
     /// rewrite at key-up starts from a warm cache. Safe to skip or race:
     /// the rewrite reuses it only when its prompt starts with these tokens.
-    func prefill(app: String?, dictionary: [String], screen: String?, field: String?) async {
+    func prefill(_ promptContext: DictateSuperCleanupModel.PromptContext) async {
         prepared = nil
         do {
             try await ensureReady()
             guard let context else { return }
             let started = CACurrentMediaTime()
             let prompt = try DictateSuperCleanupModel.PrefilledPrompt(
-                model: context.model, tokenizer: context.tokenizer, app: app, dictionary: dictionary, screen: screen, field: field
+                model: context.model, tokenizer: context.tokenizer, context: promptContext, sections: sections
             )
             prepared = prompt
             let tokens = prompt.tokens
@@ -107,10 +109,10 @@ actor DictateSuperCleanup {
         }
     }
 
-    func rewrite(_ transcript: String, app: String?, dictionary: [String], screen: String?, field: String?) async throws -> Result {
+    func rewrite(_ transcript: String, context promptContext: DictateSuperCleanupModel.PromptContext) async throws -> Result {
         try await ensureReady()
         guard let context else { throw CleanupError.notLoaded }
-        let full = try DictateSuperCleanupModel.promptTokens(context.tokenizer, app: app, dictionary: dictionary, screen: screen, field: field, transcript: transcript)
+        let full = try DictateSuperCleanupModel.promptTokens(context.tokenizer, context: promptContext, sections: sections, transcript: transcript)
         var cache: [KVCache]
         var input = full
         var prefilledTokens = 0
@@ -171,14 +173,15 @@ actor DictateSuperCleanup {
             if let end = loaded.tokenizer.convertTokenToId("<|im_end|>") { stops.insert(end) }
             if let unknown = loaded.tokenizer.unknownTokenId { stops.insert(unknown) }
             stopTokenIDs = stops
+            sections = DictateSuperCleanupModel.sections(in: directory)
             // Compiles the Metal kernels for both single-token and multi-token
             // passes now rather than on the first dictation.
             let transcript = "Um, testing one two three, testing."
-            let warmup = try DictateSuperCleanupModel.promptTokens(loaded.tokenizer, app: "Notes", dictionary: [], screen: nil, field: nil, transcript: transcript)
+            let warmup = try DictateSuperCleanupModel.promptTokens(loaded.tokenizer, context: .init(app: "Notes"), sections: sections, transcript: transcript)
             _ = try decode(loaded, input: warmup, cache: loaded.model.newCache(parameters: nil), source: loaded.tokenizer.encode(text: transcript, addSpecialTokens: false), maxTokens: 16)
             context = loaded
             let milliseconds = Int((CACurrentMediaTime() - started) * 1000)
-            await SuperLog.info("Dictate Super Cleanup loaded; milliseconds=\(milliseconds); path=\(directory.path)")
+            await SuperLog.info("Dictate Super Cleanup loaded; milliseconds=\(milliseconds); path=\(directory.path); sections=\(sections.map(\.rawValue).joined(separator: ","))")
             await Self.publishStatus("Super Cleanup is ready (Qwen3.5-2B fine-tune, MLX, on-device).")
         } catch {
             await SuperLog.error("Dictate Super Cleanup failed to load; error=\(error.localizedDescription)")

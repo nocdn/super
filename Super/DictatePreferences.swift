@@ -658,6 +658,13 @@ final class DictatePreferences: ObservableObject {
             }
         }
     }
+    /// Saves each dictation with its context, cleanup and later edits to
+    /// super-cleanup-data/dictations.jsonl on this Mac, to train Super Cleanup.
+    @Published var saveDictationsForTraining: Bool {
+        didSet {
+            defaults.set(saveDictationsForTraining, forKey: PreferenceKey.saveDictationsForTraining)
+        }
+    }
     /// The cloud cleanup's prompt template, shared by Groq and Cerebras.
     /// Stored only once edited, so an unedited prompt follows the built-in
     /// default as it improves.
@@ -695,10 +702,12 @@ final class DictatePreferences: ObservableObject {
         cleanupActive ? cleanupModel.service : nil
     }
 
-    /// Whether this dictation should read the screen for the cleanup.
+    /// Whether this dictation should read the screen, for the cleanup or
+    /// for the saved training example.
     var shouldCaptureScreenContext: Bool {
-        guard cleanupActive, screenContextEnabled else { return false }
-        return cleanupModel.service != nil || cleanupModel == .superCleanup
+        guard screenContextEnabled else { return false }
+        return saveDictationsForTraining
+            || (cleanupActive && (cleanupModel.service != nil || cleanupModel == .superCleanup))
     }
 
     /// Dictionary words given to the cleanup, so models with no
@@ -925,6 +934,9 @@ final class DictatePreferences: ObservableObject {
             ?? DictateCloudCleanup.defaultPromptTemplate
         screenContextEnabled = defaults.object(
             forKey: PreferenceKey.screenContextEnabled
+        ) as? Bool ?? true
+        saveDictationsForTraining = defaults.object(
+            forKey: PreferenceKey.saveDictationsForTraining
         ) as? Bool ?? true
         Self.migrateLocalRewriteSwitch(defaults)
         cleanupEnabledProviders = Set(DictateProvider.allCases.filter {
@@ -1606,6 +1618,7 @@ final class DictatePreferences: ObservableObject {
         }
         /// Both were Groq-only first; their keys carry over unchanged.
         static let screenContextEnabled = "super.dictate.groq.screen-context.enabled"
+        static let saveDictationsForTraining = "super.dictate.save-dictations-for-training"
         static let cloudCleanupPrompt = "super.dictate.groq.cleanup-prompt"
         static let dictionaryEnabled = "super.dictate.dictionary.enabled"
         static let lastOnlineProvider = "super.dictate.last-online-provider"

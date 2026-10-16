@@ -1090,6 +1090,12 @@ private struct DictateSettingsView: View {
                 }
             }
 
+            SwitchSettingRow(
+                isOn: $preferences.saveDictationsForTraining,
+                title: "Save dictations for training",
+                subtitle: "Keeps each dictation with its app, window title, field and screen text, and your edits after pasting, in a file on this Mac to train Super Cleanup. Nothing leaves this Mac."
+            )
+
             if preferences.useOnlineModels && preferences.provider != .apple {
                 SwitchSettingRow(
                     isOn: $preferences.parakeetOfflineFallback,

@@ -19,25 +19,96 @@ nonisolated enum DictateSuperCleanupModel {
     /// than their extra accepted tokens save (2026-10-16 sweep).
     static let draftLength = 4
 
-    static func userPrompt(app: String?, dictionary: [String], screen: String?, field: String?, transcript: String) -> String {
-        let trimmedApp = app?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let appName = trimmedApp.isEmpty ? "Unknown" : trimmedApp
-        let screenText = screenContext(screen) ?? "(none)"
-        let fieldText = fieldContext(field) ?? "(none)"
-        return "App: \(appName)\nDictionary: \(dictionary.joined(separator: ", "))\nScreen:\n\(screenText)\n\nField:\n\(fieldText)\n\nTranscript:\n\(transcript)"
+    /// Each recent dictation is cut to its last this many characters, and
+    /// at most `maximumRecentDictations` of them are shown.
+    static let maximumRecentCharacters = 300
+    static let maximumRecentDictations = 2
+    static let maximumWindowTitleCharacters = 120
+
+    /// Everything the model sees besides the transcript. All of it is known
+    /// within a moment of key-down, so it is prefilled while the user speaks.
+    struct PromptContext: Sendable, Equatable {
+        var app: String?
+        var windowTitle: String?
+        var dictionary: [String] = []
+        var screen: String?
+        /// The user's last dictations in this app, oldest first.
+        var recent: [String] = []
+        /// The focused field's text before the cursor.
+        var field: String?
+    }
+
+    /// The prompt sections a model was trained with, in prompt order. A
+    /// model folder lists its own in `super-cleanup.json`; one without the
+    /// file is v5 (no window title or recent dictations).
+    enum Section: String, CaseIterable, Codable, Sendable {
+        case app, window, dictionary, screen, recent, field
+    }
+
+    static let v5Sections: [Section] = [.app, .dictionary, .screen, .field]
+
+    /// The sections listed in `directory/super-cleanup.json`, or the v5 set.
+    static func sections(in directory: URL) -> [Section] {
+        struct Manifest: Decodable { let sections: [Section] }
+        guard let data = try? Data(contentsOf: directory.appendingPathComponent("super-cleanup.json")),
+              let manifest = try? JSONDecoder().decode(Manifest.self, from: data) else { return v5Sections }
+        return Section.allCases.filter(manifest.sections.contains)
+    }
+
+    static func userPrompt(_ context: PromptContext, sections: [Section], transcript: String) -> String {
+        var lines: [String] = []
+        for section in sections {
+            switch section {
+            case .app:
+                let app = context.app?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                lines.append("App: \(app.isEmpty ? "Unknown" : app)")
+            case .window:
+                lines.append("Window: \(windowContext(context.windowTitle) ?? "(none)")")
+            case .dictionary:
+                lines.append("Dictionary: \(context.dictionary.joined(separator: ", "))")
+            case .screen:
+                lines.append("Screen:\n\(screenContext(context.screen) ?? "(none)")\n")
+            case .recent:
+                let recent = recentContext(context.recent)
+                lines.append("Recent:\n\(recent.isEmpty ? "(none)" : recent.map { "- \($0)" }.joined(separator: "\n"))\n")
+            case .field:
+                lines.append("Field:\n\(fieldContext(context.field) ?? "(none)")\n")
+            }
+        }
+        return lines.joined(separator: "\n") + "\nTranscript:\n\(transcript)"
     }
 
     /// The end of the text already in the field, within
     /// `maximumFieldCharacters` and starting at a word, or nil.
     static func fieldContext(_ text: String?) -> String? {
-        var field = (text ?? "").replacingOccurrences(of: "\u{200B}", with: "")
-        if field.count > maximumFieldCharacters {
-            field = String(field.suffix(maximumFieldCharacters))
-            if let space = field.prefix(40).firstIndex(of: " ") {
-                field = String(field[field.index(after: space)...])
+        tail(text, limit: maximumFieldCharacters)
+    }
+
+    /// The window title on one line, or nil.
+    static func windowContext(_ title: String?) -> String? {
+        let line = (title ?? "").components(separatedBy: .newlines).joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return line.isEmpty ? nil : String(line.prefix(maximumWindowTitleCharacters))
+    }
+
+    /// The last `maximumRecentDictations`, each on one line and cut to its
+    /// end like the field.
+    static func recentContext(_ recent: [String]) -> [String] {
+        recent.suffix(maximumRecentDictations).compactMap {
+            tail($0.components(separatedBy: .newlines).joined(separator: " "), limit: maximumRecentCharacters)
+        }
+    }
+
+    /// The end of `text` within `limit` characters, starting at a word, trimmed; nil when empty.
+    private static func tail(_ text: String?, limit: Int) -> String? {
+        var text = (text ?? "").replacingOccurrences(of: "\u{200B}", with: "")
+        if text.count > limit {
+            text = String(text.suffix(limit))
+            if let space = text.prefix(40).firstIndex(of: " ") {
+                text = String(text[text.index(after: space)...])
             }
         }
-        let trimmed = field.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }
 
@@ -51,11 +122,11 @@ nonisolated enum DictateSuperCleanupModel {
         return cut.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    static func promptTokens(_ tokenizer: any MLXLMCommon.Tokenizer, app: String?, dictionary: [String], screen: String?, field: String?, transcript: String) throws -> [Int] {
+    static func promptTokens(_ tokenizer: any MLXLMCommon.Tokenizer, context: PromptContext, sections: [Section], transcript: String) throws -> [Int] {
         try tokenizer.applyChatTemplate(
             messages: [
                 ["role": "system", "content": systemPrompt],
-                ["role": "user", "content": userPrompt(app: app, dictionary: dictionary, screen: screen, field: field, transcript: transcript)],
+                ["role": "user", "content": userPrompt(context, sections: sections, transcript: transcript)],
             ],
             tools: nil,
             additionalContext: ["enable_thinking": false]
@@ -66,10 +137,10 @@ nonisolated enum DictateSuperCleanupModel {
     /// `transcriptStart` (block transcripts are joined with spaces, so a
     /// later block continues it as " …"): the common prefix of two such
     /// prompts. An empty start gives the context alone.
-    static func prefixTokens(_ tokenizer: any MLXLMCommon.Tokenizer, app: String?, dictionary: [String], screen: String?, field: String?, transcriptStart: String = "") throws -> [Int] {
+    static func prefixTokens(_ tokenizer: any MLXLMCommon.Tokenizer, context: PromptContext, sections: [Section], transcriptStart: String = "") throws -> [Int] {
         let joiner = transcriptStart.isEmpty ? "" : " "
-        let a = try promptTokens(tokenizer, app: app, dictionary: dictionary, screen: screen, field: field, transcript: transcriptStart + joiner + "A")
-        let b = try promptTokens(tokenizer, app: app, dictionary: dictionary, screen: screen, field: field, transcript: transcriptStart + joiner + "1")
+        let a = try promptTokens(tokenizer, context: context, sections: sections, transcript: transcriptStart + joiner + "A")
+        let b = try promptTokens(tokenizer, context: context, sections: sections, transcript: transcriptStart + joiner + "1")
         let common = zip(a, b).prefix { $0 == $1 }.count
         return Array(a.prefix(common))
     }
@@ -212,22 +283,18 @@ nonisolated enum DictateSuperCleanupModel {
     /// Earlier stages stay reachable, so a final transcript that differs
     /// from a block still reuses the context.
     final class PrefilledPrompt {
-        let app: String?
-        let dictionary: [String]
-        let screen: String?
-        let field: String?
+        let context: PromptContext
+        let sections: [Section]
         let cache: [KVCache]
         /// What `cache` holds.
         private(set) var tokens: [Int]
         /// Shorter prefixes of `tokens` the cache can be rewound to.
         private var stages: [(length: Int, snapshot: CacheSnapshot)] = []
 
-        init(model: any LanguageModel, tokenizer: any MLXLMCommon.Tokenizer, app: String?, dictionary: [String], screen: String?, field: String?) throws {
-            self.app = app
-            self.dictionary = dictionary
-            self.screen = screen
-            self.field = field
-            tokens = try prefixTokens(tokenizer, app: app, dictionary: dictionary, screen: screen, field: field)
+        init(model: any LanguageModel, tokenizer: any MLXLMCommon.Tokenizer, context: PromptContext, sections: [Section]) throws {
+            self.context = context
+            self.sections = sections
+            tokens = try prefixTokens(tokenizer, context: context, sections: sections)
             cache = try model.newCache(parameters: nil)
             process(model: model, tokens: tokens, cache: cache)
         }
@@ -237,7 +304,7 @@ nonisolated enum DictateSuperCleanupModel {
         @discardableResult
         func extend(model: any LanguageModel, tokenizer: any MLXLMCommon.Tokenizer, transcriptSoFar: String) throws -> Int {
             guard canRewind(cache), !transcriptSoFar.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return 0 }
-            let extended = try prefixTokens(tokenizer, app: app, dictionary: dictionary, screen: screen, field: field, transcriptStart: transcriptSoFar)
+            let extended = try prefixTokens(tokenizer, context: context, sections: sections, transcriptStart: transcriptSoFar)
             guard extended.count > tokens.count, Array(extended.prefix(tokens.count)) == tokens else { return 0 }
             stages.append((tokens.count, CacheSnapshot(cache)))
             process(model: model, tokens: Array(extended[tokens.count...]), cache: cache)
