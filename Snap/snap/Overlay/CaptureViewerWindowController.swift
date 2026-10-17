@@ -426,6 +426,7 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
             self?.viewerView.setPanOverride(isDown) ?? false
         }
         window.onSave = { [weak self] in self?.viewerView.save() ?? false }
+        window.onSaveCopy = { [weak self] in self?.viewerView.saveCopy() ?? false }
         window.onCopy = { [weak self] in self?.viewerView.copy() ?? false }
         window.onRename = { [weak self] in self?.viewerView.beginRenaming() ?? false }
         // Copy what's there (or the crop being drawn) and go, without saving:
@@ -1206,6 +1207,8 @@ private final class CaptureViewerWindow: NSWindow {
     var onSpace: ((Bool) -> Bool)?
     /// ⌘S; returns whether there was anything to save.
     var onSave: (() -> Bool)?
+    /// ⌘⇧S: saves as a copy; whether it could.
+    var onSaveCopy: (() -> Bool)?
     /// ⌘C with a crop to copy; returns whether there was one.
     var onCopy: (() -> Bool)?
     /// ⌘⇧C: copies as ⌘C does, then closes; whether anything was copied.
@@ -1270,6 +1273,9 @@ private final class CaptureViewerWindow: NSWindow {
         let plain = modifiers.subtracting([.capsLock, .numericPad, .function])
         if plain == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "c", let onCopyAndClose {
             if !onCopyAndClose() { NSSound.beep() }
+            return true
+        }
+        if plain == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "s", onSaveCopy?() == true {
             return true
         }
         if plain == [.command, .shift], let key = event.charactersIgnoringModifiers, ["[", "]", "{", "}"].contains(key) {
@@ -1627,6 +1633,7 @@ private final class CaptureViewerContentView: NSView {
         }
         cropView.gestureTarget = mediaView
         cropView.mediaSize = fullMediaSize
+        cropView.pixelScale = CGFloat(sourceImage.width) / max(1, fullMediaSize.width)
         cropView.imageFrameProvider = { [weak self] in self?.imageFrame ?? .zero }
         cropView.onChange = { [weak self] _ in self?.toolOptions[.crop]?.refresh() }
         // Drawing a crop freely (⌘) has no use for its options: they close
@@ -1689,6 +1696,17 @@ private final class CaptureViewerContentView: NSView {
     private func configureSaving() {
         saveButton.setSelected(true, animated: false)
         saveButton.onPress = { [weak self] in self?.save() }
+        // Right-click (or ⌃-click, or on Save faded): Save as Copy.
+        let saveMenu = NSMenu()
+        let saveCopyItem = NSMenuItem(title: "Save as Copy", action: #selector(saveCopyFromMenu(_:)), keyEquivalent: "s")
+        saveCopyItem.keyEquivalentModifierMask = [.command, .shift]
+        saveCopyItem.target = self
+        saveMenu.addItem(saveCopyItem)
+        saveButton.menu = saveMenu
+        saveButton.onSecondaryPress = { [weak self] in
+            guard let self, let event = NSApp.currentEvent else { return }
+            NSMenu.popUpContextMenu(saveMenu, with: event, for: self.saveButton)
+        }
         saveButton.setLabel(saveLabel) { CaptureViewerSaveLabel(model: saveLabel) }
         copyButton.setLabel(copyLabel) { CaptureViewerCopyLabel(model: copyLabel) }
         copyButton.setSelected(true, animated: false)
@@ -2488,6 +2506,23 @@ private final class CaptureViewerContentView: NSView {
         hasChangesToSave && !titlebarDragView.hasUnsavableExtension
     }
 
+    /// A file of its own on disk that Save as Copy leaves as it is (else
+    /// Save as Copy just saves).
+    private var hasOriginalToKeep: Bool {
+        guard let source = videoEditor?.url ?? fileURL else { return false }
+        return !isUnsavedCapture && !MediaFileStore.isUnsavedRecording(source)
+    }
+
+    /// A copy can be saved even with nothing changed (a duplicate).
+    private var canSaveCopy: Bool {
+        saveState != .saving && saveState != .converting
+            && (hasOriginalToKeep ? !titlebarDragView.hasUnsavableExtension : canSave)
+    }
+
+    @objc private func saveCopyFromMenu(_ sender: NSMenuItem) {
+        if !saveCopy() { NSSound.beep() }
+    }
+
     /// Whether the sound, as edited, can be written under the extension
     /// the title shows. Snap can't write some formats it plays (.mp3
     /// without FFmpeg, say); rather than come out as another, the
@@ -2540,23 +2575,41 @@ private final class CaptureViewerContentView: NSView {
     /// Markup on a video is drawn into its frames, and so leaves the editor.
     /// A new extension converts it (showing Converting), edits and all, in
     /// place of the original.
+    ///
+    /// `asCopy` (⌘⇧S, or Save's right-click menu) writes it all to a new
+    /// file beside the original instead, under the name typed into the
+    /// title or else "Name copy", leaving the original as it is; the editor
+    /// carries on with the copy. Without anything changed, that's a
+    /// duplicate. A capture not saved yet just saves.
     @discardableResult
     /// ⌘R: the file's name in the title bar, editable.
     func beginRenaming() -> Bool {
         titlebarDragView.beginRenaming()
     }
 
-    func save() -> Bool {
+    func saveCopy() -> Bool {
+        save(asCopy: true)
+    }
+
+    func save(asCopy: Bool = false) -> Bool {
         // A name still being typed counts, as if Return was pressed.
         titlebarDragView.endEditingTitle()
         // Straight after a save ("Saved" still showing) is fine too.
-        guard saveState != .saving, saveState != .converting, canSave else { return false }
-        let stem = titlebarDragView.pendingTitle
+        guard asCopy ? canSaveCopy : saveState != .saving && saveState != .converting && canSave else { return false }
+        let source = videoEditor?.url ?? fileURL
+        let asCopy = asCopy && hasOriginalToKeep
         let pathExtension = titlebarDragView.pendingExtension
+        // A copy goes under the name typed, or else "Name copy".
+        let stem = titlebarDragView.pendingTitle ?? (asCopy ? source.map {
+            MediaFileStore.copyStem(
+                of: $0.deletingPathExtension().lastPathComponent,
+                pathExtension: pathExtension ?? $0.pathExtension,
+                in: $0.deletingLastPathComponent()
+            )
+        } : nil)
         let markup = hasVideoMarkup ? annotationView.annotations : []
         let isVideoEdit = videoEditor?.edit.isEdited == true || !markup.isEmpty
         let naturalMediaSize = fullMediaSize
-        let source = videoEditor?.url ?? fileURL
         // Another spelling of the same format (.jpeg for .jpg) only renames.
         let converts = pathExtension.map {
             PreviewSaveRequest.changesFormat(from: source?.pathExtension ?? "png", to: $0)
@@ -2584,7 +2637,8 @@ private final class CaptureViewerContentView: NSView {
                         renamingTo: stem,
                         as: pathExtension,
                         markup: markup,
-                        naturalMediaSize: naturalMediaSize
+                        naturalMediaSize: naturalMediaSize,
+                        keepingOriginal: asCopy
                     )
                 } else if let photo {
                     saved = try await Task.detached(priority: .userInitiated) {
@@ -2594,7 +2648,8 @@ private final class CaptureViewerContentView: NSView {
                                 with: photo,
                                 stem: stem,
                                 pathExtension: pathExtension,
-                                trashingOriginal: trashesOriginal
+                                trashingOriginal: trashesOriginal,
+                                keepingOriginal: asCopy
                             )
                         }
                         if let pathExtension {
@@ -2609,6 +2664,16 @@ private final class CaptureViewerContentView: NSView {
                 } else if converts {
                     // Nothing above wrote the new format (the photo didn't render).
                     throw MediaFileStore.StoreError.imageEncodingFailed
+                } else if asCopy, let source, let stem {
+                    // Nothing to redraw: the file itself, duplicated.
+                    saved = try await Task.detached(priority: .userInitiated) {
+                        let pathExtension = pathExtension ?? source.pathExtension
+                        return try MediaFileStore.copyRecording(
+                            source,
+                            to: source.deletingLastPathComponent(),
+                            fileName: pathExtension.isEmpty ? stem : stem + "." + pathExtension
+                        )
+                    }.value
                 } else if stem != nil || pathExtension != nil {
                     saved = try await Task.detached(priority: .userInitiated) {
                         guard let source else { throw CocoaError(.fileNoSuchFile) }
@@ -2643,6 +2708,9 @@ private final class CaptureViewerContentView: NSView {
                 if photo != nil {
                     self.savedAnnotations = editedAnnotations
                     self.savedCrop = editedCrop
+                }
+                // Snap wrote it: later saves overwrite it, not trash it.
+                if photo != nil || asCopy {
                     self.savedFileIsOwn = true
                 }
                 self.fileURL = saved
@@ -3546,6 +3614,7 @@ private final class CaptureViewerContentView: NSView {
     /// While cropping: Return applies the crop, M turns Measure on (or
     /// off) and L puts it where the last one was, as their tiles do (on a
     /// photo, in place of the Line tool's key and Markup's on a video).
+    /// The arrows nudge the handle last pressed a pixel.
     private func handleCropShortcut(_ event: NSEvent) -> Bool {
         guard isCropping else { return false }
         if event.keyCode == 36 || event.keyCode == 76 {
@@ -3554,6 +3623,13 @@ private final class CaptureViewerContentView: NSView {
         }
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
         guard modifiers.isEmpty else { return false }
+        let arrows: [UInt16: CGVector] = [
+            123: CGVector(dx: -1, dy: 0), 124: CGVector(dx: 1, dy: 0),
+            125: CGVector(dx: 0, dy: -1), 126: CGVector(dx: 0, dy: 1),
+        ]
+        if let step = arrows[event.keyCode], cropView.nudgeHandle(by: step) {
+            return true
+        }
         switch event.charactersIgnoringModifiers?.lowercased() {
         case "m":
             if !event.isARepeat {

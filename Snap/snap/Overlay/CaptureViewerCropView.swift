@@ -21,6 +21,10 @@
 //  every frame, the same way; a measured crop never smaller than what was
 //  found). The handles go while a crop is drawn, tightened or grown.
 //
+//  The arrow keys nudge the edge or corner handle last pressed (nothing
+//  marks it) one image pixel at a time: a side handle across, the top and
+//  bottom up and down, a corner either way.
+//
 
 import AppKit
 import QuartzCore
@@ -65,6 +69,10 @@ final class CaptureViewerCropView: NSView {
     weak var gestureTarget: NSView?
     /// The whole image's size in media points.
     var mediaSize = CGSize(width: 1, height: 1)
+    /// Image pixels per media point, so a nudge moves one pixel.
+    var pixelScale: CGFloat = 1
+    /// The edge or corner handle last pressed, which the arrow keys nudge.
+    private var nudgedHandle: CaptureViewerCropHandle?
     /// Width over height in media points, or `nil` for any shape.
     var aspectRatio: CGFloat?
     var cornerRadius: CGFloat = 0 {
@@ -237,6 +245,7 @@ final class CaptureViewerCropView: NSView {
         isAwaitingMeasure = false
         measureGlide = nil
         isDrawingCrop = false
+        nudgedHandle = nil
         updateHandlesShown()
     }
 
@@ -487,6 +496,8 @@ final class CaptureViewerCropView: NSView {
             drag = .handle(grabbed, original: cropRect, startPoint: point)
             if grabbed == CaptureViewerCropHandle(x: 0, y: 0) {
                 NSCursor.closedHand.set()
+            } else {
+                nudgedHandle = grabbed
             }
         } else {
             drag = .draw(anchor: unitPoint(for: point), startPoint: point, original: cropRect)
@@ -612,6 +623,71 @@ final class CaptureViewerCropView: NSView {
         mouseMoved(with: event)
         // ⌥ still down from before the press: carry on following it.
         followOptionIfHeld()
+    }
+
+    // MARK: Keys
+
+    /// An arrow key (`step` -1, 0 or 1 per axis) for the handle last
+    /// pressed: its edge moves one image pixel that way, onto the pixel
+    /// grid, kept inside the image, a pixel wide at least and to any set
+    /// shape. A side handle takes only the arrows along its way; a corner
+    /// takes all four. Returns whether the key was the handle's.
+    func nudgeHandle(by step: CGVector) -> Bool {
+        guard let handle = nudgedHandle, drag == nil, isCropping,
+              (step.dx != 0 && handle.x != 0) || (step.dy != 0 && handle.y != 0)
+        else { return false }
+        endExpansionGesture()
+        measuredMinimum = nil
+        isAwaitingMeasure = false
+        measureGlide = nil
+        updateHandlesShown()
+        let pixel = 1 / max(pixelScale, .ulpOfOne)
+        let before = cropRect
+        let points = CGRect(
+            x: before.minX * mediaSize.width,
+            y: before.minY * mediaSize.height,
+            width: before.width * mediaSize.width,
+            height: before.height * mediaSize.height
+        )
+        // The opposite edges stay; the handle's own go to the next pixel.
+        let anchor = CGPoint(x: handle.x > 0 ? points.minX : points.maxX, y: handle.y > 0 ? points.minY : points.maxY)
+        var target = CGPoint(x: handle.x > 0 ? points.maxX : points.minX, y: handle.y > 0 ? points.maxY : points.minY)
+        func stepped(_ value: CGFloat, _ direction: CGFloat) -> CGFloat {
+            let pixels = value / pixel
+            return (direction > 0 ? (pixels + 0.001).rounded(.down) + 1 : (pixels - 0.001).rounded(.up) - 1) * pixel
+        }
+        if handle.x != 0, step.dx != 0 {
+            target.x = stepped(target.x, step.dx)
+            target.x = handle.x > 0 ? max(target.x, anchor.x + pixel) : min(target.x, anchor.x - pixel)
+        }
+        if handle.y != 0, step.dy != 0 {
+            target.y = stepped(target.y, step.dy)
+            target.y = handle.y > 0 ? max(target.y, anchor.y + pixel) : min(target.y, anchor.y - pixel)
+        }
+        // A corner with a set shape follows the side the arrow moved.
+        if handle.isCorner, let ratio = aspectRatio {
+            if step.dx != 0 {
+                target.y = anchor.y + CGFloat(handle.y) * abs(target.x - anchor.x) / ratio
+            } else {
+                target.x = anchor.x + CGFloat(handle.x) * abs(target.y - anchor.y) * ratio
+            }
+        }
+        cropRect = CaptureViewerCropGeometry.resized(
+            before,
+            handle: handle,
+            to: CGPoint(
+                x: min(max(target.x / max(mediaSize.width, .ulpOfOne), 0), 1),
+                y: min(max(target.y / max(mediaSize.height, .ulpOfOne), 0), 1)
+            ),
+            ratio: aspectRatio,
+            minimumSize: pixel,
+            mediaSize: mediaSize
+        )
+        guard cropRect != before else { return true }
+        updateLayers(animated: false)
+        onEdit?(before)
+        onChange?(cropRect)
+        return true
     }
 
     // MARK: Hit testing

@@ -248,15 +248,23 @@ enum MediaFileStore {
     /// is saved to Downloads, as the preview's save button does.
     /// `stem` names the result instead of the original's name, and
     /// `pathExtension` (for a result in another format) its extension.
+    /// `keepingOriginal` puts it beside the original instead, as a copy.
     nonisolated static func publishEditedRecording(
         _ output: URL,
         replacing original: URL,
         stem: String? = nil,
-        pathExtension: String? = nil
+        pathExtension: String? = nil,
+        keepingOriginal: Bool = false
     ) throws -> URL {
         try withWriteLock {
             let original = original.standardizedFileURL
             let name = (stem ?? original.deletingPathExtension().lastPathComponent) + "." + (pathExtension ?? original.pathExtension)
+            if keepingOriginal {
+                let folder = try validatedDirectory(original.deletingLastPathComponent())
+                let destination = availableURL(for: folder.appendingPathComponent(name))
+                try FileManager.default.moveItem(at: output, to: destination)
+                return destination
+            }
             if isUnsavedRecording(original) {
                 let folder = try validatedDirectory(directory(.downloadsDirectory))
                 let destination = availableURL(for: folder.appendingPathComponent(name))
@@ -310,12 +318,15 @@ enum MediaFileStore {
     /// writes), converting it. With `trashingOriginal` the file as it was
     /// goes to the Trash first, so the very first edit of someone's file
     /// can be got back; later saves of the same edit just overwrite it.
+    /// `keepingOriginal` leaves the file as it is, writing a new one
+    /// beside it (named `stem`) instead.
     nonisolated static func replaceImage(
         at url: URL,
         with image: CGImage,
         stem: String? = nil,
         pathExtension newExtension: String? = nil,
-        trashingOriginal: Bool
+        trashingOriginal: Bool,
+        keepingOriginal: Bool = false
     ) throws -> URL {
         try withWriteLock {
             let source = url.standardizedFileURL
@@ -330,7 +341,7 @@ enum MediaFileStore {
             var destination = folder
                 .appendingPathComponent(stem ?? source.deletingPathExtension().lastPathComponent)
                 .appendingPathExtension(pathExtension)
-            if destination != source, FileManager.default.fileExists(atPath: destination.path) {
+            if destination != source || keepingOriginal, FileManager.default.fileExists(atPath: destination.path) {
                 destination = availableURL(for: destination)
             }
             var staging = folder.appendingPathComponent(".\(destination.lastPathComponent).\(UUID().uuidString).saving")
@@ -348,7 +359,9 @@ enum MediaFileStore {
                 try encoded(image, as: type ?? .png).write(to: staging, options: .atomic)
             }
             do {
-                if trashingOriginal, FileManager.default.fileExists(atPath: source.path) {
+                if keepingOriginal {
+                    // A copy: the file it came from stays.
+                } else if trashingOriginal, FileManager.default.fileExists(atPath: source.path) {
                     var trashed: NSURL?
                     try FileManager.default.trashItem(at: source, resultingItemURL: &trashed)
                 } else if destination != source {
@@ -378,6 +391,19 @@ enum MediaFileStore {
         CGImageDestinationAddImage(destination, image, options as CFDictionary)
         guard CGImageDestinationFinalize(destination) else { throw StoreError.imageEncodingFailed }
         return data as Data
+    }
+
+    /// A name for a copy of `stem` in `folder` that no file there has yet,
+    /// as Finder names duplicates: "Name copy", then "Name copy 2", and on.
+    nonisolated static func copyStem(of stem: String, pathExtension: String, in folder: URL) -> String {
+        var number = 1
+        while true {
+            let candidate = number == 1 ? "\(stem) copy" : "\(stem) copy \(number)"
+            var url = folder.appendingPathComponent(candidate)
+            if !pathExtension.isEmpty { url.appendPathExtension(pathExtension) }
+            if !FileManager.default.fileExists(atPath: url.path) { return candidate }
+            number += 1
+        }
     }
 
     /// A copy of a recording that isn't saved yet, in Downloads under `stem`.

@@ -484,12 +484,14 @@ final class CaptureViewerVideoEditor {
     /// Joins the kept segments at their speeds, with `markup` (placed as on
     /// a video `naturalMediaSize` points big) drawn in, puts the result in
     /// place (named `stem`, if given, in `pathExtension`'s format, if
-    /// given) and shows it. Returns where it was saved.
+    /// given) and shows it. Returns where it was saved. `keepingOriginal`
+    /// leaves the file as it was, saving a new one beside it.
     func save(
         renamingTo stem: String? = nil,
         as pathExtension: String? = nil,
         markup: [CaptureViewerAnnotation] = [],
-        naturalMediaSize: CGSize = .zero
+        naturalMediaSize: CGSize = .zero,
+        keepingOriginal: Bool = false
     ) async throws -> URL {
         pause()
         let source = url
@@ -593,7 +595,8 @@ final class CaptureViewerVideoEditor {
                 output,
                 replacing: source,
                 stem: stem,
-                pathExtension: output.pathExtension
+                pathExtension: output.pathExtension,
+                keepingOriginal: keepingOriginal
             )
         }.value
         url = saved

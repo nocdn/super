@@ -584,12 +584,24 @@ final class CaptureViewerHoverHint {
         // is held at the popover's current width while it's up, so a
         // shorter name would keep a longer one's width.
         let words = label.intrinsicContentSize
-        popover.contentSize = CGSize(
+        let size = CGSize(
             width: ceil(words.width) + Self.padding.width * 2,
             height: ceil(words.height) + Self.padding.height * 2
         )
-        if popover.isShown, anchorView === target.view {
+        let resizes = size != popover.contentSize
+        popover.contentSize = size
+        if popover.isShown, anchorView === target.view, !resizes {
             popover.positioningRect = target.rect
+        } else if popover.isShown, anchorView === target.view {
+            // Another width: opened afresh at it, at once, rather than
+            // resized in place, which could leave a longer name's width.
+            popover.animates = false
+            popover.close()
+            popover.show(relativeTo: target.rect, of: target.view, preferredEdge: preferredEdge)
+            popover.animates = true
+            if takesKeys {
+                popover.takeKeys()
+            }
         } else {
             anchorView = target.view
             popover.show(relativeTo: target.rect, of: target.view, preferredEdge: preferredEdge)
