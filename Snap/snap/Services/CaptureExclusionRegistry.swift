@@ -87,9 +87,11 @@ final class CaptureExclusionRegistry {
 
     private func notifyCaptureExclusionsChanged(for window: NSWindow) {
         RegionRecorder.shared.captureExclusionsDidChange()
+        HeldMeasurementTracker.shared.captureExclusionsDidChange()
         DispatchQueue.main.async { [weak window] in
             guard window?.isVisible == true else { return }
             RegionRecorder.shared.captureExclusionsDidChange()
+            HeldMeasurementTracker.shared.captureExclusionsDidChange()
         }
     }
 

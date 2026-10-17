@@ -7,6 +7,7 @@
 
 import AppKit
 import CoreGraphics
+import CoreVideo
 import Foundation
 
 /// Owns a tightly packed BGRA8 bitmap in display-pixel coordinates.
@@ -23,6 +24,8 @@ nonisolated final class PixelBuffer: @unchecked Sendable {
 
     private let storage: UnsafeMutableRawPointer
     private let freeWhenDone: Bool
+    /// A captured frame read in place, locked until this goes.
+    private let lockedPixelBuffer: CVPixelBuffer?
 
     init?(
         cgImage: CGImage,
@@ -46,6 +49,7 @@ nonisolated final class PixelBuffer: @unchecked Sendable {
         guard let storage = malloc(bytesPerRow * height) else { return nil }
         self.storage = storage
         freeWhenDone = true
+        lockedPixelBuffer = nil
 
         guard let ctx = CGContext(
             data: storage,
@@ -66,9 +70,40 @@ nonisolated final class PixelBuffer: @unchecked Sendable {
         ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
     }
 
+    /// A whole display's BGRA frame from a stream, read where it is rather
+    /// than copied (a display's worth of pixels many times a second).
+    init?(
+        pixelBuffer: CVPixelBuffer,
+        scale: CGFloat,
+        displayBounds: CGRect,
+        displayID: CGDirectDisplayID
+    ) {
+        guard CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return nil }
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else {
+            CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly)
+            return nil
+        }
+        width = CVPixelBufferGetWidth(pixelBuffer)
+        height = CVPixelBufferGetHeight(pixelBuffer)
+        bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let sx = displayBounds.width > 0 ? CGFloat(width) / displayBounds.width : scale
+        let sy = displayBounds.height > 0 ? CGFloat(height) / displayBounds.height : scale
+        self.scale = (abs(sx - sy) < 0.05) ? sx : scale
+        globalOrigin = displayBounds.origin
+        self.displayBounds = displayBounds
+        self.displayID = displayID
+        storage = base
+        freeWhenDone = false
+        lockedPixelBuffer = pixelBuffer
+    }
+
     deinit {
         if freeWhenDone {
             free(storage)
+        }
+        if let lockedPixelBuffer {
+            CVPixelBufferUnlockBaseAddress(lockedPixelBuffer, .readOnly)
         }
     }
 

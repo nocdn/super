@@ -2,7 +2,7 @@
 //  HeldMeasurementScreenshotRenderer.swift
 //  snap
 //
-//  Burns persistent guides and orange measurements into clean ScreenCaptureKit
+//  Burns persistent guides and blue measurements into clean ScreenCaptureKit
 //  output. Every capture path (screens, selections, windows, pages, and video
 //  frames) funnels through here so persistent chrome looks identical everywhere.
 //

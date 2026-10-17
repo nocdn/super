@@ -1,6 +1,7 @@
 import AppKit
 import CoreImage
 import QuartzCore
+import SwiftUI
 
 public enum CursorFollowingPanelAnimationCurve: Equatable, Sendable {
     case easeIn
@@ -528,16 +529,23 @@ public enum CursorPillChrome {
     public static let horizontalPadding: CGFloat = 8
     public static let verticalPadding: CGFloat = 3
 
+    /// Every pill's shape: a capsule with macOS's continuous corner
+    /// smoothing, its ends easing into the straight sides as the system's
+    /// own controls do, rather than meeting them in a plain half circle.
+    public static func capsuleCGPath(in bounds: CGRect) -> CGPath {
+        Capsule(style: .continuous).path(in: bounds).cgPath
+    }
+
+    public static func capsulePath(in bounds: CGRect) -> NSBezierPath {
+        NSBezierPath(cgPath: capsuleCGPath(in: bounds))
+    }
+
     public static func drawCapsule(
         in bounds: CGRect,
         fillColor: NSColor = fill,
         outlineColor: NSColor = outline
     ) {
-        let path = NSBezierPath(
-            roundedRect: bounds,
-            xRadius: bounds.height / 2,
-            yRadius: bounds.height / 2
-        )
+        let path = capsulePath(in: bounds)
         fillColor.setFill()
         path.fill()
         outlineColor.setStroke()

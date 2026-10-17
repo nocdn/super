@@ -46,6 +46,8 @@ final class AppState: ObservableObject {
             // Keep the recorder-visible snapshot in sync so video frames
             // composited off the main actor match the on-screen chrome.
             HeldMeasurementSnapshot.shared.updateFromCurrentState()
+            // Live ones are watched on the displays they're on.
+            HeldMeasurementTracker.shared.measurementsDidChange()
         }
     }
     private(set) var retiringHeldMeasurements: [HeldMeasurement] = []
@@ -63,6 +65,8 @@ final class AppState: ObservableObject {
     var heldMeasurementToleranceFeedback: [UUID: String] = [:]
     /// Overrides the committed cap state only while placed T-caps animate.
     var heldRayCapVisibility: [UUID: CGFloat] = [:]
+    /// Overrides a frozen measurement's pause mark only while it animates.
+    var heldFreezeVisibility: [UUID: CGFloat] = [:]
     /// Option temporarily restores the original thin-ray detection and hides
     /// the perpendicular endpoint caps.
     var showsRayCaps = true
@@ -209,6 +213,7 @@ final class AppState: ObservableObject {
         toleranceScrubDisplayValue = nil
         heldMeasurementToleranceFeedback.removeAll()
         heldRayCapVisibility.removeAll()
+        heldFreezeVisibility.removeAll()
         showsRayCaps = true
         visibleRayAxes = .both
         horizontalRayVisibility = 1
@@ -327,6 +332,23 @@ final class AppState: ObservableObject {
         applyMeasurementEdit { heldMeasurements[index] = updated }
     }
 
+    /// ⌥-click on a placed measurement's pill: it stops following what's
+    /// under it (or starts again). Undoable, as other edits are.
+    func toggleHeldMeasurementFrozen(id: UUID) {
+        guard let index = heldMeasurements.firstIndex(where: { $0.id == id }) else { return }
+        applyMeasurementEdit { heldMeasurements[index].isFrozen.toggle() }
+        SnapLog.notice(.measure, "held measurement frozen=\(heldMeasurements[index].isFrozen) id=\(id)")
+    }
+
+    /// A live measurement following what's under it: not an edit, so it
+    /// isn't undone (undo goes back over what the user did).
+    func applyLiveHeldMeasurement(_ updated: HeldMeasurement) {
+        guard let index = heldMeasurements.firstIndex(where: { $0.id == updated.id }),
+              heldMeasurements[index] != updated else { return }
+        heldMeasurements[index] = updated
+        MeasurementSession.shared.requestOverlayRender()
+    }
+
     func clearHeldMeasurements() {
         if applyMeasurementEdit({ heldMeasurements.removeAll() }) {
             showToast("Held measurements cleared")
@@ -419,16 +441,19 @@ final class AppState: ObservableObject {
             from: previous,
             to: measurementEditSnapshot
         ) else { return false }
-        MeasurementSession.shared.requestOverlayRender()
+        // The session first, so animations an edit starts (a pause mark
+        // springing in) are set up before the overlay draws it, rather
+        // than its end state flashing up for a frame.
         MeasurementSession.shared.measurementEditStateDidChange()
+        MeasurementSession.shared.requestOverlayRender()
         return true
     }
 
     private func restoreMeasurementEditSnapshot(_ snapshot: MeasurementEditSnapshot) {
         guides = snapshot.guides
         heldMeasurements = snapshot.heldMeasurements
-        MeasurementSession.shared.requestOverlayRender()
         MeasurementSession.shared.measurementEditStateDidChange()
+        MeasurementSession.shared.requestOverlayRender()
     }
 
 }

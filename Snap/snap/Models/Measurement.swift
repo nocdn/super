@@ -99,8 +99,13 @@ struct HeldMeasurement: Identifiable, Equatable, Sendable {
     var kind: Kind
     var label: String
     var tolerance: MeasurementTolerance
-    /// Re-detect from the original click, even for a single-axis measurement.
-    let detectionOrigin: CGPoint
+    /// Frozen (⌥-click on its pill): it keeps its dimensions while what's
+    /// under it changes, rather than following it live.
+    var isFrozen = false
+    /// Re-detect from here: the original click, which a live single-axis
+    /// measurement moves to the middle of what it measures (see
+    /// `centeredOnSpan`) so it follows a gap as the gap changes.
+    private(set) var detectionOrigin: CGPoint
     /// Keep the control under the pointer while its measured bounds change.
     let pillOrigin: CGPoint
 
@@ -199,6 +204,29 @@ struct HeldMeasurement: Identifiable, Equatable, Sendable {
         }
     }
 
+    /// Live measurements follow what's under them, save the old held boxes
+    /// (which measure differently) and frozen ones.
+    nonisolated var followsScreen: Bool {
+        if case .box = kind { return false }
+        return !isFrozen
+    }
+
+    /// A single-axis measurement measures from the middle of its span from
+    /// now on, so a gap that narrows keeps its point inside it. A cross
+    /// keeps where it was clicked: moving it would move its other line.
+    func centeredOnSpan() -> Self {
+        var result = self
+        switch kind {
+        case .horizontal(_, let x1, let x2, _):
+            result.detectionOrigin.x = (x1 + x2) / 2
+        case .vertical(_, let y1, let y2, _):
+            result.detectionOrigin.y = (y1 + y2) / 2
+        case .box, .pinnedSnap:
+            break
+        }
+        return result
+    }
+
     func remeasured(with frame: OverlayFrame) -> Self? {
         guard let bounds = frame.bounds else { return nil }
         var result = self
@@ -224,16 +252,30 @@ struct HeldMeasurement: Identifiable, Equatable, Sendable {
 }
 
 /// An Option press belongs to the pill hovered at key-down until key-up.
+/// A tap toggles that pill's caps as Option is let go, unless a pill was
+/// ⌥-clicked (frozen) meanwhile: then the press was for the click.
 nonisolated struct HeldMeasurementOptionKeyState {
     private var isPressed = false
+    private var pressedMeasurementID: UUID?
     private(set) var targetsHeldMeasurement = false
 
+    /// Returns the pill whose caps toggle now, if any.
     mutating func update(isPressed: Bool, hoveredMeasurementID: UUID?) -> UUID? {
         defer { self.isPressed = isPressed }
-        if !isPressed { targetsHeldMeasurement = false }
-        guard isPressed, !self.isPressed else { return nil }
-        targetsHeldMeasurement = hoveredMeasurementID != nil
-        return hoveredMeasurementID
+        if isPressed, !self.isPressed {
+            pressedMeasurementID = hoveredMeasurementID
+            targetsHeldMeasurement = hoveredMeasurementID != nil
+            return nil
+        }
+        guard !isPressed, self.isPressed else { return nil }
+        targetsHeldMeasurement = false
+        defer { pressedMeasurementID = nil }
+        return pressedMeasurementID
+    }
+
+    /// A pill was ⌥-clicked: letting go of Option leaves the caps alone.
+    mutating func optionClickDidHappen() {
+        pressedMeasurementID = nil
     }
 }
 

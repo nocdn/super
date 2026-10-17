@@ -2744,11 +2744,7 @@ private final class DictateWaveformView: NSView, DictatePillContentView {
             dx: CursorPillChrome.outlineWidth,
             dy: CursorPillChrome.outlineWidth
         )
-        NSBezierPath(
-            roundedRect: clipBounds,
-            xRadius: clipBounds.height / 2,
-            yRadius: clipBounds.height / 2
-        ).addClip()
+        CursorPillChrome.capsulePath(in: clipBounds).addClip()
 
         let waveformWidth = CGFloat(Self.barCount) * Self.barWidth
             + CGFloat(Self.barCount - 1) * Self.barSpacing
@@ -2827,11 +2823,7 @@ private final class DictateWaveformView: NSView, DictatePillContentView {
     }
 
     private static func capsulePath(in bounds: CGRect) -> NSBezierPath {
-        NSBezierPath(
-            roundedRect: bounds,
-            xRadius: bounds.height / 2,
-            yRadius: bounds.height / 2
-        )
+        CursorPillChrome.capsulePath(in: bounds)
     }
 
     private func updateLatchTransition(at timestamp: CFTimeInterval) {

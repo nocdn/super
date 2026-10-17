@@ -6,7 +6,47 @@
 import AppKit
 
 nonisolated enum MeasurementChromeRenderer {
-    static let heldColor = NSColor.systemOrange
+    /// Placed measurements: the blue of the editor's crop frame.
+    static let heldColor = NSColor(srgbRed: 45 / 255, green: 150 / 255, blue: 230 / 255, alpha: 1)
+    /// The snowflake before a frozen measurement's dimensions: this tall
+    /// (strokes included), set off from the text by `freezeMarkGap`.
+    static let freezeMarkHeight: CGFloat = 12.5
+    static let freezeMarkGap: CGFloat = 4.5
+    static var freezeMarkWidth: CGFloat {
+        freezeMarkHeight * snowflakeBounds.width / snowflakeBounds.height
+    }
+
+    /// Tabler Icons' "snowflake" (MIT, Paweł Kuna): its strokes as points in
+    /// its 24-point box, y down, drawn 2 wide with round caps and joins.
+    private static let snowflakeStrokes: [[CGPoint]] = ([
+        [(10, 4), (12, 5), (14, 4)],
+        [(12, 2), (12, 8.5), (15, 10.22)],
+        [(17.928, 6.268), (18.062, 8.5), (19.928, 9.732)],
+        [(20.66, 7), (15.031, 10.25), (15.041, 13.708)],
+        [(19.928, 14.268), (18.062, 15.5), (17.928, 17.732)],
+        [(20.66, 17), (15.031, 13.75), (12.041, 15.488)],
+        [(14, 20), (12, 19), (10, 20)],
+        [(12, 22), (12, 15.5), (9, 13.78)],
+        [(6.072, 17.732), (5.938, 15.5), (4.072, 14.268)],
+        [(3.34, 17), (8.969, 13.75), (8.959, 10.292)],
+        [(4.072, 9.732), (5.938, 8.5), (6.072, 6.268)],
+        [(3.34, 7), (8.969, 10.25), (11.959, 8.512)],
+    ] as [[(CGFloat, CGFloat)]]).map { $0.map { CGPoint(x: $0.0, y: $0.1) } }
+    /// What its strokes cover in that box, their round ends included.
+    private static let snowflakeBounds = CGRect(x: 2.34, y: 1, width: 19.32, height: 22)
+
+    /// From the pill's left edge to the snowflake: as far as from its top
+    /// and bottom edges to it, so it sits evenly inset in the pill's end.
+    static func freezeMarkInset(pillHeight: CGFloat) -> CGFloat {
+        max(0, (pillHeight - freezeMarkHeight) / 2)
+    }
+
+    /// How much wider a frozen pill is: the snowflake, inset as above, and
+    /// its gap, in place of the text's own left padding.
+    static func freezeMarkRoom(pillHeight: CGFloat) -> CGFloat {
+        freezeMarkInset(pillHeight: pillHeight) + freezeMarkWidth + freezeMarkGap
+            - MeasurementPillLayout.padX
+    }
     static let rayLineWidth = MeasurementRayStyle.lineWidth
     static let labelAttributes: [NSAttributedString.Key: Any] = [
         .font: SnapFonts.monospaced(ofSize: 11),
@@ -142,15 +182,45 @@ nonisolated enum MeasurementChromeRenderer {
         )
     }
 
+    /// The pill for a placed measurement, wider by `freezeProgress` of the
+    /// snowflake's room (1 frozen, 0 not; between, and a little past either,
+    /// while it springs).
     static func heldMeasurementPillFrame(
         _ measurement: HeldMeasurement,
-        clampTo displayFrame: CGRect
+        clampTo displayFrame: CGRect,
+        freezeProgress: CGFloat = 0
     ) -> CGRect {
-        MeasurementPillLayout.measurementPillFrame(
+        var frame = MeasurementPillLayout.measurementPillFrame(
             for: measurement.label,
-            near: measurement.pillOrigin,
-            clampTo: displayFrame
+            near: measurement.pillOrigin
         )
+        frame.size.width += freezeMarkRoom(pillHeight: frame.height) * freezeProgress
+        return MeasurementPillLayout.clampPillFrame(frame, to: displayFrame)
+    }
+
+    /// The snowflake filling `rect` (`freezeMarkWidth` by
+    /// `freezeMarkHeight`), grown about its middle by `progress` (springing
+    /// a touch past 1 as it lands) and faded in with it.
+    static func drawFreezeMark(in rect: CGRect, progress: CGFloat, color: NSColor) {
+        guard progress > 0.001 else { return }
+        let unit = rect.height / snowflakeBounds.height * (0.5 + 0.5 * progress)
+        let alpha = min(1, max(0, progress * 1.5))
+        let path = NSBezierPath()
+        for stroke in snowflakeStrokes {
+            for (index, point) in stroke.enumerated() {
+                // Flipped: the icon's y runs down, AppKit's up.
+                let placed = CGPoint(
+                    x: rect.midX + (point.x - snowflakeBounds.midX) * unit,
+                    y: rect.midY - (point.y - snowflakeBounds.midY) * unit
+                )
+                if index == 0 { path.move(to: placed) } else { path.line(to: placed) }
+            }
+        }
+        path.lineWidth = 2 * unit
+        path.lineCapStyle = .round
+        path.lineJoinStyle = .round
+        color.withAlphaComponent(color.alphaComponent * alpha).setStroke()
+        path.stroke()
     }
 
     static func drawHeldLines(

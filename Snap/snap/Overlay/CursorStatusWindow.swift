@@ -346,6 +346,7 @@ private final class CursorStatusPillView: NSView {
         )
         symbolClipView.frame = bounds
         symbolClipView.layer?.cornerRadius = bounds.height / 2
+        symbolClipView.layer?.cornerCurve = .continuous
         guard showsSymbol else {
             symbolView.frame = .zero
             return
@@ -368,7 +369,7 @@ private final class CursorStatusPillView: NSView {
         guard contentOpacity > 0 else { return }
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }
-        NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2).addClip()
+        CursorPillChrome.capsulePath(in: bounds).addClip()
         NSGraphicsContext.current?.cgContext.setAlpha(contentOpacity)
         (text as NSString).draw(
             at: CGPoint(

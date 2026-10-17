@@ -1184,6 +1184,10 @@ private final class CaptureToolbarView: NSView {
         CATransaction.setDisableActions(true)
         backgroundLayer.cornerRadius = Self.height / 2
         outlineLayer.cornerRadius = Self.height / 2
+        // The bar is a pill too: smoothed corners, as every pill's are.
+        backgroundLayer.cornerCurve = .continuous
+        outlineLayer.cornerCurve = .continuous
+        highlightLayer.cornerCurve = .continuous
         outlineLayer.borderWidth = hairline
         highlightLayer.cornerRadius = Self.height / 2 - hairline
         highlightLayer.borderWidth = hairline

@@ -4755,10 +4755,10 @@ private struct AgentActivityStep: View {
             .padding(.horizontal, 9)
             .padding(.vertical, 4)
             .background {
-                Capsule()
+                Capsule(style: .continuous)
                     .fill(Color.primary.opacity(0.055))
             }
-            .contentShape(Capsule())
+            .contentShape(Capsule(style: .continuous))
     }
 
     private func webURL(_ detail: String) -> URL? {

@@ -151,6 +151,12 @@ final class MeasurementSession: NSObject, ObservableObject {
     private var persistentChromeAnimation: ScalarDisplayAnimation?
     private var retiringSelectionAnimation: ScalarDisplayAnimation?
     private var heldMeasurementRemovalAnimations: [UUID: ScalarDisplayAnimation] = [:]
+    /// A frozen measurement's snowflake, springing in or out. Each settles
+    /// on `destination`.
+    private var heldFreezeAnimations: [UUID: (sample: (CFTimeInterval) -> (value: CGFloat, finished: Bool), destination: CGFloat)] = [:]
+    /// Whether each placed measurement was frozen when last seen, so any
+    /// change (a ⌥-click, undo, redo) animates its snowflake.
+    private var knownFrozenMeasurements: [UUID: Bool] = [:]
     private var transientChromeAnimationCompletion: (() -> Void)?
     private var persistentChromeAnimationCompletion: (() -> Void)?
     /// Keeps detection active while measure mode waits for drawable ray geometry.
@@ -283,6 +289,8 @@ final class MeasurementSession: NSObject, ObservableObject {
         persistentChromeAnimation = nil
         retiringSelectionAnimation = nil
         heldMeasurementRemovalAnimations.removeAll()
+        heldFreezeAnimations.removeAll()
+        knownFrozenMeasurements.removeAll()
         transientChromeAnimationCompletion = nil
         persistentChromeAnimationCompletion = nil
         isSnapChromeRevealPending = false
@@ -1322,7 +1330,11 @@ final class MeasurementSession: NSObject, ObservableObject {
                     "held pill fallback mouseUp id=\(fallback.measurementID) accepted=\(accepted)"
                 )
                 if accepted {
-                    fadeOutHeldMeasurement(id: fallback.measurementID)
+                    if event.modifierFlags.contains(.option) {
+                        toggleHeldMeasurementFrozen(id: fallback.measurementID)
+                    } else {
+                        fadeOutHeldMeasurement(id: fallback.measurementID)
+                    }
                 }
                 return
             }
@@ -1477,9 +1489,82 @@ final class MeasurementSession: NSObject, ObservableObject {
         overlayController.render(state: state)
     }
 
+    /// ⌥-click on a placed measurement's pill: freeze it where it is, or let
+    /// it follow the screen again. The ⌥ press was for the click, so its
+    /// release leaves the caps alone.
+    func toggleHeldMeasurementFrozen(id: UUID) {
+        heldOptionKeyState.optionClickDidHappen()
+        guard canEditHeldMeasurements,
+              !isStartingSelectionRecording,
+              !isFinalizingSelectionRecording else { return }
+        AppState.shared.toggleHeldMeasurementFrozen(id: id)
+    }
+
+    /// Placed measurements may follow the screen while measure mode is up
+    /// (never in the synthetic-pixel regression, which captures nothing).
+    var tracksHeldMeasurements: Bool {
+#if DEBUG
+        isRunning && heldMeasurementTestBuffer == nil
+#else
+        isRunning
+#endif
+    }
+
+    /// A tolerance or caps edit is measuring it again: following the screen
+    /// waits, rather than racing it.
+    func hasPendingHeldMeasurementEdit(id: UUID) -> Bool {
+        heldMeasurementEditTasks[id] != nil
+    }
+
+    /// The snowflake springs in on a measurement just frozen and out of one
+    /// let go (its pill dipping just past its plain width, then settling),
+    /// however it changed.
+    private func animateHeldFreezeChanges() {
+        let state = AppState.shared
+        let now = CACurrentMediaTime()
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        var known: [UUID: Bool] = [:]
+        var started = false
+        for measurement in state.heldMeasurements {
+            let id = measurement.id
+            known[id] = measurement.isFrozen
+            guard let wasFrozen = knownFrozenMeasurements[id], wasFrozen != measurement.isFrozen else { continue }
+            let target: CGFloat = measurement.isFrozen ? 1 : 0
+            let current = heldFreezeAnimations[id]?.sample(now).value ?? (wasFrozen ? 1 : 0)
+            guard !reduceMotion else {
+                heldFreezeAnimations[id] = nil
+                state.heldFreezeVisibility[id] = nil
+                continue
+            }
+            // Going, only the pill moves, so its dip gets a little more bounce
+            // to be seen at all.
+            let spring = SpringDisplayAnimation(
+                source: current,
+                destination: target,
+                startedAt: now,
+                perceptualDuration: MotionSpec.heldFreeze,
+                bounce: measurement.isFrozen ? 0.32 : 0.4
+            )
+            heldFreezeAnimations[id] = (spring.sample, target)
+            state.heldFreezeVisibility[id] = current
+            started = true
+        }
+        knownFrozenMeasurements = known
+        for id in heldFreezeAnimations.keys where known[id] == nil {
+            heldFreezeAnimations[id] = nil
+            state.heldFreezeVisibility[id] = nil
+        }
+        if started, !isLiveMeasurementActive {
+            overlayController.startDisplayLink { [weak self] timestamp in
+                self?.displayTick(timestamp: timestamp)
+            }
+        }
+    }
+
     func measurementEditStateDidChange() {
         guard isRunning else { return }
         let state = AppState.shared
+        animateHeldFreezeChanges()
         updateHeldOptionMonitor()
         let restoredIDs = state.retiringHeldMeasurements.compactMap { measurement in
             state.heldMeasurements.contains(where: { $0.id == measurement.id })
@@ -1523,6 +1608,7 @@ final class MeasurementSession: NSObject, ObservableObject {
             || persistentChromeAnimation != nil
             || retiringSelectionAnimation != nil
             || !heldMeasurementRemovalAnimations.isEmpty
+            || !heldFreezeAnimations.isEmpty
     }
 
     func makeToleranceStricter() {
@@ -2344,7 +2430,8 @@ final class MeasurementSession: NSObject, ObservableObject {
                 allowAcrossDisplays: AppSettings.shared.allowMeasurementsAcrossDisplays
             ) && MeasurementChromeRenderer.heldMeasurementPillFrame(
                 measurement,
-                clampTo: screen.frame
+                clampTo: screen.frame,
+                freezeProgress: measurement.isFrozen ? 1 : 0
             ).insetBy(dx: -3, dy: -3).contains(point)
         })?.id
     }
@@ -2606,6 +2693,21 @@ final class MeasurementSession: NSObject, ObservableObject {
             }
         }
 
+        let hadHeldFreezeAnimations = !heldFreezeAnimations.isEmpty
+        for (id, animation) in heldFreezeAnimations {
+            let sample = animation.sample(timestamp)
+            changed = true
+            if sample.finished {
+                heldFreezeAnimations[id] = nil
+                state.heldFreezeVisibility[id] = nil
+            } else {
+                state.heldFreezeVisibility[id] = sample.value
+            }
+        }
+        if hadHeldFreezeAnimations, heldFreezeAnimations.isEmpty {
+            stopDisplayLinkIfSuspendedAndIdle()
+        }
+
         var completedHeldMeasurementIDs: [UUID] = []
         for (id, animation) in heldMeasurementRemovalAnimations {
             guard state.retiringHeldMeasurements.contains(where: { $0.id == id }) else {
@@ -2778,14 +2880,15 @@ extension MeasurementSession {
         state.heldMeasurements = [original]
         let hover = CGPoint(x: original.pillOrigin.x + 8, y: original.pillOrigin.y + 8)
         // No modifier events or prior scroll/activation: poll the first press,
-        // just as a background, nonactivating pill must do.
+        // just as a background, nonactivating pill must do. A tap toggles the
+        // caps as Option is let go.
         pollHeldOptionFlags([], at: hover)
         pollHeldOptionFlags(.option, at: hover)
-        await heldMeasurementEditTasks[original.id]?.value
-        try require(!state.heldMeasurements[0].drawsRayCaps, "first Option press was ignored")
-        try checkHeldCapAnimation(id: original.id)
+        try require(state.heldMeasurements[0].drawsRayCaps, "Option press toggled before release")
         pollHeldOptionFlags([], at: hover)
-        try require(!state.heldMeasurements[0].drawsRayCaps, "release restored caps")
+        await heldMeasurementEditTasks[original.id]?.value
+        try require(!state.heldMeasurements[0].drawsRayCaps, "first Option tap was ignored")
+        try checkHeldCapAnimation(id: original.id)
         let uncapped = state.heldMeasurements[0]
         // Rapid input must keep accumulating while capture/detection is pending.
         for _ in 0..<3 { adjustHeldMeasurementTolerance(id: original.id, by: 30) }
@@ -2794,11 +2897,20 @@ extension MeasurementSession {
         try require(updated.tolerance == .continuous(100), "tolerance did not publish")
         try require(updated.label != uncapped.label, "rays did not move")
         handleHeldMeasurementOptionFlags(.option, allowsEditing: true, at: hover)
+        handleHeldMeasurementOptionFlags([], allowsEditing: true, at: hover)
         await heldMeasurementEditTasks[original.id]?.value
         try require(state.heldMeasurements[0].drawsRayCaps, "Option did not enable caps")
         try checkHeldCapAnimation(id: original.id)
+        // ⌥-click freezes it, and the Option release leaves the caps alone.
+        handleHeldMeasurementOptionFlags(.option, allowsEditing: true, at: hover)
+        toggleHeldMeasurementFrozen(id: original.id)
         handleHeldMeasurementOptionFlags([], allowsEditing: true, at: hover)
-        try require(state.heldMeasurements[0].drawsRayCaps, "Option release changed caps")
+        await heldMeasurementEditTasks[original.id]?.value
+        try require(state.heldMeasurements[0].isFrozen, "Option-click did not freeze")
+        try require(state.heldMeasurements[0].drawsRayCaps, "Option-click release changed caps")
+        try require(state.undoMeasurementEdit() && !state.heldMeasurements[0].isFrozen, "freezing did not undo")
+        heldFreezeAnimations.removeAll()
+        state.heldFreezeVisibility.removeAll()
         try require(HeldMeasurementSnapshot.shared.current.measurements == state.heldMeasurements,
                     "capture snapshot did not update")
         cancelHeldMeasurementEdits()

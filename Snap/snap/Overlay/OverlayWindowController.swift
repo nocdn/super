@@ -457,7 +457,8 @@ final class OverlayWindowController: NSObject {
                 ) {
                 let pillFrame = MeasurementChromeRenderer.heldMeasurementPillFrame(
                     measurement,
-                    clampTo: screen.frame
+                    clampTo: screen.frame,
+                    freezeProgress: measurement.isFrozen ? 1 : 0
                 )
 
                 let key = HeldMeasurementInteractionKey(
@@ -478,7 +479,13 @@ final class OverlayWindowController: NSObject {
                         frame: hitFrame,
                         measurementID: measurement.id
                     )
-                    interactionWindow.onClick = {
+                    interactionWindow.onClick = { modifiers in
+                        // ⌥-click freezes it (or lets it follow the screen
+                        // again); a plain click removes it.
+                        if modifiers.contains(.option) {
+                            MeasurementSession.shared.toggleHeldMeasurementFrozen(id: measurement.id)
+                            return
+                        }
                         // The user explicitly interacted with Snap chrome; make
                         // local Command-Z / Command-Y available for that edit.
                         SnapLog.notice(
@@ -730,7 +737,8 @@ private final class SelectionInteractionWindow: NSPanel {
 
 private final class HeldMeasurementInteractionWindow: NSPanel {
     let measurementID: UUID
-    var onClick: (() -> Void)? {
+    /// A click, with the modifiers held as it was let go.
+    var onClick: ((NSEvent.ModifierFlags) -> Void)? {
         didSet { interactionView.onClick = onClick }
     }
     var onRightClick: ((CGPoint) -> Void)? {
@@ -763,7 +771,7 @@ private final class HeldMeasurementInteractionWindow: NSPanel {
 }
 
 private final class HeldMeasurementInteractionView: NSView {
-    var onClick: (() -> Void)?
+    var onClick: ((NSEvent.ModifierFlags) -> Void)?
     var onRightClick: ((CGPoint) -> Void)?
     private var mouseDownLocation: CGPoint?
 
@@ -800,7 +808,7 @@ private final class HeldMeasurementInteractionView: NSView {
             )
         }
         guard accepted else { return }
-        onClick?()
+        onClick?(event.modifierFlags.intersection(.deviceIndependentFlagsMask))
     }
 
     override func rightMouseDown(with event: NSEvent) {

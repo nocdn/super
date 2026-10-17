@@ -21,6 +21,7 @@ struct OverlayRenderSnapshot: Equatable {
     var toleranceScrubDisplayValue: Int?
     var heldMeasurementToleranceFeedback: [UUID: String]
     var heldRayCapVisibility: [UUID: CGFloat]
+    var heldFreezeVisibility: [UUID: CGFloat]
     var showsRayCaps: Bool
     var visibleRayAxes: MeasurementRayAxes
     var horizontalRayVisibility: CGFloat
@@ -53,6 +54,7 @@ struct OverlayRenderSnapshot: Equatable {
         toleranceScrubDisplayValue = state.toleranceScrubDisplayValue
         heldMeasurementToleranceFeedback = state.heldMeasurementToleranceFeedback
         heldRayCapVisibility = state.heldRayCapVisibility
+        heldFreezeVisibility = state.heldFreezeVisibility
         showsRayCaps = state.showsRayCaps
         visibleRayAxes = state.visibleRayAxes
         horizontalRayVisibility = state.horizontalRayVisibility
@@ -86,7 +88,6 @@ final class OverlayView: NSView {
 
     private let accent = SnapColors.accent
     private let guideColor = NSColor.systemTeal
-    private let heldColor = NSColor.systemOrange
     private let objectColor = NSColor.systemYellow
     private let lenientToleranceOutline = NSColor(
         srgbRed: 173 / 255,
@@ -143,6 +144,7 @@ final class OverlayView: NSView {
             || oldSnapshot.heldMeasurements != newSnapshot.heldMeasurements
             || oldSnapshot.heldMeasurementToleranceFeedback != newSnapshot.heldMeasurementToleranceFeedback
             || oldSnapshot.heldRayCapVisibility != newSnapshot.heldRayCapVisibility
+            || oldSnapshot.heldFreezeVisibility != newSnapshot.heldFreezeVisibility
             || oldSnapshot.retiringHeldMeasurements != newSnapshot.retiringHeldMeasurements
             || oldSnapshot.retiringHeldMeasurementOpacities
                 != newSnapshot.retiringHeldMeasurementOpacities
@@ -626,19 +628,57 @@ final class OverlayView: NSView {
                 capProgress: snapshot?.heldRayCapVisibility[held.id]
             )
         case .labels:
-            let box = localRect(MeasurementChromeRenderer.heldMeasurementPillFrame(held, clampTo: screenFrame))
+            // Frozen: a snowflake before the dimensions, springing in as
+            // they make room for it.
+            let freeze = snapshot?.heldFreezeVisibility[held.id] ?? (held.isFrozen ? 1 : 0)
+            let box = localRect(MeasurementChromeRenderer.heldMeasurementPillFrame(
+                held,
+                clampTo: screenFrame,
+                freezeProgress: freeze
+            ))
             fillPillBackground(box)
             let feedback = snapshot?.heldMeasurementToleranceFeedback[held.id]
             let text = (feedback ?? held.label) as NSString
             let attrs = MeasurementPillLayout.textAttributes
             let size = text.size(withAttributes: attrs)
+            let labelSize = (held.label as NSString).size(withAttributes: attrs)
+            let markRoom = MeasurementChromeRenderer.freezeMarkRoom(pillHeight: box.height) * freeze
+            let labelBox = CGRect(
+                x: box.minX + markRoom,
+                y: box.minY,
+                width: labelSize.width + MeasurementPillLayout.padX * 2,
+                height: box.height
+            )
             text.draw(
                 at: CGPoint(
-                    x: feedback == nil ? box.minX + MeasurementPillLayout.padX : box.midX - size.width / 2,
+                    x: feedback == nil ? labelBox.minX + MeasurementPillLayout.padX : labelBox.midX - size.width / 2,
                     y: box.minY + MeasurementPillLayout.padY
                 ),
                 withAttributes: attrs
             )
+            if freeze > 0.001 {
+                // In its place from the start, shown only as far as the
+                // text has moved aside for it.
+                NSGraphicsContext.saveGraphicsState()
+                NSBezierPath(rect: CGRect(
+                    x: box.minX,
+                    y: box.minY,
+                    width: max(0, labelBox.minX + MeasurementPillLayout.padX - 1 - box.minX),
+                    height: box.height
+                )).addClip()
+                let markHeight = MeasurementChromeRenderer.freezeMarkHeight
+                MeasurementChromeRenderer.drawFreezeMark(
+                    in: CGRect(
+                        x: box.minX + MeasurementChromeRenderer.freezeMarkInset(pillHeight: box.height),
+                        y: box.midY - markHeight / 2,
+                        width: MeasurementChromeRenderer.freezeMarkWidth,
+                        height: markHeight
+                    ),
+                    progress: freeze,
+                    color: MeasurementPillLayout.labelColor
+                )
+                NSGraphicsContext.restoreGraphicsState()
+            }
         }
     }
 

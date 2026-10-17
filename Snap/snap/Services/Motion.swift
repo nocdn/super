@@ -128,6 +128,9 @@ enum MotionSpec {
     static var previewControlDismiss: CFTimeInterval { Motion.duration(0.10) }
     static var videoReveal: CFTimeInterval { Motion.duration(0.08) }
     static var videoPlaybackIcon: CFTimeInterval { Motion.duration(0.30) }
+    /// A placed measurement's snowflake springing in as it's frozen, and
+    /// out (the pill settling back with the same small bounce) as it's let go.
+    static var heldFreeze: CFTimeInterval { Motion.duration(0.2) }
 }
 
 enum DisplayAnimationCurve {
@@ -238,6 +241,29 @@ struct ScalarDisplayAnimation {
         let raw = min(1, max(0, (timestamp - startedAt) / duration))
         let progress = curve.transform(CGFloat(raw))
         return (source + (destination - source) * progress, raw >= 1)
+    }
+}
+
+/// A spring on the display clock, moving as
+/// `CASpringAnimation(perceptualDuration:bounce:)` would: quick, with a
+/// small overshoot for a `bounce` like the bars' 0.32.
+struct SpringDisplayAnimation {
+    let source: CGFloat
+    let destination: CGFloat
+    let startedAt: CFTimeInterval
+    let perceptualDuration: CFTimeInterval
+    let bounce: CGFloat
+
+    func sample(at timestamp: CFTimeInterval) -> (value: CGFloat, finished: Bool) {
+        let time = CGFloat(max(0, timestamp - startedAt))
+        // Settled to well under a thousandth by then.
+        guard time < CGFloat(perceptualDuration) * 1.6 else { return (destination, true) }
+        let omega = 2 * .pi / CGFloat(perceptualDuration)
+        let damping = min(0.999, max(0.05, 1 - bounce))
+        let dampedOmega = omega * sqrt(1 - damping * damping)
+        let decay = exp(-damping * omega * time)
+        let progress = 1 - decay * (cos(dampedOmega * time) + damping * omega / dampedOmega * sin(dampedOmega * time))
+        return (source + (destination - source) * progress, false)
     }
 }
 

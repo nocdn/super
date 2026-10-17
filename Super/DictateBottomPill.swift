@@ -1,4 +1,5 @@
 import AppKit
+import SharedUI
 import QuartzCore
 
 /// Shared surface for the dictation pill variants hosted by the presenter.
@@ -505,24 +506,14 @@ final class DictateBottomPillView: NSView, DictatePillContentView {
         let rect = pillRect
         // A single device-pixel hairline, as in Raycast's HUD.
         let borderWidth = 1 / backingScale
-        let capsule = CGPath(
-            roundedRect: rect,
-            cornerWidth: rect.height / 2,
-            cornerHeight: rect.height / 2,
-            transform: nil
-        )
+        let capsule = CursorPillChrome.capsuleCGPath(in: rect)
         ambientShadowLayer.frame = bounds
         ambientShadowLayer.shadowPath = capsule
         pillLayer.frame = bounds
         pillLayer.shadowPath = capsule
         pillLayer.lineWidth = borderWidth
         let strokeRect = rect.insetBy(dx: borderWidth / 2, dy: borderWidth / 2)
-        pillLayer.path = CGPath(
-            roundedRect: strokeRect,
-            cornerWidth: strokeRect.height / 2,
-            cornerHeight: strokeRect.height / 2,
-            transform: nil
-        )
+        pillLayer.path = CursorPillChrome.capsuleCGPath(in: strokeRect)
         CATransaction.commit()
     }
 

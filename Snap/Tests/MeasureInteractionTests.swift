@@ -15,6 +15,7 @@ private enum MeasureInteractionTests {
         axisSpecificPinning()
         heldMeasurementRemeasurement()
         heldOptionPressToggle()
+        heldMeasurementFollowsGap()
         guideCaptureGeometry()
         measurementEditHistory()
         measurementSessionPolicy()
@@ -170,18 +171,74 @@ private enum MeasureInteractionTests {
         let first = UUID()
         let second = UUID()
         var key = HeldMeasurementOptionKeyState()
-        expect(key.update(isPressed: true, hoveredMeasurementID: first), equals: first)
+        // A tap toggles the caps of the pill hovered as Option went down,
+        // once it's let go.
+        expect(key.update(isPressed: true, hoveredMeasurementID: first), equals: nil)
         expect(key.targetsHeldMeasurement, equals: true)
         // Holding Option, moving to another pill, or changing another modifier
-        // must not toggle again. Release leaves the placed caps unchanged.
+        // must not change which.
         expect(key.update(isPressed: true, hoveredMeasurementID: second), equals: nil)
-        expect(key.update(isPressed: false, hoveredMeasurementID: first), equals: nil)
+        expect(key.update(isPressed: false, hoveredMeasurementID: second), equals: first)
         expect(key.targetsHeldMeasurement, equals: false)
-        expect(key.update(isPressed: true, hoveredMeasurementID: first), equals: first)
-        _ = key.update(isPressed: false, hoveredMeasurementID: nil)
+        // ⌥-click (freezing a pill): the press was for the click.
+        expect(key.update(isPressed: true, hoveredMeasurementID: first), equals: nil)
+        key.optionClickDidHappen()
+        expect(key.targetsHeldMeasurement, equals: true)
+        expect(key.update(isPressed: false, hoveredMeasurementID: first), equals: nil)
+        // Pressed away from every pill: nothing toggles.
         expect(key.update(isPressed: true, hoveredMeasurementID: nil), equals: nil)
         expect(key.update(isPressed: true, hoveredMeasurementID: first), equals: nil)
         expect(key.targetsHeldMeasurement, equals: false)
+        expect(key.update(isPressed: false, hoveredMeasurementID: first), equals: nil)
+    }
+
+    /// A placed distance measured again on a changed screen follows its gap
+    /// (here, the right block dragged closer), and measures from the gap's
+    /// new middle next; a cross keeps where it was clicked.
+    private static func heldMeasurementFollowsGap() {
+        let display = CGRect(x: 0, y: 0, width: 120, height: 100)
+        func screen(rightBlockAt x: CGFloat) -> PixelBuffer {
+            let context = CGContext(
+                data: nil, width: 120, height: 100, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            context.setFillColor(gray: 1, alpha: 1)
+            context.fill(display)
+            context.setFillColor(gray: 0, alpha: 1)
+            context.fill(CGRect(x: 10, y: 20, width: 20, height: 60))
+            context.fill(CGRect(x: x, y: 20, width: 20, height: 60))
+            return PixelBuffer(
+                cgImage: context.makeImage()!, scale: 1, globalOrigin: .zero,
+                displayBounds: display, displayID: 42
+            )!
+        }
+        let origin = CGPoint(x: 55, y: 50)
+        let before = EdgeDetector.measure(
+            atGlobal: origin, in: screen(rightBlockAt: 80), guides: [],
+            tolerance: .continuous(10), includeRayCaps: false
+        )
+        let placed = HeldMeasurement.pinned(from: before, visibleAxes: .horizontal, tolerance: .continuous(10))!
+        expect(placed.followsScreen, equals: true)
+        let after = EdgeDetector.measure(
+            atGlobal: placed.detectionOrigin, in: screen(rightBlockAt: 60), guides: [],
+            tolerance: placed.tolerance, includeRayCaps: placed.drawsRayCaps
+        )
+        let followed = placed.remeasured(with: after)!.centeredOnSpan()
+        // 20 px narrower, as far as the block moved.
+        expect(after.bounds!.pixelWidth, equals: before.bounds!.pixelWidth - 20)
+        expect(followed.label, equals: "\(after.bounds!.pixelWidth) px")
+        expect(followed.detectionOrigin, equals: CGPoint(x: after.bounds!.rect.midX, y: 50))
+        expect(followed.detectionOrigin.x < origin.x, equals: true)
+        expect(followed.pillOrigin, equals: placed.pillOrigin)
+
+        var frozen = followed
+        frozen.isFrozen = true
+        expect(frozen.followsScreen, equals: false)
+        expect(frozen.remeasured(with: before)!.isFrozen, equals: true)
+
+        let cross = HeldMeasurement.pinned(from: before, visibleAxes: .both, tolerance: .continuous(10))!
+        expect(cross.remeasured(with: after)!.centeredOnSpan().detectionOrigin, equals: origin)
     }
 
     private static func heldMeasurementRemeasurement() {
