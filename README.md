@@ -2,6 +2,16 @@
 
 Three native macOS menu bar apps.
 
+## Download Super and Snap
+
+Get the latest apps from [Releases](https://github.com/nocdn/super/releases/latest).
+Download the Super or Snap ZIP, unzip it, and drag the `.app` into **Applications**.
+Release downloads are signed and notarized, for **Apple silicon Macs on macOS
+26 or later**. Each release includes concise notes about what changed.
+
+For contributors, [release and signing instructions](Docs/releases.md) explain
+automatic versions, required changelog entries, and the one-time Apple setup.
+
 ## Snap
 
 - Measure pixels, snap to edges, and pin measurements and guides

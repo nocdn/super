@@ -1,0 +1,3 @@
+- Download Super and Snap as app bundles for Apple silicon Macs running macOS 26 or later.
+- Get a new numbered release from each main-branch push, with concise notes describing the changes.
+- Open quota, No Sleep, and fan popovers with their active appearance while your current app stays frontmost.

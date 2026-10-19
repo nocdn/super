@@ -1,0 +1,179 @@
+name: macOS apps
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  notes:
+    name: Release notes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test release tooling
+        run: python3 -m unittest discover -s Tests -p 'test_release_*.py' -v
+      - name: Require committed bullet notes
+        run: python3 Scripts/release_notes.py ci
+      - name: Set release version
+        id: version
+        run: echo "version=0.0.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.app }} (macOS 26, Apple silicon)
+    needs: notes
+    runs-on: macos-26
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [super, snap]
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      SPM_CACHE_DIR: ${{ github.workspace }}/.build/release-packages
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun swift --version
+          sw_vers
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: matrix.app == 'super'
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: QuickChatWeb/package-lock.json
+      - name: Restore pinned Swift packages
+        id: packages
+        if: matrix.app == 'super'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build/release-packages
+          key: spm-macos-arm64-xcode26.6-${{ hashFiles('Super.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+      - name: Build Release app and preserve bundle metadata in ZIP
+        env:
+          APP: ${{ matrix.app }}
+          VERSION: ${{ needs.notes.outputs.version }}
+        run: |
+          bash Scripts/build-release.sh "$APP" "$VERSION" "$GITHUB_RUN_NUMBER" release-output \
+            2>&1 | tee "$RUNNER_TEMP/build-$APP.log"
+      - name: Cache trusted Swift package sources
+        if: matrix.app == 'super' && steps.packages.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build/release-packages
+          key: ${{ steps.packages.outputs.cache-primary-key }}
+      - name: Upload CI build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-${{ matrix.app }}
+          path: release-output/packages/*.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
+      - name: Upload build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-log-${{ matrix.app }}
+          path: ${{ runner.temp }}/build-${{ matrix.app }}.log
+          retention-days: 7
+          overwrite: true
+
+  sign:
+    name: Sign and notarize both apps
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [notes, build]
+    runs-on: macos-26
+    timeout-minutes: 50
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: build-*
+          path: release-output/input
+          merge-multiple: true
+      - name: Sign inside out, notarize, staple, and check Gatekeeper
+        env:
+          VERSION: ${{ needs.notes.outputs.version }}
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_API_PRIVATE_KEY_BASE64: ${{ secrets.APPLE_API_PRIVATE_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: python3 Scripts/sign-release.py --input-dir release-output/input --output-dir release-output/signed --version "$VERSION"
+      - name: Attest the downloadable ZIPs when this repository is public
+        if: github.event.repository.private == false
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release-output/signed/*.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-apps
+          path: release-output/signed/*.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
+      - name: Upload notarization diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notarization-diagnostics
+          path: release-output/signed/diagnostics/*.json
+          retention-days: 7
+          overwrite: true
+
+  publish:
+    name: Publish release
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [notes, sign]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Preserve pending releases instead of replacing them when pushes arrive
+    # quickly. Versions come from run_number, so ordering cannot collide.
+    concurrency:
+      group: macos-release-publish
+      queue: max
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-apps
+          path: release-output/signed
+      - name: Publish a complete release with the agent's bullet notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.notes.outputs.version }}
+        run: python3 Scripts/publish-release.py --asset-dir release-output/signed --version "$VERSION"

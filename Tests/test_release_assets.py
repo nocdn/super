@@ -1,0 +1,66 @@
+import hashlib
+import importlib.util
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+import zipfile
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "Scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+signing, publishing = load("sign-release"), load("publish-release")
+
+
+class ReleaseAssetTests(unittest.TestCase):
+    def test_signing_is_inside_out_and_includes_privileged_helper(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app = Path(temp) / "Super.app"
+            nested = app / "Contents/PlugIns/Finder.appex"
+            helper = app / "Contents/MacOS/SuperPrivilegedHelper"
+            executable = nested / "Contents/MacOS/Finder"
+            for binary in (helper, executable):
+                binary.parent.mkdir(parents=True, exist_ok=True)
+                binary.write_bytes(b"\xcf\xfa\xed\xfe" + b"fixture")
+            targets = signing.signing_targets(app)
+            self.assertLess(targets.index(executable), targets.index(nested))
+            self.assertLess(targets.index(helper), targets.index(app))
+            self.assertEqual(targets[-1], app)
+
+    def test_archives_reject_path_traversal_and_extra_apps(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "app.zip"
+            for name in ("../escape", "/tmp/escape", "Other.app/Contents/Info.plist"):
+                with zipfile.ZipFile(path, "w") as archive:
+                    archive.writestr(name, "fixture")
+                with self.assertRaises(ValueError):
+                    signing.validate_archive(path, "Super.app")
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("Super.app/Contents/Info.plist", "fixture")
+                archive.writestr("__MACOSX/._Super.app", "metadata")
+            signing.validate_archive(path, "Super.app")
+
+    def test_publication_requires_exact_assets_and_matching_digests(self):
+        with tempfile.TemporaryDirectory() as temp:
+            files = [Path(temp) / name for name in ("Super.zip", "Snap.zip")]
+            for path in files:
+                path.write_bytes(path.name.encode())
+            release = {"assets": [{"name": path.name, "size": path.stat().st_size, "digest": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest(), "state": "uploaded"} for path in files]}
+            publishing.verify_assets(release, files)
+            files[0].write_bytes(b"tampered")
+            with self.assertRaisesRegex(RuntimeError, "verification"):
+                publishing.verify_assets(release, files)
+            with self.assertRaisesRegex(RuntimeError, "exactly"):
+                publishing.verify_assets({"assets": release["assets"][:1]}, files)
+
+
+if __name__ == "__main__":
+    unittest.main()
