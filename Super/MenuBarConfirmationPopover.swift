@@ -29,11 +29,10 @@ final class MenuBarConfirmationPopover: NSObject, NSPopoverDelegate {
     }
 
     func popoverDidClose(_ notification: Notification) {
-        if popover === notification.object as? NSPopover {
-            dismissItem?.cancel()
-            dismissItem = nil
-            popover = nil
-        }
+        guard popover === notification.object as? NSPopover else { return }
+        dismissItem?.cancel()
+        dismissItem = nil
+        popover = nil
     }
 
     private func present(_ content: NSView, autoDismiss: Bool) {
@@ -45,9 +44,7 @@ final class MenuBarConfirmationPopover: NSObject, NSPopoverDelegate {
         dismissItem?.cancel()
         popover?.close()
 
-        // Chrome intentionally left native: the popover material is
-        // translucent and shows the desktop behind it, so forcing an
-        // appearance only made it render inconsistently dark.
+        // Keep AppKit's native material and theme.
         let container = NSView()
         container.addSubview(content)
         container.frame = content.frame
@@ -65,7 +62,7 @@ final class MenuBarConfirmationPopover: NSObject, NSPopoverDelegate {
             guard let self, let button, let popover, self.popover === popover else {
                 return
             }
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            MenuBarPopoverPresenter.show(popover, from: button)
             if autoDismiss {
                 self.scheduleDismiss()
             }

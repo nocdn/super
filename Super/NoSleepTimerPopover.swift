@@ -12,6 +12,7 @@ final class NoSleepTimerPopover: NSObject, NSPopoverDelegate {
 
     private var popover: NSPopover?
     private var previousApplication: NSRunningApplication?
+    private var outsideClickMonitor: Any?
     private let defaults = UserDefaults.standard
 
     private override init() {
@@ -29,9 +30,14 @@ final class NoSleepTimerPopover: NSObject, NSPopoverDelegate {
     func popoverDidClose(_ notification: Notification) {
         guard popover === notification.object as? NSPopover else { return }
         popover = nil
+        if let outsideClickMonitor {
+            NSEvent.removeMonitor(outsideClickMonitor)
+            self.outsideClickMonitor = nil
+        }
         // Hand focus back to whatever the user was in, unless they already
         // clicked into another app to dismiss the popover.
-        if NSApp.isActive, let previousApplication, !previousApplication.isTerminated {
+        if NSWorkspace.shared.frontmostApplication == NSRunningApplication.current,
+           let previousApplication, !previousApplication.isTerminated {
             NSApp.yieldActivation(to: previousApplication)
             previousApplication.activate()
         }
@@ -68,10 +74,6 @@ final class NoSleepTimerPopover: NSObject, NSPopoverDelegate {
 
         let frontmost = NSWorkspace.shared.frontmostApplication
         previousApplication = frontmost == NSRunningApplication.current ? nil : frontmost
-        // Super is a menu-bar accessory; activate it so the popover takes
-        // keyboard focus (typing, Return, Escape) and closes on outside clicks.
-        NSApp.activate(ignoringOtherApps: true)
-
         if button.isHighlighted {
             // The menu extra is open; click it closed so the popover is visible.
             button.performClick(nil)
@@ -86,8 +88,14 @@ final class NoSleepTimerPopover: NSObject, NSPopoverDelegate {
 
     private func present(_ popover: NSPopover, from button: NSStatusBarButton) {
         guard self.popover === popover else { return }
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        popover.contentViewController?.view.window?.makeKey()
+        MenuBarPopoverPresenter.show(popover, from: button)
+        // While Super stays inactive, clicks in other apps need an explicit
+        // monitor to dismiss the picker.
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.popover?.performClose(nil) }
+        }
         SuperLog.info("no sleep timer popover shown")
     }
 

@@ -396,18 +396,17 @@ final class AgentQuotaUsageController: NSObject, ObservableObject, NSPopoverDele
         popover.contentSize = NSSize(width: AgentQuotaUsageView.width, height: max(host.view.fittingSize.height, 1))
         self.popover = popover
 
-        // Super stays in the background so the app being worked in keeps
-        // focus. Clicking inside the popover still activates Super, and
-        // closing it hands focus back.
+        // The popover takes keyboard focus while the current app stays
+        // frontmost. Remember it in case Super is later activated explicitly.
         let frontmost = NSWorkspace.shared.frontmostApplication
         previousApplication = frontmost == NSRunningApplication.current ? nil : frontmost
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        MenuBarPopoverPresenter.show(popover, from: button)
         button.highlight(true)
         installDismissalHandlers()
     }
 
-    /// While Super is in the background the popover never sees outside
-    /// clicks or keys, so watch for them and hold Escape and R as hotkeys.
+    /// Close on outside clicks or app switches, and hold Escape and R as
+    /// hotkeys for the lifetime of the popover.
     private func installDismissalHandlers() {
         removeDismissalHandlers()
         outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
@@ -463,9 +462,10 @@ final class AgentQuotaUsageController: NSObject, ObservableObject, NSPopoverDele
         popover = nil
         statusItem?.button?.highlight(false)
         removeDismissalHandlers()
-        // A click inside the popover activates Super; hand focus back to
-        // whatever the user was in, unless they already moved to another app.
-        if NSApp.isActive, let previousApplication, !previousApplication.isTerminated {
+        // Hand focus back to whatever the user was in, unless they already
+        // moved to another app.
+        if NSWorkspace.shared.frontmostApplication == NSRunningApplication.current,
+           let previousApplication, !previousApplication.isTerminated {
             NSApp.yieldActivation(to: previousApplication)
             previousApplication.activate()
         }
@@ -763,8 +763,8 @@ private struct AgentQuotaWindowRow: View {
 
 // MARK: - Popover keys
 
-/// Escape and R (or ⌘R) as Carbon hotkeys while the popover is open, so they
-/// reach it without Super taking focus from the app being worked in.
+/// Escape and R (or ⌘R) as Carbon hotkeys while the popover is open, for both
+/// menu bar and keyboard opening.
 private final class AgentQuotaPopoverKeys {
     enum Key: UInt32 {
         case escape = 1
