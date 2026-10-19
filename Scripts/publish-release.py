@@ -10,7 +10,7 @@ import re
 import subprocess
 import tempfile
 
-from release_notes import EMPTY_TREE, format_notes, git, notes_between
+from release_notes import APPS, EMPTY_TREE, format_notes, git, notes_between
 
 
 def gh(*args):
@@ -63,6 +63,16 @@ def verify_assets(release, files):
             raise RuntimeError(f"Uploaded asset failed size/digest verification: {path.name}")
 
 
+def release_body(repo, version, notes):
+    download = f"https://github.com/{repo}/releases/download/v{version}"
+    links = " · ".join(f"[{app}]({download}/{app}-{version}-macOS-arm64.zip)" for app in APPS)
+    requirements = (
+        "Requires macOS 26 or later and Apple silicon. Unzip, then drag the app into Applications. "
+        "Both apps are signed with Developer ID and notarized by Apple."
+    )
+    return f"Download {links}\n\n{requirements}\n\n{format_notes(notes)}\n"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--asset-dir", required=True, type=Path)
@@ -72,7 +82,7 @@ def main():
         parser.error("Expected an automatically generated 0.0.N version")
     repo, head = os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"]
     tag = f"v{args.version}"
-    files = [args.asset_dir / f"{app}-{args.version}-macOS-arm64.zip" for app in ("Super", "Snap")]
+    files = [args.asset_dir / f"{app}-{args.version}-macOS-arm64.zip" for app in APPS]
     if any(not path.is_file() or path.stat().st_size == 0 for path in files):
         raise SystemExit("Both signed application ZIPs must be present before publishing")
     existing = release_for_tag(repo, tag)
@@ -92,10 +102,7 @@ def main():
     notes = notes_between(base, head)
     if not notes:
         raise RuntimeError("A release needs new committed bullet notes")
-    download = f"https://github.com/{repo}/releases/download/{tag}"
-    links = " · ".join(f"[{name}]({download}/{path.name})" for name, path in zip(("Super", "Snap"), files))
-    body = f"Download {links}\n\n" + format_notes(notes)
-    body += "\n\nRequires **macOS 26 or later and Apple silicon**. Unzip, then drag the app into Applications. Both apps are signed with Developer ID and notarized by Apple.\n"
+    body = release_body(repo, args.version, notes)
     with tempfile.TemporaryDirectory() as temp:
         note_file = Path(temp) / "release.md"
         note_file.write_text(body)

@@ -23,19 +23,21 @@ Every push containing changes needs a **new, committed** file named
 grouped under the app they affect, for example:
 
 ```md
-## Super
-
-- Keep the current app active when opening the quota popover.
-
 ## Snap
 
 - Fix cropped screenshots saved from the editor.
+
+## Super
+
+- Keep the current app active when opening the quota popover.
 ```
 
 Omit unaffected app sections from the note file. Include changes affecting both
-apps under both headings. Published release notes always have separate Super and
-Snap sections, with a short “No changes in this release” message for an unaffected
-app. The original unsectioned entries remain readable without rewriting history.
+apps under both headings, with Snap first. Published releases begin with
+`Download Snap · Super`, followed by the macOS requirements and installation
+instructions, then `### Changelog:` with `#### Snap` and `#### Super` sections.
+An unaffected app gets a short “No changes in this release” message. The original
+unsectioned entries remain readable without rewriting history.
 
 Existing entries are append-only. Uncommitted notes, editing an old entry, or
 reusing an entry from the previous push do not pass. Dependency-update PRs also

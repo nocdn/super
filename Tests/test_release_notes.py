@@ -103,18 +103,18 @@ class ReleaseNoteTests(unittest.TestCase):
         self.note(text="## Snap\n- Fix the editor crop handles.\n## Super\n- Improve the menu bar popover.\n")
         self.note("second", "## Snap\n- Improve the capture preview.\n")
         rendered = notes.format_notes(notes.notes_between(self.base, self.commit()))
-        self.assertEqual(rendered, "## Super\n\n- Improve the menu bar popover.\n\n## Snap\n\n- Fix the editor crop handles.\n- Improve the capture preview.")
+        self.assertEqual(rendered, "### Changelog:\n\n#### Snap\n\n- Fix the editor crop handles.\n- Improve the capture preview.\n\n#### Super\n\n- Improve the menu bar popover.")
 
     def test_unaffected_app_has_an_explicit_empty_release_section(self):
         self.note()
         rendered = notes.format_notes(notes.notes_between(self.base, self.commit()))
-        self.assertIn("## Snap\n\n_No changes in this release._", rendered)
+        self.assertIn("#### Snap\n\n_No changes in this release._", rendered)
 
     def test_archived_first_release_keeps_super_only_changes_out_of_snap(self):
         path = "ReleaseNotes/2026-10-19-first-release.md"
         legacy = (SCRIPTS.parent / path).read_text()
         rendered = notes.format_notes(notes.validate_note(path, legacy))
-        super_section, snap_section = rendered.split("## Snap")
+        snap_section, super_section = rendered.split("#### Super")
         self.assertIn("quota, No Sleep, and fan popovers", super_section)
         self.assertNotIn("popovers", snap_section)
         self.assertIn("Download Super and Snap", snap_section)

@@ -11,7 +11,7 @@ import sys
 
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 NOTE_NAME = re.compile(r"ReleaseNotes/\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*\.md\Z")
-APPS = ("Super", "Snap")
+APPS = ("Snap", "Super")
 # These three immutable entries predate app sections. Scope their original
 # bullets explicitly so rebuilding historical release notes stays accurate.
 LEGACY_NOTE_APPS = {
@@ -61,8 +61,8 @@ def format_notes(notes):
     for app in APPS:
         bullets = [line for name, line in notes if name == app]
         content = "\n".join(bullets) if bullets else "_No changes in this release._"
-        sections.append(f"## {app}\n\n{content}")
-    return "\n\n".join(sections)
+        sections.append(f"#### {app}\n\n{content}")
+    return "### Changelog:\n\n" + "\n\n".join(sections)
 
 
 def notes_between(base, head):
