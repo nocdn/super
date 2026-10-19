@@ -300,9 +300,27 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
                 report("Maximum confirmed: \(status.logDescription)")
             }
 
+            func applyLower() throws -> SMCFanStatus {
+                needsCleanup = true
+                try shared.invoke(installIfNeeded: false, onSuccess: {
+                    shared.updateFanProfile(.lower)
+                }) { helper, reply in
+                    helper.applyLowerFans(withReply: reply)
+                }
+                let status = try hardware.status()
+                guard status.isAtSafeTarget(.lower) else {
+                    throw MaxFanSpeedError.stateMismatch(expected: "lower profile RPM", actual: status.logDescription)
+                }
+                return status
+            }
+
+            report("Automatic-to-lower switch confirmed: \(try applyLower().logDescription)")
             try apply()
             Thread.sleep(forTimeInterval: 2)
             report("Held maximum: \(try hardware.status().logDescription)")
+            report("Maximum-to-lower switch confirmed: \(try applyLower().logDescription)")
+            try apply()
+            report("Lower-to-maximum switch confirmed")
             guard shared.tryRestoreFansWithoutInstall(), try hardware.isAutomatic() else {
                 throw SuperPrivilegedXPCError.make("Automatic control was not confirmed after the off request.")
             }
@@ -321,7 +339,7 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
                     shared.updateFanProfile(nil)
                     needsCleanup = false
                     report("Watchdog restored automatic control after \(String(format: "%.1f", ProcessInfo.processInfo.systemUptime - started))s: \(try hardware.status().logDescription)")
-                    report("PASS: measured maximum, explicit off, and lost-heartbeat recovery")
+                    report("PASS: measured maximum, both profile switches, explicit off, and lost-heartbeat recovery")
                     return 0
                 }
                 Thread.sleep(forTimeInterval: 0.5)

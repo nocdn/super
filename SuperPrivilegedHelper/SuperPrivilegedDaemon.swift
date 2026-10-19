@@ -196,6 +196,7 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
             do {
                 self.stateLock.lock()
                 let sleeping = self.isSleeping
+                let previousProfile = self.fanProfile
                 self.stateLock.unlock()
                 guard !sleeping else {
                     throw MaxFanSpeedError.busy
@@ -217,8 +218,14 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
                     let hardware = try SMCFanHardware()
                     switch profile {
                     case .lower:
-                        try hardware.applySafeLowerSpeed {
-                            self.fanApplicationMayContinue(profile: .lower)
+                        if previousProfile == .maximum {
+                            try hardware.switchFromMaximumToLowerSpeed {
+                                self.fanApplicationMayContinue(profile: .lower)
+                            }
+                        } else {
+                            try hardware.applySafeLowerSpeed {
+                                self.fanApplicationMayContinue(profile: .lower)
+                            }
                         }
                     case .maximum:
                         try hardware.applySafeMaximum {

@@ -187,6 +187,39 @@ public struct SMCFanHardware: Sendable {
         try applySafeTarget(.lower, shouldContinue: shouldContinue)
     }
 
+    /// Release Super's maximum target before checking fresh automatic demand.
+    /// Allow automatic targets to replace the old maximum before sampling demand.
+    /// Physical RPM can still be coasting down; it is not a new cooling request.
+    public func switchFromMaximumToLowerSpeed(
+        shouldContinue: @escaping @Sendable () -> Bool = { true }
+    ) throws {
+        try restoreAutomatic()
+        let deadline = now() + Self.targetConfirmationTimeout
+        while true {
+            guard shouldContinue() else {
+                throw MaxFanSpeedError.stateMismatch(
+                    expected: "continued safe lower fan speed",
+                    actual: "safety check rejected the profile switch"
+                )
+            }
+            let automatic = try status()
+            guard automatic.isAutomatic else {
+                throw MaxFanSpeedError.stateMismatch(
+                    expected: "automatic control before lower-speed preflight",
+                    actual: automatic.logDescription
+                )
+            }
+            // A still-maximum target may be cached from the manual override,
+            // or macOS may genuinely need maximum cooling. Give it a bounded
+            // propagation window, then retain that demand rather than fail.
+            if automatic.fans.allSatisfy({ $0.targetRPM < $0.maxRPM - 5 }) || now() >= deadline {
+                try applySafeLowerSpeed(shouldContinue: shouldContinue)
+                return
+            }
+            pause(0.1)
+        }
+    }
+
     private func applySafeTarget(
         _ profile: SMCFanProfile,
         shouldContinue: @escaping @Sendable () -> Bool = { true }
@@ -205,7 +238,7 @@ public struct SMCFanHardware: Sendable {
         }
         let modeKeys = try before.fans.map { try modeKey(for: $0.index) }
         let requestedTargets = try before.fans.map { fan -> Float in
-            let requested = fan.targetRPM(for: profile)
+            let floor = fan.targetRPM(for: profile)
             if profile == .lower {
                 guard shouldContinue() else {
                     throw MaxFanSpeedError.stateMismatch(
@@ -213,17 +246,19 @@ public struct SMCFanHardware: Sendable {
                         actual: "thermal safety check rejected lower fan speed"
                     )
                 }
-                guard fan.actualRPM <= requested + 5,
-                      fan.targetRPM <= requested + 5,
-                      fan.actualRPM <= fan.maxRPM,
+                guard fan.actualRPM <= fan.maxRPM,
                       fan.targetRPM <= fan.maxRPM else {
                     throw MaxFanSpeedError.stateMismatch(
-                        expected: "automatic fan demand at or below lower-speed floor",
+                        expected: "fan readings within firmware limits",
                         actual: before.logDescription
                     )
                 }
+                // Lower is a floor, never a cap on existing cooling demand.
+                // Actual RPM can lag a target reduction, especially after max
+                // mode; preserve the requested target, not that transient RPM.
+                return max(floor, fan.targetRPM)
             }
-            return requested
+            return floor
         }
 
         do {

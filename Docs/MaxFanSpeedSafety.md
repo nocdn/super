@@ -40,11 +40,14 @@ The installed signed app also provides explicit diagnostic commands, handled bef
 /Applications/Super.app/Contents/MacOS/Super --fan-auto
 
 # Quit Super first. Uses an already-installed matching helper; no installation prompt.
-# Exercises maximum, explicit automatic restore, then recovery after heartbeat loss.
+# Exercises maximum, both profile switches, automatic restore, and heartbeat loss.
+# Lower-speed switching requires nominal thermal state and fresh safe automatic demand.
 /Applications/Super.app/Contents/MacOS/Super --fan-safety-check
 ```
 
 The hardware check requires an initial automatic state, verifies actual RPM, and attempts automatic restoration on failure. Its heartbeat-loss phase stops the diagnostic client's timer without sending an off request. This verifies the running daemon's watchdog without intentionally crashing a user app. Quit Super and other fan controllers before running either command that changes fan state. Reopen Super after the command finishes.
+
+Lower mode sets each fan to the greater of its 40%-of-range floor and the existing cooling target. Higher automatic demand is retained instead of rejected, and transient actual RPM while a fan coasts down is not mistaken for a new cooling request. Switching from maximum first restores automatic control and gives unchanged maximum targets up to two seconds to update before sampling demand. A genuine maximum cooling request is retained rather than triggering a timeout. Firmware limits, measured target verification, thermal-pressure recovery, and sleep cancellation remain enforced. The app immediately displays the newly selected mode throughout this background handoff; additional shortcuts replace the pending selection without overlapping hardware operations.
 
 Live results on the connected M2 Pro, using the installed signed app and matching root helper:
 
@@ -62,7 +65,9 @@ Live results on the connected M2 Pro, using the installed signed app and matchin
 
 The live diagnostic ended with `PASS: measured maximum, explicit off, and lost-heartbeat recovery`. Observations of fan spin-down continued after the diagnostic completed, to check that automatic mode stayed restored after pending commands settled.
 
-Limits of verification: the menu-bar-only UI was unavailable to the native automation tool, so the live check exercised the same installed privileged helper through Super's diagnostic entry point rather than clicking the SwiftUI toggle. A physical sleep/wake cycle was not forced during the review; its control flow was inspected and its lease transitions are covered by tests. The user's M5 still needs the on-device diagnostic before it can be called locally verified. These limits are separate from the successful M2 hardware results.
+Limits of verification: the menu-bar-only UI was unavailable to the native automation tool, so the live check exercised the same installed privileged helper through Super's diagnostic entry point rather than clicking the SwiftUI toggle. A physical sleep/wake cycle was not forced during the review; its control flow was inspected and its lease transitions are covered by tests. The M5 was not available for this September review; its later on-device check is recorded below.
+
+On 19 October 2026, the installed signed app and helper passed the expanded diagnostic on the M5 Pro (`Mac17,9`). Both maximum targets were 7,826 RPM. Switching to lower mode reached the 4,520 RPM targets, with actual readings of 4,430 and 4,529 RPM; switching back confirmed measured maximum speed again. Explicit off succeeded and stopped heartbeats restored automatic control after 15.1 seconds. A subsequent read confirmed both fans remained automatic. All 17 fake-hardware tests also passed, including both switch directions, cooling-demand timeout, and cancellation during the handoff. Native automation did not trigger the global shortcuts, so the physical check used the diagnostic path; immediate icon and popover behavior still needs an interactive shortcut check.
 
 Sources, checked 15 September 2026:
 

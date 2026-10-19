@@ -8,6 +8,10 @@ private enum MaxFanSpeedSafetyTests {
         malformedSMCValuesAreRejected()
         try maximumUsesEachFansLimitAndMeasuredRPM()
         try lowerSpeedUsesEachFansSafeRange()
+        try maximumAndLowerSpeedSwitchInBothDirections()
+        try lowerSpeedRetainsHigherAutomaticDemand()
+        try lowerSpeedSwitchRetainsAutomaticDemand()
+        try lowerSpeedSwitchHonorsSafetyCancellation()
         lowerSpeedRejectsThermalPressureAndStoppedFans()
         invalidPreflightDoesNotWriteToAnyFan()
         try partialFailureRestoresBothFans()
@@ -18,7 +22,7 @@ private enum MaxFanSpeedSafetyTests {
         failedRollbackIsReported()
         writesRequirePrivilege()
         leasesExpireIndependentlyAndCannotRearmAfterRelease()
-        print("14 fan safety tests passed (fake hardware only)")
+        print("18 fan safety tests passed (fake hardware only)")
     }
 
     private static func firmwareFailuresCannotBecomeSuccessfulReads() {
@@ -101,9 +105,9 @@ private enum MaxFanSpeedSafetyTests {
         alreadyHot.setFloat("F0Tg", 4400)
         alreadyHot.setFloat("F1Ac", 4700)
         alreadyHot.setFloat("F1Tg", 4600)
-        expectFailure { try alreadyHot.hardware().applySafeLowerSpeed() }
-        expect(alreadyHot.writes.isEmpty,
-               "lower mode must refuse before writing when automatic cooling demand is higher")
+        try alreadyHot.hardware().applySafeLowerSpeed()
+        expect(alreadyHot.readFloat("F0Tg") == 4400 && alreadyHot.readFloat("F1Tg") == 4600,
+               "lower mode must retain each fan's higher automatic cooling target")
 
         let thermalChange = TestFanSMC()
         thermalChange.onPause = { smc in
@@ -137,6 +141,108 @@ private enum MaxFanSpeedSafetyTests {
         expectFailure { try stopped.hardware().applySafeLowerSpeed() }
         expect((try? stopped.hardware().isAutomatic()) == true,
                "a stopped lower-speed fan must be released to automatic control")
+    }
+
+    private static func maximumAndLowerSpeedSwitchInBothDirections() throws {
+        for suffix in ["Md", "md"] {
+            let smc = TestFanSMC(modeSuffix: suffix)
+            let hardware = smc.hardware()
+            try hardware.applySafeMaximum()
+            let switchStarted = smc.uptime
+            let writesBeforeSwitch = smc.writes.count
+            smc.onPause = { smc in
+                // Automatic cooling takes time to replace the old maximum
+                // target and coast down. Never lower a still-manual target.
+                for index in 0..<2 where smc.readUInt8("F\(index)\(suffix)") == 0 {
+                    if smc.uptime - switchStarted >= 1.2 {
+                        smc.setFloat("F\(index)Ac", 0)
+                        smc.setFloat("F\(index)Tg", 0)
+                    }
+                }
+            }
+            try hardware.switchFromMaximumToLowerSpeed()
+            expect(smc.uptime - switchStarted >= 1.2,
+                   "the switch must wait for automatic demand and actual RPM to settle")
+            let switchWrites = Array(smc.writes.dropFirst(writesBeforeSwitch))
+            expect(switchWrites.prefix(2).map(\.key) == ["F0\(suffix)", "F1\(suffix)"]
+                   && switchWrites.prefix(2).allSatisfy { $0.bytes == [0] },
+                   "both fans must be released before applying the new lower profile")
+            let status = try hardware.status()
+            for fan in status.fans {
+                expect(abs(fan.targetRPM - fan.targetRPM(for: .lower)) < 1,
+                       "switching must command the lower floor rather than retain maximum RPM")
+            }
+            expect(status.isAtSafeTarget(.lower), "lower speed must physically be reached")
+            try hardware.applySafeMaximum()
+            try expect(try hardware.status().isAtSafeMaximum,
+                       "switching back to maximum must work directly from lower mode")
+        }
+    }
+
+    private static func lowerSpeedRetainsHigherAutomaticDemand() throws {
+        let smc = TestFanSMC(modeSuffix: "md")
+        // Exact readings from the reported failure on the M5 Pro. A nominal
+        // thermal state can still have automatic demand above the lower floor.
+        smc.setByte("F0md", 0)
+        smc.setByte("F1md", 0)
+        smc.setFloat("F0Ac", 4555)
+        smc.setFloat("F0Tg", 4545)
+        smc.setFloat("F1Ac", 4905)
+        smc.setFloat("F1Tg", 4908)
+        let hardware = smc.hardware()
+        try hardware.applySafeLowerSpeed()
+        expect(smc.readFloat("F0Tg") == 4545 && smc.readFloat("F1Tg") == 4908,
+               "enabling lower mode must preserve the higher per-fan cooling demand")
+        try expect(try hardware.status().isAtSafeTarget(.lower),
+                   "the reported readings must enable lower mode without a mismatch error")
+
+        let invalid = TestFanSMC()
+        invalid.setFloat("F0Tg", 6000)
+        expectFailure { try invalid.hardware().applySafeLowerSpeed() }
+        expect(invalid.writes.isEmpty, "out-of-range targets must still be rejected before writing")
+    }
+
+    private static func lowerSpeedSwitchRetainsAutomaticDemand() throws {
+        for demandFraction: Float in [0, 0.7, 1] {
+            let smc = TestFanSMC()
+            let hardware = smc.hardware()
+            try hardware.applySafeMaximum()
+            let writesBeforeSwitch = smc.writes.count
+            let switchStarted = smc.uptime
+            smc.onPause = { smc in
+                for index in 0..<2 where smc.readUInt8("F\(index)Md") == 0 {
+                    let maximum = smc.readFloat("F\(index)Mx")!
+                    smc.setFloat("F\(index)Ac", demandFraction == 1 ? 0 : maximum)
+                    smc.setFloat("F\(index)Tg", maximum * demandFraction)
+                }
+            }
+            try hardware.switchFromMaximumToLowerSpeed()
+            let status = try hardware.status()
+            expect(status.isAtSafeTarget(.lower), "a valid mode switch must not fail on higher demand or coasting RPM")
+            for fan in status.fans {
+                let expected = max(fan.targetRPM(for: .lower), fan.maxRPM * demandFraction)
+                expect(abs(fan.targetRPM - expected) < 1,
+                       "keep genuine cooling demand, but do not pin lower mode to transient maximum RPM")
+            }
+            expect(smc.writes.dropFirst(writesBeforeSwitch).contains { $0.bytes == [1] },
+                   "the selected lower profile must actually be applied")
+            expect(smc.uptime - switchStarted < SMCFanHardware.spinUpTimeout,
+                   "a maximum cooling request must not cause the old 15-second timeout")
+        }
+    }
+
+    private static func lowerSpeedSwitchHonorsSafetyCancellation() throws {
+        let smc = TestFanSMC()
+        let hardware = smc.hardware()
+        try hardware.applySafeMaximum()
+        let writesBeforeSwitch = smc.writes.count
+        smc.onPause = { smc in smc.lowerModeMayContinue = false }
+        expectFailure {
+            try hardware.switchFromMaximumToLowerSpeed { smc.lowerModeMayContinue }
+        }
+        try expect(try hardware.isAutomatic(), "cancelling a switch must retain automatic cooling")
+        expect(!smc.writes.dropFirst(writesBeforeSwitch).contains { $0.bytes == [1] },
+               "thermal or sleep cancellation must prevent the new manual mode")
     }
 
     private static func invalidPreflightDoesNotWriteToAnyFan() {

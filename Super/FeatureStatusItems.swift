@@ -17,6 +17,7 @@ final class FeatureStatusItems {
 
     private var extraBrightnessStatusItem: NSStatusItem?
     private var maxFanStatusItem: NSStatusItem?
+    private var fanStatusIcon: FanStatusIconView?
     private var noSleepStatusItem: NSStatusItem?
     private var cancellables: Set<AnyCancellable> = []
     private var started = false
@@ -28,22 +29,22 @@ final class FeatureStatusItems {
         started = true
 
         let state = SuperAppState.shared
+        // App state publishes on the main actor. Update AppKit in the same turn
+        // so shortcut feedback does not wait for another dispatch-queue hop.
         state.$brightScreenEnabled
             .removeDuplicates()
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] enabled in
                 self?.setExtraBrightnessItemVisible(enabled)
             }
             .store(in: &cancellables)
         state.$fanSpeedProfile
-            .receive(on: DispatchQueue.main)
+            .removeDuplicates()
             .sink { [weak self] profile in
                 self?.setMaxFanItemVisible(profile != nil, lowerSpeed: profile == .lower)
             }
             .store(in: &cancellables)
         state.$noSleepLidCloseEnabled
             .removeDuplicates()
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] enabled in
                 self?.setNoSleepItemVisible(enabled)
             }
@@ -61,6 +62,8 @@ final class FeatureStatusItems {
             self.extraBrightnessStatusItem = nil
         }
         if let maxFanStatusItem {
+            fanStatusIcon?.removeFromSuperview()
+            fanStatusIcon = nil
             NSStatusBar.system.removeStatusItem(maxFanStatusItem)
             self.maxFanStatusItem = nil
         }
@@ -97,18 +100,30 @@ final class FeatureStatusItems {
             if let button = maxFanStatusItem?.button {
                 button.toolTip = toolTip
                 button.setAccessibilityLabel(toolTip)
+                fanStatusIcon?.setLowerSpeed(lowerSpeed)
                 return
             }
             maxFanStatusItem = makeStatusItem(
-                symbolName: "fan",
-                pointSize: 13,
+                image: nil,
                 toolTip: toolTip,
                 action: #selector(maxFanItemClicked(_:))
             )
-            if maxFanStatusItem != nil {
+            if let button = maxFanStatusItem?.button {
+                let icon = FanStatusIconView(lowerSpeed: lowerSpeed)
+                icon.translatesAutoresizingMaskIntoConstraints = false
+                button.addSubview(icon)
+                NSLayoutConstraint.activate([
+                    icon.widthAnchor.constraint(equalToConstant: FanStatusIconView.iconSize.width),
+                    icon.heightAnchor.constraint(equalToConstant: FanStatusIconView.iconSize.height),
+                    icon.centerXAnchor.constraint(equalTo: button.centerXAnchor),
+                    icon.centerYAnchor.constraint(equalTo: button.centerYAnchor),
+                ])
+                fanStatusIcon = icon
                 SuperLog.info("max fan status item shown")
             }
         } else if let maxFanStatusItem {
+            fanStatusIcon?.removeFromSuperview()
+            fanStatusIcon = nil
             NSStatusBar.system.removeStatusItem(maxFanStatusItem)
             self.maxFanStatusItem = nil
             SuperLog.info("max fan status item removed")
@@ -184,12 +199,6 @@ final class FeatureStatusItems {
 
     @objc private func noSleepItemClicked(_ sender: Any?) {
         SuperLog.info("no-sleep status item clicked; disabling no sleep on lid close")
-        // Hide after a short beat so the removal feels like the fan item's
-        // natural round trip instead of vanishing in the click frame. The
-        // Combine sink no-ops if the real state flip lands first.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-            self?.setNoSleepItemVisible(false)
-        }
         SuperAppState.shared.setNoSleepLidCloseEnabled(false)
     }
 }

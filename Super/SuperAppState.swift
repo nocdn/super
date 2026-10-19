@@ -17,7 +17,7 @@ final class SuperAppState: ObservableObject {
     @Published private(set) var stableMouseEnabled: Bool
     @Published private(set) var windowManagementEnabled: Bool
     @Published private(set) var brightScreenEnabled: Bool
-    /// Reflects the live kernel flag after launch has restored normal lid-close sleep.
+    /// Reflects the kernel flag, or the requested state while a change is in flight.
     @Published private(set) var noSleepLidCloseEnabled: Bool {
         didSet {
             if !noSleepLidCloseEnabled {
@@ -67,6 +67,7 @@ final class SuperAppState: ObservableObject {
     private var permissionRefreshTimer: Timer?
     private var noSleepLidCloseRefreshTimer: Timer?
     private var noSleepLidCloseRefreshInFlight = false
+    private var noSleepLidCloseStateRevision = UUID()
     private var noSleepLidCloseDeadlineTimer: Timer?
     private var fanSpeedTask: Task<Void, Never>?
     private var settingsCancellables = Set<AnyCancellable>()
@@ -510,23 +511,15 @@ final class SuperAppState: ObservableObject {
     }
 
     private func setFanSpeedProfile(_ profile: SMCFanProfile?) {
-        guard !maxFanSpeedIsBusy else {
-            SuperLog.info("fan speed toggle ignored because a change is already in progress")
-            return
-        }
         let currentProfile = fanSpeedProfile
-        if currentProfile == .maximum, profile == .lower {
-            // Never reinterpret an existing maximum target as "lower". Return
-            // control to macOS first; a later lower request gets a fresh preflight.
-            setFanSpeedProfile(nil)
-            return
-        }
         guard currentProfile != profile else {
             return
         }
 
         SuperLog.info("fan speed profile requested; profile=\(profile.map { String($0.rawValue) } ?? "automatic")")
-        maxFanSpeedIsBusy = true
+        // Publish the requested state before waiting for helper approval or RPM
+        // verification, so the menu checkmark and temporary icon react together.
+        fanSpeedProfile = profile
 
         // Show feedback immediately; the privileged round trip (and the fan
         // ramp that follows it) takes seconds the user should not wait on.
@@ -537,34 +530,50 @@ final class SuperAppState: ObservableObject {
             isEnabled: profile != nil
         )
 
-        fanSpeedTask = Task.detached(priority: .userInitiated) { [weak self] in
+        // Shortcuts can replace the desired mode while hardware is still
+        // ramping. Keep one worker and let it apply the latest selection next.
+        guard !maxFanSpeedIsBusy else {
+            SuperLog.info("fan speed change queued behind the current hardware operation")
+            return
+        }
+        maxFanSpeedIsBusy = true
+        let controller = maxFanSpeedController
+        fanSpeedTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            var failure: Error?
-            do {
-                switch profile {
-                case .lower:
-                    try self.maxFanSpeedController.applySafeLowerSpeed()
-                case .maximum:
-                    try self.maxFanSpeedController.applySafeMaximum()
-                case nil:
-                    try self.maxFanSpeedController.restoreAutomatic()
-                }
-                SuperLog.info("fan speed privileged change succeeded; profile=\(profile.map { String($0.rawValue) } ?? "automatic")")
-            } catch {
-                failure = error
-                SuperLog.error("max fan speed privileged change failed", error: error)
-            }
+            while true {
+                let applyingProfile = self.fanSpeedProfile
+                let failure: Error? = await Task.detached(priority: .userInitiated) {
+                    do {
+                        switch applyingProfile {
+                        case .lower:
+                            try controller.applySafeLowerSpeed()
+                        case .maximum:
+                            try controller.applySafeMaximum()
+                        case nil:
+                            try controller.restoreAutomatic()
+                        }
+                        SuperLog.info("fan speed privileged change succeeded; profile=\(applyingProfile.map { String($0.rawValue) } ?? "automatic")")
+                        return nil
+                    } catch {
+                        SuperLog.error("fan speed privileged change failed", error: error)
+                        return error
+                    }
+                }.value
 
-            await MainActor.run {
+                // A completion belongs to the command that started it, not to
+                // a newer shortcut selection (or a safety invalidation).
+                if self.fanSpeedProfile != applyingProfile {
+                    continue
+                }
                 // Off ends the requested hold even if recovery needs more retries.
-                if failure == nil || profile == nil {
-                    self.fanSpeedProfile = profile
-                    self.maxFanSpeedReminderController.setMaxFanSpeedEnabled(profile != nil)
-                } else {
+                if failure != nil, applyingProfile != nil {
                     // Failed manual-mode changes roll back to automatic in the helper.
                     self.fanSpeedProfile = nil
-                    self.maxFanSpeedReminderController.setMaxFanSpeedEnabled(false)
                 }
+                self.maxFanSpeedReminderController.setMaxFanSpeedEnabled(self.fanSpeedProfile != nil)
+                self.maxFanSpeedIsBusy = false
+                self.fanSpeedTask = nil
+                self.refreshPrivilegedHelperStatus()
                 if let failure {
                     // The popover already claimed success; don't leave it up beside the error alert.
                     MenuBarConfirmationPopover.shared.dismiss()
@@ -573,9 +582,7 @@ final class SuperAppState: ObservableObject {
                     NSApp.activate(ignoringOtherApps: true)
                     self.presentMaxFanSpeedError(failure)
                 }
-                self.maxFanSpeedIsBusy = false
-                self.fanSpeedTask = nil
-                self.refreshPrivilegedHelperStatus()
+                return
             }
         }
     }
@@ -690,11 +697,21 @@ final class SuperAppState: ObservableObject {
     ) {
         guard !noSleepLidCloseIsBusy else {
             SuperLog.info("no sleep lid close toggle ignored because a change is already in progress")
-            refreshNoSleepLidCloseFromSystem(reason: "busy toggle ignored")
             return
         }
 
+        let previousEnabled = noSleepLidCloseEnabled
+        let previousDeadline = noSleepLidCloseDeadline
         noSleepLidCloseIsBusy = true
+        noSleepLidCloseStateRevision = UUID()
+        noSleepLidCloseEnabled = isEnabled
+        if previousEnabled != isEnabled || confirmWhenUnchanged {
+            MenuBarConfirmationPopover.shared.show(
+                feature: "No sleep on lid close",
+                isEnabled: isEnabled,
+                detail: isEnabled ? confirmationDetail : nil
+            )
+        }
         let controller = noSleepLidCloseController
         Task.detached(priority: .userInitiated) { [weak self] in
             // pmset reads take ~100ms; keep them off the main thread so the
@@ -712,16 +729,8 @@ final class SuperAppState: ObservableObject {
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     SuperLog.info("no sleep lid close already at requested state; isEnabled=\(isEnabled)")
-                    self.noSleepLidCloseEnabled = isEnabled
                     self.noSleepLidCloseReminderController.setNoSleepEnabled(isEnabled)
                     self.noSleepLidCloseIsBusy = false
-                    if confirmWhenUnchanged {
-                        MenuBarConfirmationPopover.shared.show(
-                            feature: "No sleep on lid close",
-                            isEnabled: isEnabled,
-                            detail: confirmationDetail
-                        )
-                    }
                 }
                 return
             }
@@ -733,6 +742,10 @@ final class SuperAppState: ObservableObject {
             } catch {
                 failure = error
             }
+            // A failed reply can follow an applied write (e.g. an interrupted
+            // connection). Re-read off the main thread before rolling back UI.
+            let state = failure == nil ? isEnabled
+                : ((try? controller.sleepDisabledState()) ?? currentlyEnabled ?? previousEnabled)
 
             await MainActor.run { [weak self] in
                 guard let self else { return }
@@ -745,26 +758,26 @@ final class SuperAppState: ObservableObject {
                 } else {
                     SuperLog.info("no sleep lid close privileged change succeeded; requested=\(isEnabled)")
                 }
-                // Off represents intent, not a promise that pmset has
-                // acknowledged the transition; the periodic refresh timer
-                // re-syncs with the kernel flag.
-                let state = (failure == nil) ? isEnabled : !isEnabled
-                if failure == nil || !isEnabled {
-                    self.noSleepLidCloseEnabledBySuper = isEnabled
+                if !state {
+                    self.noSleepLidCloseEnabledBySuper = false
+                } else if failure == nil || (isEnabled && currentlyEnabled != true) {
+                    self.noSleepLidCloseEnabledBySuper = true
                 }
-                self.noSleepLidCloseEnabled = state
+                if self.noSleepLidCloseEnabled != state {
+                    self.noSleepLidCloseEnabled = state
+                }
+                if failure != nil, !isEnabled, state,
+                   let previousDeadline, previousDeadline > Date() {
+                    // An unsuccessful off request must not discard a live timer.
+                    self.noSleepLidCloseDeadline = previousDeadline
+                }
                 self.noSleepLidCloseReminderController.setNoSleepEnabled(state)
                 if let failure {
+                    MenuBarConfirmationPopover.shared.dismiss()
                     // runModal alerts from a background menu-bar app stay
                     // hidden behind other windows unless activated first.
                     NSApp.activate(ignoringOtherApps: true)
                     self.presentNoSleepLidCloseError(failure)
-                } else {
-                    MenuBarConfirmationPopover.shared.show(
-                        feature: "No sleep on lid close",
-                        isEnabled: isEnabled,
-                        detail: isEnabled ? confirmationDetail : nil
-                    )
                 }
                 self.noSleepLidCloseIsBusy = false
                 self.refreshPrivilegedHelperStatus()
@@ -1179,7 +1192,7 @@ final class SuperAppState: ObservableObject {
 
     /// Background variant of `refreshNoSleepLidCloseFromSystem` for the periodic
     /// timer. The blocking `pmset` read runs on a utility task; the synchronous
-    /// variant stays for rare user-initiated paths (toggle-busy, snooze) that need
+    /// variant stays for rare user-initiated paths (snooze) that need
     /// the fresh value before deciding.
     private func refreshNoSleepLidCloseFromSystemInBackground(reason: String) {
         if noSleepLidCloseLaunchRestorePending {
@@ -1191,6 +1204,7 @@ final class SuperAppState: ObservableObject {
         }
 
         noSleepLidCloseRefreshInFlight = true
+        let revision = noSleepLidCloseStateRevision
         let controller = noSleepLidCloseController
         Task.detached(priority: .utility) { [weak self] in
             let actual: Bool?
@@ -1206,6 +1220,10 @@ final class SuperAppState: ObservableObject {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.noSleepLidCloseRefreshInFlight = false
+                // A read started before a shortcut must never undo its immediate
+                // feedback, even if the helper finishes before this callback.
+                guard !self.noSleepLidCloseIsBusy,
+                      self.noSleepLidCloseStateRevision == revision else { return }
                 if let refreshError {
                     SuperLog.error("could not refresh no sleep lid close state; reason=\(reason)", error: refreshError)
                     return

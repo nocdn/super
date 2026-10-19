@@ -211,7 +211,6 @@ private struct SuperMenuBarContent: View {
                 set: { appState.setMaxFanSpeedEnabled($0) }
             )
         )
-        .disabled(appState.maxFanSpeedIsBusy)
         .help({
             if let shortcut = settings.maxFanSpeedShortcut {
                 return "Runs all fans at the SMC firmware maximum. Restores automatic control when off. Shortcut: \(shortcut.displayString)."
