@@ -57,7 +57,8 @@ Apple secrets and do not install or launch the apps.
 
 Signing runs separately using the `release` environment. It re-signs nested
 executables, the privileged helper, Finder extensions, and enclosing apps from
-the inside out, preserving their identifiers and entitlements. It submits each
+the inside out, preserving their identifiers and app permissions while removing
+debugger entitlements. It verifies that debugger access is absent, then submits each
 app to Apple's notarization service, requires acceptance, staples the ticket,
 checks the signatures and Gatekeeper, then creates the final ZIPs. A disposable
 keychain and decoded credential files are removed afterward.

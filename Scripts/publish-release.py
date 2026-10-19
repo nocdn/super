@@ -86,7 +86,7 @@ def main():
     download = f"https://github.com/{repo}/releases/download/{tag}"
     links = " · ".join(f"[{name}]({download}/{path.name})" for name, path in zip(("Super", "Snap"), files))
     body = f"Download {links}\n\n" + "\n".join(notes)
-    body += "\n\nRequires **macOS 26 or later and Apple silicon**. Unzip, then drag the app into Applications. Both apps are signed and notarized by Apple.\n"
+    body += "\n\nRequires **macOS 26 or later and Apple silicon**. Unzip, then drag the app into Applications. Both apps are signed with Developer ID and notarized by Apple.\n"
     with tempfile.TemporaryDirectory() as temp:
         note_file = Path(temp) / "release.md"
         note_file.write_text(body)

@@ -1,0 +1,1 @@
+- Remove debugger access from distribution builds so Apple can notarize both apps.

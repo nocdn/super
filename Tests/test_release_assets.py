@@ -21,6 +21,19 @@ signing, publishing = load("sign-release"), load("publish-release")
 
 
 class ReleaseAssetTests(unittest.TestCase):
+    def test_distribution_removes_debugger_access_and_preserves_app_permissions(self):
+        original = {
+            "com.apple.security.get-task-allow": True,
+            "get-task-allow": True,
+            "com.apple.security.device.audio-input": True,
+            "com.apple.security.app-sandbox": True,
+        }
+        self.assertEqual(signing.distribution_entitlements(original), {
+            "com.apple.security.device.audio-input": True,
+            "com.apple.security.app-sandbox": True,
+        })
+        self.assertTrue(original["com.apple.security.get-task-allow"])
+
     def test_signing_is_inside_out_and_includes_privileged_helper(self):
         with tempfile.TemporaryDirectory() as temp:
             app = Path(temp) / "Super.app"

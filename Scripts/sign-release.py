@@ -6,6 +6,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import secrets
 import shlex
@@ -19,6 +20,7 @@ MACHO_MAGIC = {
     b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe",
     b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca",
 }
+DEBUG_ENTITLEMENTS = {"com.apple.security.get-task-allow", "get-task-allow"}
 
 
 def run(args, *, sensitive=False):
@@ -48,13 +50,32 @@ def signing_targets(app):
     ) + [app]
 
 
+def read_entitlements(target):
+    data = run(["codesign", "--display", "--entitlements", "-", "--xml", target])
+    return plistlib.loads(data.encode()) if data.strip() else {}
+
+
+def distribution_entitlements(entitlements):
+    # Xcode can inject debugger access even into ad-hoc Release builds.
+    return {key: value for key, value in entitlements.items() if key not in DEBUG_ENTITLEMENTS}
+
+
 def sign_app(app, identity, keychain):
-    for target in signing_targets(app):
-        run([
-            "codesign", "--force", "--options", "runtime", "--timestamp",
-            "--sign", identity, "--keychain", keychain,
-            "--preserve-metadata=identifier,entitlements", target,
-        ])
+    with tempfile.TemporaryDirectory(prefix="release-entitlements-") as temp:
+        entitlement_file = Path(temp) / "distribution.plist"
+        for target in signing_targets(app):
+            entitlements = distribution_entitlements(read_entitlements(target))
+            args = [
+                "codesign", "--force", "--options", "runtime", "--timestamp",
+                "--sign", identity, "--keychain", keychain,
+                "--preserve-metadata=identifier",
+            ]
+            if entitlements:
+                entitlement_file.write_bytes(plistlib.dumps(entitlements))
+                args += ["--entitlements", entitlement_file]
+            run([*args, target])
+            if DEBUG_ENTITLEMENTS.intersection(read_entitlements(target)):
+                raise RuntimeError(f"{target.name}: debugger entitlements remain in distribution code")
     run(["codesign", "--verify", "--deep", "--strict", app])
     details = subprocess.run(
         ["codesign", "--display", "--verbose=4", str(app)], capture_output=True, text=True, check=True
