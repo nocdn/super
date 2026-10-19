@@ -35,7 +35,7 @@ class ReleaseNoteTests(unittest.TestCase):
         self.git("commit", "-q", "-m", "Fixture change")
         return self.git("rev-parse", "HEAD")
 
-    def note(self, name="first", text="- Improve the app's menu bar controls.\n"):
+    def note(self, name="first", text="## Super\n\n- Improve the app's menu bar controls.\n"):
         path = Path(f"ReleaseNotes/2026-10-19-{name}.md")
         path.parent.mkdir(exist_ok=True)
         path.write_text(text)
@@ -56,10 +56,10 @@ class ReleaseNoteTests(unittest.TestCase):
     def test_first_release_and_multiple_pending_pushes(self):
         self.note()
         first = self.commit()
-        self.note("second", "- Fix the recording preview's size.\n")
+        self.note("second", "## Snap\n\n- Fix the recording preview's size.\n")
         second = self.commit()
         self.assertEqual(len(notes.notes_between(notes.EMPTY_TREE, second)), 2)
-        self.assertEqual(notes.notes_between(first, second), ["- Fix the recording preview's size."])
+        self.assertEqual(notes.notes_between(first, second), [("Snap", "- Fix the recording preview's size.")])
 
     def test_old_notes_cannot_be_reused_or_edited(self):
         old_note = self.note()
@@ -86,9 +86,38 @@ class ReleaseNoteTests(unittest.TestCase):
             notes.notes_between(self.base, self.commit())
 
     def test_concise_bullets_and_placeholders(self):
-        for text in ("# A heading\n", "- TODO describe this release\n", "- " + "x" * 241, "- Valid release note.\n" * 9):
+        invalid = (
+            "# A heading\n",
+            "- Unscoped release note.\n",
+            "## Super\n- TODO describe this release\n",
+            "## Snap\n- " + "x" * 241,
+            "## Super\n" + "- Valid release note.\n" * 9,
+            "## Super\n## Snap\n- Valid release note.\n",
+            "## Snap\n- Valid release note.\n## Snap\n- Another release note.\n",
+        )
+        for text in invalid:
             with self.subTest(text=text[:40]), self.assertRaises(ValueError):
                 notes.validate_note("ReleaseNotes/2026-10-19-note.md", text)
+
+    def test_changes_from_multiple_files_are_grouped_by_app(self):
+        self.note(text="## Snap\n- Fix the editor crop handles.\n## Super\n- Improve the menu bar popover.\n")
+        self.note("second", "## Snap\n- Improve the capture preview.\n")
+        rendered = notes.format_notes(notes.notes_between(self.base, self.commit()))
+        self.assertEqual(rendered, "## Super\n\n- Improve the menu bar popover.\n\n## Snap\n\n- Fix the editor crop handles.\n- Improve the capture preview.")
+
+    def test_unaffected_app_has_an_explicit_empty_release_section(self):
+        self.note()
+        rendered = notes.format_notes(notes.notes_between(self.base, self.commit()))
+        self.assertIn("## Snap\n\n_No changes in this release._", rendered)
+
+    def test_archived_first_release_keeps_super_only_changes_out_of_snap(self):
+        path = "ReleaseNotes/2026-10-19-first-release.md"
+        legacy = (SCRIPTS.parent / path).read_text()
+        rendered = notes.format_notes(notes.validate_note(path, legacy))
+        super_section, snap_section = rendered.split("## Snap")
+        self.assertIn("quota, No Sleep, and fan popovers", super_section)
+        self.assertNotIn("popovers", snap_section)
+        self.assertIn("Download Super and Snap", snap_section)
 
     def test_pre_push_checks_committed_ref_and_new_branches(self):
         self.git("update-ref", "refs/remotes/origin/main", self.base)

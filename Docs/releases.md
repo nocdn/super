@@ -19,13 +19,23 @@ git config core.hooksPath .githooks
 ```
 
 Every push containing changes needs a **new, committed** file named
-`ReleaseNotes/YYYY-MM-DD-short-description.md`. Write 1–8 concise bullets, for
-example:
+`ReleaseNotes/YYYY-MM-DD-short-description.md`. Write 1–8 concise bullets total,
+grouped under the app they affect, for example:
 
 ```md
+## Super
+
 - Keep the current app active when opening the quota popover.
+
+## Snap
+
 - Fix cropped screenshots saved from the editor.
 ```
+
+Omit unaffected app sections from the note file. Include changes affecting both
+apps under both headings. Published release notes always have separate Super and
+Snap sections, with a short “No changes in this release” message for an unaffected
+app. The original unsectioned entries remain readable without rewriting history.
 
 Existing entries are append-only. Uncommitted notes, editing an old entry, or
 reusing an entry from the previous push do not pass. Dependency-update PRs also

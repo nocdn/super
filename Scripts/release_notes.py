@@ -11,6 +11,14 @@ import sys
 
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 NOTE_NAME = re.compile(r"ReleaseNotes/\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*\.md\Z")
+APPS = ("Super", "Snap")
+# These three immutable entries predate app sections. Scope their original
+# bullets explicitly so rebuilding historical release notes stays accurate.
+LEGACY_NOTE_APPS = {
+    "ReleaseNotes/2026-10-19-first-release.md": (APPS, APPS, ("Super",)),
+    "ReleaseNotes/2026-10-19-distribution-entitlements.md": (APPS,),
+    "ReleaseNotes/2026-10-19-release-draft-verification.md": (APPS,),
+}
 
 
 def git(*args):
@@ -21,14 +29,40 @@ def validate_note(path, text):
     if not NOTE_NAME.fullmatch(path):
         raise ValueError(f"{path}: use ReleaseNotes/YYYY-MM-DD-short-description.md")
     lines = [line for line in text.splitlines() if line.strip()]
-    if not 1 <= len(lines) <= 8:
-        raise ValueError(f"{path}: write 1–8 concise bullet points")
+    legacy = LEGACY_NOTE_APPS.get(path) if all(line.startswith("- ") for line in lines) else None
+    scoped, seen, app = [], set(), None
     for line in lines:
+        if line in {f"## {name}" for name in APPS}:
+            app = line[3:]
+            if app in seen:
+                raise ValueError(f"{path}: use each app heading only once")
+            seen.add(app)
+            continue
         if not line.startswith("- ") or not 8 <= len(line[2:].strip()) <= 240:
-            raise ValueError(f"{path}: each line must be a '- ' bullet of 8–240 characters")
+            raise ValueError(f"{path}: use '## Super' / '## Snap' headings and '- ' bullets of 8–240 characters")
         if re.match(r"- (TODO|TBD|PLACEHOLDER)\b", line, re.I):
             raise ValueError(f"{path}: replace placeholder text with actual changes")
-    return lines
+        if app is None and legacy is None:
+            raise ValueError(f"{path}: put every bullet under '## Super' or '## Snap'")
+        scoped.append((app, line))
+    if not 1 <= len(scoped) <= 8:
+        raise ValueError(f"{path}: write 1–8 concise bullet points across the app sections")
+    if legacy is not None:
+        if len(legacy) != len(scoped):
+            raise ValueError(f"{path}: archived notes must keep their original bullets")
+        return [(name, line) for names, (_, line) in zip(legacy, scoped) for name in names]
+    if seen != {name for name, _ in scoped}:
+        raise ValueError(f"{path}: omit app sections that have no bullets")
+    return scoped
+
+
+def format_notes(notes):
+    sections = []
+    for app in APPS:
+        bullets = [line for name, line in notes if name == app]
+        content = "\n".join(bullets) if bullets else "_No changes in this release._"
+        sections.append(f"## {app}\n\n{content}")
+    return "\n\n".join(sections)
 
 
 def notes_between(base, head):
@@ -53,7 +87,7 @@ def notes_between(base, head):
     if not notes:
         raise ValueError(
             "This push has no new committed release note. Add "
-            "ReleaseNotes/YYYY-MM-DD-short-description.md with concise '- ' bullets, "
+            "ReleaseNotes/YYYY-MM-DD-short-description.md with '## Super' / '## Snap' headings and concise '- ' bullets, "
             "commit it with the changes, and push again."
         )
     return notes
@@ -116,7 +150,7 @@ def main():
             check_ci_event()
         else:
             notes = notes_between(args.base, args.head)
-            print("\n".join(notes) if args.command == "render" else f"Validated {len(notes)} release-note bullet(s).")
+            print(format_notes(notes) if args.command == "render" else f"Validated {len(notes)} release-note bullet(s).")
     except (ValueError, subprocess.CalledProcessError) as error:
         print(f"Release notes required: {error}", file=sys.stderr)
         return 1

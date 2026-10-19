@@ -10,7 +10,7 @@ import re
 import subprocess
 import tempfile
 
-from release_notes import EMPTY_TREE, git, notes_between
+from release_notes import EMPTY_TREE, format_notes, git, notes_between
 
 
 def gh(*args):
@@ -94,7 +94,7 @@ def main():
         raise RuntimeError("A release needs new committed bullet notes")
     download = f"https://github.com/{repo}/releases/download/{tag}"
     links = " · ".join(f"[{name}]({download}/{path.name})" for name, path in zip(("Super", "Snap"), files))
-    body = f"Download {links}\n\n" + "\n".join(notes)
+    body = f"Download {links}\n\n" + format_notes(notes)
     body += "\n\nRequires **macOS 26 or later and Apple silicon**. Unzip, then drag the app into Applications. Both apps are signed with Developer ID and notarized by Apple.\n"
     with tempfile.TemporaryDirectory() as temp:
         note_file = Path(temp) / "release.md"
