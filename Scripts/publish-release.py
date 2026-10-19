@@ -17,6 +17,11 @@ def gh(*args):
     return subprocess.check_output(["gh", *args], text=True).strip()
 
 
+def list_releases(repo):
+    pages = json.loads(gh("api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"))
+    return [release for page in pages for release in page]
+
+
 def release_for_tag(repo, tag):
     result = subprocess.run(
         ["gh", "api", f"repos/{repo}/releases/tags/{tag}"], capture_output=True, text=True
@@ -24,7 +29,12 @@ def release_for_tag(repo, tag):
     if result.returncode == 0:
         return json.loads(result.stdout)
     if "HTTP 404" in result.stderr:
-        return None
+        # The tag endpoint only finds published releases. Authenticated release
+        # listings also include drafts, including their uploaded asset digests.
+        matches = [release for release in list_releases(repo) if release["tag_name"] == tag]
+        if len(matches) > 1:
+            raise RuntimeError("Multiple releases use the same pending tag")
+        return matches[0] if matches else None
     raise RuntimeError(result.stderr)
 
 
@@ -77,8 +87,7 @@ def main():
         return
     if existing and existing["target_commitish"] != head:
         raise RuntimeError("Existing draft targets another commit")
-    pages = json.loads(gh("api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"))
-    releases = [release for page in pages for release in page]
+    releases = list_releases(repo)
     base = previous_release(repo, head, releases)
     notes = notes_between(base, head)
     if not notes:

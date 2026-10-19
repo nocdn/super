@@ -1,0 +1,1 @@
+- Verify both app downloads while the release is still a draft, and support safe retries.

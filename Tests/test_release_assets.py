@@ -1,9 +1,12 @@
 import hashlib
 import importlib.util
+import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 import zipfile
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "Scripts"
@@ -21,6 +24,22 @@ signing, publishing = load("sign-release"), load("publish-release")
 
 
 class ReleaseAssetTests(unittest.TestCase):
+    def test_draft_release_is_found_when_tag_endpoint_returns_404(self):
+        response = SimpleNamespace(returncode=1, stderr="HTTP 404: Not Found")
+        draft = {"tag_name": "v0.0.3", "draft": True, "assets": []}
+        with patch.object(publishing.subprocess, "run", return_value=response), patch.object(
+            publishing, "gh", return_value=json.dumps([[draft]])
+        ):
+            self.assertEqual(publishing.release_for_tag("owner/repo", "v0.0.3"), draft)
+            self.assertIsNone(publishing.release_for_tag("owner/repo", "v0.0.4"))
+
+    def test_release_lookup_does_not_treat_permission_errors_as_missing(self):
+        response = SimpleNamespace(returncode=1, stderr="HTTP 403: Forbidden")
+        with patch.object(publishing.subprocess, "run", return_value=response), patch.object(publishing, "gh") as cli:
+            with self.assertRaisesRegex(RuntimeError, "403"):
+                publishing.release_for_tag("owner/repo", "v0.0.3")
+            cli.assert_not_called()
+
     def test_distribution_removes_debugger_access_and_preserves_app_permissions(self):
         original = {
             "com.apple.security.get-task-allow": True,
