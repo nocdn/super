@@ -34,6 +34,7 @@ actor DictateSuperCleanup {
         case notLoaded
         case repeating
         case unfinished
+        case addedNumber(String)
 
         var errorDescription: String? {
             switch self {
@@ -41,6 +42,7 @@ actor DictateSuperCleanup {
             case .notLoaded: return "Super Cleanup model is not loaded"
             case .repeating: return "Super Cleanup started repeating itself"
             case .unfinished: return "Super Cleanup ran past the length of the transcript"
+            case let .addedNumber(number): return "Super Cleanup added the number \(number), which the transcript never said"
             }
         }
     }
@@ -144,6 +146,12 @@ actor DictateSuperCleanup {
         }
         let text = context.tokenizer.decode(tokenIds: decoded.tokens, skipSpecialTokens: true)
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        // A number the speaker never said was copied from the context (a
+        // version on screen, a value in a recent dictation); the raw
+        // transcript is the better text.
+        if let number = DictateSuperCleanupNumbers.addedNumber(transcript: transcript, cleaned: text) {
+            throw CleanupError.addedNumber(number)
+        }
         return Result(
             text: text,
             promptTokens: full.count,

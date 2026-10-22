@@ -61,6 +61,17 @@ private enum DictateSuperCleanupDecoderTests {
         precondition(DictateSuperCleanupModel.userPrompt(.init(), sections: DictateSuperCleanupModel.Section.allCases, transcript: "hi")
             == "App: Unknown\nWindow: (none)\nDictionary: \nScreen:\n(none)\n\nRecent:\n(none)\n\nField:\n(none)\n\nTranscript:\nhi")
 
+        // Added numbers: digits the transcript never said, as digits or words.
+        let added = DictateSuperCleanupNumbers.addedNumber
+        precondition(added("So the secondary will also use GPT six luna.", "So the secondary will also use GPT-6.1-Luna.") == "1")
+        precondition(added("Does mute spark do better on the long ones?", "Does Muse Spark 1.3 Contributor do better on the long ones?") == "1")
+        precondition(added("update it to g. p. t. six lunar with a two hundred second timeout", "Update it to GPT-6 Luna with a 200-second timeout.") == nil)
+        precondition(added("twenty twenty six, four oh four, ten eighty p and a hundred and five", "2026, 404, 1080p and 105") == nil)
+        precondition(added("about two thousand five hundred, one and a half times, the twenty first", "About 2,500, 1.5 times, the 21st") == nil)
+        precondition(added("compare deep seek v four point one flash", "Compare DeepSeek V4.1 Flash") == nil)
+        precondition(added("Use Qwen 3.5 with the 2B one", "Use Qwen3.5 with the 2B one.") == nil)
+        precondition(added("see you at three", "See you at 3:30.") == "30")
+
         // Loop detection: three repeats of a 6+ token run, not two.
         let run = Array(1...7)
         precondition(DictateSuperCleanupModel.endsInLoop(run + run + run))

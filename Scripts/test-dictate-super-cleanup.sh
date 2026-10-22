@@ -7,7 +7,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/super-cleanup-checks.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/Sources/Checks"
-cp "$ROOT/Super/DictateSuperCleanupModel.swift" "$ROOT/Tests/DictateSuperCleanupDecoderTests.swift" "$WORK/Sources/Checks/"
+cp "$ROOT/Super/DictateSuperCleanupModel.swift" "$ROOT/Super/DictateSuperCleanupNumbers.swift" "$ROOT/Tests/DictateSuperCleanupDecoderTests.swift" "$WORK/Sources/Checks/"
 cat > "$WORK/Package.swift" <<'SWIFT'
 // swift-tools-version: 6.0
 import PackageDescription

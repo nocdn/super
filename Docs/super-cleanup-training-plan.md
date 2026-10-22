@@ -2,17 +2,20 @@
 
 Super Cleanup is Super's on-device dictation cleanup model: a full fine-tune of Qwen3.5-2B, run with MLX in `DictateSuperCleanup`. This document records where it stands, where every piece of the training pipeline lives, what Super now saves about each dictation, and the step-by-step plan for the next version (v7) built on that data. It is written so the work can resume from this file alone.
 
-## Where things stand (2026-10-16)
+## Where things stand (2026-10-22)
 
-The installed model is **v6** (`q2b-v6-lr2`). It is public on Hugging Face as [`Kayetic/super-cleanup-qwen3.5-2b`](https://huggingface.co/Kayetic/super-cleanup-qwen3.5-2b), commit `d70d07f1801a24fa295d27c0287f2a89db77a3ac`. Super downloads that exact commit from **Dictate → Cleanup model → Super Cleanup → Download** when the model folder is missing (`DictateSuperCleanupDownload`).
+The installed model is **v7** (`q2b-v7b-dpo-e1`). It is public on Hugging Face as [`Kayetic/super-cleanup-qwen3.5-2b`](https://huggingface.co/Kayetic/super-cleanup-qwen3.5-2b), commit `5d5f45f3d5769ecffee8c6781079fee228f3fbe7`. Super downloads that exact commit from **Dictate → Cleanup model → Super Cleanup → Download** when the model folder is missing (`DictateSuperCleanupDownload`).
 
 | Version | Base | Data | Result on the blind eval |
 | --- | --- | --- | --- |
 | v4 (2B) | Qwen3.5-2B | data4: audited targets, unseen-word filter, hard cases | beat the old 2B 150–64 |
 | v5 | Qwen3.5-2B | data5: + text already in the field, rules v2, targeted synthetic data | vs v4: 75–72, meaning errors 32 vs 53 |
-| **v6** | Qwen3.5-2B | data6: + window title, recent dictations; 2 epochs, lr 2e-5 | vs v5: 102–77, meaning errors 35 vs 45 |
+| v6 | Qwen3.5-2B | data6: + window title, recent dictations; 2 epochs, lr 2e-5 | vs v5: 102–77, meaning errors 35 vs 45 |
+| **v7** | Qwen3.5-2B | data7b: + 306 recent real dictations ×2 (restyled to the user's picks), 429 context decoys; then DPO on 1,015 pairs | vs v6: 42–26 on 150 held-out recent dictations (meaning errors 12 vs 24), 84–81 on the 330 (33 vs 38); confusable names 42/44 vs 34 |
 
-Speed in Super on an M5 Pro: median 225 ms, p90 about 600 ms per cleanup with prompt-lookup speculative decoding, with the prompt prefilled while the user speaks.
+v7 steps 1–8 below are done; their scripts are in `super-cleanup/v7/` (labels, style, decoys, eval, DPO sampling and pairs) and `ft/` (`prep7.py`, `modal_dpo.py`). Lessons: 2 epochs at lr 2e-5 beat 3 at 1e-5 again; decoys fixed lengthened names ("OpenCode Go") but not a wrong version that is both on screen and in a recent dictation, which DPO did; 2 DPO epochs lowered the chosen outputs' log-probability by 10 nats and scored worse than 1. Super also refuses any cleanup with a number the transcript never said (`DictateSuperCleanupNumbers`) and pastes the raw transcript instead; on the eval sets that tripped on 1 of 522 references and caught all 7 of v6's added versions.
+
+Speed on an M5 Pro (`Scripts/test-dictate-super-cleanup.sh`, 150 items): median 183 ms, p90 469 ms per cleanup (v6: 174 / 461 ms) with prompt-lookup speculative decoding.
 
 ### The prompt
 
