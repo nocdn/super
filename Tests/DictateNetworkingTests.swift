@@ -3,7 +3,7 @@ import Foundation
 
 @main
 private enum DictateNetworkingTests {
-    static func main() throws {
+    static func main() async throws {
         sessionFactoryUsesIsolatedEphemeralConfiguration()
         transcriptionRequestsPreserveProviderSchemas()
         warmupRequestsAreCredentialFreeAndSameOrigin()
@@ -12,6 +12,8 @@ private enum DictateNetworkingTests {
         cartesiaRequestsUseTheRealtimeAndBatchSchemas()
         cartesiaDeltasAssembleIntoOneTranscript()
         microsoftMAIRealtimeSpeaksTheFoundryProtocol()
+        try await MicrosoftMAIRealtimeMock.runTests()
+        mistralRealtimeSpeaksTheVoxtralProtocol()
         groqCleanupRequestsQwenWithoutReasoning()
         assemblyAICatalogContainsOnlyDictation()
         assemblyAIResponsesPreferTheRewrite()
@@ -24,7 +26,7 @@ private enum DictateNetworkingTests {
         assemblyAISyncLiveTargetUsesSyncEndpoint()
         s1MiniPromptMatchesTheModelCard()
         s1MiniTokenCapTracksInputLength()
-        localCatalogOffersParakeetAndPhonon()
+        localCatalogOffersParakeetPhononAndBark()
         parakeetNeedsNoAPIKey()
         parakeetWarmupIsLocalhostAndCredentialFree()
         offlineFallbackTriggersOnlyWhenUnreachable()
@@ -106,6 +108,11 @@ private enum DictateNetworkingTests {
         }
         expect(DictateMicrosoftMAITarget(resource: "bad host!", deployment: "dep") == nil, "invalid resources are rejected")
         expect(DictateMicrosoftMAITarget(resource: "r", deployment: "  ") == nil, "a deployment is required")
+        for input in ["http://r.services.ai.azure.com", "ftp://r.services.ai.azure.com", "https://user@r.services.ai.azure.com", "https://r.services.ai.azure.com/?api-key=secret", "https://r.services.ai.azure.com/api/projects/p", "r/ignored", "-r", "r-"] {
+            expect(DictateMicrosoftMAITarget(resource: input, deployment: "dep") == nil, "unsafe or non-root endpoints are rejected")
+        }
+        expect(DictateProvider.pickerProviders.contains(.microsoftMAI), "Microsoft AI is available in the provider picker")
+        expect(DictateMicrosoftMAILanguage.allCases.count == 61, "all 60 documented languages plus Automatic are offered")
 
         let target = DictateMicrosoftMAITarget(resource: "my-resource", deployment: "MAI-Transcribe-2-Streaming")!
         let adapter = DictateMicrosoftMAIRealtimeAdapter(target: target, apiKey: "key")
@@ -129,7 +136,14 @@ private enum DictateNetworkingTests {
         expect(format["type"] as? String == "audio/pcm" && format["rate"] as? Int == 16_000, "audio is 16 kHz PCM16")
         expect(transcription["model"] as? String == "MAI-Transcribe-2-Streaming", "the deployment is the model")
         expect(input["turn_detection"] is NSNull, "server turn detection is off")
+        expect(input["noise_reduction"] is NSNull, "unsupported noise reduction is off")
+        expect(transcription["language"] is NSNull, "Automatic leaves language detection enabled")
+        expect(adapter.waitsForOpened, "configuration waits for session.created")
         expect(adapter.waitsForReady, "audio waits for session.updated")
+        expect(adapter.requiresCompletion, "partial text must not succeed on a timeout or close")
+        expect(adapter.minimumChunkBytes == 640 && adapter.maximumChunkBytes == 3_200, "20 ms packets with bounded 100 ms catch-up")
+        let polish = DictateMicrosoftMAI.sessionUpdateJSON(deployment: "dep", language: .polish)
+        expect(polish.contains(#""language":"pl""#), "the session carries the selected language")
 
         expect(
             adapter.audioMessage(Data([1, 2])) == .text(#"{"type":"input_audio_buffer.append","audio":"AQI="}"#),
@@ -138,6 +152,7 @@ private enum DictateNetworkingTests {
         expect(adapter.finishMessage == .text(#"{"type":"input_audio_buffer.commit"}"#), "key-up commits")
 
         func event(_ json: String) -> DictateRealtimeEvent { adapter.parse(Data(json.utf8)).event }
+        expect(event(#"{"type":"session.created","session":{"id":"s"}}"#) == .opened, "the greeting unlocks configuration")
         expect(event(#"{"type":"session.updated","session":{"id":"s"}}"#) == .ready, "session.updated unlocks audio")
         expect(
             event(#"{"type":"conversation.item.input_audio_transcription.delta","delta":"Hello"}"#) == .text("Hello", isFinal: true),
@@ -167,6 +182,96 @@ private enum DictateNetworkingTests {
         expect(
             (try? DictateMicrosoftMAI.batchTranscript(from: Data(#"{"combinedPhrases":[{"text":"Hi there."}]}"#.utf8))) == "Hi there.",
             "the batch fallback reads combinedPhrases"
+        )
+        let polishBatch = DictateMicrosoftMAI.batchRequest(
+            audioData: Data([1]), mimeType: "audio/wav", target: target, apiKey: "key", boundary: "B", language: .polish
+        )
+        expect(String(decoding: polishBatch.httpBody!, as: UTF8.self).contains(#""locales":["pl"]"#), "fallback preserves the selected language")
+        expect(event(#"{"type":"error","error":{"code":"invalid_api_key","message":"Invalid API key"}}"#) == .failed(statusCode: 401, message: "invalid_api_key: Invalid API key"), "authentication failures are surfaced")
+    }
+
+    private static func mistralRealtimeSpeaksTheVoxtralProtocol() {
+        expect(DictateProvider.pickerProviders.contains(.mistral), "Mistral is an online provider")
+        expect(
+            DictateProviderCatalog.models(for: .mistral).map(\.id) == ["voxtral-mini-transcribe-realtime-3"],
+            "Mistral offers Voxtral Mini Transcribe Realtime 3"
+        )
+        let stream = DictateMistralRealtimeAdapter.stream(apiKey: "", delay: .balanced, language: .english, contextBias: [])
+        expect(stream == nil, "no key, no socket")
+
+        let adapter = DictateMistralRealtimeAdapter(
+            apiKey: "key",
+            sessionUpdate: DictateMistral.sessionUpdateJSON(
+                delay: .accurate,
+                language: .english,
+                contextBias: ["Super", "Voxtral"]
+            )
+        )
+        expect(
+            adapter.request.url?.absoluteString
+                == "wss://api.mistral.ai/v1/audio/transcriptions/realtime?model=voxtral-mini-transcribe-realtime-3",
+            "Mistral realtime names the model in the URL"
+        )
+        expect(adapter.request.value(forHTTPHeaderField: "Authorization") == "Bearer key", "Mistral uses bearer auth")
+        expect(adapter.waitsForOpened && adapter.waitsForReady, "settings wait for session.created; audio for session.updated")
+
+        guard case .text(let update)? = adapter.openingMessages.first,
+              let object = try? JSONSerialization.jsonObject(with: Data(update.utf8)) as? [String: Any],
+              let session = object["session"] as? [String: Any],
+              let format = session["audio_format"] as? [String: Any] else {
+            preconditionFailure("Mistral must configure the session first")
+        }
+        expect(object["type"] as? String == "session.update", "the first message updates the session")
+        expect(format["encoding"] as? String == "pcm_s16le" && format["sample_rate"] as? Int == 16_000, "audio is 16 kHz PCM16")
+        expect(session["target_streaming_delay_ms"] as? Int == 2_400, "the picked delay is sent")
+        expect(session["language"] as? String == "en", "the picked language is sent")
+        expect(session["context_bias"] as? [String] == ["Super", "Voxtral"], "the dictionary is context")
+        expect(session["turn_detection"] == nil, "no turn detection: key-up ends the dictation")
+        let automatic = DictateMistral.sessionUpdateJSON(delay: .fast, language: .automatic, contextBias: [])
+        expect(
+            !automatic.contains("language") && !automatic.contains("context_bias") && automatic.contains(#""target_streaming_delay_ms":480"#),
+            "automatic language and an empty dictionary are omitted"
+        )
+
+        expect(
+            adapter.audioMessage(Data([1, 2])) == .text(#"{"type":"input_audio.append","audio":"AQI="}"#),
+            "audio goes as base64 appends"
+        )
+        expect(adapter.finishMessage == .text(#"{"type":"input_audio.end"}"#), "key-up ends the audio")
+
+        func event(_ json: String) -> DictateRealtimeEvent { adapter.parse(Data(json.utf8)).event }
+        expect(event(#"{"type":"session.created","session":{"request_id":"r"}}"#) == .opened, "session.created opens the session")
+        expect(event(#"{"type":"session.updated","session":{"request_id":"r"}}"#) == .ready, "session.updated unlocks audio")
+        expect(event(#"{"type":"transcription.text.delta","text":" Hello,"}"#) == .text(" Hello,", isFinal: true), "deltas are final")
+        expect(
+            event(#"{"type":"transcription.done","text":"Hello, world.","segments":[],"language":null}"#) == .completed("Hello, world."),
+            "done carries the full transcript"
+        )
+        expect(
+            event(#"{"type":"error","error":{"message":"Invalid language alpha2 code","code":3051}}"#)
+                == .failed(statusCode: nil, message: "3051: Invalid language alpha2 code"),
+            "errors carry their integer code"
+        )
+        expect(
+            event(#"{"type":"error","error":"Unauthorized"}"#) == .failed(statusCode: 401, message: "Unauthorized"),
+            "a string error is still read"
+        )
+
+        let batch = DictateMistral.batchRequest(
+            audioData: Data([1]), mimeType: "audio/wav", language: .english, contextBias: ["Super", "Voxtral"], apiKey: "key", boundary: "B"
+        )
+        let body = String(decoding: batch.httpBody ?? Data(), as: UTF8.self)
+        expect(batch.url?.absoluteString == "https://api.mistral.ai/v1/audio/transcriptions", "the batch fallback posts a file")
+        expect(batch.value(forHTTPHeaderField: "Authorization") == "Bearer key", "the batch fallback uses bearer auth")
+        expect(body.contains("name=\"model\"\r\n\r\nvoxtral-small-transcribe-3\r\n"), "the batch fallback uses Voxtral Small")
+        expect(body.contains("name=\"language\"\r\n\r\nen\r\n"), "the batch fallback sends the language")
+        expect(
+            body.components(separatedBy: "name=\"context_bias\"").count == 3,
+            "each dictionary term is its own context_bias field"
+        )
+        expect(
+            (try? DictateMistral.batchTranscript(from: Data(#"{"text":" Hi there.","model":"m"}"#.utf8))) == "Hi there.",
+            "the batch fallback reads text"
         )
     }
 
@@ -467,6 +572,7 @@ private enum DictateNetworkingTests {
             (.deepgram, "https://api.deepgram.com/v1/models/bf05427e-a1f1-4ced-a976-38b2f3533d8d"),
             (.assemblyAI, "https://dictation.assemblyai.com/warm"),
             (.openRouter, "https://openrouter.ai/api/v1/models?limit=1"),
+            (.mistral, "https://api.mistral.ai/"),
         ]
         for (provider, endpoint) in endpoints {
             let request = DictateTranscriptionClient.warmupRequest(
@@ -854,11 +960,11 @@ private enum DictateNetworkingTests {
         )
     }
 
-    private static func localCatalogOffersParakeetAndPhonon() {
+    private static func localCatalogOffersParakeetPhononAndBark() {
         let models = DictateProviderCatalog.models(for: .localParakeet)
         expect(
-            models == [DictateProviderCatalog.parakeetLocal, DictateProviderCatalog.phononLocal],
-            "Local dictation must expose Parakeet and Phonon 2"
+            models == [DictateProviderCatalog.parakeetLocal, DictateProviderCatalog.phononLocal, DictateProviderCatalog.barkProLocal],
+            "Local dictation must expose Parakeet, Phonon 2 and Bark 3.0 Pro"
         )
         expect(
             DictateProviderCatalog.defaultModelID(for: .localParakeet)
@@ -1951,6 +2057,7 @@ private enum DictateNetworkingTests {
         expect(cleanup(.assemblyAI, DictateProviderCatalog.assemblyDictation) == .builtIn, "AssemblyAI Dictation cleans up itself")
         expect(cleanup(.localParakeet, DictateProviderCatalog.parakeetLocal) == .optional, "Parakeet uses the shared cleanup")
         expect(cleanup(.localParakeet, DictateProviderCatalog.phononLocal) == .optional, "Phonon uses the shared cleanup")
+        expect(cleanup(.localParakeet, DictateProviderCatalog.barkProLocal) == .optional, "Bark uses the shared cleanup")
         expect(cleanup(.assemblyAISync, DictateProviderCatalog.assemblySyncLocal) == .optional, "AssemblyAI Sync uses the shared cleanup")
         expect(
             DictateProviderCatalog.cleanup(provider: .openRouter, modelID: "vendor/discovered-model") == .optional,
@@ -2391,4 +2498,11 @@ private enum DictateNetworkingTests {
     ) {
         precondition(condition(), message, file: file, line: line)
     }
+}
+
+/// Super Cleanup runs on MLX, which this harness doesn't link; preferences
+/// only ask it to load ahead of a dictation.
+actor DictateSuperCleanup {
+    static let shared = DictateSuperCleanup()
+    func ensureReady() async throws {}
 }

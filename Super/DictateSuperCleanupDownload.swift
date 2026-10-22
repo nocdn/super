@@ -1,5 +1,4 @@
 import Combine
-import CryptoKit
 import Foundation
 
 /// Downloads Super Cleanup's model from Hugging Face into its folder in
@@ -112,11 +111,11 @@ final class DictateSuperCleanupDownload: ObservableObject {
             let target = staging.appendingPathComponent(file.path)
             try fileManager.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             let done = finished
-            let status = try await FileDownload.run(from: url, to: target) { received in
+            let status = try await DictateFileDownload.run(from: url, to: target) { received in
                 progress(Double(done + received) / Double(total))
             }
             guard status == 200 else { throw DownloadError.badResponse(file.path, status) }
-            if let oid = file.lfs?.oid, try sha256(of: target) != oid {
+            if let oid = file.lfs?.oid, try DictateFileDownload.sha256(of: target) != oid {
                 throw DownloadError.checksum(file.path)
             }
             finished += file.size
@@ -127,73 +126,6 @@ final class DictateSuperCleanupDownload: ObservableObject {
             _ = try fileManager.replaceItemAt(destination, withItemAt: staging)
         } else {
             try fileManager.moveItem(at: staging, to: destination)
-        }
-    }
-
-    private nonisolated static func sha256(of url: URL) throws -> String {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        while let chunk = try handle.read(upToCount: 8 << 20), !chunk.isEmpty {
-            hasher.update(data: chunk)
-        }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
-    }
-}
-
-/// One file download with byte progress, moved to `target` when complete.
-private nonisolated final class FileDownload: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
-    private let target: URL
-    private let progress: @Sendable (Int) -> Void
-    private var continuation: CheckedContinuation<Int, Error>?
-    private var moveError: Error?
-    private var reported: Int64 = 0
-
-    private init(target: URL, progress: @escaping @Sendable (Int) -> Void) {
-        self.target = target
-        self.progress = progress
-    }
-
-    /// The HTTP status; the file is at `target` when it is 200.
-    static func run(from url: URL, to target: URL, progress: @escaping @Sendable (Int) -> Void) async throws -> Int {
-        let download = FileDownload(target: target, progress: progress)
-        let session = URLSession(configuration: .default, delegate: download, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
-        let task = session.downloadTask(with: url)
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                download.continuation = continuation
-                task.resume()
-            }
-        } onCancel: {
-            task.cancel()
-        }
-    }
-
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-        // About once a megabyte, not once per network chunk.
-        guard totalBytesWritten - reported >= 1 << 20 else { return }
-        reported = totalBytesWritten
-        progress(Int(totalBytesWritten))
-    }
-
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        // The temporary file is deleted when this returns, so move it now.
-        do {
-            try? FileManager.default.removeItem(at: target)
-            try FileManager.default.moveItem(at: location, to: target)
-        } catch {
-            moveError = error
-        }
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        let continuation = continuation
-        self.continuation = nil
-        if let error = error ?? moveError {
-            continuation?.resume(throwing: error)
-        } else {
-            continuation?.resume(returning: (task.response as? HTTPURLResponse)?.statusCode ?? 0)
         }
     }
 }

@@ -26,7 +26,7 @@ final class DictateController {
     private var clipboardPreparationTask: Task<Void, Never>?
     private var clipboardPreparationID: UUID?
     private var assemblyAILiveUpload: DictateAssemblyAILiveUpload?
-    /// Cartesia or Microsoft MAI realtime socket for the current hold.
+    /// Cartesia, Microsoft MAI or Mistral realtime socket for the current hold.
     private var realtimeStream: DictateRealtimeStream?
     private var appleSpeechStream: DictateAppleSpeechStream?
     private var localChunks: DictateLocalChunkedTranscription?
@@ -35,6 +35,7 @@ final class DictateController {
     /// the toggle grace, but latency is measured from the release.
     private var releaseGraceStartedAt: CFTimeInterval?
     private var phononRecordingID: UUID?
+    private var barkRecordingID: UUID?
     /// OCR of the screen, started at key-down for the cleanup.
     private var screenContextTask: Task<DictateScreenContext.Snapshot?, Never>?
     /// The current dictation's app, window title, field text and recent
@@ -426,7 +427,16 @@ final class DictateController {
             )
         case .microsoftMAI:
             guard let target = preferences.microsoftMAITarget else { return nil }
-            return DictateMicrosoftMAIRealtimeAdapter.stream(apiKey: apiKey, target: target)
+            return DictateMicrosoftMAIRealtimeAdapter.stream(
+                apiKey: apiKey, target: target, language: preferences.microsoftMAILanguage
+            )
+        case .mistral:
+            return DictateMistralRealtimeAdapter.stream(
+                apiKey: apiKey,
+                delay: preferences.mistralDelay,
+                language: preferences.mistralLanguage,
+                contextBias: preferences.dictionaryTerms(for: .mistral)
+            )
         default:
             return nil
         }
@@ -538,6 +548,7 @@ final class DictateController {
             }
         }
         return DictateLocalChunkedTranscription(
+            blockSizing: configuration.modelID == DictateProviderCatalog.barkProLocal.id ? .bark : .standard,
             transcribe: { wav in
                 do {
                     return try await DictateTranscriptionClient.transcribe(
@@ -655,13 +666,21 @@ final class DictateController {
         let modelID = DictatePreferences.shared.parakeetModelID
         let usesPhonon = provider == .localParakeet
             && modelID == DictateProviderCatalog.phononLocal.id
+        let usesBark = provider == .localParakeet
+            && modelID == DictateProviderCatalog.barkProLocal.id
         if usesPhonon {
             phononRecordingID = holdID
             DictatePhonon.shared.beginRecording(id: holdID)
         }
+        if usesBark {
+            barkRecordingID = holdID
+            DictateBark.shared.beginRecording(id: holdID)
+        }
         Task {
             if usesPhonon {
                 try? await DictatePhonon.shared.ensureReady()
+            } else if usesBark {
+                try? await DictateBark.shared.ensureReady()
             } else {
                 await DictateParakeetServer.shared.ensureReady()
             }
@@ -669,9 +688,14 @@ final class DictateController {
     }
 
     private func endLocalTranscriptionRecording() {
-        guard let id = phononRecordingID else { return }
-        phononRecordingID = nil
-        DictatePhonon.shared.endRecording(id: id)
+        if let id = phononRecordingID {
+            phononRecordingID = nil
+            DictatePhonon.shared.endRecording(id: id)
+        }
+        if let id = barkRecordingID {
+            barkRecordingID = nil
+            DictateBark.shared.endRecording(id: id)
+        }
     }
 
     /// Pays the target app's accessibility opt-in plus its tree-settle
@@ -921,7 +945,7 @@ final class DictateController {
         switch configuration.provider {
         case .assemblyAI, .assemblyAISync:
             uploadMode = liveUpload != nil ? "live" : "single"
-        case .cartesia, .microsoftMAI:
+        case .cartesia, .microsoftMAI, .mistral:
             uploadMode = realtimeStream != nil ? "websocket" : "single"
         case .apple:
             uploadMode = appleSpeechStream != nil ? "on-device-stream" : "on-device-file"
@@ -1008,7 +1032,7 @@ final class DictateController {
                             configuration: configuration,
                             liveStream: appleSpeechStream
                         )
-                    } else if configuration.provider == .microsoftMAI {
+                    } else if configuration.provider == .microsoftMAI || configuration.provider == .mistral {
                         transcript = try await Self.transcribeRealtimeWithBatchFallback(
                             preparedAudio: preparedAudio,
                             configuration: configuration,
@@ -1223,7 +1247,7 @@ final class DictateController {
         }
     }
 
-    /// Realtime fast path (Cartesia, Microsoft MAI): the socket has been
+    /// Realtime fast path (Cartesia, Microsoft MAI, Mistral): the socket has been
     /// transcribing since key-down and `endAudio()` already sent the finish
     /// command at key-up, so this only waits for the provider's answer. A
     /// failed or blank stream falls back to the provider's batch API with

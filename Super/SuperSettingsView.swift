@@ -642,6 +642,7 @@ private struct DictateSettingsView: View {
     @ObservedObject private var appleSpeechAssets = DictateAppleSpeechAssets.shared
     @ObservedObject private var superCleanupDownload = DictateSuperCleanupDownload.shared
     @ObservedObject private var phonon = DictatePhonon.shared
+    @ObservedObject private var bark = DictateBark.shared
     @State private var handledInitialAppearance = false
 
     private var modelBinding: Binding<String> {
@@ -684,7 +685,9 @@ private struct DictateSettingsView: View {
         case .cartesia:
             return "Ink 2 and Ink Preview stream while you speak, so the text is ready when you let go. Ink 2 is recommended."
         case .microsoftMAI:
-            return "MAI-Transcribe-2-Streaming streams while you speak through your Microsoft Foundry resource, so the text is ready when you let go."
+            return "MAI-Transcribe-2-Streaming transcribes while you speak and finishes the last words when you let go. Requires a Microsoft Foundry deployment."
+        case .mistral:
+            return "Voxtral Mini Transcribe Realtime 3 streams while you speak, so only the last moment is left when you let go. If the stream fails, the recording goes to Voxtral Small Transcribe 3."
         case .assemblyAI:
             return "Dictation API on Universal-3.5 Pro. Returns cleaned dictation ready to send."
         case .assemblyAISync:
@@ -692,7 +695,7 @@ private struct DictateSettingsView: View {
         case .apple:
             return "SpeechTranscriber is Apple's newer long-form model. It runs on this Mac and doesn't use your Dictionary."
         case .localParakeet:
-            return "Parakeet v3 or Phonon 2 runs fully on-device. Phonon 2 uses the Neural Engine and transcribes English."
+            return "Parakeet v3, Phonon 2 or Bark 3.0 Pro runs fully on-device. Phonon 2 uses the Neural Engine; Bark 3.0 Pro, the most accurate, uses the GPU. Both transcribe English."
         }
     }
 
@@ -706,6 +709,8 @@ private struct DictateSettingsView: View {
             return base + " Cartesia uses the first 100 terms, up to 1,200 characters."
         case .assemblyAI, .assemblyAISync:
             return base + " AssemblyAI uses the first 100 terms."
+        case .mistral:
+            return base + " Mistral uses the first 100 terms as context."
         case .deepgram:
             guard preferences.currentModelID == DictateProviderCatalog.nova3.id else {
                 return base + " Deepgram only uses it with Nova-3."
@@ -743,6 +748,13 @@ private struct DictateSettingsView: View {
             dictionaryEditor
         }
         CloudCleanupPromptSetting(text: $preferences.cloudCleanupPrompt)
+    }
+
+    private var barkDownloadTitle: String {
+        if case let .downloading(fraction) = bark.download {
+            return "Downloading \(Int(fraction * 100))%"
+        }
+        return "Download"
     }
 
     private var superCleanupDownloadTitle: String {
@@ -822,7 +834,7 @@ private struct DictateSettingsView: View {
                     set: { preferences.setUseOnlineModels(!$0) }
                 ),
                 title: "Offline mode",
-                subtitle: "If enabled, use Parakeet or Phonon 2 on this Mac. No internet needed after setup."
+                subtitle: "If enabled, use Parakeet, Phonon 2 or Bark 3.0 Pro on this Mac. No internet needed after setup."
             )
 
             if preferences.useOnlineModels {
@@ -943,8 +955,26 @@ private struct DictateSettingsView: View {
                     placeholder: DictateMicrosoftMAI.defaultDeployment,
                     text: $preferences.microsoftMAIDeployment
                 )
+                SettingsMenuRow(
+                    title: "Language",
+                    subtitle: "Automatic supports mixed languages. Choose a language if detection gets it wrong.",
+                    selection: $preferences.microsoftMAILanguage,
+                    menuWidth: 200
+                ) {
+                    ForEach(DictateMicrosoftMAILanguage.allCases) { language in
+                        Text(language.displayName).tag(language)
+                    }
+                }
+                HStack {
+                    SettingLabel(
+                        title: "Microsoft Foundry setup",
+                        subtitle: "Deploy MAI-Transcribe-2-Streaming, then enter the resource, deployment name and resource API key."
+                    )
+                    Spacer()
+                    Link("Setup guide", destination: URL(string: "https://learn.microsoft.com/en-us/azure/ai-services/speech-service/mai-transcribe-2-streaming-realtime")!)
+                }
                 if preferences.microsoftMAITarget == nil {
-                    inlineError("Enter a valid Foundry resource and deployment name to use Microsoft MAI.")
+                    inlineError("Enter a valid Foundry resource name or secure resource-root URL and a deployment name to use Microsoft AI.")
                 }
             }
 
@@ -1002,6 +1032,29 @@ private struct DictateSettingsView: View {
                 }
             }
 
+            if preferences.provider == .mistral {
+                SettingsMenuRow(
+                    title: "Language",
+                    subtitle: "The language you dictate in. A set language is more accurate; Automatic detects it.",
+                    selection: $preferences.mistralLanguage,
+                    menuWidth: 160
+                ) {
+                    ForEach(DictateMistralLanguage.allCases) { language in
+                        Text(language.displayName).tag(language)
+                    }
+                }
+                SettingsMenuRow(
+                    title: "Streaming delay",
+                    subtitle: "How far transcription trails your voice. Longer hears more before it commits to words, so it is more accurate, but leaves more to finish when you let go.",
+                    selection: $preferences.mistralDelay,
+                    menuWidth: 180
+                ) {
+                    ForEach(DictateMistralDelay.allCases) { delay in
+                        Text(delay.displayName).tag(delay)
+                    }
+                }
+            }
+
                 HStack {
                     SettingLabel(
                         title: "Languages",
@@ -1034,6 +1087,79 @@ private struct DictateSettingsView: View {
             }
             } else {
                 modelPicker
+                // Right under the model, so a missing download is seen first.
+                if preferences.provider == .localParakeet,
+                   preferences.currentModelID == DictateProviderCatalog.phononLocal.id {
+                    HStack {
+                        SettingLabel(
+                            title: "Phonon 2 status",
+                            subtitle: "English · Apple Neural Engine. First setup prepares this Mac once. Fermion Research, based on NVIDIA Parakeet v3 (CC-BY-4.0)."
+                        )
+                        Spacer()
+                        Text(phonon.statusText).foregroundStyle(.secondary)
+                        if !DictatePhononModel.isInstalled {
+                            Button("Download model") {
+                                phonon.install()
+                            }
+                            .disabled(phonon.isPreparing)
+                        }
+                    }
+                    .task(id: preferences.currentModelID) {
+                        if DictatePhononModel.isInstalled { try? await phonon.ensureReady() }
+                    }
+                }
+
+                if preferences.provider == .localParakeet,
+                   preferences.currentModelID == DictateProviderCatalog.barkProLocal.id {
+                    HStack {
+                        SettingLabel(
+                            title: "Bark 3.0 Pro status",
+                            subtitle: bark.isInstalled
+                                ? "English · GPU. Underdog Bark 3.0 Pro by Conway Research, based on NVIDIA Parakeet v3 (CC-BY-4.0)."
+                                : "Downloads Bark 3.0 Pro (\(DictateBarkFiles.downloadDescription)) from Hugging Face once; it then runs on this Mac. Conway Research, based on NVIDIA Parakeet v3 (CC-BY-4.0)."
+                        )
+                        Spacer()
+                        if bark.isInstalled {
+                            Text(bark.statusText).foregroundStyle(.secondary)
+                        } else {
+                            Button {
+                                bark.install()
+                            } label: {
+                                // Wide enough for both labels, so it doesn't resize mid-download.
+                                Text(barkDownloadTitle)
+                                    .monospacedDigit()
+                                    .frame(width: 130)
+                            }
+                            .disabled(bark.isDownloading)
+                        }
+                    }
+                    .task(id: preferences.currentModelID) {
+                        bark.refresh()
+                        if bark.isInstalled { try? await bark.ensureReady() }
+                    }
+                    // A dictation tried before the download left this error behind.
+                    .onChange(of: bark.isInstalled) { _, installed in
+                        if installed, preferences.runtimeError == DictateBarkError.needsDownload.errorDescription {
+                            preferences.clearRuntimeError()
+                        }
+                    }
+                    if case let .failed(message) = bark.download {
+                        inlineError("Download failed: \(message)")
+                    }
+                }
+
+                if preferences.provider == .localParakeet,
+                   preferences.currentModelID == DictateProviderCatalog.parakeetLocal.id {
+                    HStack {
+                        SettingLabel(
+                            title: "On-device transcription status",
+                            subtitle: "Parakeet TDT 0.6B v3 runs on this Mac; audio never leaves it."
+                        )
+                        Spacer()
+                        Text(preferences.parakeetStatusText)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
 
             if let error = preferences.runtimeError {
@@ -1145,30 +1271,7 @@ private struct DictateSettingsView: View {
                 )
             }
 
-            if preferences.provider == .localParakeet,
-               preferences.currentModelID == DictateProviderCatalog.phononLocal.id {
-                HStack {
-                    SettingLabel(
-                        title: "Phonon 2 status",
-                        subtitle: "English · Apple Neural Engine. First setup prepares this Mac once. Fermion Research, based on NVIDIA Parakeet v3 (CC-BY-4.0)."
-                    )
-                    Spacer()
-                    Text(phonon.statusText).foregroundStyle(.secondary)
-                    if !DictatePhononModel.isInstalled {
-                        Button("Download model") {
-                            phonon.install()
-                        }
-                        .disabled(phonon.isPreparing)
-                    }
-                }
-                .task(id: preferences.currentModelID) {
-                    if DictatePhononModel.isInstalled { try? await phonon.ensureReady() }
-                }
-            }
-
-            if (preferences.provider == .localParakeet
-                && preferences.currentModelID == DictateProviderCatalog.parakeetLocal.id)
-                || preferences.offlineFallbackActive {
+            if preferences.useOnlineModels && preferences.offlineFallbackActive {
                 HStack {
                     SettingLabel(
                         title: "On-device transcription status",

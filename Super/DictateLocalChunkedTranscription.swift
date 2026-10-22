@@ -3,9 +3,9 @@
 
 /// Transcribes a local-model dictation in blocks while the user speaks, so
 /// release only finishes the tail. Fed the 16 kHz samples the incremental
-/// audio preparation already produces; once `minimumBlockDuration` is
+/// audio preparation already produces; once the configured minimum is
 /// pending, a block is cut in the middle of the latest pause between
-/// phrases (or at the quietest moment by `maximumBlockDuration`), and
+/// phrases (or at the quietest moment by the configured maximum), and
 /// transcribed in order by the same local model path as a whole recording.
 nonisolated final class DictateLocalChunkedTranscription: @unchecked Sendable {
     typealias BlockTranscriber = @Sendable (Data) async throws -> String
@@ -14,12 +14,17 @@ nonisolated final class DictateLocalChunkedTranscription: @unchecked Sendable {
     typealias ProgressHandler = @Sendable (String) -> Void
 
     static let sampleRate = Int(DictateAudioProcessor.targetSampleRate)
-    /// A block is cut once this much audio is pending and a pause is found.
-    static let minimumBlockDuration: TimeInterval = 7
-    /// Without a clear pause, the quietest moment is used at this length.
-    static let maximumBlockDuration: TimeInterval = 11
-    /// No block is shorter than this, so each keeps some context.
-    private static let cutMargin: TimeInterval = 4
+    struct BlockSizing: Sendable {
+        let minimumDuration: TimeInterval
+        let maximumDuration: TimeInterval
+        let earliestCut: TimeInterval
+
+        static let standard = BlockSizing(minimumDuration: 7, maximumDuration: 11, earliestCut: 4)
+        // Bark loses accuracy on short pieces and handles 32 s cheaply.
+        // Keep every recorded block at least 25 s, even if its only pause
+        // was near the start; the release tail can still be shorter.
+        static let bark = BlockSizing(minimumDuration: 25, maximumDuration: 32, earliestCut: 25)
+    }
     private static let tailMargin: TimeInterval = 0.3
     private static let frameSamples = sampleRate / 50
     /// Cuts are scored over 200 ms windows (10 frames).
@@ -51,8 +56,14 @@ nonisolated final class DictateLocalChunkedTranscription: @unchecked Sendable {
     private let worker: Task<[String], Error>
     private let transcribe: BlockTranscriber
     private let progress = Progress()
+    private let blockSizing: BlockSizing
 
-    init(transcribe: @escaping BlockTranscriber, onProgress: ProgressHandler? = nil) {
+    init(
+        blockSizing: BlockSizing = .standard,
+        transcribe: @escaping BlockTranscriber,
+        onProgress: ProgressHandler? = nil
+    ) {
+        self.blockSizing = blockSizing
         let (stream, continuation) = AsyncStream<Block>.makeStream()
         blockContinuation = continuation
         self.transcribe = transcribe
@@ -289,12 +300,13 @@ nonisolated final class DictateLocalChunkedTranscription: @unchecked Sendable {
     /// quietest window's center once the block reaches its maximum.
     static func cutFrame(
         pendingLevelsDB levels: ArraySlice<Double>,
-        pauseLevelDB pauseLevel: Double
+        pauseLevelDB pauseLevel: Double,
+        blockSizing: BlockSizing = .standard
     ) -> Int? {
         let frameRate = 50.0
         let pendingDuration = Double(levels.count) / frameRate
-        guard pendingDuration >= minimumBlockDuration else { return nil }
-        let first = Int(cutMargin * frameRate)
+        guard pendingDuration >= blockSizing.minimumDuration else { return nil }
+        let first = Int(blockSizing.earliestCut * frameRate)
         let last = levels.count - Int(tailMargin * frameRate) - windowFrames
         guard last > first else { return nil }
         let base = levels.startIndex
@@ -325,7 +337,7 @@ nonisolated final class DictateLocalChunkedTranscription: @unchecked Sendable {
         if let pauseRun {
             return (pauseRun.lowerBound + pauseRun.upperBound) / 2 + windowFrames / 2
         }
-        guard pendingDuration >= maximumBlockDuration else { return nil }
+        guard pendingDuration >= blockSizing.maximumDuration else { return nil }
         return quietestStart + windowFrames / 2
     }
 
@@ -345,10 +357,11 @@ nonisolated final class DictateLocalChunkedTranscription: @unchecked Sendable {
     private func nextBlock() -> Block? {
         let firstFrame = blockStart / Self.frameSamples
         let pendingFrames = frameLevelsDB.count - firstFrame
-        guard Double(pendingFrames) >= Self.minimumBlockDuration * 50,
+        guard Double(pendingFrames) >= blockSizing.minimumDuration * 50,
               let cut = Self.cutFrame(
                   pendingLevelsDB: frameLevelsDB[firstFrame...],
-                  pauseLevelDB: pauseLevelDB()
+                  pauseLevelDB: pauseLevelDB(),
+                  blockSizing: blockSizing
               ) else { return nil }
         let end = min(samples.count, (firstFrame + cut) * Self.frameSamples)
         let range = blockStart..<end

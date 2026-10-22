@@ -13,6 +13,7 @@ xcrun swiftc \
   -swift-version 5 \
   -framework AVFoundation \
   -framework Combine \
+  -framework Network \
   -framework Security \
   -framework Speech \
   -framework SwiftUI \
@@ -26,8 +27,11 @@ xcrun swiftc \
   "${ROOT}/Super/DictateS1Mini.swift" \
   "${ROOT}/Super/DictateParakeet.swift" \
   "${ROOT}/Super/DictatePhonon.swift" \
+  "${ROOT}/Super/DictateBark.swift" \
+  "${ROOT}/Super/DictateFileDownload.swift" \
   "${ROOT}/Super/DictateAppleSpeech.swift" \
   "${ROOT}/Tests/DictateNetworkingTests.swift" \
+  "${ROOT}/Tests/MicrosoftMAIRealtimeMock.swift" \
   -o "${OUTPUT}"
 
 "${OUTPUT}"

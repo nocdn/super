@@ -29,6 +29,8 @@ nonisolated enum DictateTranscriptionError: LocalizedError, Sendable {
             return "Add your \(provider.displayName) API key in Super Settings → Dictate."
         case .emptyAudio:
             return "No recorded audio was provided."
+        case .missingModel(.microsoftMAI):
+            return "Enter your Microsoft Foundry resource and MAI-Transcribe-2-Streaming deployment in Super Settings → Dictate."
         case let .missingModel(provider):
             return "Select a \(provider.displayName) transcription model."
         case let .invalidAPIKey(provider):
@@ -183,24 +185,30 @@ nonisolated enum DictateCartesia {
 
 /// A Microsoft Foundry resource plus the MAI-Transcribe-2-Streaming
 /// deployment on it. Accepts the bare resource name or any of its host
-/// names or endpoint URLs.
+/// names or secure resource-root endpoint URLs.
 nonisolated struct DictateMicrosoftMAITarget: Equatable, Sendable {
     let resourceName: String
     let deployment: String
 
     init?(resource: String, deployment: String) {
-        var host = resource.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let scheme = host.range(of: "://") {
-            host = String(host[scheme.upperBound...])
+        let resource = resource.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var host = resource
+        if resource.contains("://") {
+            guard let url = URLComponents(string: resource),
+                  ["https", "wss"].contains(url.scheme),
+                  let urlHost = url.host,
+                  url.user == nil, url.password == nil, url.port == nil,
+                  url.query == nil, url.fragment == nil,
+                  url.path.isEmpty || url.path == "/" else { return nil }
+            host = urlHost
         }
-        host = host.split(separator: "/", maxSplits: 1).first.map(String.init) ?? ""
         for suffix in [".services.ai.azure.com", ".cognitiveservices.azure.com", ".openai.azure.com"]
             where host.hasSuffix(suffix) {
             host.removeLast(suffix.count)
             break
         }
         let deployment = deployment.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !host.isEmpty, host.count <= 64,
+        guard !host.isEmpty, host.count <= 64, host.first != "-", host.last != "-",
               host.unicodeScalars.allSatisfy({
                   ("a"..."z").contains($0) || ("0"..."9").contains($0) || $0 == "-"
               }),
@@ -242,9 +250,9 @@ nonisolated enum DictateMicrosoftMAI {
         return request
     }
 
-    /// Transcription-only session: 16 kHz PCM16, automatic language, and no
+    /// Transcription-only session: 16 kHz PCM16, a language hint, and no
     /// server turn detection or noise reduction (the only supported values).
-    static func sessionUpdateJSON(deployment: String) -> String {
+    static func sessionUpdateJSON(deployment: String, language: DictateMicrosoftMAILanguage = .automatic) -> String {
         let message: [String: Any] = [
             "type": "session.update",
             "session": [
@@ -252,7 +260,7 @@ nonisolated enum DictateMicrosoftMAI {
                 "audio": [
                     "input": [
                         "format": ["type": "audio/pcm", "rate": DictateRealtimeStream.sampleRate],
-                        "transcription": ["model": deployment, "language": NSNull()],
+                        "transcription": ["model": deployment, "language": language.code as Any? ?? NSNull()],
                         "turn_detection": NSNull(),
                         "noise_reduction": NSNull(),
                     ] as [String: Any],
@@ -268,14 +276,18 @@ nonisolated enum DictateMicrosoftMAI {
         mimeType: String,
         target: DictateMicrosoftMAITarget,
         apiKey: String,
-        boundary: String
+        boundary: String,
+        language: DictateMicrosoftMAILanguage = .automatic
     ) -> URLRequest {
         var components = URLComponents()
         components.scheme = "https"
         components.host = target.speechHost
         components.path = "/speechtotext/transcriptions:transcribe"
         components.queryItems = [URLQueryItem(name: "api-version", value: batchAPIVersion)]
-        let definition = #"{"enhancedMode":{"enabled":true,"model":""# + batchModel + #""}}"#
+        var options: [String: Any] = ["enhancedMode": ["enabled": true, "model": batchModel]]
+        if let code = language.code { options["locales"] = [code] }
+        let definitionData = try! JSONSerialization.data(withJSONObject: options, options: [.sortedKeys])
+        let definition = String(decoding: definitionData, as: UTF8.self)
         let prefix = [
             "--\(boundary)\r\n",
             "Content-Disposition: form-data; name=\"definition\"\r\n",
@@ -314,6 +326,106 @@ nonisolated enum DictateMicrosoftMAI {
             throw DictateTranscriptionError.malformedResponse(.microsoftMAI)
         }
         return response.combinedPhrases.map(\.text).joined(separator: " ")
+    }
+}
+
+/// Mistral's Voxtral. Dictation streams to Voxtral Mini Transcribe
+/// Realtime 3 while the key is held (see `DictateMistralRealtimeAdapter`):
+/// its deltas are final as they arrive, so at key-up only the last
+/// streaming-delay's worth of speech is left. When the stream fails, the
+/// finished WAV goes to Voxtral Small Transcribe 3, Mistral's most accurate
+/// file model.
+nonisolated enum DictateMistral {
+    static let realtimeModelID = "voxtral-mini-transcribe-realtime-3"
+    static let batchModelID = "voxtral-small-transcribe-3"
+    static let realtimeEndpoint = URL(string: "wss://api.mistral.ai/v1/audio/transcriptions/realtime")!
+    static let batchEndpoint = URL(string: "https://api.mistral.ai/v1/audio/transcriptions")!
+    static let warmEndpoint = URL(string: "https://api.mistral.ai/")!
+    static let requestTimeout: TimeInterval = 60
+
+    static func realtimeRequest(apiKey: String) -> URLRequest {
+        var components = URLComponents(url: realtimeEndpoint, resolvingAgainstBaseURL: false)!
+        components.queryItems = [URLQueryItem(name: "model", value: realtimeModelID)]
+        var request = URLRequest(
+            url: components.url!,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: requestTimeout
+        )
+        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        return request
+    }
+
+    /// 16 kHz PCM16 to match Dictate's converter, the picked delay and
+    /// language, and the dictionary as context. No turn detection: key-up
+    /// ends the dictation. Settings lock once audio starts, so this is the
+    /// only update.
+    static func sessionUpdateJSON(
+        delay: DictateMistralDelay,
+        language: DictateMistralLanguage,
+        contextBias: [String]
+    ) -> String {
+        var session: [String: Any] = [
+            "audio_format": ["encoding": "pcm_s16le", "sample_rate": DictateRealtimeStream.sampleRate],
+            "target_streaming_delay_ms": delay.rawValue,
+        ]
+        if let code = language.code {
+            session["language"] = code
+        }
+        if !contextBias.isEmpty {
+            session["context_bias"] = contextBias
+        }
+        let message: [String: Any] = ["type": "session.update", "session": session]
+        let data = (try? JSONSerialization.data(withJSONObject: message, options: [.sortedKeys])) ?? Data()
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// Multipart upload; each dictionary term is its own `context_bias`
+    /// field, as Mistral documents.
+    static func batchRequest(
+        audioData: Data,
+        mimeType: String,
+        language: DictateMistralLanguage,
+        contextBias: [String],
+        apiKey: String,
+        boundary: String
+    ) -> URLRequest {
+        func field(_ name: String, _ value: String) -> String {
+            "--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n"
+        }
+        var fields = field("model", batchModelID)
+        if let code = language.code {
+            fields += field("language", code)
+        }
+        for term in contextBias {
+            fields += field("context_bias", term)
+        }
+        fields += "--\(boundary)\r\n"
+            + "Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n"
+            + "Content-Type: \(mimeType)\r\n\r\n"
+        var body = Data(fields.utf8)
+        body.append(audioData)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+
+        var request = URLRequest(
+            url: batchEndpoint,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: requestTimeout
+        )
+        request.httpMethod = "POST"
+        request.httpBody = body
+        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        request.setValue(String(body.count), forHTTPHeaderField: "Content-Length")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        return request
+    }
+
+    static func batchTranscript(from data: Data) throws -> String {
+        struct Response: Decodable { let text: String }
+        guard let response = try? JSONDecoder().decode(Response.self, from: data) else {
+            throw DictateTranscriptionError.malformedResponse(.mistral)
+        }
+        return response.text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
@@ -382,6 +494,8 @@ nonisolated enum DictateTranscriptionClient {
         case .microsoftMAI:
             // Same idea for the user's Foundry resource host.
             url = URL(string: "https://\(microsoftMAITarget?.realtimeHost ?? "ai.azure.com")/")!
+        case .mistral:
+            url = DictateMistral.warmEndpoint
         case .deepgram:
             // Public single-model metadata avoids downloading the full catalog.
             url = URL(string: "https://api.deepgram.com/v1/models/bf05427e-a1f1-4ced-a976-38b2f3533d8d")!
@@ -445,7 +559,7 @@ nonisolated enum DictateTranscriptionClient {
                     defer { if !completed { bytes.task.cancel() } }
                     guard let http = response as? HTTPURLResponse,
                           (200...299).contains(http.statusCode)
-                            || provider == .microsoftMAI else { return false }
+                            || provider == .microsoftMAI || provider == .mistral else { return false }
                     _ = try await boundedData(from: bytes, maximumBytes: 16 * 1_024, provider: provider)
                     completed = true
                     return true
@@ -573,10 +687,26 @@ nonisolated enum DictateTranscriptionClient {
                     mimeType: mimeType,
                     target: target,
                     apiKey: apiKey,
-                    boundary: "Super-Dictate-\(UUID().uuidString)"
+                    boundary: "Super-Dictate-\(UUID().uuidString)",
+                    language: configuration.microsoftMAILanguage
                 )
                 let data = try await perform(request, provider: .microsoftMAI)
                 transcript = try DictateMicrosoftMAI.batchTranscript(from: data)
+            case .mistral:
+                guard format.caseInsensitiveCompare("wav") == .orderedSame,
+                      ["audio/wav", "audio/x-wav"].contains(mimeType) else {
+                    throw DictateTranscriptionError.unsupportedAudioFormat(.mistral)
+                }
+                let request = DictateMistral.batchRequest(
+                    audioData: audioData,
+                    mimeType: mimeType,
+                    language: configuration.mistralLanguage,
+                    contextBias: configuration.dictionary,
+                    apiKey: apiKey,
+                    boundary: "Super-Dictate-\(UUID().uuidString)"
+                )
+                let data = try await perform(request, provider: .mistral)
+                transcript = try DictateMistral.batchTranscript(from: data)
             case .assemblyAI:
                 guard modelID == DictateProviderCatalog.assemblyDictation.id else {
                     throw DictateTranscriptionError.invalidModel(.assemblyAI)
@@ -637,6 +767,8 @@ nonisolated enum DictateTranscriptionClient {
                 }
                 if modelID == DictateProviderCatalog.phononLocal.id {
                     transcript = try await DictatePhonon.shared.transcribe(wavData: audioData)
+                } else if modelID == DictateProviderCatalog.barkProLocal.id {
+                    transcript = try await DictateBark.shared.transcribe(wavData: audioData)
                 } else {
                     transcript = try await transcribeWithParakeet(audioData: audioData)
                 }

@@ -30,6 +30,10 @@ nonisolated enum DictateDictionary {
             return Limits(maximumTerms: 100, maximumTotalCharacters: 8_000, maximumEstimatedTokens: nil)
         case .deepgram:
             return Limits(maximumTerms: 100, maximumTotalCharacters: nil, maximumEstimatedTokens: 500)
+        case .mistral:
+            // Context bias shares the model's window with the audio and has
+            // no documented cap; Super keeps it to Deepgram-sized lists.
+            return Limits(maximumTerms: 100, maximumTotalCharacters: nil, maximumEstimatedTokens: 1_000)
         case .openRouter, .smallestAI, .localParakeet, .microsoftMAI, .apple:
             // MAI's realtime socket has no phrase-list input, and Apple's
             // SpeechTranscriber ignores contextual strings.
@@ -159,6 +163,7 @@ nonisolated enum DictateProvider: String, CaseIterable, Identifiable, Sendable {
     case deepgram
     case cartesia
     case microsoftMAI = "microsoft-mai"
+    case mistral
     case assemblyAI = "assemblyai"
     case assemblyAISync = "assemblyai-sync"
     case apple
@@ -172,7 +177,8 @@ nonisolated enum DictateProvider: String, CaseIterable, Identifiable, Sendable {
         case .smallestAI: return "Smallest.ai"
         case .deepgram: return "Deepgram"
         case .cartesia: return "Cartesia"
-        case .microsoftMAI: return "Microsoft MAI"
+        case .microsoftMAI: return "Microsoft AI"
+        case .mistral: return "Mistral"
         case .assemblyAI: return "AssemblyAI"
         case .assemblyAISync: return "AssemblyAI Sync"
         case .apple: return "Apple (on-device)"
@@ -252,6 +258,131 @@ nonisolated enum DictateOnlineMode {
 /// toggle can never contradict each other. Dictation cleans up in the
 /// cloud (flag untouched); Sync is verbatim; Sync + Local applies the
 /// on-device rewrite.
+/// Languages documented for MAI-Transcribe-2-Streaming. Automatic keeps
+/// multilingual dictation available; a language can be pinned when needed.
+nonisolated enum DictateMicrosoftMAILanguage: String, CaseIterable, Identifiable, Sendable {
+    case automatic = ""
+    case english = "en"
+    case polish = "pl"
+    case afrikaans = "af"
+    case arabic = "ar"
+    case assamese = "as"
+    case azerbaijani = "az"
+    case bulgarian = "bg"
+    case bengali = "bn"
+    case bosnian = "bs"
+    case catalan = "ca"
+    case czech = "cs"
+    case danish = "da"
+    case german = "de"
+    case greek = "el"
+    case spanish = "es"
+    case estonian = "et"
+    case persian = "fa"
+    case finnish = "fi"
+    case filipino = "fil"
+    case french = "fr"
+    case galician = "gl"
+    case gujarati = "gu"
+    case hebrew = "he"
+    case hindi = "hi"
+    case hungarian = "hu"
+    case armenian = "hy"
+    case indonesian = "id"
+    case icelandic = "is"
+    case italian = "it"
+    case japanese = "ja"
+    case kazakh = "kk"
+    case kannada = "kn"
+    case korean = "ko"
+    case lithuanian = "lt"
+    case latvian = "lv"
+    case macedonian = "mk"
+    case malayalam = "ml"
+    case marathi = "mr"
+    case malay = "ms"
+    case norwegian = "nb"
+    case nepali = "ne"
+    case dutch = "nl"
+    case odia = "or"
+    case punjabi = "pa"
+    case portuguese = "pt"
+    case romanian = "ro"
+    case russian = "ru"
+    case slovak = "sk"
+    case slovenian = "sl"
+    case swedish = "sv"
+    case swahili = "sw"
+    case tamil = "ta"
+    case telugu = "te"
+    case thai = "th"
+    case turkish = "tr"
+    case ukrainian = "uk"
+    case urdu = "ur"
+    case vietnamese = "vi"
+    case cantonese = "yue"
+    case chinese = "zh"
+
+    var id: String { rawValue }
+    var code: String? { self == .automatic ? nil : rawValue }
+    var displayName: String {
+        self == .automatic ? "Automatic" : Locale(identifier: "en").localizedString(forLanguageCode: rawValue) ?? rawValue
+    }
+}
+
+/// Spoken language for Mistral's Voxtral, sent as `language` on the
+/// realtime socket and the batch fallback. Pinning it is more accurate than
+/// automatic detection, which suits mixed-language speech.
+nonisolated enum DictateMistralLanguage: String, CaseIterable, Identifiable, Sendable {
+    case automatic = ""
+    case english = "en"
+    case polish = "pl"
+    case german = "de"
+    case french = "fr"
+    case spanish = "es"
+    case italian = "it"
+    case portuguese = "pt"
+    case dutch = "nl"
+
+    var id: String { rawValue }
+    /// Nil lets Voxtral detect the language.
+    var code: String? { self == .automatic ? nil : rawValue }
+
+    var displayName: String {
+        switch self {
+        case .automatic: return "Automatic"
+        case .english: return "English"
+        case .polish: return "Polish"
+        case .german: return "German"
+        case .french: return "French"
+        case .spanish: return "Spanish"
+        case .italian: return "Italian"
+        case .portuguese: return "Portuguese"
+        case .dutch: return "Dutch"
+        }
+    }
+}
+
+/// How far Voxtral Realtime trails the audio (`target_streaming_delay_ms`).
+/// Longer hears more context before committing words, so it is more
+/// accurate; at key-up the trailing stretch still has to be transcribed.
+/// Mistral's FLEURS chart: 6.4% WER at 480 ms, 6.0% at 960, 5.7% at 2,400.
+nonisolated enum DictateMistralDelay: Int, CaseIterable, Identifiable, Sendable {
+    case fast = 480
+    case balanced = 960
+    case accurate = 2_400
+
+    var id: Int { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .fast: return "Fastest (480 ms)"
+        case .balanced: return "Balanced (960 ms)"
+        case .accurate: return "Most accurate (2.4 s)"
+        }
+    }
+}
+
 /// Spoken language for Cartesia Ink, sent as `language` on the realtime
 /// socket and the batch fallback. Ink 2 and Ink Preview support these five.
 nonisolated enum DictateCartesiaLanguage: String, CaseIterable, Identifiable, Sendable {
@@ -414,6 +545,11 @@ nonisolated enum DictateProviderCatalog {
         displayName: "MAI-Transcribe-2-Streaming",
         cleanup: .optional
     )
+    static let voxtralRealtime3 = DictateModel(
+        id: DictateMistral.realtimeModelID,
+        displayName: "Voxtral Mini Transcribe Realtime 3",
+        cleanup: .optional
+    )
     static let appleSpeechTranscriber = DictateModel(
         id: "apple-speech-transcriber",
         displayName: "SpeechTranscriber",
@@ -431,17 +567,24 @@ nonisolated enum DictateProviderCatalog {
         cleanup: .optional
     )
 
+    static let barkProLocal = DictateModel(
+        id: "bark-3.0-pro",
+        displayName: "Bark 3.0 Pro (GPU, English)",
+        cleanup: .optional
+    )
+
     static func models(for provider: DictateProvider) -> [DictateModel] {
         switch provider {
         case .openRouter: return [maiTranscribe]
         case .smallestAI: return [pulsePro]
         case .microsoftMAI: return [maiTranscribe2Streaming]
+        case .mistral: return [voxtralRealtime3]
         case .deepgram: return [nova3, nova2]
         case .cartesia: return [cartesiaInk2, cartesiaInkPreview]
         case .assemblyAI: return [assemblyDictation]
         case .assemblyAISync: return [assemblySyncLocal]
         case .apple: return [appleSpeechTranscriber]
-        case .localParakeet: return [parakeetLocal, phononLocal]
+        case .localParakeet: return [parakeetLocal, phononLocal, barkProLocal]
         }
     }
 
@@ -556,7 +699,9 @@ nonisolated struct DictateProviderConfiguration: Sendable {
     var dictionary: [String] = []
     /// Foundry resource and deployment for Microsoft MAI.
     var microsoftMAITarget: DictateMicrosoftMAITarget?
+    var microsoftMAILanguage: DictateMicrosoftMAILanguage = .automatic
     var cartesiaLanguage: DictateCartesiaLanguage = .english
+    var mistralLanguage: DictateMistralLanguage = .english
     /// Apple speech locale; empty follows the system language.
     var appleLocaleIdentifier = ""
 
@@ -718,7 +863,7 @@ final class DictatePreferences: ObservableObject {
     }
 
     /// Dictionary words given to the cleanup, so models with no
-    /// dictionary input of their own (Parakeet, Phonon) still get them.
+    /// dictionary input of their own (Parakeet, Phonon, Bark) still get them.
     var cleanupDictionaryTerms: [String] {
         dictionaryEnabled ? DictateCloudCleanup.dictionaryTerms(dictionaryWords) : []
     }
@@ -780,6 +925,24 @@ final class DictatePreferences: ObservableObject {
         }
     }
 
+    @Published var microsoftMAILanguage: DictateMicrosoftMAILanguage {
+        didSet {
+            defaults.set(microsoftMAILanguage.rawValue, forKey: PreferenceKey.microsoftMAILanguage)
+        }
+    }
+
+    @Published var mistralLanguage: DictateMistralLanguage {
+        didSet {
+            defaults.set(mistralLanguage.rawValue, forKey: PreferenceKey.mistralLanguage)
+        }
+    }
+
+    @Published var mistralDelay: DictateMistralDelay {
+        didSet {
+            defaults.set(mistralDelay.rawValue, forKey: PreferenceKey.mistralDelay)
+        }
+    }
+
     @Published private(set) var openRouterModels: [DictateModel]
     @Published private(set) var openRouterModelID: String
     @Published private(set) var smallestAIModelID: String
@@ -826,6 +989,7 @@ final class DictatePreferences: ObservableObject {
     }
     @Published private(set) var deepgramAPIKey: String
     @Published private(set) var cartesiaAPIKey: String
+    @Published private(set) var mistralAPIKey: String
     @Published private(set) var assemblyAIAPIKey: String
     @Published private(set) var s1MiniStatusText: String
     @Published private(set) var superCleanupStatusText: String
@@ -903,6 +1067,12 @@ final class DictatePreferences: ObservableObject {
         } catch {
             keyStoreErrors[.cartesia] = error.localizedDescription
         }
+        var loadedMistralAPIKey = ""
+        do {
+            loadedMistralAPIKey = try keyStore.apiKey(for: .mistral)
+        } catch {
+            keyStoreErrors[.mistral] = error.localizedDescription
+        }
         do {
             loadedAssemblyAIAPIKey = try keyStore.apiKey(for: .assemblyAI)
         } catch {
@@ -974,6 +1144,15 @@ final class DictatePreferences: ObservableObject {
         cartesiaLanguage = DictateCartesiaLanguage(
             rawValue: defaults.string(forKey: PreferenceKey.cartesiaLanguage) ?? ""
         ) ?? .english
+        microsoftMAILanguage = DictateMicrosoftMAILanguage(
+            rawValue: defaults.string(forKey: PreferenceKey.microsoftMAILanguage) ?? ""
+        ) ?? .automatic
+        mistralLanguage = DictateMistralLanguage(
+            rawValue: defaults.string(forKey: PreferenceKey.mistralLanguage) ?? DictateMistralLanguage.english.rawValue
+        ) ?? .english
+        mistralDelay = DictateMistralDelay(
+            rawValue: defaults.integer(forKey: PreferenceKey.mistralDelay)
+        ) ?? .balanced
         assemblyAIModelID = storedAssemblyAIModelID
         assemblyAISyncModelID = storedAssemblyAISyncModelID
         appleModelID = Self.storedAppleModelID(defaults.string(forKey: PreferenceKey.appleModel))
@@ -991,6 +1170,7 @@ final class DictatePreferences: ObservableObject {
             ?? DictateMicrosoftMAI.defaultDeployment
         deepgramAPIKey = loadedDeepgramAPIKey
         cartesiaAPIKey = loadedCartesiaAPIKey
+        mistralAPIKey = loadedMistralAPIKey
         assemblyAIAPIKey = loadedAssemblyAIAPIKey
         apiKeyStorageErrors = keyStoreErrors
         s1MiniStatusText = "Local rewrite is not running."
@@ -1111,6 +1291,7 @@ final class DictatePreferences: ObservableObject {
         case .openRouter: return openRouterModels
         case .smallestAI: return [DictateProviderCatalog.pulsePro]
         case .microsoftMAI: return [DictateProviderCatalog.maiTranscribe2Streaming]
+        case .mistral: return [DictateProviderCatalog.voxtralRealtime3]
         case .deepgram: return DictateProviderCatalog.models(for: .deepgram)
         case .cartesia: return DictateProviderCatalog.models(for: .cartesia)
         case .assemblyAI: return [DictateProviderCatalog.assemblyDictation]
@@ -1125,6 +1306,7 @@ final class DictatePreferences: ObservableObject {
         case .openRouter: return openRouterModelID
         case .smallestAI: return smallestAIModelID
         case .microsoftMAI: return DictateProviderCatalog.maiTranscribe2Streaming.id
+        case .mistral: return DictateProviderCatalog.voxtralRealtime3.id
         case .deepgram: return deepgramModelID
         case .cartesia: return cartesiaModelID
         case .assemblyAI: return assemblyAIModelID
@@ -1151,6 +1333,8 @@ final class DictatePreferences: ObservableObject {
             defaults.set(modelID, forKey: PreferenceKey.smallestAIModel)
         case .microsoftMAI:
             break // One model; the deployment name is set separately.
+        case .mistral:
+            break // One model.
         case .deepgram:
             guard deepgramModelID != modelID else { return }
             deepgramModelID = modelID
@@ -1186,6 +1370,7 @@ final class DictatePreferences: ObservableObject {
         case .openRouter: return openRouterAPIKey
         case .smallestAI: return smallestAIAPIKey
         case .microsoftMAI: return microsoftMAIAPIKey
+        case .mistral: return mistralAPIKey
         case .deepgram: return deepgramAPIKey
         case .cartesia: return cartesiaAPIKey
         case .assemblyAI, .assemblyAISync: return assemblyAIAPIKey
@@ -1209,6 +1394,8 @@ final class DictatePreferences: ObservableObject {
                 smallestAIAPIKey = apiKey
             case .microsoftMAI:
                 microsoftMAIAPIKey = apiKey
+            case .mistral:
+                mistralAPIKey = apiKey
             case .deepgram:
                 deepgramAPIKey = apiKey
             case .cartesia:
@@ -1319,9 +1506,11 @@ final class DictatePreferences: ObservableObject {
             apiKey: apiKey(for: provider)
         )
         configuration.cartesiaLanguage = cartesiaLanguage
+        configuration.mistralLanguage = mistralLanguage
         configuration.appleLocaleIdentifier = appleLocaleIdentifier
         configuration.dictionary = dictionaryTerms(for: provider)
         configuration.microsoftMAITarget = microsoftMAITarget
+        configuration.microsoftMAILanguage = microsoftMAILanguage
         return configuration
     }
 
@@ -1336,7 +1525,9 @@ final class DictatePreferences: ObservableObject {
         case .smallestAI:
             return "Pulse Pro is the only Smallest.ai transcription model."
         case .microsoftMAI:
-            return "MAI-Transcribe-2-Streaming streams while you speak, so the text is ready when you let go."
+            return "MAI-Transcribe-2-Streaming transcribes while you speak and finishes the last words when you let go."
+        case .mistral:
+            return "Voxtral Mini Transcribe Realtime 3 streams while you speak, so the text is ready when you let go."
         case .deepgram:
             return "Nova-3 and Nova-2 batch transcription models are available."
         case .cartesia:
@@ -1348,7 +1539,7 @@ final class DictatePreferences: ObservableObject {
         case .apple:
             return "Apple's on-device speech models. Transcribes while you speak; no internet or API key needed."
         case .localParakeet:
-            return "Parakeet v3 or Phonon 2 runs on this Mac. Works without internet after setup."
+            return "Parakeet v3, Phonon 2 or Bark 3.0 Pro runs on this Mac. Works without internet after setup."
         case .openRouter:
             let count = openRouterModels.count
             let noun = count == 1 ? "model" : "models"
@@ -1609,9 +1800,12 @@ final class DictatePreferences: ObservableObject {
         static let smallestAIModel = "super.dictate.smallest-ai.model"
         static let microsoftMAIResource = "super.dictate.microsoft-mai.resource"
         static let microsoftMAIDeployment = "super.dictate.microsoft-mai.deployment"
+        static let microsoftMAILanguage = "super.dictate.microsoft-mai.language"
         static let deepgramModel = "super.dictate.deepgram.model"
         static let cartesiaModel = "super.dictate.cartesia.model"
         static let cartesiaLanguage = "super.dictate.cartesia.language"
+        static let mistralLanguage = "super.dictate.mistral.language"
+        static let mistralDelay = "super.dictate.mistral.delay"
         static let assemblyAIModel = "super.dictate.assemblyai.model"
         static let assemblyAISyncModel = "super.dictate.assemblyai-sync.model"
         static let appleModel = "super.dictate.apple.model"

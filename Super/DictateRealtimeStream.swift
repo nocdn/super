@@ -29,6 +29,9 @@ nonisolated enum DictateRealtimeMessage: Equatable, Sendable {
 
 /// What a provider's server message means to the shared stream engine.
 nonisolated enum DictateRealtimeEvent: Equatable, Sendable {
+    /// The server greeted the socket; opening messages may go (only when
+    /// `waitsForOpened`).
+    case opened
     /// The session is configured; audio may flow (only when `waitsForReady`).
     case ready
     case text(String, isFinal: Bool)
@@ -49,8 +52,13 @@ nonisolated protocol DictateRealtimeAdapter: Sendable {
     var request: URLRequest { get }
     /// Sent first, in order, before any audio.
     var openingMessages: [DictateRealtimeMessage] { get }
+    /// Hold the opening messages until the server reports `.opened`.
+    var waitsForOpened: Bool { get }
     /// Hold audio until the server reports `.ready`.
     var waitsForReady: Bool { get }
+    /// A transcript may only succeed after an explicit completion event.
+    /// A timeout or socket close then fails so the full recording is retried.
+    var requiresCompletion: Bool { get }
     /// Audio is sent once this much PCM16 is buffered (or at the tail)…
     var minimumChunkBytes: Int { get }
     /// …and never more than this per message.
@@ -61,6 +69,11 @@ nonisolated protocol DictateRealtimeAdapter: Sendable {
     func parse(_ payload: Data) -> (event: DictateRealtimeEvent, requestID: String?)
 }
 
+nonisolated extension DictateRealtimeAdapter {
+    var waitsForOpened: Bool { false }
+    var requiresCompletion: Bool { false }
+}
+
 /// One realtime dictation session over a WebSocket, shared by every
 /// streaming provider. Audio streams while the key is held, so most of the
 /// transcript is final on the Mac at key-up; release flushes the last audio
@@ -68,7 +81,8 @@ nonisolated protocol DictateRealtimeAdapter: Sendable {
 /// text is pasted once and the socket is dropped.
 nonisolated final class DictateRealtimeStream: @unchecked Sendable {
     static let sampleRate = 16_000
-    /// Release-to-text budget. Past it the streamed text is used as is.
+    /// Release-to-text budget. Providers requiring completion retry the
+    /// recording past this; others can use the streamed text as is.
     private static let drainTimeout: Duration = .seconds(5)
     private static let inputChunkCapacity = 48_000
     private static let conversionCallLimit = 64
@@ -86,6 +100,7 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
     private var boundSampleRate: Double?
     private var pendingFloat = Data()
     private var audioEnded = false
+    private var opened: Bool
     private var ready: Bool
     private var finishSent = false
     private var transcript = DictateRealtimeTranscript()
@@ -122,6 +137,7 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
 
     init(adapter: any DictateRealtimeAdapter) {
         self.adapter = adapter
+        opened = !adapter.waitsForOpened
         ready = !adapter.waitsForReady
         session = URLSession(configuration: DictateURLSessionFactory.makeConfiguration())
         task = session.webSocketTask(with: adapter.request)
@@ -269,7 +285,7 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
         lock.lock()
         let text = transcript.text
         lock.unlock()
-        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if adapter.requiresCompletion || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             fail(DictateTranscriptionError.timedOut(provider))
         } else {
                 "Dictate \(adapter.logName) drain timed out; using the streamed text; chars=\(text.count)"
@@ -286,9 +302,9 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
         }
         let timing = timeline.summary(releasedAt: releasedAt, resolvedAt: Self.now)
         let accumulated = transcript.text
-        let text = provided.flatMap {
-            $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0
-        } ?? accumulated
+        // A supplied final transcript is authoritative, including silence.
+        // Falling back to an old intermediate here can invent words.
+        let text = provided ?? accumulated
         outcome = .success(text)
         let waiter = waiter
         self.waiter = nil
@@ -356,6 +372,11 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
         timeline.record(event, requestID: requestID, at: Self.now)
         lock.unlock()
         switch event {
+        case .opened:
+            lock.lock()
+            opened = true
+            lock.unlock()
+            worker.async { [weak self] in self?.pump() }
         case .ready:
             lock.lock()
             ready = true
@@ -385,7 +406,7 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
         lock.lock()
         let drained = finishSent && task.closeCode != .invalid
         lock.unlock()
-        if drained {
+        if drained && !adapter.requiresCompletion {
             resolve(via: "socket-close")
             return
         }
@@ -432,6 +453,10 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
     /// command after the last chunk.
     private func pump() {
         guard !sendInFlight, !isFinished else { return }
+        lock.lock()
+        let mayOpen = opened
+        lock.unlock()
+        guard mayOpen else { return }
         let opening = adapter.openingMessages
         if openingIndex < opening.count {
             let message = opening[openingIndex]
@@ -667,7 +692,7 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
                 } else {
                     interimEvents += 1
                 }
-            case .completed, .failed, .ignored:
+            case .opened, .completed, .failed, .ignored:
                 break
             }
         }
@@ -797,14 +822,17 @@ nonisolated struct DictateCartesiaRealtimeAdapter: DictateRealtimeAdapter {
 nonisolated struct DictateMicrosoftMAIRealtimeAdapter: DictateRealtimeAdapter {
     let target: DictateMicrosoftMAITarget
     let apiKey: String
+    var language: DictateMicrosoftMAILanguage = .automatic
 
     var provider: DictateProvider { .microsoftMAI }
     var logName: String { "Microsoft MAI" }
     var modelDescription: String { target.deployment }
     var request: URLRequest { DictateMicrosoftMAI.realtimeRequest(target: target, apiKey: apiKey) }
     var openingMessages: [DictateRealtimeMessage] {
-        [.text(DictateMicrosoftMAI.sessionUpdateJSON(deployment: target.deployment))]
+        [.text(DictateMicrosoftMAI.sessionUpdateJSON(deployment: target.deployment, language: language))]
     }
+    var waitsForOpened: Bool { true }
+    var requiresCompletion: Bool { true }
     /// Settings can't change after the first append, so audio waits for
     /// `session.updated`; it buffers locally meanwhile and is not lost.
     var waitsForReady: Bool { true }
@@ -824,6 +852,8 @@ nonisolated struct DictateMicrosoftMAIRealtimeAdapter: DictateRealtimeAdapter {
         }
         let requestID = event.session?.id
         switch event.type {
+        case "session.created":
+            return (.opened, requestID)
         case "session.updated":
             return (.ready, requestID)
         case "conversation.item.input_audio_transcription.delta":
@@ -831,7 +861,10 @@ nonisolated struct DictateMicrosoftMAIRealtimeAdapter: DictateRealtimeAdapter {
         case "conversation.item.input_audio_transcription.intermediate":
             return (.text(event.intermediate ?? "", isFinal: false), requestID)
         case "conversation.item.input_audio_transcription.completed":
-            return (.completed(event.transcript), requestID)
+            guard let transcript = event.transcript else {
+                return (.failed(statusCode: nil, message: "Completion did not contain a transcript."), requestID)
+            }
+            return (.completed(transcript), requestID)
         case "error", "conversation.item.input_audio_transcription.failed":
             let message = [event.error?.code, event.error?.message].compactMap { $0 }.joined(separator: ": ")
             let lowered = message.lowercased()
@@ -842,9 +875,13 @@ nonisolated struct DictateMicrosoftMAIRealtimeAdapter: DictateRealtimeAdapter {
         }
     }
 
-    static func stream(apiKey: String, target: DictateMicrosoftMAITarget) -> DictateRealtimeStream? {
+    static func stream(
+        apiKey: String,
+        target: DictateMicrosoftMAITarget,
+        language: DictateMicrosoftMAILanguage = .automatic
+    ) -> DictateRealtimeStream? {
         guard DictateRealtimeStream.isUsableAPIKey(apiKey) else { return nil }
-        return DictateRealtimeStream(adapter: DictateMicrosoftMAIRealtimeAdapter(target: target, apiKey: apiKey))
+        return DictateRealtimeStream(adapter: DictateMicrosoftMAIRealtimeAdapter(target: target, apiKey: apiKey, language: language))
     }
 
     private struct Event: Decodable {
@@ -862,6 +899,129 @@ nonisolated struct DictateMicrosoftMAIRealtimeAdapter: DictateRealtimeAdapter {
 
         struct Session: Decodable {
             let id: String?
+        }
+    }
+}
+
+// MARK: - Mistral
+
+/// Voxtral Mini Transcribe Realtime 3 on Mistral's realtime socket:
+/// `session.update` once the server greets the socket, audio as base64
+/// PCM16 appends once `session.updated` confirms the settings, and
+/// `input_audio.end` at key-up. Deltas are never revised, so each is final
+/// on arrival; `transcription.done` carries the whole transcript.
+nonisolated struct DictateMistralRealtimeAdapter: DictateRealtimeAdapter {
+    let apiKey: String
+    let sessionUpdate: String
+
+    var provider: DictateProvider { .mistral }
+    var logName: String { "Mistral" }
+    var modelDescription: String { DictateMistral.realtimeModelID }
+    var request: URLRequest { DictateMistral.realtimeRequest(apiKey: apiKey) }
+    var openingMessages: [DictateRealtimeMessage] { [.text(sessionUpdate)] }
+    /// Mistral asks clients to wait for `session.created` before sending.
+    var waitsForOpened: Bool { true }
+    /// Settings can't change after the first append; audio buffers locally
+    /// until they are confirmed and is not lost.
+    var waitsForReady: Bool { true }
+    /// Mistral streams 100 ms chunks; a backlog goes out in the same size.
+    var minimumChunkBytes: Int { DictateRealtimeStream.sampleRate / 10 * 2 }
+    var maximumChunkBytes: Int { minimumChunkBytes }
+    var finishMessage: DictateRealtimeMessage { .text(#"{"type":"input_audio.end"}"#) }
+
+    func audioMessage(_ pcm16: Data) -> DictateRealtimeMessage {
+        .text(#"{"type":"input_audio.append","audio":""# + pcm16.base64EncodedString() + #""}"#)
+    }
+
+    func parse(_ payload: Data) -> (event: DictateRealtimeEvent, requestID: String?) {
+        guard let event = try? JSONDecoder().decode(Event.self, from: payload) else {
+            return (.ignored, nil)
+        }
+        let requestID = event.session?.requestID
+        switch event.type {
+        case "session.created":
+            return (.opened, requestID)
+        case "session.updated":
+            return (.ready, requestID)
+        case "transcription.text.delta":
+            return (.text(event.text ?? "", isFinal: true), requestID)
+        case "transcription.done":
+            return (.completed(event.text), requestID)
+        case "error":
+            let message = [event.error?.code.map { String($0) }, event.error?.message]
+                .compactMap { $0 }
+                .joined(separator: ": ")
+            let lowered = message.lowercased()
+            let looksUnauthorized = lowered.contains("unauthorized") || lowered.contains("api key")
+            return (.failed(statusCode: looksUnauthorized ? 401 : nil, message: message), requestID)
+        default:
+            return (.ignored, requestID)
+        }
+    }
+
+    static func stream(
+        apiKey: String,
+        delay: DictateMistralDelay,
+        language: DictateMistralLanguage,
+        contextBias: [String]
+    ) -> DictateRealtimeStream? {
+        guard DictateRealtimeStream.isUsableAPIKey(apiKey) else { return nil }
+        return DictateRealtimeStream(adapter: DictateMistralRealtimeAdapter(
+            apiKey: apiKey,
+            sessionUpdate: DictateMistral.sessionUpdateJSON(
+                delay: delay,
+                language: language,
+                contextBias: contextBias
+            )
+        ))
+    }
+
+    private struct Event: Decodable {
+        let type: String
+        let text: String?
+        let error: ErrorBody?
+        let session: Session?
+
+        /// Only `type` is required, so an unexpected field shape can't hide
+        /// an event (an unread error would otherwise wait for the timeout).
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            type = try container.decode(String.self, forKey: .type)
+            text = try? container.decodeIfPresent(String.self, forKey: .text)
+            session = try? container.decodeIfPresent(Session.self, forKey: .session)
+            if let body = try? container.decodeIfPresent(ErrorBody.self, forKey: .error) {
+                error = body
+            } else if let message = try? container.decodeIfPresent(String.self, forKey: .error) {
+                error = ErrorBody(code: nil, message: message)
+            } else {
+                error = nil
+            }
+        }
+
+        enum CodingKeys: String, CodingKey { case type, text, error, session }
+
+        struct ErrorBody: Decodable {
+            /// An integer on the realtime socket.
+            let code: Int?
+            let message: String?
+
+            init(code: Int?, message: String?) {
+                self.code = code
+                self.message = message
+            }
+
+            init(from decoder: any Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                code = try? container.decodeIfPresent(Int.self, forKey: .code)
+                message = try? container.decodeIfPresent(String.self, forKey: .message)
+            }
+
+            enum CodingKeys: String, CodingKey { case code, message }
+        }
+
+        struct Session: Decodable {
+            let requestID: String?
+            enum CodingKeys: String, CodingKey { case requestID = "request_id" }
         }
     }
 }

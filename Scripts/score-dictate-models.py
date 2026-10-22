@@ -2,6 +2,7 @@
 """Score cached local transcripts against cached MAI Transcribe 2 references.
 
 No credentials or requests. Requires jiwer and whisper-normalizer.
+Usage: python score-dictate-models.py ~/dictation-dataset/wispr-flow --output summary.json
 """
 import argparse
 import json
@@ -26,6 +27,7 @@ def main():
     normalize = EnglishTextNormalizer()
     sources = {
         "Phonon 2 (Core ML)": "phonon-2-coreml.jsonl",
+        "Bark 3.0 Pro (native)": "bark-3.0-pro-native.jsonl",
         "Parakeet v3": "parakeet-v3.jsonl",
         "Apple SpeechTranscriber": "apple-speechtranscriber.jsonl",
     }

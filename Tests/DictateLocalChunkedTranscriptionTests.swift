@@ -11,6 +11,8 @@ private enum DictateLocalChunkedTranscriptionTests {
         try await cutsAtPausesAndKeepsOrder()
         try await reportsProgressForRecordedBlocksOnly()
         try await forcesCutWithoutPauses()
+        try await barkKeepsLongBlocks()
+        try await barkForcesCutWithoutPauses()
         try await shortDictationHasNoBlocks()
         try await failedBlockSurfacesFromFinish()
         try await cancelStopsTranscription()
@@ -106,6 +108,42 @@ private enum DictateLocalChunkedTranscriptionTests {
         feed(speech(phrases: 2, phrase: 2.5, pause: 0.4), to: chunks)
         precondition(!chunks.hasBlocks, "a 5.8 s dictation must not be cut")
         chunks.cancel()
+    }
+
+    private static func barkKeepsLongBlocks() async throws {
+        let recorder = BlockRecorder()
+        let chunks = DictateLocalChunkedTranscription(blockSizing: .bark) { wav in recorder.transcribe(wav) }
+        let short = speech(phrases: 8, phrase: 2.5, pause: 0.4)
+        feed(short, to: chunks)
+        precondition(!chunks.hasBlocks, "Bark must retain context for recordings shorter than 25 s")
+        let rest = speech(phrases: 16, phrase: 2.5, pause: 0.4)
+        feed(rest, to: chunks)
+        _ = try await chunks.finish()
+        let lengths = recorder.blockSampleCounts
+        precondition(lengths.count >= 3)
+        precondition(lengths.reduce(0, +) == short.count + rest.count, "Bark must retain all audio")
+        for length in lengths.dropLast() {
+            let seconds = Double(length) / Double(rate)
+            precondition(seconds >= 25 && seconds <= 32.75, "Bark block of \(seconds) s")
+        }
+    }
+
+    private static func barkForcesCutWithoutPauses() async throws {
+        // An old pause at the start must never split Bark into short blocks.
+        let audio = tone(seconds: 5, amplitude: 0.1)
+            + tone(seconds: 0.5, amplitude: 0.0005)
+            + tone(seconds: 64, amplitude: 0.1)
+        let recorder = BlockRecorder()
+        let chunks = DictateLocalChunkedTranscription(blockSizing: .bark) { wav in recorder.transcribe(wav) }
+        feed(audio, to: chunks)
+        _ = try await chunks.finish()
+        let lengths = recorder.blockSampleCounts
+        precondition(lengths.count >= 3)
+        precondition(lengths.reduce(0, +) == audio.count)
+        for length in lengths.dropLast() {
+            let seconds = Double(length) / Double(rate)
+            precondition(seconds >= 31 && seconds <= 32.75, "Bark forced block of \(seconds) s")
+        }
     }
 
     private struct BlockFailure: Error {}
