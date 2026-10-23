@@ -65,6 +65,9 @@ enum WindowConfiguration {
         window.collectionBehavior = behavior
         if let panel = window as? NSPanel {
             panel.isFloatingPanel = policy.floatingPanel
+            // Setting isFloatingPanel resets the level (to .floating, below
+            // the menu bar), so the overlay level goes back on after it.
+            panel.level = .screenSaver
         }
         window.isReleasedWhenClosed = false
         window.hidesOnDeactivate = false

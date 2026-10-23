@@ -1107,6 +1107,12 @@ private final class ColorMagnifierWindow: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
+    /// AppKit keeps a window's top below the screen's top edge; the glass
+    /// stays centred on the cursor right up to the menu bar instead.
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
+
     func show(sample: ColorPickerPixelSample?, centeredAt point: CGPoint) {
         if let sample {
             pixelsView.sample = sample
