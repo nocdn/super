@@ -23,9 +23,20 @@ nonisolated enum GIFFrameRatePolicy {
     /// GIF delays use hundredths of a second, so 50 FPS is the fastest
     /// broadly compatible rate that preserves playback duration.
     static let maximumFramesPerSecond = 50
+    /// Snap's GIFs: 0.02 s a frame, a whole number of hundredths, so they
+    /// play at exactly the speed recorded.
+    static let defaultFramesPerSecond = maximumFramesPerSecond
+    /// Longer than this (in pixels) and a GIF is made at half size: a
+    /// Retina capture comes out at 1x, small enough for viewers to keep up.
+    static let halvingThreshold: CGFloat = 1600
 
     static func framesPerSecond(for requestedFramesPerSecond: Int) -> Int {
         min(max(1, requestedFramesPerSecond), maximumFramesPerSecond)
+    }
+
+    static func outputSize(for size: CGSize) -> CGSize {
+        guard max(size.width, size.height) > halvingThreshold else { return size }
+        return CGSize(width: (size.width / 2).rounded(), height: (size.height / 2).rounded())
     }
 }
 

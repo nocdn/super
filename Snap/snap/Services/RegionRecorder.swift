@@ -966,10 +966,7 @@ final class RegionRecorder: NSObject, ObservableObject {
         case .gif:
             let retainsMP4 = await onGIFConversionStarted?(mp4URL) ?? false
             do {
-                let gifURL = try await GIFRecordingExporter.convert(
-                    mp4URL: mp4URL,
-                    framesPerSecond: frameRate.rawValue
-                )
+                let gifURL = try await GIFRecordingExporter.convert(mp4URL: mp4URL)
                 if !retainsMP4 {
                     try? FileManager.default.removeItem(at: mp4URL)
                 }

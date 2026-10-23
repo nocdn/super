@@ -69,14 +69,14 @@ nonisolated enum CaptureViewerInfo {
 
     /// Extensions the editor can save a capture as, besides its own:
     /// photos as anything ImageIO writes (`imageExtensions`), videos as
-    /// what the player opens again, and sound as what Snap writes with any
-    /// edits (.mp3 only with FFmpeg; see CaptureViewerSavePlan). GIFs stay
-    /// GIFs.
+    /// what the player opens again or as a GIF, and sound as what Snap
+    /// writes with any edits (.mp3 only with FFmpeg; see
+    /// CaptureViewerSavePlan). GIFs stay GIFs.
     static func savableExtensions(for kind: FileKind, imageExtensions: Set<String>, convertsToMP3: Bool) -> Set<String> {
         switch kind {
         case .image: return imageExtensions
         case .animatedImage: return ["gif"]
-        case .video: return ["mp4", "mov", "m4v"]
+        case .video: return ["mp4", "mov", "m4v", "gif"]
         case .audio: return Set(["m4a", "wav", "aiff", "aif", "aifc", "caf", "aac", "flac"] + (convertsToMP3 ? ["mp3"] : []))
         }
     }

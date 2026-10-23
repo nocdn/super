@@ -5,7 +5,7 @@
 //  How the viewer saves a video or sound file, decided before it starts:
 //  which way it's written, for the extension it's saved under. A video is
 //  exported once into the extension's container, copying its frames and
-//  sound unless they changed. Sound is copied where nothing needs encoding
+//  sound unless they changed; a GIF is made from an MPEG-4 export. Sound is copied where nothing needs encoding
 //  afresh and the format takes a copy; otherwise uncompressed formats are
 //  rendered at the source's own sample rate and depth, MPEG-4 sound is
 //  encoded as AAC, and FLAC, MP3 and ADTS AAC are rendered uncompressed,
@@ -21,7 +21,7 @@ nonisolated enum CaptureViewerSavePlan: Equatable, Sendable {
     case audio(AudioRoute)
 
     enum VideoContainer: Equatable, Sendable {
-        case mp4, mov, m4v
+        case mp4, mov, m4v, gif
     }
 
     /// Formats sound is rendered into uncompressed, or copied into.
@@ -57,6 +57,7 @@ nonisolated enum CaptureViewerSavePlan: Equatable, Sendable {
             switch target {
             case "mov", "qt": return .video(.mov)
             case "m4v": return .video(.m4v)
+            case "gif": return .video(.gif)
             default: return .video(.mp4)
             }
         }

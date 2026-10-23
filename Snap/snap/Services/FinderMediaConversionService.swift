@@ -115,7 +115,6 @@ nonisolated enum FinderMediaConversionService {
     static func convertCopy(
         sourceURL: URL,
         to targetFormat: Format,
-        framesPerSecond: Int? = nil,
         options: FinderConversionOptions? = nil
     ) async throws -> Outcome {
         let source = sourceURL.standardizedFileURL
@@ -174,7 +173,6 @@ nonisolated enum FinderMediaConversionService {
                 destinationURL: conversionDestination,
                 targetFormat: targetFormat,
                 framesPerSecond: options?.framesPerSecond
-                    ?? framesPerSecond
                     ?? FinderGIFConversionSettings.defaultFramesPerSecond,
                 options: options
             )
@@ -183,7 +181,7 @@ nonisolated enum FinderMediaConversionService {
                 sourceURL: source,
                 destinationURL: conversionDestination,
                 targetFormat: targetFormat,
-                framesPerSecond: options?.framesPerSecond ?? framesPerSecond ?? 15,
+                framesPerSecond: options?.framesPerSecond ?? GIFFrameRatePolicy.defaultFramesPerSecond,
                 options: options
             )
         }

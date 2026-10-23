@@ -18,7 +18,6 @@ nonisolated enum PreviewSaveService {
     static func save(
         _ source: Source,
         request: PreviewSaveRequest,
-        framesPerSecond: Int,
         to folder: URL,
         savedFileURL: URL? = nil,
         keepOriginalOnRename: Bool = false,
@@ -71,7 +70,7 @@ nonisolated enum PreviewSaveService {
                     throw PreviewSaveRequest.ValidationError.invalidExtension
                 }
                 output = try await FinderMediaConversionService.convertCopy(
-                    sourceURL: copy, to: format, framesPerSecond: framesPerSecond
+                    sourceURL: copy, to: format
                 ).convertedURL
             }
         }

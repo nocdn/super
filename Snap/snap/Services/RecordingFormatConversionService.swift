@@ -20,8 +20,7 @@ nonisolated enum RecordingFormatConversionService {
     static func convertCopy(
         sourceURL: URL,
         to targetFormat: RecordingFormat,
-        destinationFolder: URL,
-        framesPerSecond: Int
+        destinationFolder: URL
     ) async throws -> Outcome {
         guard let sourceFormat = RecordingFormat(
             rawValue: sourceURL.pathExtension.lowercased()
@@ -47,7 +46,6 @@ nonisolated enum RecordingFormatConversionService {
         case (.mp4, .gif):
             _ = try await GIFRecordingExporter.convert(
                 mp4URL: originalURL,
-                framesPerSecond: framesPerSecond,
                 destinationURL: convertedURL
             )
         case (.gif, .mp4):

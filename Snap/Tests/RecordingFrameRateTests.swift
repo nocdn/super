@@ -14,6 +14,8 @@ private enum RecordingFrameRateTests {
         expect(GIFFrameRatePolicy.framesPerSecond(for: 24), equals: 24)
         expect(GIFFrameRatePolicy.framesPerSecond(for: 60), equals: 50)
         expect(GIFFrameRatePolicy.framesPerSecond(for: 120), equals: 50)
+        expect(GIFFrameRatePolicy.outputSize(for: CGSize(width: 2978, height: 2080)), equals: CGSize(width: 1489, height: 1040))
+        expect(GIFFrameRatePolicy.outputSize(for: CGSize(width: 1200, height: 800)), equals: CGSize(width: 1200, height: 800))
         testSixtyFPSTimelineRejectsHalfFrameJitter()
         testTimelinePreservesDroppedFrameGaps()
         testOneHundredTwentyFPSTimelineAcceptsHalfFrames()

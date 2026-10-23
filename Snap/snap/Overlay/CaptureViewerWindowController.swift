@@ -98,6 +98,11 @@ enum CaptureViewerMedia {
                   kCGImageSourceCreateThumbnailWithTransform: true,
                   kCGImageSourceThumbnailMaxPixelSize: max(width, height),
               ] as CFDictionary) else { return nil }
+        // A GIF of more than one frame plays, as one from a corner preview does.
+        if type?.conforms(to: .gif) == true, CGImageSourceGetCount(source) > 1 {
+            self = .animatedImage(url, firstFrame: image)
+            return
+        }
         self = .image(image, title: url.deletingPathExtension().lastPathComponent, fileURL: url)
     }
 
@@ -747,6 +752,13 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
             guard let self, let tab else { return }
             tab.currentFileURL = url
             self.showInfo(for: tab, duration: tab.duration)
+        }
+        view.onSavedAsAnimation = { [weak self, weak tab] url, replacesTab in
+            Task { @MainActor [weak self, weak tab] in
+                guard let self, let media = await CaptureViewerMedia(file: url) else { return }
+                self.addTab(media, flyingFrom: nil, isFile: true)
+                if replacesTab, let tab { self.close(tab) }
+            }
         }
         view.onCropChange = { [weak self, weak tab] rect in
             guard let self, let tab else { return }
@@ -1402,6 +1414,8 @@ private final class CaptureViewerContentView: NSView {
     private var savedCrop = CaptureViewerCropGeometry.full
     private var savedFileIsOwn = false
     private var saveState = SaveState.idle
+    /// How far a conversion has got, while Converting shows it.
+    private var convertingPercent: Int?
     /// What the joined buttons say and show.
     private let saveLabel = CaptureViewerTileLabelModel(text: SaveState.idle.title)
     private let copyLabel = CaptureViewerTileLabelModel()
@@ -1414,6 +1428,9 @@ private final class CaptureViewerContentView: NSView {
     var onVideoChange: ((URL, TimeInterval) -> Void)?
     /// The capture was renamed, or saved somewhere for the first time.
     var onFileChange: ((URL) -> Void)?
+    /// A video saved as a GIF: the tab shows the GIF instead (or, kept as
+    /// a copy, a new tab does).
+    var onSavedAsAnimation: ((URL, _ replacesTab: Bool) -> Void)?
     /// A video's own row of keys, and whether the markup tools have taken
     /// its place.
     private var videoRowTools: [CaptureViewerTool]
@@ -2467,10 +2484,12 @@ private final class CaptureViewerContentView: NSView {
     /// while converting, wider still, springing out to fit and back after
     /// when `springs`. Copy stays where it is, and Save grows leftwards.
     private func sizeSaveButton(springs: Bool = false) {
-        let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
-        let states = [SaveState.idle, .saving, .saved] + (saveState == .converting ? [.converting] : [])
-        let widest = states.map { state in
-            NSAttributedString(string: state.title, attributes: [.font: font]).size().width
+        let font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+        // Wide enough for any percentage from the start, so it never grows.
+        let titles = [SaveState.idle, .saving, .saved].map(\.title)
+            + (saveState == .converting ? [Self.convertingTitle(percent: convertingPercent.map { _ in 100 })] : [])
+        let widest = titles.map { title in
+            NSAttributedString(string: title, attributes: [.font: font]).size().width
         }.max() ?? 40
         let height = Self.saveControlsHeight
         let saveFrame = CGRect(x: 0, y: 0, width: ceil(widest) + 22, height: height)
@@ -2557,8 +2576,9 @@ private final class CaptureViewerContentView: NSView {
         titlebarDragView.writesCurrentExtension = writes
         saveButton.toolTip = writes ? nil
             : "Snap can't save this edit as .\(titlebarDragView.currentExtension). Rename it with another extension, such as .m4a."
-        saveLabel.text = saveState.title
-        saveButton.setAccessibilityLabel(saveState.title)
+        let title = saveState == .converting ? Self.convertingTitle(percent: convertingPercent) : saveState.title
+        saveLabel.text = title
+        saveButton.setAccessibilityLabel(title)
         sizeSaveButton(springs: true)
         switch saveState {
         case .idle: saveButton.setEnabled(canSave, animated: true)
@@ -2628,6 +2648,8 @@ private final class CaptureViewerContentView: NSView {
         holdsVideoCrop = isVideoEdit
         let startedSaving = Date()
         saveState = converts ? .converting : .saving
+        // Videos and sound say how far they've got; photos take no time.
+        convertingPercent = converts && reloadsVideo ? 0 : nil
         updateSaveButton()
         Task { @MainActor [weak self] in
             do {
@@ -2638,7 +2660,8 @@ private final class CaptureViewerContentView: NSView {
                         as: pathExtension,
                         markup: markup,
                         naturalMediaSize: naturalMediaSize,
-                        keepingOriginal: asCopy
+                        keepingOriginal: asCopy,
+                        progress: { [weak self] fraction in self?.showConvertingProgress(fraction) }
                     )
                 } else if let photo {
                     saved = try await Task.detached(priority: .userInitiated) {
@@ -2694,6 +2717,10 @@ private final class CaptureViewerContentView: NSView {
                     CaptureViewerWindowController.onFileMoved?(source, saved)
                 }
                 guard let self else { return }
+                if reloadsVideo, !self.isAudio, saved.pathExtension.lowercased() == "gif" {
+                    self.onSavedAsAnimation?(saved, !asCopy)
+                    return
+                }
                 if reloadsVideo {
                     self.videoSaveCount += 1
                     self.holdsVideoCrop = false
@@ -2721,6 +2748,10 @@ private final class CaptureViewerContentView: NSView {
                     pathExtension: saved.pathExtension.lowercased() == pathExtension?.lowercased() ? pathExtension : nil
                 )
                 self.onFileChange?(saved)
+                if self.saveState == .converting, self.convertingPercent != nil {
+                    self.convertingPercent = 100
+                    self.saveLabel.text = Self.convertingTitle(percent: 100)
+                }
                 // "Saving" stays long enough to read before "Saved".
                 let wait = Self.minimumSavingTime - Date().timeIntervalSince(startedSaving)
                 if wait > 0 {
@@ -2747,6 +2778,22 @@ private final class CaptureViewerContentView: NSView {
             }
         }
         return true
+    }
+
+    /// "Converting 45%": it only ever counts up, and stops short of 100
+    /// until the file is in place.
+    private func showConvertingProgress(_ fraction: Double) {
+        guard saveState == .converting, let shown = convertingPercent, fraction.isFinite else { return }
+        let percent = min(99, max(0, Int(fraction * 100)))
+        guard percent > shown else { return }
+        convertingPercent = percent
+        let title = Self.convertingTitle(percent: percent)
+        saveLabel.text = title
+        saveButton.setAccessibilityLabel(title)
+    }
+
+    private static func convertingTitle(percent: Int?) -> String {
+        percent.map { "Converting \($0)%" } ?? SaveState.converting.title
     }
 
     /// Opens a tool's options (if not already open), for markup picked up

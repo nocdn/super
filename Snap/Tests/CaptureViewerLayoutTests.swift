@@ -214,7 +214,7 @@ private enum CaptureViewerLayoutTests {
         // Saving as: videos only as what the player opens again, sound as
         // .mp3 only with FFmpeg, and GIFs stay GIFs.
         let video = CaptureViewerInfo.savableExtensions(for: .video, imageExtensions: [], convertsToMP3: true)
-        precondition(video == ["mp4", "mov", "m4v"])
+        precondition(video == ["mp4", "mov", "m4v", "gif"])
         precondition(!CaptureViewerInfo.savableExtensions(for: .audio, imageExtensions: [], convertsToMP3: false).contains("mp3"))
         precondition(CaptureViewerInfo.savableExtensions(for: .audio, imageExtensions: [], convertsToMP3: true).isSuperset(of: ["mp3", "wav", "m4a"]))
         precondition(CaptureViewerInfo.savableExtensions(for: .animatedImage, imageExtensions: ["png"], convertsToMP3: true) == ["gif"])
@@ -225,7 +225,7 @@ private enum CaptureViewerLayoutTests {
         func plan(_ isAudio: Bool, _ source: String, _ target: String, reencodes: Bool = false, ffmpeg: Bool = false) -> CaptureViewerSavePlan? {
             CaptureViewerSavePlan.make(isAudio: isAudio, sourceExtension: source, targetExtension: target, reencodesSound: reencodes, hasFFmpeg: ffmpeg)
         }
-        precondition(plan(false, "mp4", "MOV") == .video(.mov) && plan(false, "mov", "mp4") == .video(.mp4) && plan(false, "mov", "m4v") == .video(.m4v))
+        precondition(plan(false, "mp4", "MOV") == .video(.mov) && plan(false, "mov", "mp4") == .video(.mp4) && plan(false, "mov", "m4v") == .video(.m4v) && plan(false, "mp4", "gif") == .video(.gif))
         precondition(plan(true, "wav", "wav") == .audio(.pcm(.wav, triesCopy: true)))
         precondition(plan(true, "wav", "wav", reencodes: true) == .audio(.pcm(.wav, triesCopy: false)))
         precondition(plan(true, "mp3", "aiff", reencodes: true) == .audio(.pcm(.aiff, triesCopy: false)))

@@ -2139,15 +2139,13 @@ private final class ScreenshotPreviewItemController {
             fileURLWithPath: settings.recordingSaveFolderPath,
             isDirectory: true
         )
-        let framesPerSecond = settings.recordingFrameRate.rawValue
 
         Task { @MainActor [weak self, weak previewWindow] in
             do {
                 let outcome = try await RecordingFormatConversionService.convertCopy(
                     sourceURL: sourceURL,
                     to: targetFormat,
-                    destinationFolder: destinationFolder,
-                    framesPerSecond: framesPerSecond
+                    destinationFolder: destinationFolder
                 )
                 SnapLog.info(
                     .capture,
@@ -3026,7 +3024,6 @@ private final class ScreenshotPreviewItemController {
             self?.interactionWindow?.setRenameLoading(visible)
         }
         let source = action.saveSource
-        let fps = AppSettings.shared.recordingFrameRate.rawValue
         let savedFileURL = self.savedFileURL
         let previousURL = savedFileURL ?? action.fileURL
         let keepOriginalOnRename = AppSettings.shared.keepOriginalOnPreviewRename
@@ -3035,7 +3032,7 @@ private final class ScreenshotPreviewItemController {
         renameSaveTask = Task { @MainActor [weak self] in
             let work = Task.detached(priority: .userInitiated) {
                 try await PreviewSaveService.save(
-                    source, request: request, framesPerSecond: fps, to: folder,
+                    source, request: request, to: folder,
                     savedFileURL: savedFileURL,
                     keepOriginalOnRename: keepOriginalOnRename,
                     keepOriginalOnConversion: keepOriginalOnConversion

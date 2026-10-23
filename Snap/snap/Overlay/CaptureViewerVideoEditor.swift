@@ -491,9 +491,14 @@ final class CaptureViewerVideoEditor {
         as pathExtension: String? = nil,
         markup: [CaptureViewerAnnotation] = [],
         naturalMediaSize: CGSize = .zero,
-        keepingOriginal: Bool = false
+        keepingOriginal: Bool = false,
+        progress: @escaping @MainActor (Double) -> Void = { _ in }
     ) async throws -> URL {
         pause()
+        // From whichever step is writing, back on the main thread.
+        let report: @Sendable (Double) -> Void = { fraction in
+            Task { @MainActor in progress(fraction) }
+        }
         let source = url
         let edit = edit
         let targetExtension = pathExtension ?? (source.pathExtension.isEmpty && !isAudio ? "mp4" : source.pathExtension)
@@ -565,6 +570,11 @@ final class CaptureViewerVideoEditor {
         switch plan {
         case .video(let container):
             output = folder.appendingPathComponent(UUID().uuidString).appendingPathExtension(targetExtension)
+            // A GIF is drawn from the edit exported as MPEG-4 first.
+            let movie = container == .gif
+                ? folder.appendingPathComponent(UUID().uuidString).appendingPathExtension("mp4")
+                : output
+            defer { if movie != output { try? FileManager.default.removeItem(at: movie) } }
             try await Self.export(
                 source,
                 adding: edit.addedTracks,
@@ -574,9 +584,18 @@ final class CaptureViewerVideoEditor {
                 trackVolumes: edit.trackVolumes,
                 overlay: overlay,
                 cropPlan: cropPlan,
-                to: output,
-                as: container.fileType
+                to: movie,
+                as: container.fileType,
+                // Drawing a GIF's frames takes longer than the export.
+                progress: { report(movie != output ? $0 * 0.25 : $0) }
             )
+            if movie != output {
+                _ = try await GIFRecordingExporter.convert(
+                    mp4URL: movie,
+                    destinationURL: output,
+                    progress: { report(0.25 + $0 * 0.75) }
+                )
+            }
         case .audio(let route):
             output = try await Self.exportSound(
                 source,
@@ -587,7 +606,8 @@ final class CaptureViewerVideoEditor {
                 trackVolumes: edit.trackVolumes,
                 route: route,
                 as: targetExtension,
-                in: folder
+                in: folder,
+                progress: report
             )
         }
         let saved = try await Task.detached(priority: .userInitiated) {
@@ -600,6 +620,8 @@ final class CaptureViewerVideoEditor {
             )
         }.value
         url = saved
+        // The player can't show a GIF: the window reopens it as one.
+        guard plan != .video(.gif) else { return saved }
         // Keyframes follow the video into the saved file, back at 1× now
         // that their speeds are part of it.
         carriedKeyframeTimes = edit.keyframesAfterSaving()
@@ -628,7 +650,8 @@ final class CaptureViewerVideoEditor {
         overlay: CaptureViewerMarkupOverlay?,
         cropPlan: CaptureViewerCropPlan?,
         to output: URL,
-        as fileType: AVFileType
+        as fileType: AVFileType,
+        progress: (@Sendable (Double) -> Void)? = nil
     ) async throws {
         let asset = AVURLAsset(url: source)
         let (composition, audioTracks) = try await Self.composition(of: asset, adding: added, ranges: ranges, retimes: retimes, includesFrames: true)
@@ -689,7 +712,7 @@ final class CaptureViewerVideoEditor {
             session.videoComposition = video
         }
         session.audioMix = mix
-        try await export(session, to: output, as: fileType)
+        try await export(session, to: output, as: fileType, progress: progress)
     }
 
     /// Sound alone (with any tracks `added`), written by `route` as a
@@ -704,7 +727,8 @@ final class CaptureViewerVideoEditor {
         trackVolumes: [Double],
         route: CaptureViewerSavePlan.AudioRoute,
         as pathExtension: String,
-        in folder: URL
+        in folder: URL,
+        progress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> URL {
         let (composition, tracks) = try await Self.composition(
             of: AVURLAsset(url: source),
@@ -717,37 +741,45 @@ final class CaptureViewerVideoEditor {
         let output = folder.appendingPathComponent(UUID().uuidString).appendingPathExtension(pathExtension)
         switch route {
         case .copy(let container):
-            guard try await copy(composition, to: output, as: container.fileType) else {
+            guard try await copy(composition, to: output, as: container.fileType, progress: progress) else {
                 throw SaveError.formatUnavailable(pathExtension)
             }
         case .pcm(let container, let triesCopy):
-            if triesCopy, try await copy(composition, to: output, as: container.fileType) { return output }
-            try await render(composition, tracks: tracks, audioMix: mix, to: output, as: container)
+            if triesCopy, try await copy(composition, to: output, as: container.fileType, progress: progress) { return output }
+            try await render(composition, tracks: tracks, audioMix: mix, to: output, as: container, progress: progress)
         case .aac(let triesCopy):
             // MPEG-4 sound copies as .mp4, the same file under another
             // name: AVFoundation won't copy edits straight into .m4a.
-            if triesCopy, try await copy(composition, to: output, as: .mp4) { return output }
+            if triesCopy, try await copy(composition, to: output, as: .mp4, progress: progress) { return output }
             guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetAppleM4A) else {
                 throw SaveError.exportUnavailable
             }
             session.audioTimePitchAlgorithm = .spectral
             session.audioMix = mix
-            try await export(session, to: output, as: .m4a)
+            try await export(session, to: output, as: .m4a, progress: progress)
         case .converted:
             let rendered = folder.appendingPathComponent(UUID().uuidString).appendingPathExtension("wav")
-            try await render(composition, tracks: tracks, audioMix: mix, to: rendered, as: .wav)
-            return try await converted(rendered, to: pathExtension)
+            // The conversion after says nothing of how far it's got.
+            try await render(composition, tracks: tracks, audioMix: mix, to: rendered, as: .wav, progress: progress.map { report in { @Sendable in report($0 * 0.8) } })
+            let converted = try await converted(rendered, to: pathExtension)
+            progress?(1)
+            return converted
         }
         return output
     }
 
     /// The composition copied into `fileType` without encoding; `false`
     /// (writing nothing) if that format won't take its sound as it is.
-    private nonisolated static func copy(_ composition: AVComposition, to output: URL, as fileType: AVFileType) async throws -> Bool {
+    private nonisolated static func copy(
+        _ composition: AVComposition,
+        to output: URL,
+        as fileType: AVFileType,
+        progress: (@Sendable (Double) -> Void)? = nil
+    ) async throws -> Bool {
         guard await AVAssetExportSession.compatibility(ofExportPreset: AVAssetExportPresetPassthrough, with: composition, outputFileType: fileType),
               let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough),
               session.supportedFileTypes.contains(fileType) else { return false }
-        try await export(session, to: output, as: fileType)
+        try await export(session, to: output, as: fileType, progress: progress)
         return true
     }
 
@@ -759,8 +791,10 @@ final class CaptureViewerVideoEditor {
         tracks: [AVAssetTrack],
         audioMix: AVAudioMix?,
         to output: URL,
-        as container: CaptureViewerSavePlan.AudioContainer
+        as container: CaptureViewerSavePlan.AudioContainer,
+        progress: (@Sendable (Double) -> Void)? = nil
     ) async throws {
+        let length = CMTimeGetSeconds(try await composition.load(.duration))
         var sampleRate = 0.0
         var channels = 1
         var bitDepth = 16
@@ -813,6 +847,9 @@ final class CaptureViewerVideoEditor {
                         input.markAsFinished()
                         done.resume()
                         return
+                    }
+                    if let progress, length > 0 {
+                        progress(CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(buffer)) / length)
                     }
                 }
             }
@@ -943,7 +980,20 @@ final class CaptureViewerVideoEditor {
         return mix
     }
 
-    private nonisolated static func export(_ session: AVAssetExportSession, to output: URL, as fileType: AVFileType) async throws {
+    private nonisolated static func export(
+        _ session: AVAssetExportSession,
+        to output: URL,
+        as fileType: AVFileType,
+        progress: (@Sendable (Double) -> Void)? = nil
+    ) async throws {
+        let watcher = progress.map { report in
+            Task {
+                for await state in session.states(updateInterval: 0.1) {
+                    if case .exporting(let exporting) = state { report(exporting.fractionCompleted) }
+                }
+            }
+        }
+        defer { watcher?.cancel() }
         do {
             try await session.export(to: output, as: fileType)
         } catch {
@@ -1026,6 +1076,7 @@ private extension CaptureViewerSavePlan.VideoContainer {
         case .mp4: return .mp4
         case .mov: return .mov
         case .m4v: return .m4v
+        case .gif: return .mp4
         }
     }
 }

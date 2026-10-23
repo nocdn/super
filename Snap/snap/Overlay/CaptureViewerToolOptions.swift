@@ -1655,6 +1655,7 @@ struct CaptureViewerSaveLabel: View {
     var body: some View {
         Text(model.text)
             .font(.system(size: NSFont.systemFontSize))
+            .monospacedDigit()
             .contentTransition(.numericText())
             // Centred inside the animation, so the word glides to its new
             // width as its letters roll, rather than jumping first.
