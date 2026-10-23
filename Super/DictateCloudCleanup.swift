@@ -10,6 +10,9 @@ nonisolated enum DictateCleanupModel: String, CaseIterable, Identifiable, Sendab
     case groqQwen = "groq-qwen3.8-27b"
     /// The same Qwen3.8 27B on Cerebras, reasoning off.
     case cerebrasQwen = "cerebras-qwen-3.8-27b"
+    /// Experimental: Gemma 4 26B-A4B on a scale-to-zero Modal GPU that
+    /// restores while the user speaks (`DictateModalGemmaSession`).
+    case modalGemma = "modal-gemma-4-26b"
 
     var id: String { rawValue }
 
@@ -19,17 +22,43 @@ nonisolated enum DictateCleanupModel: String, CaseIterable, Identifiable, Sendab
         case .superCleanup: return "Super Cleanup (on-device)"
         case .groqQwen: return "Qwen3.8 27B (Groq)"
         case .cerebrasQwen: return "Qwen3.8 27B (Cerebras)"
+        case .modalGemma: return "Gemma 4 26B (Modal GPU, experimental)"
         }
     }
 
     /// The cloud service behind the model; nil for the on-device models.
     var service: DictateCloudCleanup.Service? {
         switch self {
-        case .s1Mini, .superCleanup: return nil
+        case .s1Mini, .superCleanup, .modalGemma: return nil
         case .groqQwen: return .groq
         case .cerebrasQwen: return .cerebras
         }
     }
+
+    /// Whether this cleanup reads the app, window, field and recent
+    /// dictations at key-down, besides the dictionary and screen.
+    var usesDictationContext: Bool { self == .superCleanup || self == .modalGemma }
+}
+
+/// A Modal proxy-auth token (Modal dashboard → Settings → Proxy Auth
+/// Tokens) for the experimental Gemma cleanup worker, sent as the
+/// `Modal-Key` and `Modal-Secret` headers; Modal refuses the socket without
+/// it before any GPU starts.
+nonisolated struct DictateModalProxyToken: Sendable {
+    enum Part: CaseIterable, Sendable {
+        case id, secret
+
+        /// Keychain account, also the key in the preferences' secret store.
+        var account: String {
+            switch self {
+            case .id: return "modal-gemma-proxy-token-id"
+            case .secret: return "modal-gemma-proxy-token-secret"
+            }
+        }
+    }
+
+    let id: String
+    let secret: String
 }
 
 /// Cloud cleanup of a raw transcript on Groq or Cerebras, which share one

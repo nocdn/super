@@ -101,6 +101,15 @@ final class RightOptionHoldMonitor {
         setEnabled(false)
     }
 
+    /// The pill's confirm button: ends hands-free recording and transcribes,
+    /// as pressing the shortcut again would.
+    func finishLatchedHold() {
+        let actions = state.finishLatched()
+        guard !actions.isEmpty else { return }
+        SuperLog.info("Dictate hands-free recording finished from the pill")
+        handle(actions)
+    }
+
     func cancelUntilRelease() {
         guard state.isActive || state.isRightOptionDown else {
             triggerDownTimestamp = nil

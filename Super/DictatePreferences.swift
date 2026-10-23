@@ -838,14 +838,28 @@ final class DictatePreferences: ObservableObject {
     }
 
     func setCleanupAPIKey(_ apiKey: String, for service: DictateCloudCleanup.Service) {
-        guard apiKey != cleanupAPIKey(for: service)
-            || cleanupAPIKeyStorageErrors[service.id] != nil else { return }
-        cleanupAPIKeys[service.id] = apiKey
+        setCleanupSecret(apiKey, id: service.id, account: service.keychainAccount)
+    }
+
+    /// The Modal proxy-auth token the Gemma cleanup worker requires, kept in
+    /// Keychain like the cleanup API keys (`id` is its Keychain account).
+    func modalProxyToken(_ part: DictateModalProxyToken.Part) -> String {
+        cleanupAPIKeys[part.account] ?? ""
+    }
+
+    func setModalProxyToken(_ value: String, _ part: DictateModalProxyToken.Part) {
+        setCleanupSecret(value, id: part.account, account: part.account)
+    }
+
+    private func setCleanupSecret(_ value: String, id: String, account: String) {
+        guard value != (cleanupAPIKeys[id] ?? "")
+            || cleanupAPIKeyStorageErrors[id] != nil else { return }
+        cleanupAPIKeys[id] = value
         do {
-            try keyStore.setAPIKey(apiKey, account: service.keychainAccount)
-            cleanupAPIKeyStorageErrors[service.id] = nil
+            try keyStore.setAPIKey(value, account: account)
+            cleanupAPIKeyStorageErrors[id] = nil
         } catch {
-            cleanupAPIKeyStorageErrors[service.id] = error.localizedDescription
+            cleanupAPIKeyStorageErrors[id] = error.localizedDescription
         }
     }
 
@@ -859,7 +873,7 @@ final class DictatePreferences: ObservableObject {
     var shouldCaptureScreenContext: Bool {
         guard screenContextEnabled else { return false }
         return saveDictationsForTraining
-            || (cleanupActive && (cleanupModel.service != nil || cleanupModel == .superCleanup))
+            || (cleanupActive && (cleanupModel.service != nil || cleanupModel.usesDictationContext))
     }
 
     /// Dictionary words given to the cleanup, so models with no
@@ -873,6 +887,8 @@ final class DictatePreferences: ObservableObject {
     func prepareCleanup() {
         guard cleanupActive else { return }
         guard let service = cleanupModel.service else {
+            // The Modal worker is woken by each dictation's key-down instead.
+            if cleanupModel == .modalGemma { return }
             if cleanupModel == .superCleanup {
                 Task { try? await DictateSuperCleanup.shared.ensureReady() }
             } else {
@@ -1103,6 +1119,13 @@ final class DictatePreferences: ObservableObject {
                 loadedCleanupAPIKeys[service.id] = try keyStore.apiKey(account: service.keychainAccount)
             } catch {
                 loadedCleanupAPIKeyErrors[service.id] = error.localizedDescription
+            }
+        }
+        for part in DictateModalProxyToken.Part.allCases {
+            do {
+                loadedCleanupAPIKeys[part.account] = try keyStore.apiKey(account: part.account)
+            } catch {
+                loadedCleanupAPIKeyErrors[part.account] = error.localizedDescription
             }
         }
         cleanupAPIKeys = loadedCleanupAPIKeys

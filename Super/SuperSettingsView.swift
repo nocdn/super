@@ -750,6 +750,33 @@ private struct DictateSettingsView: View {
         CloudCleanupPromptSetting(text: $preferences.cloudCleanupPrompt)
     }
 
+    /// The Modal proxy token the Gemma worker requires, then the same
+    /// screen text and dictionary settings as the cloud cleanups.
+    @ViewBuilder
+    private var modalGemmaSettings: some View {
+        ForEach([DictateModalProxyToken.Part.id, .secret], id: \.account) { part in
+            SettingsAPIKeyRow(
+                title: part == .id ? "Modal Token ID" : "Modal Token Secret",
+                subtitle: part == .id
+                    ? "A proxy auth token from Modal (Settings → Proxy Auth Tokens), starting wk-. Saved in Keychain."
+                    : "The token's secret, starting ws-. Saved in Keychain.",
+                apiKey: Binding(
+                    get: { preferences.modalProxyToken(part) },
+                    set: { preferences.setModalProxyToken($0, part) }
+                )
+            )
+            if let error = preferences.cleanupAPIKeyStorageErrors[part.account] {
+                inlineError(error)
+            }
+        }
+        screenTextSettings(
+            subtitle: "Reads your screen with on-device OCR when you start dictating and sends the text to your Modal worker with the transcript, so names and terms on screen are spelled right."
+        )
+        if DictateDictionary.limits(for: preferences.provider) == nil {
+            dictionaryEditor
+        }
+    }
+
     private var barkDownloadTitle: String {
         if case let .downloading(fraction) = bark.download {
             return "Downloading \(Int(fraction * 100))%"
@@ -1183,6 +1210,8 @@ private struct DictateSettingsView: View {
                             "Qwen3.8 27B on \($0.displayName), reasoning off. Catches more, but the transcript is sent to \($0.displayName)."
                         } ?? (preferences.cleanupModel == .superCleanup
                             ? "Super's own Qwen3.5-2B fine-tune runs on this Mac with MLX, with the app, dictionary and screen text as context; transcripts never leave it."
+                            : preferences.cleanupModel == .modalGemma
+                            ? "Experimental. Each dictation wakes a Gemma 4 26B GPU worker on your Modal account and sends it the transcript and context. The pill gives a small bump once it is ready; release before that and the transcript is pasted as is."
                             : "S1-mini by Superwhisper runs on this Mac; transcripts never leave it."),
                         selection: $preferences.cleanupModel,
                         menuWidth: 200
@@ -1194,6 +1223,8 @@ private struct DictateSettingsView: View {
 
                     if let service = preferences.cleanupModel.service {
                         cloudCleanupSettings(service)
+                    } else if preferences.cleanupModel == .modalGemma {
+                        modalGemmaSettings
                     } else if preferences.cleanupModel == .superCleanup {
                         HStack {
                             SettingLabel(

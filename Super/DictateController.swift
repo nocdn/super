@@ -61,6 +61,21 @@ final class DictateController {
         holdMonitor.onHoldLatched = { [weak self] in
             self?.pillPresenter.latchRecording()
         }
+        pillPresenter.onCancel = { [weak self] in
+            SuperLog.info("Dictate discarded; reason=pill cancel button")
+            self?.holdMonitor.cancelUntilRelease()
+        }
+        pillPresenter.onConfirm = { [weak self] in
+            self?.holdMonitor.finishLatchedHold()
+        }
+        // The Modal cleanup is ready: the release will go to the GPU.
+        NotificationCenter.default.addObserver(
+            forName: DictateModalGemmaSession.primedNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.pillPresenter.bump() }
+        }
         holdMonitor.onHoldEnded = { [weak self] reason in
             self?.endHold(reason: reason)
         }
@@ -241,6 +256,7 @@ final class DictateController {
         startDictationContext()
         Self.ensureS1MiniIfNeeded()
         Self.prefillSuperCleanupIfNeeded(screenContext: screenContextTask, dictation: dictationContext)
+        Self.startModalGemmaIfNeeded(screenContext: screenContextTask, dictation: dictationContext)
         ensureLocalTranscriptionIfNeeded(holdID: holdID)
         startTask?.cancel()
         startTask = Task { @MainActor [weak self] in
@@ -314,6 +330,7 @@ final class DictateController {
                 }
                 capturingHoldID = holdID
                 pillPresenter.connect(levelSource: capture.levelSource)
+                DictateRecordingCue.play()
                 assemblyAILiveUpload = liveUpload
                 realtimeStream = realtime
                 appleSpeechStream = appleSpeech
@@ -546,6 +563,13 @@ final class DictateController {
             onProgress = { transcript in
                 Task { await DictateSuperCleanup.shared.extendPrefill(transcriptSoFar: transcript) }
             }
+        } else if preferences.cleanupActive,
+                  preferences.cleanupModel == .modalGemma,
+                  preferences.isCleanupEnabled(for: .localParakeet) {
+            // The Modal worker prefills each finished block the same way.
+            onProgress = { transcript in
+                DictateModalGemmaSession.current?.sendPartial(transcript)
+            }
         }
         return DictateLocalChunkedTranscription(
             blockSizing: configuration.modelID == DictateProviderCatalog.barkProLocal.id ? .bark : .standard,
@@ -600,10 +624,10 @@ final class DictateController {
     /// use it or the dictation is saved for training.
     private func startDictationContext() {
         let preferences = DictatePreferences.shared
-        let superCleanup = preferences.cleanupActive
-            && preferences.cleanupModel == .superCleanup
+        let contextCleanup = preferences.cleanupActive
+            && preferences.cleanupModel.usesDictationContext
             && preferences.isCleanupEnabled(for: preferences.provider)
-        guard superCleanup || preferences.saveDictationsForTraining else {
+        guard contextCleanup || preferences.saveDictationsForTraining else {
             dictationContext = nil
             return
         }
@@ -626,7 +650,8 @@ final class DictateController {
         preferences.prepareCleanup()
         guard preferences.offlineFallbackActive,
               preferences.isCleanupEnabled(for: .localParakeet),
-              preferences.cleanupModel.service == nil else { return }
+              preferences.cleanupModel.service == nil,
+              preferences.cleanupModel != .modalGemma else { return }
         Task {
             if preferences.cleanupModel == .superCleanup {
                 try? await DictateSuperCleanup.shared.ensureReady()
@@ -654,6 +679,39 @@ final class DictateController {
             let screen = await screenContext?.value?.text
             await DictateSuperCleanup.shared.prefill(dictation.promptContext(screen: screen))
         }
+    }
+
+    /// Opens the Modal Gemma socket at key-down so the GPU restores while the
+    /// user speaks; the context follows once the screen is read. Skipped
+    /// unless this dictation will use it.
+    private static func startModalGemmaIfNeeded(
+        screenContext: Task<DictateScreenContext.Snapshot?, Never>?,
+        dictation: DictateDictationContext?
+    ) {
+        let preferences = DictatePreferences.shared
+        guard preferences.cleanupActive,
+              preferences.cleanupModel == .modalGemma,
+              preferences.isCleanupEnabled(for: preferences.provider) else {
+            DictateModalGemmaSession.endCurrent(reason: "not used")
+            return
+        }
+        let token = DictateModalProxyToken(
+            id: preferences.modalProxyToken(.id).trimmingCharacters(in: .whitespacesAndNewlines),
+            secret: preferences.modalProxyToken(.secret).trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        guard !token.id.isEmpty, !token.secret.isEmpty else {
+            SuperLog.warning("Dictate Modal Gemma unavailable; no Modal proxy token in settings; the raw transcript will be pasted")
+            DictateModalGemmaSession.endCurrent(reason: "no token")
+            return
+        }
+        let targetApp = NSWorkspace.shared.frontmostApplication?.localizedName
+        let dictionary = preferences.cleanupDictionaryTerms
+        let context = Task.detached(priority: .userInitiated) { () -> DictateSuperCleanupModel.PromptContext in
+            let screen = await screenContext?.value?.text
+            return await dictation?.promptContext(screen: screen)
+                ?? DictateSuperCleanupModel.PromptContext(app: targetApp, dictionary: dictionary, screen: screen)
+        }
+        DictateModalGemmaSession.scheduleStart(context: context, token: token)
     }
 
     /// Preloads the on-device transcription model while recording runs, so
@@ -735,9 +793,16 @@ final class DictateController {
         // a hands-free session ends on the press itself.
         let processingStartedAt = releaseGraceStartedAt ?? CACurrentMediaTime()
         releaseGraceStartedAt = nil
+        // A hold that ends before the Modal wake delay never wakes the GPU.
+        if DictateModalGemmaSession.current == nil {
+            DictateModalGemmaSession.endCurrent(reason: "released before wake")
+        }
         defer {
             endLocalTranscriptionRecording()
-            if transcriptionID == nil { discardClipboardPreparation() }
+            if transcriptionID == nil {
+                discardClipboardPreparation()
+                DictateModalGemmaSession.endCurrent(reason: "hold ended without a transcription")
+            }
         }
         guard activeHoldID != nil
                 || capturingHoldID != nil
@@ -1397,6 +1462,19 @@ final class DictateController {
                     apiKey: apiKey
                 )
                 result = (rewrite.text, "\(screenDetails); dictionaryTerms=\(dictionary.count); completionTokens=\(rewrite.completionTokens.map(String.init) ?? "unavailable"); serverMilliseconds=\(rewrite.serverMilliseconds.map(String.init) ?? "unavailable")")
+            } else if model == .modalGemma {
+                guard let session = DictateModalGemmaSession.current,
+                      let rewrite = await session.clean(trimmed) else {
+                    // Also calls off a wake still waiting for its delay.
+                    DictateModalGemmaSession.endCurrent(reason: "no cleanup for this release")
+                    SuperLog.info("Dictate cleanup skipped; provider=\(provider.rawValue); model=\(model.rawValue); Modal worker not ready or no reply; using raw text")
+                    return verbatim
+                }
+                if let number = DictateSuperCleanupNumbers.addedNumber(transcript: trimmed, cleaned: rewrite.text) {
+                    SuperLog.warning("Dictate cleanup rejected; provider=\(provider.rawValue); model=\(model.rawValue); added number \(number) the transcript never said; using raw text")
+                    return verbatim
+                }
+                result = (rewrite.text, "serverMilliseconds=\(rewrite.serverMilliseconds.map(String.init) ?? "unavailable"); promptTokens=\(rewrite.promptTokens.map(String.init) ?? "unavailable"); cachedTokens=\(rewrite.cachedTokens.map(String.init) ?? "unavailable"); completionTokens=\(rewrite.completionTokens.map(String.init) ?? "unavailable")")
             } else if model == .superCleanup {
                 var screenText: String?
                 var screenDetails = "screenContext=off"
@@ -1847,6 +1925,7 @@ final class DictateController {
         transcriptionID = nil
         transcriptionTask = nil
         discardClipboardPreparation()
+        DictateModalGemmaSession.endCurrent(reason: "dictation finished")
         refreshMonitor()
     }
 
@@ -1855,6 +1934,7 @@ final class DictateController {
         let task = transcriptionTask
         transcriptionTask = nil
         task?.cancel()
+        DictateModalGemmaSession.endCurrent(reason: "transcription cancelled")
         connectionWarmupTask?.cancel()
         connectionWarmupTask = nil
         lastConnectionWarmup = nil
@@ -2364,6 +2444,10 @@ private enum DictateAudioCaptureError: LocalizedError {
 
 @MainActor
 private final class DictatePillPresenter {
+    /// The bottom pill's cancel and confirm circles.
+    var onCancel: (() -> Void)?
+    var onConfirm: (() -> Void)?
+
     private var panel: CursorFollowingPanel?
     private var waveformView: (any DictatePillContentView)?
     private var isProcessing = false
@@ -2387,7 +2471,10 @@ private final class DictatePillPresenter {
         let contentMargin: CGFloat
         switch DictatePreferences.shared.pillPosition {
         case .bottom:
-            waveformView = DictateBottomPillView()
+            let pill = DictateBottomPillView()
+            pill.onCancel = { [weak self] in self?.onCancel?() }
+            pill.onConfirm = { [weak self] in self?.onConfirm?() }
+            waveformView = pill
             contentSize = DictateBottomPillView.preferredSize
             placement = .screenBottomCenter(
                 bottomOffset: DictateBottomPillView.screenBottomOffset
@@ -2451,6 +2538,11 @@ private final class DictatePillPresenter {
         waveformView?.start(levelSource: levelSource)
     }
 
+    func bump() {
+        guard !isDismissing else { return }
+        waveformView?.bump()
+    }
+
     func latchRecording() {
         guard !isProcessing,
               !isDismissing,
@@ -2462,6 +2554,12 @@ private final class DictatePillPresenter {
                 preservingLeadingEdge: true
             )
         }
+        // Only the bottom pill has clickable circles; it takes clicks only
+        // while they are shown, so the pill never blocks what is under it.
+        if waveformView is DictateBottomPillView {
+            panel.ignoresMouseEvents = false
+            panel.acceptsMouseMovedEvents = true
+        }
     }
 
     func beginProcessing() {
@@ -2470,6 +2568,7 @@ private final class DictatePillPresenter {
               let waveformView else { return }
         isProcessing = true
         generation &+= 1
+        panel.ignoresMouseEvents = true
         waveformView.beginProcessing { [weak panel] contentSize in
             panel?.relayout(
                 contentSize: contentSize,
@@ -2482,6 +2581,7 @@ private final class DictatePillPresenter {
         isProcessing = false
         guard !isDismissing else { return }
         guard let panel, let waveformView else { return }
+        panel.ignoresMouseEvents = true
         isDismissing = true
         generation &+= 1
         let currentGeneration = generation

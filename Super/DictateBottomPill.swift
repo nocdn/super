@@ -12,6 +12,35 @@ protocol DictatePillContentView: NSView {
     func stop()
 }
 
+extension DictatePillContentView {
+    /// A quick, subtle swell of the whole pill (to 107% and back) about its
+    /// center, e.g. when the Modal cleanup worker becomes ready.
+    func bump() {
+        guard let layer else { return }
+        // The transform applies about the layer's anchor point, which is the
+        // corner for a layer-backed view; this moves it to the center.
+        let center = CGPoint(
+            x: layer.bounds.width * (0.5 - layer.anchorPoint.x),
+            y: layer.bounds.height * (0.5 - layer.anchorPoint.y)
+        )
+        func scaled(_ scale: CGFloat) -> NSValue {
+            var transform = CATransform3DMakeTranslation(center.x, center.y, 0)
+            transform = CATransform3DScale(transform, scale, scale, 1)
+            transform = CATransform3DTranslate(transform, -center.x, -center.y, 0)
+            return NSValue(caTransform3D: transform)
+        }
+        let animation = CAKeyframeAnimation(keyPath: "sublayerTransform")
+        animation.values = [scaled(1), scaled(1.07), scaled(1)]
+        animation.keyTimes = [0, 0.35, 1]
+        animation.timingFunctions = [
+            CAMediaTimingFunction(name: .easeOut),
+            CAMediaTimingFunction(controlPoints: 0.4, 0, 0.2, 1),
+        ]
+        animation.duration = 0.32
+        layer.add(animation, forKey: "bump")
+    }
+}
+
 /// Raycast-style dictation pill that sits centered near the bottom of the
 /// screen: square bars on a light capsule, cancel and confirm circles once
 /// recording is latched hands-free, and a scanning highlight while the
@@ -74,6 +103,18 @@ final class DictateBottomPillView: NSView, DictatePillContentView {
     private var barLayers: [CALayer] = []
     private let cancelControl = ControlLayers()
     private let confirmControl = ControlLayers()
+
+    /// The cancel circle: discards the dictation, as Escape does.
+    var onCancel: (() -> Void)?
+    /// The confirm circle: ends hands-free recording and transcribes, as
+    /// pressing the shortcut again does.
+    var onConfirm: (() -> Void)?
+
+    private enum Control { case cancel, confirm }
+    private var hoveredControl: Control? {
+        didSet { if hoveredControl != oldValue { applyColors() } }
+    }
+    private var trackingArea: NSTrackingArea?
 
     private var displayLink: CADisplayLink?
     private var levelSource: DictateAudioLevelSource?
@@ -172,6 +213,7 @@ final class DictateBottomPillView: NSView, DictatePillContentView {
 
     func beginProcessing(onResize: @escaping (CGSize) -> Void) {
         guard processingStart == nil else { return }
+        hoveredControl = nil
         levelSource = nil
         latchStart = nil
         processingInitialHeights = displayedHeights
@@ -191,6 +233,64 @@ final class DictateBottomPillView: NSView, DictatePillContentView {
         latchStart = nil
         processingStart = nil
         shaperState = nil
+    }
+
+    // MARK: - Controls
+
+    /// Clicks land only on the circles, and only while they are shown.
+    private var controlsAreInteractive: Bool {
+        processingStart == nil && controlProgress > 0.5
+    }
+
+    private func control(at point: CGPoint) -> Control? {
+        guard controlsAreInteractive else { return nil }
+        let radius = Self.controlDiameter / 2 + 2
+        for (control, layers) in [(Control.cancel, cancelControl), (.confirm, confirmControl)] {
+            let center = layers.container.position
+            if hypot(point.x - center.x, point.y - center.y) <= radius { return control }
+        }
+        return nil
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        return control(at: local) == nil ? nil : self
+    }
+
+    // The panel never becomes key, so the first click must act.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+            owner: self
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        hoveredControl = control(at: convert(event.locationInWindow, from: nil))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        hoveredControl = control(at: convert(event.locationInWindow, from: nil))
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hoveredControl = nil
+    }
+
+    /// Acts on press, not release, so it feels as immediate as the keys.
+    override func mouseDown(with event: NSEvent) {
+        switch control(at: convert(event.locationInWindow, from: nil)) {
+        case .cancel: onCancel?()
+        case .confirm: onConfirm?()
+        case nil: super.mouseDown(with: event)
+        }
     }
 
     // MARK: - Frame loop
@@ -571,9 +671,15 @@ final class DictateBottomPillView: NSView, DictatePillContentView {
             layer.backgroundColor = bar.cgColor
         }
         // Cancel is a quiet tinted circle; confirm is the solid primary.
-        cancelControl.circle.fillColor = bar.withAlphaComponent(isDark ? 0.14 : 0.08).cgColor
+        // Hover darkens cancel a little and lightens confirm a little.
+        let cancelAlpha: CGFloat = isDark
+            ? (hoveredControl == .cancel ? 0.09 : 0.14)
+            : (hoveredControl == .cancel ? 0.13 : 0.08)
+        cancelControl.circle.fillColor = bar.withAlphaComponent(cancelAlpha).cgColor
         cancelControl.glyph.strokeColor = bar.cgColor
-        confirmControl.circle.fillColor = bar.cgColor
+        confirmControl.circle.fillColor = (hoveredControl == .confirm
+            ? bar.blended(withFraction: isDark ? 0.6 : 0.2, of: .white) ?? bar
+            : bar).cgColor
         confirmControl.glyph.strokeColor = fill.cgColor
         CATransaction.commit()
     }

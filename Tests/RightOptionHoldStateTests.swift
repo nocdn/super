@@ -7,6 +7,7 @@ private enum RightOptionHoldStateTests {
         secondPressLatchesUntilThirdPress()
         handsFreeSwitchLatchesMidHold()
         handsFreeSwitchIgnoresOtherPhases()
+        pillConfirmFinishesOnlyLatchedSessions()
         nonExclusiveSecondPressCancels()
         otherInputSuppressesUntilRelease()
         otherInputEndsActiveHold()
@@ -94,6 +95,23 @@ private enum RightOptionHoldStateTests {
             equals: [.end(.released)]
         )
         expect(state.isActive, equals: false)
+    }
+
+    private static func pillConfirmFinishesOnlyLatchedSessions() {
+        var state = RightOptionHoldState()
+        _ = state.setEnabled(true)
+        expect(state.finishLatched(), equals: [])
+        _ = state.rightOptionChanged(isDown: true, isExclusiveModifier: true)
+        // A held (not latched) trigger is ended by its release, not the pill.
+        expect(state.finishLatched(), equals: [])
+        expect(state.latchHeldTrigger(), equals: [.latch])
+        expect(state.finishLatched(), equals: [.end(.released)])
+        expect(state.isActive, equals: false)
+        // Idle again: the next press starts a new hold.
+        expect(
+            state.rightOptionChanged(isDown: true, isExclusiveModifier: true),
+            equals: [.begin]
+        )
     }
 
     private static func handsFreeSwitchIgnoresOtherPhases() {

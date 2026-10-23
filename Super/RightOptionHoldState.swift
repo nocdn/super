@@ -110,6 +110,15 @@ nonisolated struct RightOptionHoldState {
         return [.latch]
     }
 
+    /// Ends a latched (hands-free) session as a deliberate press would, for
+    /// the pill's confirm button. The trigger is up, so no release follows.
+    mutating func finishLatched() -> [Action] {
+        guard isEnabled, phase == .latched, !isRightOptionDown else { return [] }
+        phase = .idle
+        isActive = false
+        return [.end(.released)]
+    }
+
     mutating func cancelUntilRelease(rightOptionIsDown: Bool) -> [Action] {
         guard isEnabled else { return [] }
         let actions = cancellationActions(reason: .cancelled)
