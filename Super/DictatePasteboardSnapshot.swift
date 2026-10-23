@@ -67,13 +67,20 @@ nonisolated enum DictateClipboardFlavorPolicy {
         flags & settableMask
     }
 
-    static func validateMaterializedFlavor(
+    static func shouldCaptureMaterializedFlavor(
         status: OSStatus,
         dataIsAvailable: Bool
-    ) throws {
+    ) throws -> Bool {
+        // Finder can advertise public.file-url even when no such data exists.
+        // Preserve the item's readable formats; validateCapturedItem below
+        // still refuses to replace an item whose contents are all unavailable.
+        if status == OSStatus(badPasteboardFlavorErr), !dataIsAvailable {
+            return false
+        }
         guard status == noErr, dataIsAvailable else {
             throw DictateTextInserterError.clipboardReadFailed
         }
+        return true
     }
 
     static func validateCapturedItem(
@@ -230,10 +237,10 @@ final class DictateInProcessPasteboardManager {
                     flavorType,
                     &flavorData
                 )
-                try DictateClipboardFlavorPolicy.validateMaterializedFlavor(
+                guard try DictateClipboardFlavorPolicy.shouldCaptureMaterializedFlavor(
                     status: status,
                     dataIsAvailable: flavorData != nil
-                )
+                ) else { continue }
                 guard let flavorData else {
                     throw DictateTextInserterError.clipboardReadFailed
                 }

@@ -67,6 +67,8 @@ private enum DictateTextInserterTests {
         try await rejectedCommitDoesNotMutateOrPost()
         try await restoresClipboardAfterDelayAndRegistersOwnedCounts()
         try await restoresMultipleItemsAndMaterializableFlavors()
+        try await unavailableAdvertisedFlavorDoesNotBlockInsertion()
+        try await unreadableClipboardIsLeftUntouched()
         try await externalClipboardChangeSuppressesRestoration()
         try await externalRaceAfterWriteDoesNotRestoreOverNewCopy()
         try await sequentialInsertionsPreserveOriginalClipboard()
@@ -143,23 +145,32 @@ private enum DictateTextInserterTests {
         precondition(
             DictateClipboardFlavorPolicy.settableFlags(from: 0x31f) == 0x0f
         )
-        do {
-            try DictateClipboardFlavorPolicy.validateMaterializedFlavor(
-                status: OSStatus(badPasteboardFlavorErr),
-                dataIsAvailable: false
-            )
-            preconditionFailure("An unavailable authoritative flavor must fail closed")
-        } catch let error as DictateTextInserterError {
-            precondition(error == .clipboardReadFailed)
-        }
-        do {
-            try DictateClipboardFlavorPolicy.validateMaterializedFlavor(
-                status: noErr,
-                dataIsAvailable: false
-            )
-            preconditionFailure("Nil authoritative flavor data must fail closed")
-        } catch let error as DictateTextInserterError {
-            precondition(error == .clipboardReadFailed)
+        let capturesMissingFlavor = try DictateClipboardFlavorPolicy.shouldCaptureMaterializedFlavor(
+            status: OSStatus(badPasteboardFlavorErr),
+            dataIsAvailable: false
+        )
+        precondition(!capturesMissingFlavor)
+        let capturesReadableFlavor = try DictateClipboardFlavorPolicy.shouldCaptureMaterializedFlavor(
+            status: noErr,
+            dataIsAvailable: true
+        )
+        precondition(capturesReadableFlavor)
+        for (status, available) in [
+            (noErr, false),
+            (OSStatus(badPasteboardFlavorErr), true),
+            (OSStatus(badPasteboardSyncErr), false),
+            (OSStatus(badPasteboardItemErr), false),
+            (OSStatus(paramErr), false),
+        ] {
+            do {
+                _ = try DictateClipboardFlavorPolicy.shouldCaptureMaterializedFlavor(
+                    status: status,
+                    dataIsAvailable: available
+                )
+                preconditionFailure("Other materialization failures must still fail closed")
+            } catch let error as DictateTextInserterError {
+                precondition(error == .clipboardReadFailed)
+            }
         }
         do {
             try DictateClipboardFlavorPolicy.validateCapturedItem(
@@ -1624,6 +1635,69 @@ private enum DictateTextInserterTests {
     }
 
     @MainActor
+    private static func unavailableAdvertisedFlavorDoesNotBlockInsertion() async throws {
+        for useHelper in [false, true] {
+            let pasteboard = makePasteboard()
+            let provider = UnavailablePasteboardDataProvider()
+            defer {
+                pasteboard.releaseGlobally()
+                withExtendedLifetime(provider) {}
+            }
+            let imageType = NSPasteboard.PasteboardType("com.bartoszbak.super.fixture.image")
+            let imageData = Data([1, 2, 3, 4])
+            let item = NSPasteboardItem()
+            precondition(item.setDataProvider(provider, forTypes: [.fileURL]))
+            precondition(item.setString("original", forType: .string))
+            precondition(item.setData(imageData, forType: imageType))
+            pasteboard.clearContents()
+            precondition(pasteboard.writeObjects([item]))
+            precondition(pasteboard.pasteboardItems?.first?.types.contains(.fileURL) == true)
+
+            let worker: any DictateClipboardSnapshotWorking = useHelper
+                ? DictatePasteboardSnapshotWorker(pasteboardName: pasteboard.name.rawValue)
+                : DictateInProcessPasteboardSnapshotWorker(pasteboardName: pasteboard.name.rawValue)
+            var postCount = 0
+            let inserter = makeInserter(pasteboard: pasteboard, snapshotWorker: worker) {
+                postCount += 1
+            }
+            await inserter.prepare()
+            let outcome = try await inserter.insert("transcript", keepInClipboard: false)
+            precondition(outcome == .inserted)
+            precondition(postCount == 1)
+            try await waitUntil {
+                pasteboard.string(forType: .string) == "original"
+                    && pasteboard.data(forType: imageType) == imageData
+            }
+        }
+    }
+
+    @MainActor
+    private static func unreadableClipboardIsLeftUntouched() async throws {
+        let pasteboard = makePasteboard()
+        let provider = UnavailablePasteboardDataProvider()
+        defer {
+            pasteboard.releaseGlobally()
+            withExtendedLifetime(provider) {}
+        }
+        let item = NSPasteboardItem()
+        precondition(item.setDataProvider(provider, forTypes: [.fileURL]))
+        pasteboard.clearContents()
+        precondition(pasteboard.writeObjects([item]))
+        let changeCount = pasteboard.changeCount
+        var postCount = 0
+        let inserter = makeInserter(pasteboard: pasteboard) { postCount += 1 }
+        do {
+            _ = try await inserter.insert("transcript", keepInClipboard: false)
+            preconditionFailure("An entirely unreadable clipboard must not be overwritten")
+        } catch let error as DictateTextInserterError {
+            precondition(error == .clipboardReadFailed)
+        }
+        precondition(postCount == 0)
+        precondition(pasteboard.changeCount == changeCount)
+        precondition(pasteboard.pasteboardItems?.first?.types.contains(.fileURL) == true)
+    }
+
+    @MainActor
     private static func externalClipboardChangeSuppressesRestoration() async throws {
         let pasteboard = makePasteboard()
         defer { pasteboard.releaseGlobally() }
@@ -2138,6 +2212,17 @@ private enum DictateTextInserterTests {
             throw FixtureError()
         }
         return items
+    }
+}
+
+@MainActor
+private final class UnavailablePasteboardDataProvider: NSObject, NSPasteboardItemDataProvider {
+    func pasteboard(
+        _ pasteboard: NSPasteboard?,
+        item: NSPasteboardItem,
+        provideDataForType type: NSPasteboard.PasteboardType
+    ) {
+        // Reproduce a declared format whose source cannot supply any data.
     }
 }
 

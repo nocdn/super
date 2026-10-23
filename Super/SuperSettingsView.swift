@@ -644,6 +644,49 @@ private struct DictateSettingsView: View {
     @ObservedObject private var phonon = DictatePhonon.shared
     @ObservedObject private var bark = DictateBark.shared
     @State private var handledInitialAppearance = false
+    @State private var recordingSoundVolumeInput = String(
+        DictatePreferences.shared.recordingSoundVolumePercent
+    )
+
+    private var validRecordingSoundVolumePercent: Int? {
+        guard let percent = Int(recordingSoundVolumeInput), (1...100).contains(percent) else {
+            return nil
+        }
+        return percent
+    }
+
+    private var recordingSoundVolumeRow: some View {
+        HStack {
+            SettingLabel(
+                title: "Recording sound volume",
+                subtitle: "Adjusts both cues without changing your Mac's volume."
+            )
+            Spacer()
+            HStack(spacing: 4) {
+                TextField("1–100", text: $recordingSoundVolumeInput)
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.trailing)
+                    .foregroundStyle(validRecordingSoundVolumePercent == nil ? Color.red : Color.primary)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 5)
+                            .stroke(Color.red, lineWidth: validRecordingSoundVolumePercent == nil ? 1 : 0)
+                            .allowsHitTesting(false)
+                    }
+                    .frame(width: 64)
+                    .settingsResignsFocusOnCommit()
+                    .accessibilityLabel("Recording sound volume in percent")
+                    .accessibilityHint("Enter a whole number from 1 to 100.")
+                Text("%")
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+        }
+        .onChange(of: recordingSoundVolumeInput) { _, _ in
+            if let percent = validRecordingSoundVolumePercent {
+                preferences.setRecordingSoundVolumePercent(percent)
+            }
+        }
+    }
 
     private var modelBinding: Binding<String> {
         Binding(
@@ -854,6 +897,16 @@ private struct DictateSettingsView: View {
                 subtitle: "Hold \(shortcutPreferences.shortcut.displayString) to record. Release and press it again immediately to keep recording, then press once more to transcribe and insert. Press Escape to discard."
             )
             .disabled(!appState.featurePermissionsGranted && !appState.dictateEnabled)
+
+            SwitchSettingRow(
+                isOn: $preferences.recordingSoundsEnabled,
+                title: "Play recording sounds",
+                subtitle: "Plays a cue when the microphone is ready and when recording ends to begin transcription."
+            )
+
+            if preferences.recordingSoundsEnabled {
+                recordingSoundVolumeRow
+            }
 
             SwitchSettingRow(
                 isOn: Binding(

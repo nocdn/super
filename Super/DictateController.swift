@@ -330,7 +330,7 @@ final class DictateController {
                 }
                 capturingHoldID = holdID
                 pillPresenter.connect(levelSource: capture.levelSource)
-                DictateRecordingCue.play()
+                DictateRecordingCue.playReady()
                 assemblyAILiveUpload = liveUpload
                 realtimeStream = realtime
                 appleSpeechStream = appleSpeech
@@ -900,6 +900,7 @@ final class DictateController {
         let keepInClipboard = DictatePreferences.shared.copyTranscriptToClipboard
         let offlineFallbackEnabled = DictatePreferences.shared.offlineFallbackActive
         pillPresenter.beginProcessing()
+        DictateRecordingCue.playSuccess()
         // Sync streams live only within the server deadline budget; longer
         // recordings finalize a stream the server would 504 on arrival, so
         // they go single-POST instead of paying for a doomed upload.

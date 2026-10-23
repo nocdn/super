@@ -741,6 +741,22 @@ final class DictatePreferences: ObservableObject {
             }
         }
     }
+    @Published var recordingSoundsEnabled: Bool {
+        didSet {
+            defaults.set(
+                recordingSoundsEnabled,
+                forKey: PreferenceKey.recordingSoundsEnabled
+            )
+        }
+    }
+    @Published private(set) var recordingSoundVolumePercent: Int
+
+    func setRecordingSoundVolumePercent(_ percent: Int) {
+        guard (1...100).contains(percent), percent != recordingSoundVolumePercent else { return }
+        recordingSoundVolumePercent = percent
+        defaults.set(percent, forKey: PreferenceKey.recordingSoundVolumePercent)
+    }
+
     @Published var copyTranscriptToClipboard: Bool {
         didSet {
             defaults.set(
@@ -1100,6 +1116,14 @@ final class DictatePreferences: ObservableObject {
         provider = DictateProvider(
             rawValue: defaults.string(forKey: PreferenceKey.provider) ?? ""
         ) ?? .assemblyAI
+        recordingSoundsEnabled = defaults.object(
+            forKey: PreferenceKey.recordingSoundsEnabled
+        ) as? Bool ?? true
+        let storedRecordingSoundVolume = defaults.integer(
+            forKey: PreferenceKey.recordingSoundVolumePercent
+        )
+        recordingSoundVolumePercent = (1...100).contains(storedRecordingSoundVolume)
+            ? storedRecordingSoundVolume : 100
         copyTranscriptToClipboard = defaults.bool(
             forKey: PreferenceKey.copyTranscriptToClipboard
         )
@@ -1853,6 +1877,9 @@ final class DictatePreferences: ObservableObject {
         static let parakeetModel = "super.dictate.parakeet.model"
         static let parakeetOfflineFallback = "super.dictate.parakeet.offline-fallback"
         static let localChunkedTranscriptionEnabled = "super.dictate.local.chunked-transcription.enabled"
+        // Keep the original key so saved start-sound choices apply to both cues.
+        static let recordingSoundsEnabled = "super.dictate.recording-start-sound.enabled"
+        static let recordingSoundVolumePercent = "super.dictate.recording-sounds.volume-percent"
         static let copyTranscriptToClipboard = "super.dictate.copy-to-clipboard"
         static let pillPosition = "super.dictate.pill-position"
     }
