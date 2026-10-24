@@ -21,7 +21,7 @@ nonisolated enum DictateDictionary {
     /// Smallest.ai only documents keyword boosting for Pulse (not Pulse Pro),
     /// OpenRouter only forwards it through provider-specific JSON options,
     /// and Parakeet and Cartesia's batch fallback have no such input.
-    static func limits(for provider: DictateProvider) -> Limits? {
+    static func limits(for provider: DictateProvider, modelID: String? = nil) -> Limits? {
         switch provider {
             return Limits(maximumTerms: maximumPhraseCount, maximumTotalCharacters: nil, maximumEstimatedTokens: nil)
         case .cartesia:
@@ -34,7 +34,12 @@ nonisolated enum DictateDictionary {
             // Context bias shares the model's window with the audio and has
             // no documented cap; Super keeps it to Deepgram-sized lists.
             return Limits(maximumTerms: 100, maximumTotalCharacters: nil, maximumEstimatedTokens: 1_000)
-        case .openRouter, .smallestAI, .localParakeet, .microsoftMAI, .apple:
+        case .localParakeet:
+            guard modelID == DictateProviderCatalog.graniteLocal.id else { return nil }
+            // IBM supports 2,000 keywords. Keep the live prompt short; the
+            // worker also enforces an exact 256-token budget with its tokenizer.
+            return Limits(maximumTerms: 2_000, maximumTotalCharacters: nil, maximumEstimatedTokens: 256)
+        case .openRouter, .smallestAI, .microsoftMAI, .apple:
             // MAI's realtime socket has no phrase-list input, and Apple's
             // SpeechTranscriber ignores contextual strings.
             return nil
@@ -43,7 +48,7 @@ nonisolated enum DictateDictionary {
 
     /// Deepgram's keyterm prompting is a Nova-3 feature.
     static func isSupported(provider: DictateProvider, modelID: String) -> Bool {
-        guard limits(for: provider) != nil else { return false }
+        guard limits(for: provider, modelID: modelID) != nil else { return false }
         if provider == .deepgram {
             return modelID == DictateProviderCatalog.nova3.id
         }
@@ -52,8 +57,8 @@ nonisolated enum DictateDictionary {
 
     /// The leading terms that fit the provider's caps, in dictionary order,
     /// so an oversized dictionary degrades instead of failing the request.
-    static func terms(_ words: [String], for provider: DictateProvider) -> [String] {
-        guard let limits = limits(for: provider) else { return [] }
+    static func terms(_ words: [String], for provider: DictateProvider, modelID: String? = nil) -> [String] {
+        guard let limits = limits(for: provider, modelID: modelID) else { return [] }
         var selected: [String] = []
         var characters = 0
         var tokens = 0
@@ -78,6 +83,47 @@ nonisolated enum DictateDictionary {
 
     static let maximumPhraseLength = 255
     static let maximumPhraseCount = 500
+
+    struct Addition: Sendable, Equatable {
+        let phrase: String
+        let words: [String]
+        let wasAdded: Bool
+    }
+
+    enum AdditionError: LocalizedError {
+        case emptySelection, invalidSelection, tooLong, dictionaryFull, unfinishedEdit
+
+        var errorDescription: String? {
+            switch self {
+            case .emptySelection: return "Select a word or phrase first."
+            case .invalidSelection: return "Select one word or a short phrase on a single line, without commas."
+            case .tooLong: return "Dictionary entries can contain at most 255 characters."
+            case .dictionaryFull: return "Your Dictation Dictionary is full (500 entries)."
+            case .unfinishedEdit: return "Finish editing your Dictionary in Super settings first."
+            }
+        }
+    }
+
+    /// A selection is one entry, never a comma-separated batch. Preserve the
+    /// current editor draft on error and avoid duplicates across case or NFC.
+    static func addingSelection(_ selection: String, to input: String) throws -> Addition {
+        let phrase = selection.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
+        guard !phrase.isEmpty else { throw AdditionError.emptySelection }
+        guard phrase.count <= maximumPhraseLength else { throw AdditionError.tooLong }
+        guard !phrase.contains(","), !phrase.contains(where: { $0.isNewline }),
+              !phrase.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+            throw AdditionError.invalidSelection
+        }
+        let existing = parse(input)
+        guard existing.isValid else { throw AdditionError.unfinishedEdit }
+        if let duplicate = existing.words.first(where: {
+            $0.precomposedStringWithCanonicalMapping.compare(phrase, options: .caseInsensitive) == .orderedSame
+        }) {
+            return Addition(phrase: duplicate, words: existing.words, wasAdded: false)
+        }
+        guard existing.words.count < maximumPhraseCount else { throw AdditionError.dictionaryFull }
+        return Addition(phrase: phrase, words: existing.words + [phrase], wasAdded: true)
+    }
 
     /// Words from a comma-separated list: duplicates collapse, order is
     /// kept. Invalid while any segment is empty (stray, doubled, or
@@ -573,6 +619,12 @@ nonisolated enum DictateProviderCatalog {
         cleanup: .optional
     )
 
+    static let graniteLocal = DictateModel(
+        id: "granite-speech-5.0-2b",
+        displayName: "Granite Speech 5.0 2B (GPU)",
+        cleanup: .optional
+    )
+
     static func models(for provider: DictateProvider) -> [DictateModel] {
         switch provider {
         case .openRouter: return [maiTranscribe]
@@ -584,7 +636,7 @@ nonisolated enum DictateProviderCatalog {
         case .assemblyAI: return [assemblyDictation]
         case .assemblyAISync: return [assemblySyncLocal]
         case .apple: return [appleSpeechTranscriber]
-        case .localParakeet: return [parakeetLocal, phononLocal, barkProLocal]
+        case .localParakeet: return [parakeetLocal, phononLocal, barkProLocal, graniteLocal]
         }
     }
 
@@ -826,8 +878,8 @@ final class DictatePreferences: ObservableObject {
             defaults.set(saveDictationsForTraining, forKey: PreferenceKey.saveDictationsForTraining)
         }
     }
-    /// Also saves each saved dictation's audio (16 kHz AAC, about 0.4 MB a
-    /// minute) to super-cleanup-data/audio, to re-transcribe it for training.
+    /// Also saves the full native-rate Float32 mono WAV, exact recognizer
+    /// WAV and a compact AAC copy under super-cleanup-data/audio.
     @Published var saveDictationAudio: Bool {
         didSet {
             defaults.set(saveDictationAudio, forKey: PreferenceKey.saveDictationAudio)
@@ -1586,7 +1638,7 @@ final class DictatePreferences: ObservableObject {
         case .apple:
             return "Apple's on-device speech models. Transcribes while you speak; no internet or API key needed."
         case .localParakeet:
-            return "Parakeet v3, Phonon 2 or Bark 3.0 Pro runs on this Mac. Works without internet after setup."
+            return "Parakeet, Phonon, Bark or Granite runs on this Mac. Works without internet after setup."
         case .openRouter:
             let count = openRouterModels.count
             let noun = count == 1 ? "model" : "models"
@@ -1771,11 +1823,20 @@ final class DictatePreferences: ObservableObject {
             provider: provider,
             modelID: modelID(for: provider)
         ) else { return [] }
-        return DictateDictionary.terms(dictionaryWords, for: provider)
+        return DictateDictionary.terms(dictionaryWords, for: provider, modelID: modelID(for: provider))
     }
 
     var dictionaryIsValid: Bool {
         DictateDictionary.parse(dictionaryInput).isValid
+    }
+
+    @discardableResult
+    func addDictionarySelection(_ selection: String) throws -> DictateDictionary.Addition {
+        let addition = try DictateDictionary.addingSelection(selection, to: dictionaryInput)
+        if addition.wasAdded {
+            dictionaryInput = addition.words.joined(separator: ", ")
+        }
+        return addition
     }
 
     func setParakeetStatusText(_ text: String) {

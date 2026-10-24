@@ -11,6 +11,7 @@ private enum DictateAudioProcessorTests {
         chunkRolloverUsesSpareAndRefillsOffCallback()
         try sparePoolExhaustionFailsClosed()
         try sealedCaptureTransfersAudioOnlyOnce()
+        try await preservesOriginalAudioAcrossPreparation()
         unsupportedCaptureSampleRatesFailClosedWithoutTrapping()
         try acceptsQuietContinuousSpeechWithoutEdgeSilence()
         try wavHeaderUsesPCM16AndClipsSamples()
@@ -24,6 +25,59 @@ private enum DictateAudioProcessorTests {
         rejectsNonfiniteSamples()
         rejectsOverlongMetadataWithoutAllocatingFiveMinutes()
         print("Dictate audio processor tests passed")
+    }
+
+    private static func preservesOriginalAudioAcrossPreparation() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("super-original-audio-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        for rate in [16_000.0, 44_100.0, 48_000.0] {
+            var samples = (0..<Int(rate * 2)).map { frame -> Float in
+                let time = Double(frame) / rate
+                return time < 0.3 || time > 1.7 ? 0 : Float(sin(time * 2 * .pi * 173)) * 0.2
+            }
+            // Values a PCM16/transcoded archive would quantize, clip, or lose.
+            samples[0] = -0.0
+            samples[1] = Float(bitPattern: 1)
+            samples[Int(rate)] = 1.25
+            samples[Int(rate) + 1] = -1.25
+            let reference = try DictateAudioProcessor.prepare(DictateRawAudio(samples: samples, sampleRate: rate))
+            for incremental in [false, true] {
+                let accumulator = DictateAudioAccumulator(sampleRate: rate, preparesIncrementally: incremental)
+                for start in stride(from: 0, to: samples.count, by: 1_024) {
+                    let end = min(samples.count, start + 1_024)
+                    precondition(!accumulator.append(from: makeMonoBuffer(samples: samples[start..<end], sampleRate: rate)))
+                }
+                let capture = accumulator.seal()
+                let original = try capture.retainOriginalAudio()
+                let url = directory.appendingPathComponent("\(Int(rate))-\(incremental).wav")
+                let writing = Task.detached { try original.writeWAV(to: url) }
+                let prepared = try await capture.prepare()
+                try await writing.value
+                precondition(prepared.data == reference.data, "archiving must not change recognizer input")
+                // Read again after preparation released/consumed its chunks.
+                try original.writeWAV(to: url)
+                let file = try AVAudioFile(forReading: url)
+                precondition(file.fileFormat.sampleRate == rate && file.length == samples.count)
+                precondition(file.fileFormat.commonFormat == .pcmFormatFloat32)
+                let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length))!
+                var offset = 0
+                while file.framePosition < file.length {
+                    try file.read(into: buffer)
+                    precondition(buffer.frameLength > 0)
+                    let actual = buffer.floatChannelData![0]
+                    for index in 0..<Int(buffer.frameLength) {
+                        precondition(actual[index].bitPattern == samples[offset + index].bitPattern, "original WAV must preserve every Float32 sample")
+                    }
+                    offset += Int(buffer.frameLength)
+                }
+                precondition(offset == samples.count)
+                do {
+                    _ = try capture.retainOriginalAudio()
+                    preconditionFailure("retaining after preparation must fail instead of returning empty audio")
+                } catch DictateAudioAccumulator.SealedCapture.ConsumptionError.alreadyFinalized {}
+            }
+        }
     }
 
     private static func accumulatorDownmixesAndCapsCapture() {

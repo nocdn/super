@@ -1,4 +1,5 @@
 import AVFoundation
+import AppKit
 import Foundation
 
 @main
@@ -38,6 +39,7 @@ private enum DictateNetworkingTests {
         realTimeFactorCalculations()
         successfulDiscoveryReconcilesModels()
         discoveryFallbackPreservesTheStoredSelection()
+        try dictionaryServiceSavesOnlyTheSelectedPhrase()
         sharedDictionaryReachesEveryKeytermProvider()
         llmCleanupOffersOnlyVerbatimModels()
         print("Dictate networking tests passed")
@@ -963,8 +965,8 @@ private enum DictateNetworkingTests {
     private static func localCatalogOffersParakeetPhononAndBark() {
         let models = DictateProviderCatalog.models(for: .localParakeet)
         expect(
-            models == [DictateProviderCatalog.parakeetLocal, DictateProviderCatalog.phononLocal, DictateProviderCatalog.barkProLocal],
-            "Local dictation must expose Parakeet, Phonon 2 and Bark 3.0 Pro"
+            models == [DictateProviderCatalog.parakeetLocal, DictateProviderCatalog.phononLocal, DictateProviderCatalog.barkProLocal, DictateProviderCatalog.graniteLocal],
+            "Local dictation must expose Parakeet, Phonon, Bark and Granite"
         )
         expect(
             DictateProviderCatalog.defaultModelID(for: .localParakeet)
@@ -2058,6 +2060,7 @@ private enum DictateNetworkingTests {
         expect(cleanup(.localParakeet, DictateProviderCatalog.parakeetLocal) == .optional, "Parakeet uses the shared cleanup")
         expect(cleanup(.localParakeet, DictateProviderCatalog.phononLocal) == .optional, "Phonon uses the shared cleanup")
         expect(cleanup(.localParakeet, DictateProviderCatalog.barkProLocal) == .optional, "Bark uses the shared cleanup")
+        expect(cleanup(.localParakeet, DictateProviderCatalog.graniteLocal) == .optional, "Granite uses the shared cleanup")
         expect(cleanup(.assemblyAISync, DictateProviderCatalog.assemblySyncLocal) == .optional, "AssemblyAI Sync uses the shared cleanup")
         expect(
             DictateProviderCatalog.cleanup(provider: .openRouter, modelID: "vendor/discovered-model") == .optional,
@@ -2069,6 +2072,15 @@ private enum DictateNetworkingTests {
         let words = ["Bartek Bak", "Kumo/Kit"]
         expect(DictateDictionary.limits(for: .openRouter) == nil, "OpenRouter takes no dictionary")
         expect(DictateDictionary.limits(for: .localParakeet) == nil, "Parakeet takes no dictionary")
+        expect(DictateDictionary.isSupported(provider: .localParakeet, modelID: DictateProviderCatalog.graniteLocal.id), "Granite supports local keyword biasing")
+        for model in [DictateProviderCatalog.parakeetLocal, DictateProviderCatalog.phononLocal, DictateProviderCatalog.barkProLocal] {
+            expect(!DictateDictionary.isSupported(provider: .localParakeet, modelID: model.id), "dictionary support must be specific to Granite")
+        }
+        expect(DictateDictionary.terms(words, for: .localParakeet, modelID: DictateProviderCatalog.graniteLocal.id) == words, "Granite receives the shared dictionary")
+        let longWords = (0..<500).map { "keyword\($0)" }
+        let graniteWords = DictateDictionary.terms(longWords, for: .localParakeet, modelID: DictateProviderCatalog.graniteLocal.id)
+        expect(graniteWords.count < longWords.count && !graniteWords.isEmpty, "Granite bounds the live prompt cost")
+        expect(graniteWords.reduce(0) { $0 + DictateDictionary.estimatedTokens($1) } <= 256, "Granite's estimated prompt budget is bounded")
         expect(DictateDictionary.limits(for: .apple) == nil, "Apple SpeechTranscriber takes no dictionary")
         expect(!DictateDictionary.isSupported(provider: .deepgram, modelID: "nova-2"), "keyterms are Nova-3 only")
         let many = (0..<150).map { "term\($0)" }
@@ -2112,6 +2124,59 @@ private enum DictateNetworkingTests {
                 == #"{"sample_rate":16000,"channels":1,"keyterms_prompt":["Bartek Bak","Kumo/Kit"]}"#,
             "the live upload config appends keyterms_prompt"
         )
+    }
+
+    @MainActor
+    private static func dictionaryServiceSavesOnlyTheSelectedPhrase() throws {
+        let suite = "super-dictionary-service-tests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var input = "Existing, café"
+        var feedback: [String] = []
+        let service = DictateDictionaryService(add: { selection in
+            let addition = try DictateDictionary.addingSelection(selection, to: input)
+            if addition.wasAdded {
+                input = addition.words.joined(separator: ", ")
+                defaults.set(addition.words, forKey: "dictionary")
+            }
+            return addition
+        }, feedback: { feedback.append($0) })
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        pasteboard.setString("  hello  ", forType: .string)
+        let originalChangeCount = pasteboard.changeCount
+        var error: NSString?
+        service.addToDictationDictionary(pasteboard, userData: nil, error: &error)
+        expect(error == nil, "a valid selection must succeed")
+        expect(defaults.stringArray(forKey: "dictionary") == ["Existing", "café", "hello"], "the selected word must persist alongside existing entries")
+        expect(pasteboard.string(forType: .string) == "  hello  " && pasteboard.changeCount == originalChangeCount, "the service must not replace selected text or write its pasteboard")
+        expect(feedback.last == "Added to Dictation Dictionary", "a successful add is confirmed")
+
+        for duplicate in ["HELLO", "cafe\u{301}"] {
+            pasteboard.clearContents(); pasteboard.setString(duplicate, forType: .string)
+            service.addToDictationDictionary(pasteboard, userData: nil, error: &error)
+            expect(error == nil && feedback.last == "Already in Dictation Dictionary", "case/Unicode duplicates must not add another entry")
+        }
+        expect(defaults.stringArray(forKey: "dictionary")?.count == 3, "duplicates must not grow storage")
+
+        for invalid in [" ", "one,two", "one\ntwo", String(repeating: "x", count: 256)] {
+            pasteboard.clearContents(); pasteboard.setString(invalid, forType: .string)
+            service.addToDictationDictionary(pasteboard, userData: nil, error: &error)
+            expect(error != nil, "invalid selections must report an error")
+            expect(defaults.stringArray(forKey: "dictionary")?.count == 3, "invalid selections must not change storage")
+        }
+        input = "Existing, unfinished,"
+        do {
+            _ = try DictateDictionary.addingSelection("hello", to: input)
+            fatalError("an unfinished editor draft must not be overwritten")
+        } catch DictateDictionary.AdditionError.unfinishedEdit {}
+        let full = (0..<500).map { "entry\($0)" }.joined(separator: ", ")
+        do {
+            _ = try DictateDictionary.addingSelection("another", to: full)
+            fatalError("a full dictionary must not accept a new entry")
+        } catch DictateDictionary.AdditionError.dictionaryFull {}
+        let duplicateInFull = try DictateDictionary.addingSelection("entry0", to: full)
+        expect(!duplicateInFull.wasAdded, "existing entries remain valid when the dictionary is full")
     }
 
         let clean = DictateDictionary.parse("Bartek Bak, Stremio,  qBittorrent ")

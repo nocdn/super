@@ -767,6 +767,8 @@ nonisolated enum DictateTranscriptionClient {
                 }
                 if modelID == DictateProviderCatalog.phononLocal.id {
                     transcript = try await DictatePhonon.shared.transcribe(wavData: audioData)
+                } else if modelID == DictateProviderCatalog.graniteLocal.id {
+                    transcript = try await DictateGranite.shared.transcribe(wavData: audioData, dictionary: configuration.dictionary)
                 } else if modelID == DictateProviderCatalog.barkProLocal.id {
                     transcript = try await DictateBark.shared.transcribe(wavData: audioData)
                 } else {

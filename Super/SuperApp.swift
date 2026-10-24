@@ -318,6 +318,27 @@ private enum SettingsWindowPresenter {
 final class SuperAppDelegate: NSObject, NSApplicationDelegate {
     private var terminationTask: Task<Void, Never>?
     private var terminationWasPrepared = false
+    private let dictionaryFeedback = CursorProgressPillPresenter()
+    private lazy var dictionaryService = DictateDictionaryService(
+        add: {
+            let addition = try DictatePreferences.shared.addDictionarySelection($0)
+            SuperLog.info("Dictate dictionary selection saved; added=\(addition.wasAdded); characters=\(addition.phrase.count)")
+            return addition
+        },
+        feedback: { [weak self] title in self?.showDictionaryFeedback(title) }
+    )
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.servicesProvider = dictionaryService
+        NSUpdateDynamicServices()
+    }
+
+    private func showDictionaryFeedback(_ title: String) {
+        dictionaryFeedback.show(title: title, count: 1, total: 1, showsCountForSingleItem: false)
+        Task { [dictionaryFeedback] in
+            await dictionaryFeedback.finish(holdFor: .milliseconds(1_200))
+        }
+    }
 
     func applicationDidResignActive(_ notification: Notification) {
         SuperAppState.shared.applicationDidResignActive()

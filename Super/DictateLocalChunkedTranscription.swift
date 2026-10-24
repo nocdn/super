@@ -1,13 +1,21 @@
 @preconcurrency import AVFoundation
 @preconcurrency import Foundation
 
+/// One recording's on-device consumer; decoding policy belongs to the backend.
+nonisolated protocol DictateLocalAudioSession: AnyObject, Sendable {
+    var hasBlocks: Bool { get }
+    func append(_ samples: UnsafeBufferPointer<Float>)
+    func finish() async throws -> String
+    func cancel()
+}
+
 /// Transcribes a local-model dictation in blocks while the user speaks, so
 /// release only finishes the tail. Fed the 16 kHz samples the incremental
 /// audio preparation already produces; once the configured minimum is
 /// pending, a block is cut in the middle of the latest pause between
 /// phrases (or at the quietest moment by the configured maximum), and
 /// transcribed in order by the same local model path as a whole recording.
-nonisolated final class DictateLocalChunkedTranscription: @unchecked Sendable {
+nonisolated final class DictateLocalChunkedTranscription: DictateLocalAudioSession, @unchecked Sendable {
     typealias BlockTranscriber = @Sendable (Data) async throws -> String
     /// The transcript of every block so far, after each block cut while
     /// recording (not the tail cut at release).

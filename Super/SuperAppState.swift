@@ -1504,6 +1504,10 @@ final class SuperAppState: ObservableObject {
 }
 
 extension SuperAppState: SuperGlobalHotKeyControllerDelegate {
+    func addToDictationDictionaryFromShortcut() {
+        (NSApp.servicesProvider as? DictateDictionaryService)?.addFromCurrentSelection()
+    }
+
     func toggleMiniBrowserFromShortcut() {
         guard featurePermissionsGranted else {
             SuperLog.info("mini browser shortcut ignored until required permissions are granted; permissions=\(permissionState.logDescription)")

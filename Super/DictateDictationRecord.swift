@@ -31,6 +31,7 @@ nonisolated final class DictateDictationContext: @unchecked Sendable {
     private let lock = NSLock()
     private var cleanupResult: Cleanup?
     private var preparedAudio: DictatePreparedAudio?
+    private var originalAudio: DictateAudioAccumulator.SealedCapture.OriginalAudio?
 
     init(app: String?, bundleID: String?, processID: pid_t?, dictionary: [String], recent: [String]) {
         self.app = app
@@ -66,6 +67,18 @@ nonisolated final class DictateDictationContext: @unchecked Sendable {
         lock.withLock { preparedAudio = audio }
     }
 
+    func recordOriginalAudio(_ audio: DictateAudioAccumulator.SealedCapture.OriginalAudio) {
+        lock.withLock { originalAudio = audio }
+    }
+
+    /// Transfers archive ownership to the background writer after a paste.
+    func takeOriginalAudio() -> DictateAudioAccumulator.SealedCapture.OriginalAudio? {
+        lock.withLock {
+            defer { originalAudio = nil }
+            return originalAudio
+        }
+    }
+
     func promptContext(screen: String?) async -> DictateSuperCleanupModel.PromptContext {
         let focus = await focus.value
         return DictateSuperCleanupModel.PromptContext(
@@ -96,6 +109,11 @@ final class DictateDictationLog {
 
     private var recentByApp: [String: [(date: Date, text: String)]] = [:]
     private let writer = DispatchQueue(label: "bartoszbak.org.Super.dictation-log", qos: .utility)
+    private let directory: URL
+
+    init(directory: URL = DictateDictationLog.dataDirectory()) {
+        self.directory = directory
+    }
 
     nonisolated static func dataDirectory() -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -142,15 +160,17 @@ final class DictateDictationLog {
         let saveAudio = preferences.saveDictationAudio
         let superCleanupVersion = DictateSuperCleanupModel.version(in: DictateSuperCleanup.modelDirectory())
         let writer = writer
+        let directory = directory
         Task.detached(priority: .utility) {
             let focus = await context.focus.value
-            let screenText = await screen?.value?.text
+            let snapshot = await screen?.value
             // A cleanup whose text was not the one pasted (a discarded
             // release speculation) says nothing about this paste.
             let cleanup = context.cleanup.flatMap {
                 $0.cleaned.trimmingCharacters(in: .whitespacesAndNewlines) == text ? $0 : nil
             }
             var record: [String: Any] = [
+                "schemaVersion": 2,
                 "id": context.id.uuidString,
                 "event": "dictation",
                 "date": ISO8601DateFormatter().string(from: context.startedAt),
@@ -160,12 +180,20 @@ final class DictateDictationLog {
                 "bundleID": context.bundleID ?? "",
                 "windowTitle": focus.windowTitle ?? "",
                 "dictionary": context.dictionary,
-                "screen": screenText ?? "",
+                "screen": snapshot?.text ?? "",
+                "screenFull": snapshot?.fullText ?? "",
                 "recent": context.recent,
                 "field": focus.field ?? "",
                 "pasted": text,
                 "insertion": insertion,
             ]
+            if let snapshot {
+                record["screenLineCount"] = snapshot.lineCount
+                record["screenFullLineCount"] = snapshot.recognizedLines.count
+                record["screenTruncated"] = snapshot.truncated
+                record["screenCaptureMilliseconds"] = snapshot.captureMilliseconds
+                record["screenOCRMilliseconds"] = snapshot.ocrMilliseconds
+            }
             if let cleanup {
                 record["raw"] = cleanup.raw
                 record["cleaned"] = cleanup.cleaned
@@ -178,11 +206,38 @@ final class DictateDictationLog {
             if let audio = context.audio {
                 record["audioSeconds"] = (audio.processedDuration * 100).rounded() / 100
                 record["recordedSeconds"] = (audio.originalDuration * 100).rounded() / 100
-                if saveAudio, let path = Self.saveAudio(audio.data, id: context.id) {
-                    record["audio"] = path
+                if saveAudio {
+                    let relative = "audio/\(context.id.uuidString).wav"
+                    do {
+                        let target = directory.appendingPathComponent(relative)
+                        try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        try audio.data.write(to: target, options: .atomic)
+                        record["audioWAV"] = relative
+                    } catch {
+                    }
+                    if let path = Self.saveAudio(audio.data, id: context.id, directory: directory) {
+                        record["audio"] = path
+                    }
                 }
             }
-            Self.append(record, on: writer)
+            if let original = context.takeOriginalAudio(), saveAudio {
+                let relative = "audio/\(context.id.uuidString)-original.wav"
+                let target = directory.appendingPathComponent(relative)
+                let pending = target.deletingLastPathComponent().appendingPathComponent(".\(context.id.uuidString)-pending.wav")
+                defer { try? FileManager.default.removeItem(at: pending) }
+                do {
+                    try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try original.writeWAV(to: pending)
+                    try FileManager.default.moveItem(at: pending, to: target)
+                    record["audioOriginal"] = relative
+                    record["audioOriginalSampleRate"] = original.sampleRate
+                    record["audioOriginalSampleCount"] = original.sampleCount
+                    record["audioOriginalChannels"] = 1
+                    record["audioOriginalFormat"] = "float32"
+                } catch {
+                }
+            }
+            Self.append(record, directory: directory, on: writer)
             guard insertion == "inserted", let processID = context.processID,
                   let edit = await Self.watchEdits(processID: processID, pasted: text) else { return }
             Self.append([
@@ -193,16 +248,16 @@ final class DictateDictationLog {
                 "final": edit.final,
                 "changed": edit.afterPaste != edit.final,
                 "seconds": edit.seconds,
-            ], on: writer)
+            ], directory: directory, on: writer)
         }
     }
 
     /// Encodes the dictation's 16 kHz WAV as AAC in `audio/<id>.m4a` (about
     /// 0.4 MB a minute); the path relative to the data folder, or nil.
-    private nonisolated static func saveAudio(_ wav: Data, id: UUID) -> String? {
+    private nonisolated static func saveAudio(_ wav: Data, id: UUID, directory: URL) -> String? {
         let fileManager = FileManager.default
         let relative = "audio/\(id.uuidString).m4a"
-        let target = dataDirectory().appendingPathComponent(relative)
+        let target = directory.appendingPathComponent(relative)
         let source = fileManager.temporaryDirectory.appendingPathComponent("super-dictation-\(id.uuidString).wav")
         defer { try? fileManager.removeItem(at: source) }
         do {
@@ -229,10 +284,10 @@ final class DictateDictationLog {
         }
     }
 
-    private nonisolated static func append(_ record: [String: Any], on queue: DispatchQueue) {
+    private nonisolated static func append(_ record: [String: Any], directory: URL, on queue: DispatchQueue) {
         guard let data = try? JSONSerialization.data(withJSONObject: record, options: [.sortedKeys]) else { return }
         queue.async {
-            let url = fileURL()
+            let url = directory.appendingPathComponent("dictations.jsonl")
             do {
                 try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
                 if !FileManager.default.fileExists(atPath: url.path) {

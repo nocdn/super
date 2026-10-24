@@ -18,6 +18,7 @@ xcrun swiftc \
   -framework Speech \
   -framework SwiftUI \
   "${ROOT}/Super/DictatePreferences.swift" \
+  "${ROOT}/Super/DictateDictionaryService.swift" \
   "${ROOT}/Super/SuperLog.swift" \
   "${ROOT}/Super/DictateTranscriptionClient.swift" \
   "${ROOT}/Super/DictateAudioProcessor.swift" \
@@ -28,6 +29,10 @@ xcrun swiftc \
   "${ROOT}/Super/DictateParakeet.swift" \
   "${ROOT}/Super/DictatePhonon.swift" \
   "${ROOT}/Super/DictateBark.swift" \
+  "${ROOT}/Super/DictateGranite.swift" \
+  "${ROOT}/Super/DictateGraniteProcess.swift" \
+  "${ROOT}/Super/DictateGraniteStream.swift" \
+  "${ROOT}/Super/DictateLocalChunkedTranscription.swift" \
   "${ROOT}/Super/DictateFileDownload.swift" \
   "${ROOT}/Super/DictateAppleSpeech.swift" \
   "${ROOT}/Tests/DictateNetworkingTests.swift" \

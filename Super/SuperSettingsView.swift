@@ -643,6 +643,7 @@ private struct DictateSettingsView: View {
     @ObservedObject private var superCleanupDownload = DictateSuperCleanupDownload.shared
     @ObservedObject private var phonon = DictatePhonon.shared
     @ObservedObject private var bark = DictateBark.shared
+    @ObservedObject private var granite = DictateGranite.shared
     @State private var handledInitialAppearance = false
     @State private var recordingSoundVolumeInput = String(
         DictatePreferences.shared.recordingSoundVolumePercent
@@ -738,7 +739,7 @@ private struct DictateSettingsView: View {
         case .apple:
             return "SpeechTranscriber is Apple's newer long-form model. It runs on this Mac and doesn't use your Dictionary."
         case .localParakeet:
-            return "Parakeet v3, Phonon 2 or Bark 3.0 Pro runs fully on-device. Phonon 2 uses the Neural Engine; Bark 3.0 Pro, the most accurate, uses the GPU. Both transcribe English."
+            return "Parakeet, Phonon, Bark and Granite run fully on this Mac. Granite uses the GPU and can recognize words from your Dictionary directly."
         }
     }
 
@@ -747,6 +748,10 @@ private struct DictateSettingsView: View {
             return "Off: no dictionary is sent. Your words are kept for when you turn it back on."
         }
         let base = "Comma-separated words and names to recognize. One dictionary, shared by every provider that supports it."
+        if preferences.provider == .localParakeet,
+           preferences.currentModelID == DictateProviderCatalog.graniteLocal.id {
+            return base + " Granite uses words and names directly on this Mac, even with cleanup off. Shortcut expressions such as cmd+c are reserved for cleanup. Long lists are shortened for speed."
+        }
         switch preferences.provider {
         case .cartesia:
             return base + " Cartesia uses the first 100 terms, up to 1,200 characters."
@@ -787,7 +792,7 @@ private struct DictateSettingsView: View {
         )
         // Models with no dictionary input of their own get
         // it only through this cleanup.
-        if DictateDictionary.limits(for: preferences.provider) == nil {
+        if DictateDictionary.limits(for: preferences.provider, modelID: preferences.currentModelID) == nil {
             dictionaryEditor
         }
         CloudCleanupPromptSetting(text: $preferences.cloudCleanupPrompt)
@@ -815,7 +820,7 @@ private struct DictateSettingsView: View {
         screenTextSettings(
             subtitle: "Reads your screen with on-device OCR when you start dictating and sends the text to your Modal worker with the transcript, so names and terms on screen are spelled right."
         )
-        if DictateDictionary.limits(for: preferences.provider) == nil {
+        if DictateDictionary.limits(for: preferences.provider, modelID: preferences.currentModelID) == nil {
             dictionaryEditor
         }
     }
@@ -914,7 +919,7 @@ private struct DictateSettingsView: View {
                     set: { preferences.setUseOnlineModels(!$0) }
                 ),
                 title: "Offline mode",
-                subtitle: "If enabled, use Parakeet, Phonon 2 or Bark 3.0 Pro on this Mac. No internet needed after setup."
+                    subtitle: "If enabled, use Parakeet, Phonon, Bark or Granite on this Mac. No internet needed after setup."
             )
 
             if preferences.useOnlineModels {
@@ -1162,12 +1167,37 @@ private struct DictateSettingsView: View {
                 )
             }
 
-            if DictateDictionary.limits(for: preferences.provider) != nil {
+            if DictateDictionary.limits(for: preferences.provider, modelID: preferences.currentModelID) != nil {
                 dictionaryEditor
             }
             } else {
                 modelPicker
                 // Right under the model, so a missing download is seen first.
+                if preferences.provider == .localParakeet,
+                   preferences.currentModelID == DictateProviderCatalog.graniteLocal.id {
+                    HStack {
+                        SettingLabel(
+                            title: "Granite Speech 5.0 status",
+                            subtitle: granite.isInstalled
+                                ? "Full 2B model · GPU · about 5 GB memory. Stays warm between dictations and unloads after two idle minutes."
+                                : "Downloads the full 2B model (5 GB) and prepares it for this Mac once. Speech stays on this Mac."
+                        )
+                        Spacer()
+                        Text(granite.statusText)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(3)
+                        if !granite.isInstalled {
+                            Button("Set up model") { granite.install() }
+                                .disabled(granite.isInstalling)
+                        }
+                    }
+                    .task(id: preferences.currentModelID) {
+                        granite.refresh()
+                        if granite.isInstalled { try? await granite.ensureReady() }
+                    }
+                    dictionaryEditor
+                }
+
                 if preferences.provider == .localParakeet,
                    preferences.currentModelID == DictateProviderCatalog.phononLocal.id {
                     HStack {
@@ -1309,7 +1339,7 @@ private struct DictateSettingsView: View {
                         screenTextSettings(
                             subtitle: "Reads your screen with on-device OCR when you start dictating, so Super Cleanup spells names and terms on screen right. The text never leaves this Mac."
                         )
-                        if DictateDictionary.limits(for: preferences.provider) == nil {
+                        if DictateDictionary.limits(for: preferences.provider, modelID: preferences.currentModelID) == nil {
                             dictionaryEditor
                         }
                     } else {
@@ -1329,13 +1359,13 @@ private struct DictateSettingsView: View {
             SwitchSettingRow(
                 isOn: $preferences.saveDictationsForTraining,
                 title: "Save dictations for training",
-                subtitle: "Keeps each dictation with its app, window title, field and screen text, and your edits after pasting, in a file on this Mac to train Super Cleanup. Nothing leaves this Mac."
+                subtitle: "Keeps each dictation with its app, window title, field, full and compact screen text, and your edits after pasting, in a file on this Mac to train Super Cleanup. Nothing leaves this Mac."
             )
             if preferences.saveDictationsForTraining {
                 SwitchSettingRow(
                     isOn: $preferences.saveDictationAudio,
                     title: "Save dictation audio",
-                    subtitle: "Also keeps each dictation's audio (about 0.4 MB a minute), so it can be transcribed again more accurately for training. Nothing leaves this Mac."
+                    subtitle: "Keeps the full recording and recognizer input as lossless WAV files, plus a compact M4A copy (about 14 MB a minute at 48 kHz). Nothing leaves this Mac."
                 )
             }
 
@@ -1351,7 +1381,9 @@ private struct DictateSettingsView: View {
                 SwitchSettingRow(
                     isOn: $preferences.localChunkedTranscriptionEnabled,
                     title: "Transcribe while you speak",
-                    subtitle: "Works through the recording in blocks of about 6 seconds, cut at pauses, so letting go only finishes the last few seconds."
+                    subtitle: preferences.currentModelID == DictateProviderCatalog.graniteLocal.id
+                        ? "Updates the transcript while you speak, keeping longer audio context, so letting go only finishes the remaining words."
+                        : "Works through the recording in blocks of about 6 seconds, cut at pauses, so letting go only finishes the last few seconds."
                 )
             }
 
@@ -1398,6 +1430,8 @@ private struct DictateSettingsView: View {
                     Text(position.displayName).tag(position)
                 }
             }
+
+            SuperKeyboardShortcutSettingRow(action: .addToDictationDictionary)
 
             SwitchSettingRow(
                 isOn: $preferences.copyTranscriptToClipboard,

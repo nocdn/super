@@ -24,7 +24,7 @@ nonisolated final class DictateAudioAccumulator: @unchecked Sendable {
     static let maximumSupportedCaptureSampleRate: Double = 96_000
 
     fileprivate static let chunkDuration: TimeInterval = 0.75
-    private static let targetSpareChunkCount = 3
+    private let targetSpareChunkCount: Int
 
     private static let chunkCleanupQueue = DispatchQueue(
         label: "bartoszbak.org.Super.DictateAudioAccumulator.cleanup",
@@ -210,6 +210,7 @@ nonisolated final class DictateAudioAccumulator: @unchecked Sendable {
         private var chunks: [SampleChunk]
         private var incrementalPreparation: DictateIncrementalAudioPreparation?
         private var state = State.ready
+        private var retainsOriginalSamples = false
 
         fileprivate init(
             chunks: [SampleChunk],
@@ -235,6 +236,65 @@ nonisolated final class DictateAudioAccumulator: @unchecked Sendable {
             var capturedChunks: [SampleChunk] = []
             swap(&capturedChunks, &chunks)
             Self.releaseChunkReferencesOffMain(capturedChunks)
+        }
+
+        /// Retains the sealed, native-rate mono capture without copying samples
+        /// or delaying preparation. Call before `prepare`/`consume`/`finish`.
+        /// The archive can write on a utility worker after the text is pasted.
+        func retainOriginalAudio() throws -> OriginalAudio {
+            condition.lock()
+            defer { condition.unlock() }
+            guard case .ready = state else { throw ConsumptionError.alreadyFinalized }
+            retainsOriginalSamples = true
+            return OriginalAudio(chunks: chunks, sampleCount: sampleCount, sampleRate: sampleRate)
+        }
+
+        final class OriginalAudio: @unchecked Sendable {
+            let sampleCount: Int
+            let sampleRate: Double
+            private var chunks: [SampleChunk]
+
+            fileprivate init(chunks: [SampleChunk], sampleCount: Int, sampleRate: Double) {
+                self.chunks = chunks
+                self.sampleCount = sampleCount
+                self.sampleRate = sampleRate
+            }
+
+            deinit {
+                var capturedChunks: [SampleChunk] = []
+                swap(&capturedChunks, &chunks)
+                SealedCapture.releaseChunkReferencesOffMain(capturedChunks)
+            }
+
+            /// Float32 WAV preserves every captured mono sample, including edge
+            /// silence, without resampling, clipping, or integer quantization.
+            func writeWAV(to url: URL) throws {
+                let file = try AVAudioFile(forWriting: url, settings: [
+                    AVFormatIDKey: kAudioFormatLinearPCM,
+                    AVSampleRateKey: sampleRate,
+                    AVNumberOfChannelsKey: 1,
+                    AVLinearPCMBitDepthKey: 32,
+                    AVLinearPCMIsFloatKey: true,
+                    AVLinearPCMIsBigEndianKey: false,
+                    AVLinearPCMIsNonInterleaved: false,
+                ], commonFormat: .pcmFormatFloat32, interleaved: false)
+                let capacity = chunks.map(\.count).max() ?? 0
+                guard capacity > 0,
+                      let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(capacity)),
+                      let destination = buffer.floatChannelData?[0] else {
+                    throw DictateAudioProcessorError.invalidAudio
+                }
+                var written = 0
+                for chunk in chunks {
+                    let count = min(chunk.count, sampleCount - written)
+                    guard count > 0 else { break }
+                    chunk.copySamples(to: destination, count: count)
+                    buffer.frameLength = AVAudioFrameCount(count)
+                    try file.write(from: buffer)
+                    written += count
+                }
+                guard written == sampleCount else { throw DictateAudioProcessorError.invalidAudio }
+            }
         }
 
         /// Transfers the flattened audio exactly once without retaining it in
@@ -372,6 +432,7 @@ nonisolated final class DictateAudioAccumulator: @unchecked Sendable {
             condition.lock()
             let preparation = incrementalPreparation
             incrementalPreparation = nil
+            let retainsOriginalSamples = self.retainsOriginalSamples
             condition.unlock()
             if let preparation {
                 preparation.cancel()
@@ -396,7 +457,7 @@ nonisolated final class DictateAudioAccumulator: @unchecked Sendable {
                         count: count
                     )
                     copiedCount += count
-                    chunk.releaseStorage()
+                    if !retainsOriginalSamples { chunk.releaseStorage() }
                 }
                 initializedCount = copiedCount
             }
@@ -456,6 +517,7 @@ nonisolated final class DictateAudioAccumulator: @unchecked Sendable {
         maximumDuration: TimeInterval = DictateAudioAccumulator.defaultMaximumDuration,
         preparesIncrementally: Bool = false,
         targetSampleSink: DictateTargetSampleSink? = nil,
+        preparationChunkDuration: TimeInterval? = nil,
         testingHooks: TestingHooks = TestingHooks()
     ) {
         self.sampleRate = sampleRate
@@ -468,6 +530,10 @@ nonisolated final class DictateAudioAccumulator: @unchecked Sendable {
             ? min(maximumDuration, Self.defaultMaximumDuration)
             : 0
 
+        let chunkDuration = preparationChunkDuration.flatMap { value in
+            value.isFinite && value > 0 ? min(Self.chunkDuration, max(0.1, value)) : nil
+        } ?? Self.chunkDuration
+        targetSpareChunkCount = Int(ceil(3 * Self.chunkDuration / chunkDuration))
         if Self.supportsCaptureSampleRate(sampleRate), self.maximumDuration > 0 {
             maximumSampleCount = max(
                 1,
@@ -475,7 +541,7 @@ nonisolated final class DictateAudioAccumulator: @unchecked Sendable {
             )
             chunkSampleCapacity = min(
                 maximumSampleCount,
-                max(1, Int((sampleRate * Self.chunkDuration).rounded(.up)))
+                max(1, Int((sampleRate * chunkDuration).rounded(.up)))
             )
         } else {
             maximumSampleCount = 0
@@ -499,10 +565,10 @@ nonisolated final class DictateAudioAccumulator: @unchecked Sendable {
             // Reserve the complete chunk table plus 2.25 seconds of spares.
             // Rollover then only moves references on the realtime callback.
             chunks.reserveCapacity(maximumChunkCount)
-            spareChunks.reserveCapacity(Self.targetSpareChunkCount)
+            spareChunks.reserveCapacity(targetSpareChunkCount)
             chunks.append(SampleChunk(capacity: chunkSampleCapacity))
             let initialSpareCount = min(
-                Self.targetSpareChunkCount,
+                targetSpareChunkCount,
                 maximumChunkCount - 1
             )
             for _ in 0..<initialSpareCount {
@@ -559,7 +625,7 @@ nonisolated final class DictateAudioAccumulator: @unchecked Sendable {
             realtimeAllocationCount: realtimeAllocationCount,
             spareChunkCount: spareChunks.count,
             spareChunkCapacity: min(
-                Self.targetSpareChunkCount,
+                targetSpareChunkCount,
                 max(0, maximumChunkCount - 1)
             ),
             maximumObservedSpareChunkCount: maximumObservedSpareChunkCount
@@ -717,7 +783,7 @@ nonisolated final class DictateAudioAccumulator: @unchecked Sendable {
         while true {
             appendLock.lock()
             let targetCount = min(
-                Self.targetSpareChunkCount,
+                targetSpareChunkCount,
                 max(0, maximumChunkCount - chunks.count)
             )
             let shouldAllocate = !storageIsSealed
@@ -731,7 +797,7 @@ nonisolated final class DictateAudioAccumulator: @unchecked Sendable {
 
             appendLock.lock()
             let updatedTargetCount = min(
-                Self.targetSpareChunkCount,
+                targetSpareChunkCount,
                 max(0, maximumChunkCount - chunks.count)
             )
             let storedChunk = !storageIsSealed

@@ -92,18 +92,24 @@ Scripts/test-dictate-super-cleanup.sh /tmp/ft/mlx-RUN-trim-4bit /tmp/ft/test_tra
 
 ## What Super now saves about each dictation
 
-With **Save dictations for training** on (the default), each dictation that is pasted or copied adds lines to `super-cleanup-data/dictations.jsonl`. With **Save dictation audio** on (also the default), it also saves `audio/<id>.m4a`. Nothing leaves the Mac, and the folder is not in git.
+With **Save dictations for training** on (the default), each dictation that is pasted or copied adds lines to `super-cleanup-data/dictations.jsonl`. With **Save dictation audio** on (also the default), new recordings also save `audio/<id>.wav` (the exact prepared recognizer WAV), `audio/<id>-original.wav` (the full native-rate Float32 mono capture), and the existing `audio/<id>.m4a`. Nothing leaves the Mac, and the folder is not in git.
+
+Since 2026-10-24, new records have `schemaVersion: 2` and preserve full OCR alongside the existing compact text. Original WAVs keep edge silence and every mono Float32 sample without resampling or integer quantization. Super already averages input channels to mono during capture; these files preserve that capture, not separate hardware channels. The original buffers are retained without copying at release, and all file encoding/writes run on a utility worker after pasting. At 48 kHz the three audio files use about 14 MB per recorded minute (the prepared files can be smaller after silence trimming). The existing save switches still control persistence. Earlier M4As and compact OCR records cannot recover discarded samples or text; they are left as they are.
 
 A `"event": "dictation"` line:
 
 | Field | Meaning |
 | --- | --- |
+| `schemaVersion` | `2` for records preserving original WAV and full OCR; absent in older records |
 | `id` | UUID shared with the audio file and the matching `edit` line |
 | `date` | key-down time (ISO 8601, UTC) |
 | `provider`, `transcriptionModel` | the speech recognizer (e.g. `local-parakeet` with the Phonon or Parakeet model id) |
 | `app`, `bundleID`, `windowTitle` | target app and focused window title at key-down |
 | `dictionary` | the dictionary terms the cleanup was given |
-| `screen` | full screen OCR at key-down (uncut; apply the 2,500-char cut when building prompts) |
+| `screen` | existing compact OCR at key-down: whitespace trimmed per line, duplicate lines removed, capped at 6,000 characters; prompt builders can shorten this further |
+| `screenFull` | all Vision-recognized lines in reading order, joined by newlines, with repetitions and recognized whitespace preserved and no text-length cap; stored locally, not substituted into cleanup prompts |
+| `screenLineCount`, `screenFullLineCount`, `screenTruncated` | compact/full OCR line counts and whether the compact version was capped (present when capture succeeded) |
+| `screenCaptureMilliseconds`, `screenOCRMilliseconds` | screen capture and recognition timings |
 | `recent` | the previous dictations into the same app within 10 minutes, as pasted |
 | `field` | the focused field's text before the cursor at key-down (already cut to 600 chars) |
 | `raw` | the recognizer's transcript, before cleanup |
@@ -111,9 +117,14 @@ A `"event": "dictation"` line:
 | `superCleanupVersion` | the model folder's version (e.g. `v6`) when Super Cleanup made it |
 | `pasted` | the text Super inserted |
 | `insertion` | `inserted` (pasted into the field) or `clipboard` (fell back to the clipboard) |
-| `audio`, `audioSeconds`, `recordedSeconds` | the audio path, the speech the recognizer heard (silence trimmed), and the whole hold |
+| `audio`, `audioSeconds`, `recordedSeconds` | existing M4A path, duration of prepared recognition audio (silence trimmed), and duration of the whole capture |
+| `audioWAV` | `audio/<id>.wav`: byte-identical 16 kHz PCM16 WAV produced by audio preparation for recognition/file fallback |
+| `audioOriginal` | `audio/<id>-original.wav`: full untrimmed native-rate Float32 mono capture |
+| `audioOriginalSampleRate`, `audioOriginalSampleCount`, `audioOriginalChannels`, `audioOriginalFormat` | original WAV's exact sample rate/count, one channel, and `float32` representation |
 
 `raw`, `cleaned` and `cleanupModel` are missing when the recognizer formats its own text (cloud providers whose cleanup isn't optional). They are also missing when the recorded cleanup didn't produce the pasted text, as with a discarded release speculation.
+
+Audio path fields are added only after the corresponding file saves successfully. A failed audio write still permits the text/context record to save. Missing or failed OCR saves empty `screen`/`screenFull` strings. Test with `Scripts/test-dictate-records.sh` (isolated folders and stub app dependencies; no production preferences, microphone, screen, Keychain or network access) and `Scripts/test-dictate-audio-processor.sh` (sample-bit fidelity at 16/44.1/48 kHz, concurrent archiving, and unchanged prepared audio).
 
 An `"event": "edit"` line follows a pasted dictation when the field could be read:
 

@@ -111,6 +111,8 @@ final class SuperGlobalHotKeyController {
                 self.delegate?.pastePlainTextFromShortcut()
             case .showAgentQuotaUsage:
                 self.delegate?.showAgentQuotaUsageFromShortcut()
+            case .addToDictationDictionary:
+                self.delegate?.addToDictationDictionaryFromShortcut()
             }
         }
 
@@ -221,6 +223,7 @@ protocol SuperGlobalHotKeyControllerDelegate: AnyObject {
     func toggleLowerFanSpeedFromShortcut()
     func pastePlainTextFromShortcut()
     func showAgentQuotaUsageFromShortcut()
+    func addToDictationDictionaryFromShortcut()
 }
 
 private let superGlobalHotKeyEventHandler: EventHandlerUPP = { _, event, userData in

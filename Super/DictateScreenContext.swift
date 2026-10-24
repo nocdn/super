@@ -21,10 +21,36 @@ nonisolated enum DictateScreenContext {
 
     struct Snapshot: Sendable {
         let text: String
+        /// Every recognized line in reading order, including duplicates.
+        let recognizedLines: [String]
+        var fullText: String { recognizedLines.joined(separator: "\n") }
         let lineCount: Int
         let truncated: Bool
         let captureMilliseconds: Int
         let ocrMilliseconds: Int
+
+        init(recognizedLines: [String], captureMilliseconds: Int, ocrMilliseconds: Int) {
+            self.recognizedLines = recognizedLines
+            self.captureMilliseconds = captureMilliseconds
+            self.ocrMilliseconds = ocrMilliseconds
+            var seen = Set<String>()
+            var text = ""
+            var lineCount = 0
+            var truncated = false
+            for rawLine in recognizedLines {
+                let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !line.isEmpty, seen.insert(line).inserted else { continue }
+                guard text.count + line.count + 1 <= maximumCharacters else {
+                    truncated = true
+                    break
+                }
+                text += text.isEmpty ? line : "\n" + line
+                lineCount += 1
+            }
+            self.text = text
+            self.lineCount = lineCount
+            self.truncated = truncated
+        }
     }
 
     enum CaptureError: LocalizedError {
@@ -55,22 +81,8 @@ nonisolated enum DictateScreenContext {
         let lines = try recognizeLines(in: image)
         let ocrFinishedAt = Date()
 
-        var seen = Set<String>()
-        var text = ""
-        var lineCount = 0
-        var truncated = false
-        for line in lines where seen.insert(line).inserted {
-            guard text.count + line.count + 1 <= maximumCharacters else {
-                truncated = true
-                break
-            }
-            text += text.isEmpty ? line : "\n" + line
-            lineCount += 1
-        }
         return Snapshot(
-            text: text,
-            lineCount: lineCount,
-            truncated: truncated,
+            recognizedLines: lines,
             captureMilliseconds: milliseconds(startedAt, capturedAt),
             ocrMilliseconds: milliseconds(capturedAt, ocrFinishedAt)
         )
@@ -110,8 +122,7 @@ nonisolated enum DictateScreenContext {
         try VNImageRequestHandler(cgImage: image).perform([request])
         let observations = (request.results ?? []).compactMap { observation -> (box: CGRect, text: String)? in
             guard let candidate = observation.topCandidates(1).first else { return nil }
-            let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
-            return text.isEmpty ? nil : (observation.boundingBox, text)
+            return (observation.boundingBox, candidate.string)
         }
         return sortedInReadingOrder(observations)
     }

@@ -1,0 +1,75 @@
+{
+  "repository": "ibm-granite/granite-speech-5.0-2b",
+  "revision": "c075cf19e041a2e4d16c5ee24763e5b037d8f479",
+  "runtimeVersion": 1,
+  "upstreamMLXAudio": "76f35931cfe7db8f1f6b604d7b205ffe9d74ff8d",
+  "files": [
+    {
+      "path": "added_tokens.json",
+      "size": 26,
+      "sha256": "b4956ad3505e979f2f25cc2e2be2163d8e23730f854b6c5a14ed106f3dd90549"
+    },
+    {
+      "path": "chat_template.jinja",
+      "size": 193,
+      "sha256": "e3219da52634178f68696475ea4518ade9d1b5c9a71b825f28312b73afc432c0"
+    },
+    {
+      "path": "config.json",
+      "size": 2281,
+      "sha256": "14e35a6daa1b4bdd38b3fc0b62eaf519e8993a2fbbbc2b527432c684376d62a3"
+    },
+    {
+      "path": "generation_config.json",
+      "size": 147,
+      "sha256": "4a5e80bbcf4116a96b385e0af3ff94b03a7393d424a1201cb1f974e9ffc2e1da"
+    },
+    {
+      "path": "merges.txt",
+      "size": 916646,
+      "sha256": "b6fe424e334903f7fb84d3a106d9730455f4744b9fe3c21ee136d97a00e72502"
+    },
+    {
+      "path": "model.safetensors",
+      "size": 4626528224,
+      "sha256": "4151269881d2dd825d45ca75d6552b2a20e6e39d0934ed84c4db826af8bf6d88"
+    },
+    {
+      "path": "out_llm.safetensors",
+      "size": 411447460,
+      "sha256": "a6b638a913b2dcf835dfbc621d9780d2557ac635a5c4718d1ffe64d39beb8ada"
+    },
+    {
+      "path": "preprocessor_config.json",
+      "size": 336,
+      "sha256": "382a6f26300937721969b01909c96c2e519620b6781f7b45cb8b2e348a932d87"
+    },
+    {
+      "path": "processor_config.json",
+      "size": 80,
+      "sha256": "13edc723022827cc3620ba2e2b4bcf52287b365d77e60a31227f0a4b7dea5f9c"
+    },
+    {
+      "path": "special_tokens_map.json",
+      "size": 579,
+      "sha256": "c08676c49fd7969a3130f72be6d4bf34da66aa484a6e21dffe359893a1bd5f2e"
+    },
+    {
+      "path": "tokenizer.json",
+      "size": 7153607,
+      "sha256": "43ca88fd0519c64ef93fa0a90cbc4e560fe485b5ba60348a86bc3c624f37918e"
+    },
+    {
+      "path": "tokenizer_config.json",
+      "size": 17882,
+      "sha256": "de233c19cd9efa63738f7481f318fc2048060f751ac9fd7957b131c43226b403"
+    },
+    {
+      "path": "vocab.json",
+      "size": 1612704,
+      "sha256": "8af71076de8b0b626eed0f4c984faf0a7c062479164b2a31308a948524d4f69c"
+    }
+  ],
+  "requirementsSHA256": "c4e4e2d8d733e3fd43856eca3e9cc53a5708addc671aa9b2c1e3055885999b4e",
+  "vendorSHA256": "f728f8ed9ebd9919549ec83e58e765ee3cdb780eaac537ebce48737d23dfc9db"
+}

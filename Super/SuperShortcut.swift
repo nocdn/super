@@ -16,6 +16,7 @@ nonisolated enum SuperShortcutAction: String, CaseIterable, Identifiable, Sendab
     case toggleLowerFanSpeed
     case pastePlainText
     case showAgentQuotaUsage
+    case addToDictationDictionary
 
     var id: String { rawValue }
 
@@ -37,6 +38,8 @@ nonisolated enum SuperShortcutAction: String, CaseIterable, Identifiable, Sendab
             return "Paste as plain text"
         case .showAgentQuotaUsage:
             return "Agent Quota Usage"
+        case .addToDictationDictionary:
+            return "Add to Dictation Dictionary"
         }
     }
 
@@ -58,6 +61,8 @@ nonisolated enum SuperShortcutAction: String, CaseIterable, Identifiable, Sendab
             return "Keyboard shortcut to paste the clipboard as plain text."
         case .showAgentQuotaUsage:
             return "Keyboard shortcut to open the quota popover with fresh numbers."
+        case .addToDictationDictionary:
+            return "Select a word or phrase in another app, then press this shortcut to save it to your dictionary."
         }
     }
 
@@ -71,11 +76,17 @@ nonisolated enum SuperShortcutAction: String, CaseIterable, Identifiable, Sendab
         case .toggleMaxFanSpeed: return 5
         case .toggleLowerFanSpeed: return 7
         case .showAgentQuotaUsage: return 9
+        case .addToDictationDictionary: return 10
         }
     }
 }
 
 extension SuperShortcut {
+    static let defaultAddToDictationDictionary = SuperShortcut(
+        keyCode: UInt32(kVK_ANSI_D),
+        modifiers: [.control, .option, .command],
+        keyLabel: "D"
+    )
     static let defaultMiniBrowser = SuperShortcut(
         keyCode: UInt32(kVK_ANSI_B),
         modifiers: [.command, .option],

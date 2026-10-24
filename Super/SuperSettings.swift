@@ -23,6 +23,7 @@ nonisolated enum SuperPreferenceKey {
     static let maxFanSpeedShortcut = "super.shortcuts.max-fan-speed"
     static let lowerFanSpeedShortcut = "super.shortcuts.lower-fan-speed"
     static let agentQuotaUsageShortcut = "super.shortcuts.agent-quota-usage"
+    static let addToDictationDictionaryShortcut = "super.shortcuts.add-to-dictation-dictionary"
 }
 
 nonisolated enum ReminderDelay: Int, CaseIterable, Identifiable, Sendable {
@@ -203,6 +204,12 @@ final class SuperSettings: ObservableObject {
         }
     }
 
+    @Published var addToDictationDictionaryShortcut: SuperShortcut? {
+        didSet {
+            shortcutDidChange(addToDictationDictionaryShortcut, key: SuperPreferenceKey.addToDictationDictionaryShortcut)
+        }
+    }
+
     @Published var maxFanSpeedShortcut: SuperShortcut? {
         didSet {
             shortcutDidChange(maxFanSpeedShortcut, key: SuperPreferenceKey.maxFanSpeedShortcut)
@@ -227,6 +234,7 @@ final class SuperSettings: ObservableObject {
         let lowerFanSpeedShortcutWasStored = defaults.object(
             forKey: SuperPreferenceKey.lowerFanSpeedShortcut
         ) != nil
+        let dictionaryShortcutWasStored = defaults.object(forKey: SuperPreferenceKey.addToDictationDictionaryShortcut) != nil
         self.defaults = defaults
         defaults.register(defaults: [
             SuperPreferenceKey.brightScreenReminderDelay: ReminderDelay.oneHour.rawValue,
@@ -248,6 +256,7 @@ final class SuperSettings: ObservableObject {
             SuperPreferenceKey.maxFanSpeedShortcut: Self.encodedShortcut(.defaultMaxFanSpeed),
             SuperPreferenceKey.lowerFanSpeedShortcut: Self.encodedShortcut(.defaultLowerFanSpeed),
             SuperPreferenceKey.agentQuotaUsageShortcut: Self.encodedShortcut(.defaultAgentQuotaUsage),
+            SuperPreferenceKey.addToDictationDictionaryShortcut: Self.encodedShortcut(.defaultAddToDictationDictionary),
         ])
 
         brightScreenReminderDelay = ReminderDelay(
@@ -320,6 +329,11 @@ final class SuperSettings: ObservableObject {
             key: SuperPreferenceKey.agentQuotaUsageShortcut,
             fallback: .defaultAgentQuotaUsage
         )
+        addToDictationDictionaryShortcut = Self.decodedShortcut(
+            from: defaults,
+            key: SuperPreferenceKey.addToDictationDictionaryShortcut,
+            fallback: .defaultAddToDictationDictionary
+        )
         let proposedLowerFanSpeedShortcut = Self.decodedShortcut(
             from: defaults,
             key: SuperPreferenceKey.lowerFanSpeedShortcut,
@@ -346,6 +360,17 @@ final class SuperSettings: ObservableObject {
                 forKey: SuperPreferenceKey.lowerFanSpeedShortcut
             )
         }
+        if !dictionaryShortcutWasStored, let proposed = addToDictationDictionaryShortcut {
+            let used = [miniBrowserShortcut, brightScreenShortcut, noSleepLidCloseShortcut,
+                        timedNoSleepLidCloseShortcut, purePasteShortcut, maxFanSpeedShortcut,
+                        lowerFanSpeedShortcut, agentQuotaUsageShortcut,
+                        DictateShortcutPreferences.shared.shortcut.sharedShortcut,
+                        DictateShortcutPreferences.shared.handsFreeShortcut.sharedShortcut].compactMap { $0 }
+            if used.contains(proposed) || WindowManagementController.reservedShortcutDescription(for: proposed) != nil {
+                addToDictationDictionaryShortcut = nil
+                defaults.set(Self.encodedShortcut(nil), forKey: SuperPreferenceKey.addToDictationDictionaryShortcut)
+            }
+        }
     }
 
     func shortcut(for action: SuperShortcutAction) -> SuperShortcut? {
@@ -358,6 +383,7 @@ final class SuperSettings: ObservableObject {
         case .toggleLowerFanSpeed: return lowerFanSpeedShortcut
         case .pastePlainText: return purePasteShortcut
         case .showAgentQuotaUsage: return agentQuotaUsageShortcut
+        case .addToDictationDictionary: return addToDictationDictionaryShortcut
         }
     }
 
@@ -371,6 +397,7 @@ final class SuperSettings: ObservableObject {
         case .toggleLowerFanSpeed: lowerFanSpeedShortcut = shortcut
         case .pastePlainText: purePasteShortcut = shortcut
         case .showAgentQuotaUsage: agentQuotaUsageShortcut = shortcut
+        case .addToDictationDictionary: addToDictationDictionaryShortcut = shortcut
         }
     }
 
@@ -405,7 +432,7 @@ final class SuperSettings: ObservableObject {
         case .showAgentQuotaUsage:
             return SuperAppState.shared.agentQuotaUsageEnabled
         case .toggleMiniBrowser, .toggleBrightScreen, .toggleNoSleepLidClose, .timedNoSleepLidClose,
-             .toggleMaxFanSpeed, .toggleLowerFanSpeed:
+             .toggleMaxFanSpeed, .toggleLowerFanSpeed, .addToDictationDictionary:
             return true
         }
     }
