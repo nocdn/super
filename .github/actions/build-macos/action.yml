@@ -11,7 +11,7 @@ runs:
       shell: bash
       run: |
         echo 'DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer' >> "$GITHUB_ENV"
-        DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer bash Scripts/check-release-host.sh
+        DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer python3 Scripts/setup-release-runner.py doctor
     - name: Test release tooling
       shell: bash
       run: python3 -m unittest discover -s Tests -p 'test_release_*.py' -v

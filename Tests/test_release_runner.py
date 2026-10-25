@@ -7,7 +7,7 @@ import plistlib
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "Scripts/setup-release-runner.py"
@@ -55,8 +55,17 @@ class ReleaseRunnerTests(unittest.TestCase):
             registration.write_text(json.dumps({"gitHubUrl": "https://github.com/another/repository"}))
             with self.assertRaisesRegex(ValueError, "another repository"):
                 runner.check_registration(directory)
-            registration.write_text(json.dumps({"gitHubUrl": "https://github.com/nocdn/super"}))
+            registration.write_text(json.dumps({"gitHubUrl": "https://github.com/nocdn/super"}), encoding="utf-8-sig")
             self.assertTrue(runner.check_registration(directory))
+
+    def test_stalled_xcode_check_is_stopped_with_actionable_guidance(self):
+        process = MagicMock(pid=12345)
+        process.wait.side_effect = [runner.subprocess.TimeoutExpired("host-check", 60), 0]
+        process.poll.return_value = None
+        with patch.object(runner.subprocess, "Popen", return_value=process), patch.object(runner.os, "killpg") as terminate:
+            with self.assertRaisesRegex(RuntimeError, "Open Xcode in Applications"):
+                runner.check_host(Path("/setup"))
+            terminate.assert_called_once_with(12345, runner.signal.SIGTERM)
 
     def test_repeated_start_does_not_reload_a_running_service(self):
         with tempfile.TemporaryDirectory() as temp:

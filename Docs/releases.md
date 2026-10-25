@@ -113,6 +113,12 @@ sudo xcodebuild -runFirstLaunch
 xcodebuild -downloadComponent MetalToolchain
 ```
 
+If the initial command-line license check stalls, stop it with Control+C and
+open Xcode directly from Applications. Accept the license, authorize its system
+components, and select macOS (simulators for other platforms are unnecessary).
+Then rerun the helper to finish Metal installation. This GUI first-run step was
+needed on the Air; signature verification alone did not make CLI setup usable.
+
 Install GitHub CLI and optionally a current Python (`brew install gh python@3.13`).
 Clone this repository into a normal setup checkout, authenticate `gh` as a
 repository administrator, then run:

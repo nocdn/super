@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -88,10 +89,32 @@ def check_registration(directory):
     registration = directory / ".runner"
     if not registration.exists():
         return False
-    settings = json.loads(registration.read_text())
+    # Runner.Listener writes this JSON with a UTF-8 BOM on current macOS builds.
+    settings = json.loads(registration.read_text(encoding="utf-8-sig"))
     if settings.get("gitHubUrl", "").rstrip("/").lower() != f"https://github.com/{REPO}":
         raise ValueError("Existing runner directory belongs to another repository")
     return True
+
+
+def check_host(root):
+    process = subprocess.Popen(
+        ["bash", str(root / "Scripts/check-release-host.sh")],
+        stdin=subprocess.DEVNULL, start_new_session=True,
+    )
+    try:
+        status = process.wait(timeout=60)
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError("Xcode did not respond within a minute. Open Xcode in Applications, finish its first-run setup, then retry.") from error
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+    if status:
+        raise RuntimeError("Release host checks failed; finish Xcode/Metal setup and retry.")
 
 
 def set_runner_running(directory, enabled):
@@ -125,7 +148,7 @@ def main():
     ])
     root = Path(__file__).resolve().parents[1]
     if args.command in {"setup", "doctor"}:
-        run(["bash", root / "Scripts/check-release-host.sh"], stdin=subprocess.DEVNULL)
+        check_host(root)
         if args.command == "doctor":
             return
     if args.command == "setup":
