@@ -28,6 +28,7 @@ class LiveWorker:
         self.keywords=();self.cached_keywords=None;self.keyword_meta={}
         self.cv=threading.Condition();self.closed=False;self.active=False;self.epoch=0
         self.parts=[];self.samples=0;self.seen=0;self.committed=[];self.finish_time=None;self.tag=None
+        self.last_verified=None;self.inflight_cut=None
         self.warm_x=mx.ones((1,256));self.warm_w=mx.eye(256);mx.eval(self.warm_x,self.warm_w)
     def request(self,r):
         with self.cv:
@@ -37,7 +38,7 @@ class LiveWorker:
                 keywords=validate_keywords(r.get('keywords',[]))
                 self.epoch+=1;self.active=True;self.parts=[];self.samples=0;self.seen=0
                 self.committed=[];self.finish_time=None;self.tag=r.get('id');self.session_reset=True
-                self.keywords=keywords
+                self.keywords=keywords;self.last_verified=None;self.inflight_cut=None
                 self.warm_ticks=0;self.warm_work_s=0
                 self.emit({'event':'begun','id':self.tag})
             elif op=='append':
@@ -53,9 +54,12 @@ class LiveWorker:
                 self.parts.append(x);self.samples+=len(x)
             elif op=='finish':
                 if not self.active or self.finish_time is not None:raise ValueError('No open recording')
-                self.epoch+=1;self.finish_time=time.perf_counter()
+                # An in-flight pass already holding every sample can become
+                # the final pass. Only cancel it when newer PCM is pending.
+                if self.seen!=self.samples and self.inflight_cut is None:self.epoch+=1
+                self.finish_time=time.perf_counter()
             elif op=='abort':
-                self.epoch+=1;self.active=False;self.parts=[];self.samples=0
+                self.epoch+=1;self.active=False;self.parts=[];self.samples=0;self.last_verified=None;self.inflight_cut=None
             elif op=='shutdown':self.epoch+=1;self.closed=True
             else:raise ValueError('Unknown operation: '+str(op))
             self.cv.notify_all()
@@ -85,26 +89,50 @@ class LiveWorker:
                 epoch=self.epoch;tag=self.tag;finished=self.finish_time is not None
                 audio=np.concatenate(self.parts) if self.parts else np.empty(0,dtype=np.float32)
                 self.seen=len(audio)
-            # On very long recordings commit ~100-115s at a quiet point. Normal
-            # dictation retains the entire audio context through the final pass.
-            cut=pause_cut(audio,minimum=self.segment_seconds*.83,maximum=self.segment_seconds*.96) if len(audio)>self.segment_seconds*16000 else None
+                # A committed segment's prefix cannot change when more PCM
+                # is appended; finishing need not discard that valid work.
+                cut=pause_cut(audio,minimum=self.segment_seconds*.83,maximum=self.segment_seconds*.96) if len(audio)>self.segment_seconds*16000 else None
+                self.inflight_cut=cut
             segment=audio[:cut] if cut else audio
             try:
-                if len(segment)<512:
+                cached=self.last_verified
+                reused=bool(finished and not cut and cached is not None and cached[0]==epoch and cached[1]==len(audio))
+                if reused:
+                    text,stats=cached[2].text,dict(cached[2].stats)
+                    stats['reused_complete_preview']=True;seconds=0
+                elif len(segment)<512:
                     if not finished:continue
                     text='';stats={};seconds=0
                 else:
-                    result=self.session.transcribe(segment,cancel=lambda:self.closed or self.epoch!=epoch)
+                    # Short/quiet previews must not spend a full utterance's
+                    # token budget repeating guesses. A capped preview is
+                    # discarded; committed segments and finals keep the full
+                    # budget and receive every sample.
+                    budget=2048 if finished or cut else min(2048,32+int(len(segment)/16000*24))
+                    result=self.session.transcribe(segment,cancel=lambda:self.closed or self.epoch!=epoch,max_tokens=budget)
+                    if result.stats['token_cap_hit'] and not finished and not cut:
+                        with self.cv:
+                            if self.epoch!=epoch:continue
+                            self.last_verified=None;self.inflight_cut=None
+                            self.session.reset()
+                        self.last_activity=time.perf_counter();continue
                     if result.stats['token_cap_hit']:raise RuntimeError('Decode reached its token limit; use shorter segments')
                     text=result.text;stats=result.stats;seconds=result.seconds
                 self.last_activity=time.perf_counter()
                 with self.cv:
                     if self.epoch!=epoch:continue
+                    self.inflight_cut=None
+                    # finish may have arrived during this exact-input pass.
+                    if not finished and self.finish_time is not None:
+                        stats=dict(stats);stats['promoted_complete_preview']=True
+                    finished=self.finish_time is not None
+                    if not reused and not cut and len(segment)>=512:
+                        self.last_verified=(epoch,len(audio),result)
                     if cut:
                         self.committed.append(text)
                         # Preserve packets appended while this segment decoded.
                         latest=np.concatenate(self.parts)
-                        self.parts=[latest[cut:]];self.samples=len(latest)-cut;self.seen=0
+                        self.parts=[latest[cut:]];self.samples=len(latest)-cut;self.seen=0;self.last_verified=None
                         self.session.reset()
                         self.emit({'event':'segment','id':tag,'text':text,'audio_seconds':cut/16000,'seconds':seconds,'stats':stats})
                         self.cv.notify_all();continue
@@ -114,7 +142,9 @@ class LiveWorker:
                         self.active=False;self.parts=[];self.samples=0
                         self.emit({'event':'final','id':tag,'text':combined,'release_s':latency,'seconds':seconds,'stats':stats,'peak_mlx_bytes':mx.get_peak_memory(),'warm_ticks':self.warm_ticks,'warm_work_s':self.warm_work_s,**self.keyword_meta})
                     else:self.emit({'event':'partial','id':tag,'text':combined,'audio_seconds':len(audio)/16000,'seconds':seconds,'stats':stats})
-            except Cancelled:self.last_activity=time.perf_counter();continue
+            except Cancelled:
+                with self.cv:self.inflight_cut=None
+                self.last_activity=time.perf_counter();continue
             except Exception as e:
                 with self.cv:
                     if self.epoch!=epoch:continue
@@ -129,7 +159,7 @@ def main():
     p.add_argument('--buckets',action='store_true')
     p.add_argument('--warm-kind',choices=['small','decoder'],default='small')
     a=p.parse_args()
-    if a.interval<.5 or a.keep_warm<0 or not 1<=a.draft<=128:p.error('interval >=0.5s, keep-warm >=0, draft in 1..128 required')
+    if a.interval<.1 or a.keep_warm<0 or not 1<=a.draft<=128:p.error('interval >=0.1s, keep-warm >=0, draft in 1..128 required')
     if not 2<=a.segment_seconds<=120:p.error('segment-seconds must be between 2 and 120')
     lock=threading.Lock()
     def emit(r):
@@ -167,7 +197,7 @@ def main():
                 except Exception as e:emit({'event':'error','error':str(e)})
         finally:worker.request({'op':'shutdown'})
     threading.Thread(target=read,daemon=True).start()
-    emit({'event':'ready',**meta,'warm':True,'interval':a.interval,'keep_warm':a.keep_warm,'segment_seconds':a.segment_seconds,'buckets':a.buckets,'warm_kind':a.warm_kind,'runtime_version':'live-v3-active-warm'})
+    emit({'event':'ready',**meta,'warm':True,'interval':a.interval,'keep_warm':a.keep_warm,'segment_seconds':a.segment_seconds,'buckets':a.buckets,'warm_kind':a.warm_kind,'runtime_version':'live-v4-merged-verification'})
     worker.run()
 
 if __name__=='__main__':main()

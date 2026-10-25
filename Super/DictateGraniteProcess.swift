@@ -25,7 +25,7 @@ actor DictateGraniteProcess {
         let script: URL
         let model: URL
         let vendor: URL
-        var arguments = ["--interval", "0.5", "--segment-seconds", "25"]
+        var arguments = ["--interval", "0.1", "--segment-seconds", "25"]
         var startupTimeout: Duration = .seconds(60)
         var finishTimeout: Duration = .seconds(60)
     }

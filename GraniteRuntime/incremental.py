@@ -15,6 +15,8 @@ class Drafts:
     """Prefer the longest history alignment across prior LLM and CTC drafts."""
     def __init__(self,previous,ctc):
         self.sources=[];self.chosen=None;self.pending=0
+        self.ctc_factory=ctc if callable(ctc) else None
+        if self.ctc_factory is not None:ctc=[]
         for name,tokens in [('previous',previous),('ctc',ctc)]:
             positions={}
             for i,t in enumerate(tokens):positions.setdefault(t,[]).append(i)
@@ -33,6 +35,14 @@ class Drafts:
                 if matches:
                     cursor=min(matches,key=lambda n:abs(n-s['cursor']))
                     candidates.append((size,-priority,s,cursor));break
+        # If previous history has the longest possible match, CTC cannot
+        # outrank it (ties prefer previous). Defer CTC until it can matter.
+        if self.ctc_factory is not None and (not candidates or max(c[0] for c in candidates)<min(8,len(history))):
+            tokens=self.ctc_factory();self.ctc_factory=None
+            positions={}
+            for i,t in enumerate(tokens):positions.setdefault(t,[]).append(i)
+            self.sources[1].update(tokens=tokens,positions=positions)
+            return self.propose(history,count,previous_count)
         if not candidates:return []
         _,_,s,cursor=max(candidates,key=lambda x:x[:2]);self.pending=cursor;self.chosen=s
         limit=previous_count if s['name']=='previous' and previous_count is not None else count
@@ -51,9 +61,10 @@ class Result:
     stats:dict=field(default_factory=dict)
 
 class Session:
-    def __init__(self,model,*,draft_size=32,previous_draft_size=128,prompt='can you transcribe the speech into a written format?'):
+    def __init__(self,model,*,draft_size=32,previous_draft_size=128,initial_draft_size=64,prefill_step_size=512,prompt='can you transcribe the speech into a written format?'):
         self.model=model;self.draft_size=draft_size;self.prompt=prompt
         self.previous_draft_size=previous_draft_size
+        self.initial_draft_size=initial_draft_size;self.prefill_step_size=prefill_step_size
         self.cache=model.make_cache();self.prefix=None;self.previous=[]
     def reset(self):
         self.cache=self.model.make_cache();self.prefix=None;self.previous=[]
@@ -72,22 +83,29 @@ class Session:
             check();t=time.perf_counter();features,n_audio=m._extract_features(audio);mx.eval(features)
             stats['frontend_s']=time.perf_counter()-t;t=time.perf_counter()
             hidden,importance=m.encoder(features,return_importance=True)
-            projected=m.projector(hidden);mx.eval(hidden,importance,projected)
+            projected=m.projector(hidden);mx.eval(hidden,projected)
             stats['encoder_projector_s']=time.perf_counter()-t;check()
-            t=time.perf_counter()
-            if ctc_draft:
-                pooled=posterior_weighted_pool(hidden,importance)
-                labels=mx.argmax(m._load_bpe_head()(pooled),axis=-1)[0].tolist()
-                ctc=collapse_bpe_tokens(labels);text=m._tokenizer.decode(ctc,skip_special_tokens=True).strip()
-                ctc=m._tokenizer.encode(text,add_special_tokens=False) if text else []
-            else:ctc=[]
-            stats['ctc_s']=time.perf_counter()-t;check()
+            stats['ctc_s']=0.0;ctc=None
+            def get_ctc():
+                nonlocal ctc
+                if ctc is not None:return ctc
+                t=time.perf_counter()
+                if ctc_draft:
+                    pooled=posterior_weighted_pool(hidden,importance)
+                    labels=mx.argmax(m._load_bpe_head()(pooled),axis=-1)[0].tolist()
+                    ctc=collapse_bpe_tokens(labels);text=m._tokenizer.decode(ctc,skip_special_tokens=True).strip()
+                    ctc=m._tokenizer.encode(text,add_special_tokens=False) if text else []
+                else:ctc=[]
+                stats['ctc_s']+=time.perf_counter()-t;check()
+                return ctc
             ids=m._build_prompt(n_audio,self.prompt);host_ids=ids.tolist()
             audio_positions=[i for i,x in enumerate(host_ids) if x==m.audio_token_id]
             assert len(audio_positions)==projected.shape[1]
             end=audio_positions[-1]+1
             assert audio_positions==list(range(audio_positions[0],end))
-            embedded=m._build_inputs_embeds(ids,projected).squeeze(0);mx.eval(embedded)
+            leading=m.language_model.model.embed_tokens(ids[:audio_positions[0]])
+            trailing=m.language_model.model.embed_tokens(ids[end:])
+            embedded=mx.concatenate([leading,projected[0].astype(leading.dtype),trailing],axis=0);mx.eval(embedded)
             new_prefix=embedded[:end];common=0;t=time.perf_counter()
             if reuse and self.prefix is not None:
                 n=min(len(self.prefix),len(new_prefix),self.cache[0].offset)
@@ -98,25 +116,45 @@ class Session:
             stats['reused_prefix_tokens']=common;stats['audio_prefix_tokens']=end
             # Preserve only a causally valid audio prefix, never old instructions
             # or generated text. Record progress even if a preview is cancelled.
+            # Previous text is a stronger hint than CTC; verify up to the
+            # existing 128-token history limit in the first pass as well.
+            initial=(self.previous if previous_draft else [])[:min(self.previous_draft_size,max_tokens-1)]
+            initial_source='previous'
+            if not initial:
+                initial_source='ctc'
+                text=m._tokenizer.decode(get_ctc(),skip_special_tokens=True).lstrip()
+                if text:text=text[:1].upper()+text[1:]
+                initial=m._tokenizer.encode(text,add_special_tokens=False)[:min(self.initial_draft_size,max_tokens-1)]
+            # A proposal is only a hint; EOS itself is never emitted as text.
+            eos=m._tokenizer.eos_token_id
+            if eos in initial:initial=initial[:initial.index(eos)]
+            prefill_step=self.prefill_step_size
             with mx.stream(generation_stream):
                 offset=common
-                while offset<len(ids)-1:
-                    count=min(256,len(ids)-1-offset)
+                while len(ids)-offset+len(initial)>prefill_step:
+                    count=min(prefill_step,len(ids)-offset-1)
+                    if count<=0:break
                     block=embedded[offset:offset+count]
-                    padded=(-count)%32 if getattr(m,'_bucket_lm',False) else 0
-                    if padded:block=mx.pad(block,[(0,padded),(0,0)])
-                    m(mx.zeros((1,len(block)),dtype=mx.int32),cache=self.cache,input_embeddings=block[None])
+                    m(mx.zeros((1,count),dtype=mx.int32),cache=self.cache,input_embeddings=block[None],logits_suffix=0)
                     mx.eval([c.state for c in self.cache]);offset+=count
-                    if padded:
-                        for c in self.cache:c.trim(padded)
                     self.prefix=new_prefix[:min(offset,end)];check()
-                logits=m(ids[-1:][None],cache=self.cache,input_embeddings=embedded[-1:][None])
-                current=int(mx.argmax(logits[0,-1],axis=-1).item())
-            stats['prefill_s']=time.perf_counter()-t
-            history=[];eos=m._tokenizer.eos_token_id
-            drafts=Drafts(self.previous if previous_draft else [],ctc)
-            stats.update(previous_accepted=0,ctc_accepted=0,proposed=0,verification_steps=0,ar_steps=0)
-            t=time.perf_counter()
+                tail=embedded[offset:]
+                if initial:tail=mx.concatenate([tail,m.language_model.model.embed_tokens(mx.array(initial))],axis=0)
+                logits=m(mx.array([[*host_ids[offset:],*initial]]),cache=self.cache,input_embeddings=tail[None],logits_suffix=len(initial)+1)
+                predictions=mx.argmax(logits[0],axis=-1).tolist()
+                initial_accepted=0
+                for proposal,prediction in zip(initial,predictions):
+                    if proposal!=prediction:break
+                    initial_accepted+=1
+                for c in self.cache:c.trim(len(initial)-initial_accepted)
+                seeded_history=initial[:initial_accepted]
+                current=predictions[initial_accepted]
+                self.prefix=new_prefix
+            stats['prefill_s']=max(0,time.perf_counter()-t-stats['ctc_s'])
+            history=seeded_history;eos=m._tokenizer.eos_token_id
+            drafts=Drafts(self.previous if previous_draft else [],get_ctc)
+            stats.update(previous_accepted=initial_accepted if initial_source=='previous' else 0,ctc_accepted=initial_accepted if initial_source=='ctc' else 0,proposed=len(initial),verification_steps=int(bool(initial)),ar_steps=0)
+            t=time.perf_counter();ctc_at_decode=stats['ctc_s']
             while current!=eos and len(history)<max_tokens:
                 history.append(current);check()
                 if len(history)==max_tokens:break
@@ -146,7 +184,7 @@ class Session:
                     history.append(token)
                 else:current=predictions[accepted]
                 check()
-            stats['decode_s']=time.perf_counter()-t;stats['token_cap_hit']=current!=eos and len(history)>=max_tokens
+            stats['decode_s']=max(0,time.perf_counter()-t-(stats['ctc_s']-ctc_at_decode));stats['token_cap_hit']=current!=eos and len(history)>=max_tokens
             stats['generation_tokens']=len(history)
             self.previous=history
             return Result(m._tokenizer.decode(history,skip_special_tokens=True),history,time.perf_counter()-t0,len(audio)/16000,stats)

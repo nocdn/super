@@ -9,7 +9,9 @@ manifest before marking installation complete.
 The optimized inference sources come from the local 2026-10-24 benchmark.
 Target weights stay BF16; encoder/projector compute in FP16, drafting head
 uses int8, and every speculative token is verified against target argmax.
-Super uses 25-second quiet cuts and half-second partial updates.
+Super uses 25-second quiet cuts. Partial updates run while recording;
+the selected update interval and local measurements are documented in
+`Docs/granite-performance.md`.
 
 The source archive contains mlx-audio Python source at commit
 76f35931cfe7db8f1f6b604d7b205ffe9d74ff8d; see MLX-AUDIO-LICENSE.txt (MIT).
@@ -43,3 +45,23 @@ product terms are retained.
 worker restart/failure, timeouts, and WAV validation without app preferences
 or microphone access. Add `--real GraniteRuntime "/path/to/installed/runtime"
 "/path/to/audio.wav"` for actual 1x replay through Super's audio accumulator.
+
+The rolling decoder merges the remaining prompt prefill and the first draft
+verification. It projects only the hidden rows whose target predictions are
+needed, retaining every vocabulary entry. Previously verified text and CTC
+text are proposals only; rejected KV suffixes are trimmed. CTC work is deferred
+while the previous transcript has a maximum-length alignment, since CTC
+cannot outrank that alignment under the existing selection policy.
+
+The worker promotes an in-flight pass when finish arrives with exactly the
+same PCM, reuses a completed pass only within the same recording/epoch/sample
+count, and retains a stable quiet-cut prefix when newer PCM is appended. All
+new tail samples still receive final inference. Short previews have a bounded
+token budget; capped previews are discarded and final decoding retains the
+full budget. This prevents a quiet preview from aborting an otherwise valid
+recording. No audio-silence shortcut or approximate token acceptance is used.
+
+`Scripts/test-dictate-granite-runtime.sh` uses the managed Granite Python and
+vendored dependencies to check draft equivalence, verified decoding/EOS/KV
+rollback, and worker races without loading weights or accessing credentials,
+app preferences, microphone, or network.

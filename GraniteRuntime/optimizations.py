@@ -174,3 +174,23 @@ class FusedMLP(_MLP):
     def __call__(self,x):
         gate,up=mx.split(self.gate_up_proj(x),2,axis=-1)
         return self.down_proj(swiglu(gate,up))
+
+
+class SuffixModel(g.Model):
+    """Run the target LM normally, projecting only rows needed for verification.
+
+    Every projected row still covers the full target vocabulary. Prefill-only
+    blocks need KV state, so their unused normalization/head graph is omitted.
+    """
+    def __call__(self,input_ids,cache=None,input_embeddings=None,logits_suffix=None):
+        lm=self.language_model
+        h=input_embeddings if input_embeddings is not None else lm.model.embed_tokens(input_ids)
+        h=h*lm.model.embedding_multiplier
+        if cache is None:cache=[None]*len(lm.model.layers)
+        mask=g.create_attention_mask(h,cache[0])
+        for layer,c in zip(lm.model.layers,cache):h=layer(h,mask,cache=c)
+        if logits_suffix==0:return None
+        if logits_suffix is not None:h=h[:,-logits_suffix:]
+        h=lm.model.norm(h)
+        logits=lm.model.embed_tokens.as_linear(h) if lm.args.tie_word_embeddings else lm.lm_head(h)
+        return logits/lm.logits_scaling
