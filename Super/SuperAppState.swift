@@ -37,6 +37,7 @@ final class SuperAppState: ObservableObject {
     @Published private(set) var clipboardJSEnabled: Bool
     @Published private(set) var purePasteEnabled: Bool
     @Published private(set) var agentQuotaUsageEnabled: Bool
+    @Published private(set) var preventAppleMusicEnabled: Bool
     @Published private(set) var monitorCopyFolderEnabled: Bool
     @Published private(set) var monitorCopyFolderPath: String?
     @Published private(set) var featurePermissionsGranted: Bool
@@ -63,6 +64,7 @@ final class SuperAppState: ObservableObject {
     private let clipboardJSController: ClipboardJSController
     private let purePasteController: PurePasteController
     private let folderCopyMonitorController: FolderCopyMonitorController
+    private let musicLaunchBlockerController: MusicLaunchBlockerController
     private var permissionState: RequiredPermissionState
     private var permissionRefreshTimer: Timer?
     private var noSleepLidCloseRefreshTimer: Timer?
@@ -89,6 +91,7 @@ final class SuperAppState: ObservableObject {
     private let clipboardJSDefaultsKey = "clipboardJSEnabled"
     private let purePasteDefaultsKey = "purePasteEnabled"
     private let agentQuotaUsageDefaultsKey = "agentQuotaUsageEnabled"
+    private let preventAppleMusicDefaultsKey = "preventAppleMusicEnabled"
     private let monitorCopyFolderDefaultsKey = "monitorCopyFolderEnabled"
     private let monitorCopyFolderPathDefaultsKey = "monitorCopyFolderPath"
 
@@ -116,7 +119,8 @@ final class SuperAppState: ObservableObject {
         maxFanSpeedReminderController: MaxFanSpeedReminderController = MaxFanSpeedReminderController(),
         clipboardJSController: ClipboardJSController = ClipboardJSController(),
         purePasteController: PurePasteController = PurePasteController(),
-        folderCopyMonitorController: FolderCopyMonitorController = FolderCopyMonitorController()
+        folderCopyMonitorController: FolderCopyMonitorController = FolderCopyMonitorController(),
+        musicLaunchBlockerController: MusicLaunchBlockerController? = nil
     ) {
         let initialPermissionState = Self.currentRequiredPermissionState()
 
@@ -137,6 +141,7 @@ final class SuperAppState: ObservableObject {
         self.clipboardJSController = clipboardJSController
         self.purePasteController = purePasteController
         self.folderCopyMonitorController = folderCopyMonitorController
+        self.musicLaunchBlockerController = musicLaunchBlockerController ?? MusicLaunchBlockerController()
         self.permissionState = initialPermissionState
         self.featurePermissionsGranted = initialPermissionState.allGranted
         self.featurePermissionStatusText = initialPermissionState.menuStatusText
@@ -186,6 +191,7 @@ final class SuperAppState: ObservableObject {
 
         self.clipboardJSEnabled = UserDefaults.standard.bool(forKey: clipboardJSDefaultsKey)
         self.agentQuotaUsageEnabled = UserDefaults.standard.bool(forKey: agentQuotaUsageDefaultsKey)
+        self.preventAppleMusicEnabled = UserDefaults.standard.object(forKey: preventAppleMusicDefaultsKey) as? Bool ?? true
 
         self.monitorCopyFolderEnabled = UserDefaults.standard.bool(forKey: monitorCopyFolderDefaultsKey)
         self.monitorCopyFolderPath = UserDefaults.standard.string(forKey: monitorCopyFolderPathDefaultsKey)
@@ -462,6 +468,12 @@ final class SuperAppState: ObservableObject {
         AgentQuotaUsageController.shared.setEnabled(isEnabled)
         // Register/unregister ⌥A with the feature toggle.
         globalHotKeyController.shortcutsDidChange()
+    }
+
+    func setPreventAppleMusicEnabled(_ isEnabled: Bool) {
+        preventAppleMusicEnabled = isEnabled
+        UserDefaults.standard.set(isEnabled, forKey: preventAppleMusicDefaultsKey)
+        musicLaunchBlockerController.setEnabled(isEnabled)
     }
 
     func runClipboardJSTest(
@@ -926,6 +938,7 @@ final class SuperAppState: ObservableObject {
             applyFeatureActivation(reason: "termination cancelled for clipboard recovery")
             return false
         }
+        musicLaunchBlockerController.setEnabled(false)
         return true
     }
 
@@ -1085,10 +1098,11 @@ final class SuperAppState: ObservableObject {
     private func applyFeatureActivation(reason: String) {
         SuperLog.info("app state applying feature activation; reason=\(reason); permissionsGranted=\(featurePermissionsGranted); dictateEnabled=\(dictateEnabled); stableMouseEnabled=\(stableMouseEnabled); brightScreenEnabled=\(brightScreenEnabled); clipboardJSEnabled=\(clipboardJSEnabled)")
 
-        // Extra brightness and Clipboard JS do not require Accessibility / Input Monitoring.
+        // These features do not require Accessibility / Input Monitoring.
         brightScreenController.setEnabled(brightScreenEnabled)
         brightScreenReminderController.setBrightScreenEnabled(brightScreenEnabled)
         clipboardJSController.setEnabled(clipboardJSEnabled)
+        musicLaunchBlockerController.setEnabled(preventAppleMusicEnabled)
 
         guard featurePermissionsGranted else {
             // Revoking permissions must also remove any live mouse profile immediately.

@@ -1122,13 +1122,7 @@ nonisolated enum DictateTranscriptionClient {
     private static func transcribeWithParakeet(
         audioData: Data
     ) async throws -> String {
-        await DictateParakeetServer.shared.ensureReady()
-        try Task.checkCancellation()
-        guard let baseURL = await DictateParakeetServer.shared.baseURL else {
-            throw DictateParakeetError.serverUnavailable
-        }
-        let result = try await DictateParakeetTranscriber(baseURL: baseURL)
-            .transcribe(audioData: audioData)
+        let result = try await DictateParakeetServer.shared.transcribe(audioData: audioData)
         SuperLog.info(
             "Dictate on-device transcription finished; inferenceMilliseconds=\(result.inferenceMs.map(String.init) ?? "unavailable"); audioDurationMs=\(result.audioDurationMs.map(String.init) ?? "unavailable")"
         )

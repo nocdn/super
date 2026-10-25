@@ -141,6 +141,23 @@ final class DictateParakeetServer {
     private(set) var status: Status = .idle
     private var process: Process?
     private var startTask: Task<Void, Never>?
+    private lazy var residency = DictateLocalModelResidency(idleDelay: nil) { [weak self] reason in
+        self?.stop()
+        SuperLog.info("Dictate Parakeet unloaded after \(reason.rawValue)")
+    }
+
+    func setSelected(_ selected: Bool) { residency.setSelected(selected) }
+    func beginRecording(id: UUID) { residency.beginRecording(id: id) }
+    func endRecording(id: UUID) { residency.endRecording(id: id) }
+
+    func transcribe(audioData: Data) async throws -> DictateParakeetTranscriber.Result {
+        residency.beginOperation()
+        defer { residency.endOperation() }
+        await ensureReady()
+        try Task.checkCancellation()
+        guard let baseURL else { throw DictateParakeetError.serverUnavailable }
+        return try await DictateParakeetTranscriber(baseURL: baseURL).transcribe(audioData: audioData)
+    }
 
     var baseURL: URL? {
         status == .ready ? Self.loopbackBaseURL : nil
@@ -166,6 +183,9 @@ final class DictateParakeetServer {
     /// Idempotent: concurrent callers share one startup; a ready server
     /// re-validates with a health check and restarts when wedged.
     func ensureReady() async {
+        residency.beginOperation()
+        defer { residency.endOperation() }
+        await residency.waitForUnload()
         if status == .ready {
             if await isHealthy() { return }
             stop()
@@ -184,6 +204,7 @@ final class DictateParakeetServer {
     }
 
     func stop() {
+        residency.didUnload()
         startTask?.cancel()
         startTask = nil
         process?.terminate()
@@ -196,6 +217,7 @@ final class DictateParakeetServer {
     private func setStatus(_ next: Status) {
         guard status != next else { return }
         status = next
+        if next == .ready { residency.didLoad() }
         DictatePreferences.shared.setParakeetStatusText(statusText)
         switch next {
         case let .failed(message):

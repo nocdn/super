@@ -26,6 +26,7 @@ enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
     case clipboardJS
     case purePaste
     case agentQuotaUsage
+    case preventAppleMusic
     case folderMonitor
     case contextMenu
     case general
@@ -48,6 +49,7 @@ enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
         case .clipboardJS: return "Clipboard JS"
         case .purePaste: return "Pure Paste"
         case .agentQuotaUsage: return "Agent Quota Usage"
+        case .preventAppleMusic: return "Prevent Apple Music"
         case .folderMonitor: return "Folder Monitor"
         case .contextMenu: return "Context Menu"
         case .general: return "General"
@@ -163,6 +165,8 @@ struct SuperSettingsView: View {
             PurePasteSettingsView()
         case .agentQuotaUsage:
             AgentQuotaUsageSettingsView()
+        case .preventAppleMusic:
+            PreventAppleMusicSettingsView()
         case .folderMonitor:
             FolderMonitorSettingsView()
         case .contextMenu:
@@ -1810,6 +1814,31 @@ private struct AgentQuotaUsageSettingsView: View {
             )
 
             SuperKeyboardShortcutSettingRow(action: .showAgentQuotaUsage)
+        }
+    }
+}
+
+private struct PreventAppleMusicSettingsView: View {
+    @ObservedObject private var appState = SuperAppState.shared
+
+    var body: some View {
+        SettingsPage {
+            SwitchSettingRow(
+                isOn: Binding(
+                    get: { appState.preventAppleMusicEnabled },
+                    set: { appState.setPreventAppleMusicEnabled($0) }
+                ),
+                title: "Prevent Apple Music from opening",
+                subtitle: "Stops AirPods and media keys from unexpectedly opening Music."
+            )
+
+            Text("Apple Music is closed while this is on, including if you open it yourself. Turn this off to use Music.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+
+            Text("Other apps keep their normal play/pause controls. Works while Super is running.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
         }
     }
 }

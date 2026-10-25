@@ -27,6 +27,7 @@ xcrun swiftc \
   "${ROOT}/Super/DictateCloudCleanup.swift" \
   "${ROOT}/Super/DictateS1Mini.swift" \
   "${ROOT}/Super/DictateParakeet.swift" \
+  "${ROOT}/Super/DictateLocalModelResidency.swift" \
   "${ROOT}/Super/DictatePhonon.swift" \
   "${ROOT}/Super/DictateBark.swift" \
   "${ROOT}/Super/DictateGranite.swift" \

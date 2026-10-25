@@ -146,6 +146,15 @@ private struct SuperMenuBarContent: View {
 
         agentQuotaUsageMenuToggle
 
+        Toggle(
+            "Prevent Apple Music",
+            isOn: Binding(
+                get: { appState.preventAppleMusicEnabled },
+                set: { appState.setPreventAppleMusicEnabled($0) }
+            )
+        )
+        .help("Stops AirPods and media keys from opening Apple Music. Turn off to open Music yourself.")
+
         Divider()
 
         Menu("Logs") {

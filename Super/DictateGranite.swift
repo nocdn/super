@@ -91,9 +91,12 @@ final class DictateGranite: ObservableObject {
     private let worker = DictateGraniteProcess(configuration: DictateGraniteFiles.configuration)
     private var startup: Task<Void, Error>?
     private var setupTask: Task<Void, Never>?
-    private var idleTask: Task<Void, Never>?
-    private var recordings: Set<UUID> = []
-    private var operations = 0
+    private lazy var residency = DictateLocalModelResidency(idleDelay: .seconds(120)) { [weak self, worker] reason in
+        self?.isReady = false
+        self?.statusText = reason == .idle ? "Not loaded · idle" : "Not loaded"
+        await worker.stop()
+        SuperLog.info("Dictate Granite Speech 5.0 unloaded after \(reason.rawValue)")
+    }
 
     func refresh() { isInstalled = DictateGraniteFiles.isInstalled }
     func install() {
@@ -112,8 +115,9 @@ final class DictateGranite: ObservableObject {
         }
     }
     func ensureReady() async throws {
-        beginOperation()
-        defer { endOperation() }
+        residency.beginOperation()
+        defer { residency.endOperation() }
+        await residency.waitForUnload()
         if isReady, await worker.isReady() { return }
         if let startup { return try await startup.value }
         guard DictateGraniteFiles.isInstalled else { throw DictateGraniteError.needsSetup }
@@ -124,43 +128,37 @@ final class DictateGranite: ObservableObject {
         do {
             try await task.value
             isReady = true; statusText = "Ready · GPU"
+            residency.didLoad()
         } catch {
             statusText = error.localizedDescription
             throw error
         }
     }
-    func beginRecording(id: UUID) { recordings.insert(id); idleTask?.cancel() }
-    func endRecording(id: UUID) { recordings.remove(id); scheduleUnload() }
+    func setSelected(_ selected: Bool) { residency.setSelected(selected) }
+    func beginRecording(id: UUID) { residency.beginRecording(id: id) }
+    func endRecording(id: UUID) { residency.endRecording(id: id) }
     func stop() {
-        idleTask?.cancel()
+        residency.didUnload()
         startup?.cancel()
         isReady = false
         statusText = "Not loaded"
         Task { [worker] in await worker.stop() }
     }
     func makeStream(dictionary: [String] = []) -> DictateGraniteStream {
-        beginOperation()
-        return DictateGraniteStream(worker: worker, keywords: dictionary) { [self] in
-            Task { @MainActor in self.endOperation() }
+        residency.beginOperation()
+        return DictateGraniteStream(worker: worker, keywords: dictionary, prepare: { [self] in
+            try await ensureReady()
+        }) { [self] in
+            Task { @MainActor in self.residency.endOperation() }
         }
     }
     func transcribe(wavData: Data, dictionary: [String] = []) async throws -> String {
+        residency.beginOperation()
+        defer { residency.endOperation() }
         let pcm = try DictateGraniteStream.floatPCM(fromWAV: wavData)
         try await ensureReady()
         let stream = makeStream(dictionary: dictionary)
         stream.appendPCM(pcm)
         return try await stream.finish()
-    }
-    private func beginOperation() { operations += 1; idleTask?.cancel() }
-    private func endOperation() { operations -= 1; scheduleUnload() }
-    private func scheduleUnload() {
-        idleTask?.cancel()
-        guard isReady, operations == 0, recordings.isEmpty else { return }
-        idleTask = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(120)) } catch { return }
-            guard let self, !Task.isCancelled, operations == 0, recordings.isEmpty else { return }
-            isReady = false; statusText = "Not loaded · idle"
-            await worker.stop()
-        }
     }
 }

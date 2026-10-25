@@ -178,9 +178,12 @@ final class DictateBark: ObservableObject {
     private var startup: Task<Void, Error>?
     private var downloadTask: Task<Void, Never>?
     private let idleUnloadDelay: Duration
-    private var idleUnloadTask: Task<Void, Never>?
-    private var recordingIDs: Set<UUID> = []
-    private var activeOperations = 0
+    private lazy var residency = DictateLocalModelResidency(idleDelay: idleUnloadDelay) { [weak self, worker] reason in
+        self?.isReady = false
+        self?.statusText = reason == .idle ? "Not loaded · idle" : "Not loaded"
+        await worker.unload()
+        SuperLog.info("Dictate Bark 3.0 Pro unloaded after \(reason.rawValue)")
+    }
 
     /// The model holds about 1.3 GB of GPU memory; it is freed after this
     /// long without dictation and reloads (in about a second, while the
@@ -199,13 +202,15 @@ final class DictateBark: ObservableObject {
     }
 
     func beginRecording(id: UUID) {
-        recordingIDs.insert(id)
-        cancelIdleUnload()
+        residency.beginRecording(id: id)
     }
 
     func endRecording(id: UUID) {
-        guard recordingIDs.remove(id) != nil else { return }
-        scheduleIdleUnload()
+        residency.endRecording(id: id)
+    }
+
+    func setSelected(_ selected: Bool) {
+        residency.setSelected(selected)
     }
 
     func install() {
@@ -233,8 +238,9 @@ final class DictateBark: ObservableObject {
     }
 
     func ensureReady() async throws {
-        beginOperation()
-        defer { endOperation() }
+        residency.beginOperation()
+        defer { residency.endOperation() }
+        await residency.waitForUnload()
         if isReady { return }
         if let startup { return try await startup.value }
         guard DictateBarkFiles.isInstalled else { throw DictateBarkError.needsDownload }
@@ -247,6 +253,7 @@ final class DictateBark: ObservableObject {
             try await task.value
             isReady = true
             statusText = "Ready · GPU"
+            residency.didLoad()
         } catch {
             statusText = error.localizedDescription
             throw error
@@ -254,41 +261,9 @@ final class DictateBark: ObservableObject {
     }
 
     func transcribe(wavData: Data) async throws -> String {
-        beginOperation()
-        defer { endOperation() }
+        residency.beginOperation()
+        defer { residency.endOperation() }
         try await ensureReady()
         return try await worker.transcribe(wavData: wavData)
-    }
-
-    private func beginOperation() {
-        activeOperations += 1
-        cancelIdleUnload()
-    }
-
-    private func endOperation() {
-        activeOperations -= 1
-        scheduleIdleUnload()
-    }
-
-    private func cancelIdleUnload() {
-        idleUnloadTask?.cancel()
-        idleUnloadTask = nil
-    }
-
-    private func scheduleIdleUnload() {
-        cancelIdleUnload()
-        guard isReady, activeOperations == 0, recordingIDs.isEmpty else { return }
-        idleUnloadTask = Task { [weak self, idleUnloadDelay] in
-            do {
-                try await Task.sleep(for: idleUnloadDelay)
-            } catch { return }
-            guard let self, !Task.isCancelled,
-                  isReady, activeOperations == 0, recordingIDs.isEmpty else { return }
-            idleUnloadTask = nil
-            isReady = false
-            statusText = "Not loaded · idle"
-            await worker.unload()
-            SuperLog.info("Dictate Bark 3.0 Pro unloaded after the idle timeout")
-        }
     }
 }

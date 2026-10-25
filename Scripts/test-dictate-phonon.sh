@@ -4,7 +4,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/super-phonon-native.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/Sources/Checks"
-cp "$ROOT/Super/DictatePhonon.swift" "$ROOT/Tests/DictatePhononIntegrationTests.swift" "$WORK/Sources/Checks/"
+cp "$ROOT/Super/DictatePhonon.swift" "$ROOT/Super/DictateLocalModelResidency.swift" \
+    "$ROOT/Tests/DictatePhononIntegrationTests.swift" "$WORK/Sources/Checks/"
 cat > "$WORK/Package.swift" <<'SWIFT'
 // swift-tools-version: 6.0
 import PackageDescription

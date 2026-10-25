@@ -26,6 +26,7 @@ automatic versions, required changelog entries, and the one-time Apple setup.
 - Keyboard window positioning, three-finger middle click, and mouse/scrolling improvements
 - Plain-text paste, automatic clipboard cleanup, and custom JavaScript transformations
 - Extra display brightness, lid-close sleep prevention, and maximum fan speed on supported hardware
+- Prevent Apple Music from opening unexpectedly from AirPods or media keys (on by default)
 
 ## Ecosystem MCP
 

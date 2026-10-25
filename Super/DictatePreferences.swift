@@ -772,6 +772,7 @@ final class DictatePreferences: ObservableObject {
         didSet {
             guard provider != oldValue else { return }
             defaults.set(provider.rawValue, forKey: PreferenceKey.provider)
+            updateLocalModelSelection()
             if !provider.isLocal {
                 lastOnlineProvider = provider
                 defaults.set(provider.rawValue, forKey: PreferenceKey.lastOnlineProvider)
@@ -983,6 +984,7 @@ final class DictatePreferences: ObservableObject {
                 parakeetOfflineFallback,
                 forKey: PreferenceKey.parakeetOfflineFallback
             )
+            if parakeetOfflineFallback != oldValue { updateLocalModelSelection() }
         }
     }
     /// Local models transcribe the audio in blocks while recording, so
@@ -1458,7 +1460,19 @@ final class DictatePreferences: ObservableObject {
             guard parakeetModelID != modelID else { return }
             parakeetModelID = modelID
             defaults.set(modelID, forKey: PreferenceKey.parakeetModel)
+            updateLocalModelSelection()
         }
+    }
+
+    private func updateLocalModelSelection() {
+        let selected = provider == .localParakeet ? parakeetModelID : nil
+        DictateBark.shared.setSelected(selected == DictateProviderCatalog.barkProLocal.id)
+        DictatePhonon.shared.setSelected(selected == DictateProviderCatalog.phononLocal.id)
+        DictateGranite.shared.setSelected(selected == DictateProviderCatalog.graniteLocal.id)
+        DictateParakeetServer.shared.setSelected(
+            selected == DictateProviderCatalog.parakeetLocal.id
+                || (provider != .localParakeet && offlineFallbackActive)
+        )
     }
 
     /// The AssemblyAI key is shared: Sync reads and writes the same stored

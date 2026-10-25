@@ -1,4 +1,5 @@
 import Foundation
+import MLX
 
 // Standalone checks for the native Bark 3.0 Pro runtime: no app preferences,
 // Keychain or cloud clients are linked; only the model files are read.
@@ -22,6 +23,10 @@ private enum DictateBarkIntegrationTests {
     static func main() async throws {
         var arguments = CommandLine.arguments
         precondition(arguments.count >= 2, "usage: Checks MODEL_DIRECTORY [MANIFEST OUTPUT [PASSES]]")
+        if arguments[1] == "--lifecycle" {
+            try await verifySelectionLifecycle()
+            return
+        }
         if arguments[1] == "--download" {
             arguments.remove(at: 1)
             let target = URL(fileURLWithPath: arguments[1])
@@ -87,6 +92,43 @@ private enum DictateBarkIntegrationTests {
             print("Transcribed \(rows.count) clips × \(passes)")
         }
         print("Native Bark integration checks passed")
+    }
+
+    @MainActor private static func verifySelectionLifecycle() async throws {
+        let baseline = Memory.activeMemory
+        let engine = DictateBark(idleUnloadDelay: .seconds(120))
+        let recording = UUID()
+        engine.beginRecording(id: recording)
+        try await engine.ensureReady()
+        let loaded = Memory.activeMemory
+        precondition(loaded > baseline + 512 * 1024 * 1024, "The actual model must be loaded for this check")
+        engine.setSelected(false)
+        try await Task.sleep(for: .milliseconds(30))
+        precondition(engine.isReady, "Switching must preserve a model used by a recording")
+        engine.endRecording(id: recording)
+        try await waitForRelease(engine, baseline: baseline)
+        print("Bark selection released GPU memory: \(loaded) -> \(Memory.activeMemory) active bytes; cache=\(Memory.cacheMemory)")
+
+        engine.setSelected(true)
+        try await engine.ensureReady()
+        precondition(engine.isReady, "A released model must reload")
+        engine.setSelected(false)
+        engine.setSelected(true)
+        try await Task.sleep(for: .milliseconds(30))
+        precondition(engine.isReady, "Rapid reselection must cancel a pending release")
+        engine.setSelected(false)
+        try await waitForRelease(engine, baseline: baseline)
+        print("Native Bark selection, recording protection, memory release and reload checks passed")
+    }
+
+    @MainActor private static func waitForRelease(_ engine: DictateBark, baseline: Int) async throws {
+        let deadline = ContinuousClock.now + .seconds(10)
+        while (engine.isReady || Memory.activeMemory > baseline + 64 * 1024 * 1024), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        precondition(!engine.isReady && Memory.activeMemory <= baseline + 64 * 1024 * 1024,
+                     "Switching must release the model's GPU buffers promptly")
+        precondition(Memory.cacheMemory == 0, "Released weights must not stay in MLX's cache")
     }
 
     private final class Progress: @unchecked Sendable {

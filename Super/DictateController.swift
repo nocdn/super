@@ -37,6 +37,7 @@ final class DictateController {
     private var phononRecordingID: UUID?
     private var barkRecordingID: UUID?
     private var graniteRecordingID: UUID?
+    private var parakeetRecordingID: UUID?
     /// OCR of the screen, started at key-down for the cleanup.
     private var screenContextTask: Task<DictateScreenContext.Snapshot?, Never>?
     /// The current dictation's app, window title, field text and recent
@@ -753,6 +754,10 @@ final class DictateController {
             barkRecordingID = holdID
             DictateBark.shared.beginRecording(id: holdID)
         }
+        if !usesPhonon && !usesBark && !usesGranite {
+            parakeetRecordingID = holdID
+            DictateParakeetServer.shared.beginRecording(id: holdID)
+        }
         Task {
             if usesPhonon {
                 try? await DictatePhonon.shared.ensureReady()
@@ -767,6 +772,10 @@ final class DictateController {
     }
 
     private func endLocalTranscriptionRecording() {
+        if let id = parakeetRecordingID {
+            parakeetRecordingID = nil
+            DictateParakeetServer.shared.endRecording(id: id)
+        }
         if let id = graniteRecordingID {
             graniteRecordingID = nil
             DictateGranite.shared.endRecording(id: id)

@@ -13,7 +13,12 @@ nonisolated final class DictateGraniteStream: DictateLocalAudioSession, @uncheck
     let keywords: [String]
     var hasBlocks: Bool { true }
 
-    init(worker: DictateGraniteProcess, keywords: [String] = [], onComplete: @escaping @Sendable () -> Void = {}) {
+    init(
+        worker: DictateGraniteProcess,
+        keywords: [String] = [],
+        prepare: @escaping @Sendable () async throws -> Void = {},
+        onComplete: @escaping @Sendable () -> Void = {}
+    ) {
         self.worker = worker
         self.keywords = keywords
         let id = id
@@ -22,6 +27,7 @@ nonisolated final class DictateGraniteStream: DictateLocalAudioSession, @uncheck
         task = Task.detached(priority: .userInitiated) {
             defer { onComplete() }
             do {
+                try await prepare()
                 try await worker.begin(id: id, keywords: keywords)
                 for try await packet in stream {
                     try Task.checkCancellation()
