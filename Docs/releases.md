@@ -50,7 +50,7 @@ GitHub runs the same validator before any build or release. Do not use
 Git hooks are local and can be bypassed; GitHub cannot reject an already accepted
 direct push with an Actions check. The server-side check therefore blocks
 publication independently. If PR-only merges are adopted later, make the
-`Release notes` status check required in a branch ruleset.
+`Validate both apps` status check required in a branch ruleset.
 
 The release body combines new entries since the nearest published ancestor,
 including changes from earlier pushes whose builds failed. Notes are supplied by
@@ -231,7 +231,8 @@ Local release builds create ad-hoc-signed validation ZIPs; these are not the
 signed/notarized public downloads. For normal local installation and testing,
 continue to use `./run.sh both` with the stable development signing identity.
 
-Actions are pinned to verified commit SHAs and updated through Dependabot. The
+Actions are pinned to verified commit SHAs and updated through Dependabot,
+including the composite build action in `.github/actions/build-macos`. The
 current workflow uses GitHub's documented `concurrency.queue: max`; older
 actionlint versions may need that one newly documented key excluded from their
 schema check while still linting everything else.
