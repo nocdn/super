@@ -1,0 +1,38 @@
+name: Build both macOS apps
+description: Validate release notes and build both apps sequentially on a prepared Mac.
+outputs:
+  version:
+    description: Version derived from this workflow's existing run counter.
+    value: ${{ steps.version.outputs.version }}
+runs:
+  using: composite
+  steps:
+    - name: Check the release host
+      shell: bash
+      run: |
+        echo 'DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer' >> "$GITHUB_ENV"
+        DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer bash Scripts/check-release-host.sh
+    - name: Test release tooling
+      shell: bash
+      run: python3 -m unittest discover -s Tests -p 'test_release_*.py' -v
+    - name: Require committed bullet notes
+      shell: bash
+      run: python3 Scripts/release_notes.py ci
+    - name: Set release version
+      id: version
+      shell: bash
+      run: echo "version=0.0.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      with:
+        node-version: '24'
+    - name: Build Super and Snap sequentially
+      shell: bash
+      env:
+        VERSION: ${{ steps.version.outputs.version }}
+        # Reuse package sources locally; do not upload caches to Actions storage.
+        SPM_CACHE_DIR: ${{ runner.tool_cache }}/super/spm-xcode27.1
+      run: |
+        RELEASE_DERIVED_DATA="$RUNNER_TOOL_CACHE/super/derived-xcode27.1-super" \
+          bash Scripts/build-release.sh super "$VERSION" "$GITHUB_RUN_NUMBER" release-output
+        RELEASE_DERIVED_DATA="$RUNNER_TOOL_CACHE/super/derived-xcode27.1-snap" \
+          bash Scripts/build-release.sh snap "$VERSION" "$GITHUB_RUN_NUMBER" release-output

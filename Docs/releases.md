@@ -1,8 +1,10 @@
 # macOS releases
 
-Pushes to `main` build and publish Super and Snap. Other branch pushes and pull
-requests validate release notes and build both apps without Apple credentials.
-The repository stays private until its owner changes its visibility.
+Pushes to `main` build and publish Super and Snap on a registered, self-hosted
+Apple silicon Mac. Other branch pushes and same-repository pull requests validate
+release notes and build both apps without Apple credentials. Fork pull requests
+and public repositories do not run on these personal machines. If the repository
+becomes public, configure isolated runners and revisit these guards first.
 
 Downloads are `Super-VERSION-macOS-arm64.zip` and
 `Snap-VERSION-macOS-arm64.zip`. Each contains one `.app` to unzip and drag into
@@ -62,12 +64,20 @@ run number. Branch and PR builds can leave gaps; rerunning a failed workflow
 keeps its original version. Keep the workflow file rather than replacing it with
 a new workflow, which would reset GitHub's numbering.
 
-Builds use the `macos-26` Apple silicon runner, Xcode 26.6, Release configuration,
-and a 26.0 deployment target. Swift dependencies are locked in the committed
-`Package.resolved`; the web UI uses `npm ci` and its lockfile. Build jobs have no
-Apple secrets and do not install or launch the apps.
+All jobs use `[self-hosted, macOS, ARM64, super-release]`, so neither macOS nor
+Linux hosted minutes are needed. Builds use Xcode **27.1** at
+`/Applications/Xcode.app`, Release configuration, and a 26.0 deployment target.
+The SDK change does not change the minimum supported macOS. Swift dependencies
+are locked in the committed `Package.resolved`; the web UI uses `npm ci` and its
+lockfile. Node 24 is installed by the pinned `setup-node` action. The shared build
+action builds Super and Snap sequentially, with two compiler jobs per app.
+It does not install or launch the apps.
 
-Signing runs separately using the `release` environment. It re-signs nested
+The trusted-main release job uses the existing `release` environment, whose
+branch policy admits only `main`. Apple secrets are injected only into the
+signing step; GitHub's short-lived write token is used by the publishing step.
+The release job necessarily has `contents: write`; branch/PR validation has only
+`contents: read` and no Apple credentials. Signing re-signs nested
 executables, the privileged helper, Finder extensions, and enclosing apps from
 the inside out, preserving their identifiers and app permissions while removing
 debugger entitlements. It verifies that debugger access is absent, then submits each
@@ -75,14 +85,95 @@ app to Apple's notarization service, requires acceptance, staples the ticket,
 checks the signatures and Gatekeeper, then creates the final ZIPs. A disposable
 keychain and decoded credential files are removed afterward.
 
-Publishing has its own job and the only `contents: write` token. It creates a
+Publishing follows signing on the same Mac, without intermediate artifact
+uploads or a permanent GitHub token on the machine. It creates a
 draft for the exact built commit, uploads both ZIPs, verifies their names, sizes,
 and SHA-256 digests, and only then publishes. Published assets are not overwritten
 on retries. A publication queue retains pending releases during bursts of pushes
 (GitHub's queue limit is 100). An older run finishing late cannot replace the
-newer version as Latest. CI artifacts expire after seven days; release assets do
-not use that expiration. Public repositories additionally get build-provenance
-attestations, verifiable with `gh attestation verify FILE --repo nocdn/super`.
+newer version as Latest. Build products and signed ZIPs stay local until release
+publication and are removed by an `always()` cleanup step. Notarization
+diagnostics are printed into failed job logs before cleanup. There are no Actions
+artifact/cache uploads; package sources and Node downloads are cached locally.
+Existing artifacts from older hosted runs retain their original expiration.
+
+## Set up a build Mac once
+
+The Mac needs Apple silicon, enough free space for Xcode and build caches, and a
+logged-in macOS user session. The current Xcode pin is 27.1, which requires macOS
+26.6 or later. Install the Apple-signed Xcode app at `/Applications/Xcode.app`
+from the Mac App Store or Apple Developer Downloads, then complete its one-time
+administrator setup in Terminal (or run `bash Scripts/prepare-release-xcode.sh`
+from this checkout to perform these steps):
+
+```sh
+sudo xcode-select --switch /Applications/Xcode.app/Contents/Developer
+sudo xcodebuild -license accept
+sudo xcodebuild -runFirstLaunch
+xcodebuild -downloadComponent MetalToolchain
+```
+
+Install GitHub CLI and optionally a current Python (`brew install gh python@3.13`).
+Clone this repository into a normal setup checkout, authenticate `gh` as a
+repository administrator, then run:
+
+```sh
+python3 Scripts/setup-release-runner.py setup
+```
+
+The setup checks the toolchain, downloads the latest stable official macOS ARM64
+Actions runner, verifies its SHA-256 digest against GitHub's release metadata,
+registers it for `nocdn/super` with the `super-release` label, and installs GitHub's
+official non-root `launchd` service. Automatic runner updates remain enabled.
+Runner credentials and its separate `_work` checkout live under
+`~/.local/share/super-actions-runner` (private to that user), outside development
+checkouts. Setup is repeatable and will not replace a runner for another repo.
+
+When administering the Air from another authenticated Mac, no long-lived GitHub
+login needs to be installed on the Air. Copy the setup checkout there over SSH,
+then pipe a one-hour registration token directly into the setup command:
+
+```sh
+gh api --method POST repos/nocdn/super/actions/runners/registration-token --jq .token |
+  ssh air 'python3 ~/github/super/Scripts/setup-release-runner.py setup --registration-token-stdin'
+```
+
+Use a current Python explicitly if the machine's `python3` still points at old
+Command Line Tools. Signing/notarization secrets remain in GitHub's existing
+`release` environment and are delivered only for release jobs. Neither the
+registration token nor Apple credentials belong in git.
+
+Setup also installs `com.nocdn.super-release-power`, a user LaunchAgent running
+`caffeinate -s`. It prevents idle system sleep **on AC power only**, while allowing
+the screen to sleep and leaving battery sleep settings unchanged. Keep the Air
+plugged in with its lid open. Low Power Mode can make builds slower. After a
+reboot, log in to the runner's macOS user so its LaunchAgents start; FileVault
+preboot/login is not bypassed. A Mac that is asleep or offline cannot accept
+jobs; GitHub queues them and fails jobs still waiting after 24 hours.
+
+```sh
+python3 Scripts/setup-release-runner.py doctor  # Check Xcode and prerequisites
+python3 Scripts/setup-release-runner.py status
+python3 Scripts/setup-release-runner.py stop    # Stop runner and AC wake hold
+python3 Scripts/setup-release-runner.py start
+python3 Scripts/setup-release-runner.py remove  # Unregister; keep build caches
+```
+
+`remove` requires an authenticated administrator `gh` session, or a removal token
+from `POST repos/nocdn/super/actions/runners/remove-token` supplied with
+`--registration-token-stdin`. The runner is scoped to this private repository,
+runs as an ordinary user, and should not execute unreviewed fork code. Repository
+writers are trusted with access to this runner account; it is not a sandbox.
+One runner executes one job at a time. Additional registered Macs can share the
+same labels; each complete release runs on one available Mac and the release
+queue prevents simultaneous publication. Builds never modify the setup checkout.
+
+Caches survive jobs under the runner's `_work/_tool` directory and `~/.npm`.
+Each app has one reusable Xcode DerivedData directory for the pinned toolchain,
+so incremental builds can reuse compiled dependencies without creating another
+cache for every release. Old checked-out products and temporary ZIPs are cleaned
+by checkout and the final cleanup step. Stop the runner before manually removing
+its caches to reclaim space.
 
 ## One-time Apple signing setup
 
@@ -141,8 +232,11 @@ schema check while still linting everything else.
 
 ## References
 
-- [GitHub-hosted macOS runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
-- [macOS 26 runner image and Xcode versions](https://github.com/actions/runner-images/blob/main/images/macos/macos-26-arm64-Readme.md)
+- [Adding self-hosted runners](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners)
+- [Running the macOS runner as a service](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/configure-the-application)
+- [Runner routing, updates, and queue limits](https://docs.github.com/en/actions/reference/runners/self-hosted-runners)
+- [Xcode system requirements](https://developer.apple.com/xcode/system-requirements)
+- [Installing Xcode components and the Metal toolchain](https://developer.apple.com/documentation/xcode/downloading-and-installing-additional-xcode-components)
 - [Secure use of GitHub Actions](https://docs.github.com/en/actions/reference/security/secure-use)
 - [Installing Apple signing certificates on runners](https://docs.github.com/en/actions/how-tos/deploy/deploy-to-third-party-platforms/sign-xcode-applications)
 - [Apple notarization workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)

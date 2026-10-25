@@ -10,6 +10,7 @@ import plistlib
 import re
 import secrets
 import shlex
+import signal
 import subprocess
 import tempfile
 import zipfile
@@ -21,6 +22,12 @@ MACHO_MAGIC = {
     b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca",
 }
 DEBUG_ENTITLEMENTS = {"com.apple.security.get-task-allow", "get-task-allow"}
+
+
+def terminate(signum, _frame):
+    # Cancellation must unwind the credential/keychain finally block on a
+    # persistent Mac too. SIGINT already raises KeyboardInterrupt in Python.
+    raise SystemExit(128 + signum)
 
 
 def run(args, *, sensitive=False):
@@ -120,6 +127,7 @@ def notarize(app, archive, key, key_id, issuer_id, diagnostics):
 
 
 def main():
+    signal.signal(signal.SIGTERM, terminate)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
