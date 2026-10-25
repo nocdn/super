@@ -34,7 +34,9 @@ def runner_asset(release):
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise ValueError("Expected a stable Actions runner release")
     name = f"actions-runner-osx-arm64-{version}.tar.gz"
-    asset = next(asset for asset in release["assets"] if asset["name"] == name)
+    asset = next((asset for asset in release["assets"] if asset["name"] == name), None)
+    if asset is None:
+        raise ValueError("Runner release has no macOS ARM64 asset")
     url = f"https://github.com/actions/runner/releases/download/v{version}/{name}"
     if asset["browser_download_url"] != url:
         raise ValueError("Runner asset does not come from actions/runner")
@@ -76,7 +78,9 @@ def power_service(enable):
         if active.returncode:
             run(["launchctl", "bootstrap", domain, path])
     elif path.exists():
-        subprocess.run(["launchctl", "bootout", f"{domain}/{POWER_LABEL}"], capture_output=True)
+        active = subprocess.run(["launchctl", "print", f"{domain}/{POWER_LABEL}"], capture_output=True)
+        if active.returncode == 0:
+            run(["launchctl", "bootout", f"{domain}/{POWER_LABEL}"])
         path.unlink()
 
 
@@ -88,6 +92,20 @@ def check_registration(directory):
     if settings.get("gitHubUrl", "").rstrip("/").lower() != f"https://github.com/{REPO}":
         raise ValueError("Existing runner directory belongs to another repository")
     return True
+
+
+def set_runner_running(directory, enabled):
+    service = directory / ".service"
+    if not service.exists():
+        raise ValueError("Runner service is not installed")
+    plist = Path(service.read_text().strip())
+    label = plistlib.loads(plist.read_bytes())["Label"]
+    active = subprocess.run(
+        ["launchctl", "print", f"gui/{os.getuid()}/{label}"], capture_output=True
+    ).returncode == 0
+    # GitHub's svc.sh start uses launchctl load, which fails if already loaded.
+    if active != enabled:
+        run([directory / "svc.sh", "start" if enabled else "stop"], cwd=directory)
 
 
 def main():
@@ -133,14 +151,16 @@ def main():
                 raise RuntimeError("Runner registration failed; see config.sh output")
         if not (directory / ".service").exists():
             run([directory / "svc.sh", "install"], cwd=directory)
-        run([directory / "svc.sh", "start"], cwd=directory)
+        set_runner_running(directory, True)
         power_service(True)
         run([directory / "svc.sh", "status"], cwd=directory)
     elif args.command in {"status", "start", "stop"}:
         if not check_registration(directory):
             raise ValueError("Runner is not registered; run setup first")
-        run([directory / "svc.sh", args.command], cwd=directory)
-        if args.command != "status":
+        if args.command == "status":
+            run([directory / "svc.sh", "status"], cwd=directory)
+        else:
+            set_runner_running(directory, args.command == "start")
             power_service(args.command == "start")
     elif args.command == "remove":
         if not check_registration(directory):
@@ -150,7 +170,6 @@ def main():
         )
         if not token:
             raise ValueError("Missing short-lived runner removal token")
-        run([directory / "svc.sh", "stop"], cwd=directory)
         run([directory / "svc.sh", "uninstall"], cwd=directory)
         power_service(False)
         result = subprocess.run([str(directory / "config.sh"), "remove", "--token", token], cwd=directory)

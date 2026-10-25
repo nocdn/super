@@ -3,7 +3,9 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import plistlib
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -55,6 +57,19 @@ class ReleaseRunnerTests(unittest.TestCase):
                 runner.check_registration(directory)
             registration.write_text(json.dumps({"gitHubUrl": "https://github.com/nocdn/super"}))
             self.assertTrue(runner.check_registration(directory))
+
+    def test_repeated_start_does_not_reload_a_running_service(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            plist = directory / "runner.plist"
+            plist.write_bytes(plistlib.dumps({"Label": "actions.runner.test"}))
+            (directory / ".service").write_text(str(plist) + "\n")
+            with patch.object(runner.subprocess, "run", return_value=SimpleNamespace(returncode=0)), patch.object(runner, "run") as command:
+                runner.set_runner_running(directory, True)
+                command.assert_not_called()
+            with patch.object(runner.subprocess, "run", return_value=SimpleNamespace(returncode=1)), patch.object(runner, "run") as command:
+                runner.set_runner_running(directory, True)
+                command.assert_called_once_with([directory / "svc.sh", "start"], cwd=directory)
 
 
 if __name__ == "__main__":
