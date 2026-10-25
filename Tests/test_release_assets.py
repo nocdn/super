@@ -24,6 +24,15 @@ signing, publishing = load("sign-release"), load("publish-release")
 
 
 class ReleaseAssetTests(unittest.TestCase):
+    def test_tampered_apple_intermediate_is_never_imported(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(signing, "run") as command:
+            directory = Path(temp)
+            for name in signing.INTERMEDIATE_CERTIFICATES:
+                (directory / name).write_bytes(b"tampered certificate")
+            with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
+                signing.install_intermediates("unused-test-keychain", directory)
+            command.assert_not_called()
+
     def test_draft_release_is_found_when_tag_endpoint_returns_404(self):
         response = SimpleNamespace(returncode=1, stderr="HTTP 404: Not Found")
         draft = {"tag_name": "v0.0.3", "draft": True, "assets": []}

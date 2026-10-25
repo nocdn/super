@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,10 @@ MACHO_MAGIC = {
     b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca",
 }
 DEBUG_ENTITLEMENTS = {"com.apple.security.get-task-allow", "get-task-allow"}
+INTERMEDIATE_CERTIFICATES = {
+    "DeveloperIDCA.cer": "7afc9d01a62f03a2de9637936d4afe68090d2de18d03f29c88cfb0b1ba63587f",
+    "DeveloperIDG2CA.cer": "f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a",
+}
 
 
 def terminate(signum, _frame):
@@ -37,6 +42,21 @@ def run(args, *, sensitive=False):
         detail = "" if sensitive else f"\n{result.stdout}{result.stderr}"
         raise RuntimeError(f"{Path(args[0]).name} failed with exit {result.returncode}{detail}")
     return result.stdout
+
+
+def install_intermediates(keychain, directory=None):
+    # Fresh self-hosted Macs may not have the Developer ID intermediates cached.
+    # Import public Apple certificates only; the system's trusted roots and
+    # normal certificate validation still decide trust. Never add trust overrides.
+    directory = directory or Path(__file__).resolve().parent / "certificates"
+    certificates = []
+    for name, expected in INTERMEDIATE_CERTIFICATES.items():
+        certificate = directory / name
+        if hashlib.sha256(certificate.read_bytes()).hexdigest() != expected:
+            raise RuntimeError(f"Apple intermediate certificate SHA-256 mismatch: {name}")
+        certificates.append(certificate)
+    for certificate in certificates:
+        run(["security", "import", certificate, "-k", keychain])
 
 
 def signing_targets(app):
@@ -155,6 +175,7 @@ def main():
             run(["security", "create-keychain", "-p", password, keychain], sensitive=True)
             run(["security", "set-keychain-settings", "-lut", "14400", keychain], sensitive=True)
             run(["security", "unlock-keychain", "-p", password, keychain], sensitive=True)
+            install_intermediates(keychain)
             run([
                 "security", "import", certificate, "-k", keychain,
                 "-P", os.environ["MACOS_CERTIFICATE_PASSWORD"], "-T", "/usr/bin/codesign", "-T", "/usr/bin/security",
@@ -164,7 +185,10 @@ def main():
             identities = run(["security", "find-identity", "-v", "-p", "codesigning", keychain], sensitive=True)
             matches = re.findall(r'([0-9A-F]{40}) "Developer ID Application: [^\n]+\(' + TEAM_ID + r'\)"', identities)
             if len(matches) != 1:
-                raise RuntimeError("The export must contain exactly one valid Developer ID Application identity for the app's team")
+                # Certificate names/hashes and trust errors are public metadata,
+                # not private key material or password-bearing arguments.
+                diagnostic = run(["security", "find-identity", "-p", "codesigning", keychain], sensitive=True)
+                raise RuntimeError("The export must contain exactly one valid Developer ID Application identity for the app's team. Certificate trust diagnostics:\n" + diagnostic)
             for asset, bundle in APPS.items():
                 name = f"{asset}-{args.version}-macOS-arm64.zip"
                 source = args.input_dir / name

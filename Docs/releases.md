@@ -84,6 +84,10 @@ debugger entitlements. It verifies that debugger access is absent, then submits 
 app to Apple's notarization service, requires acceptance, staples the ticket,
 checks the signatures and Gatekeeper, then creates the final ZIPs. A disposable
 keychain and decoded credential files are removed afterward.
+The signing script also imports the pinned public Apple Developer ID
+intermediates from `Scripts/certificates` into that temporary keychain. Fresh
+Macs need these to recognize the exported identity; no permanent trust settings
+are changed. Certificate hashes are checked before import.
 
 Publishing follows signing on the same Mac, without intermediate artifact
 uploads or a permanent GitHub token on the machine. It creates a
