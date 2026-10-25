@@ -18,7 +18,10 @@
 //
 //  Select: click to select (⇧ adds or removes), or drag across empty space
 //  to select everything the box touches (⇧ adds). Dragging a selected item
-//  moves the whole selection, and ⌥-dragging moves a copy instead. Strokes
+//  moves the whole selection (⇧ keeps it straight across or up and down, and
+//  ⇧-dragging an unselected item adds it first), and ⌥-dragging moves a copy
+//  instead. The arrow keys nudge the selection an image pixel (⇧: ten), in
+//  any tool that has it selected; holding one is a single undo. Strokes
 //  reshape from their start and end handles and an arrow head resizes from
 //  its base-corner handle. Shapes and text have corner handles (resize, and
 //  for text, scale its size) and a handle in the middle of the top edge to
@@ -57,6 +60,13 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
     /// ⌘D copies land this far (in view points) down and right.
     private static let duplicateOffset: CGFloat = 12
     private static let rotationSnap: CGFloat = .pi / 12
+    /// ⇧-arrows nudge this many image pixels (here and in the crop).
+    static let largeNudge: CGFloat = 10
+    /// Each arrow key's direction, by key code.
+    static let arrowKeySteps: [UInt16: CGVector] = [
+        123: CGVector(dx: -1, dy: 0), 124: CGVector(dx: 1, dy: 0),
+        125: CGVector(dx: 0, dy: -1), 126: CGVector(dx: 0, dy: 1),
+    ]
 
     private enum Handle: Equatable {
         case start
@@ -81,8 +91,9 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
         case handle(Handle, index: Int, original: CaptureViewerAnnotation, startPoint: CGPoint)
         /// A press on empty space: a click deselects, a drag draws a box.
         case marquee(startPoint: CGPoint, baseSelection: Set<Int>, isDragging: Bool)
-        /// ⇧-click on an item toggles it once the mouse comes back up.
-        case toggle(index: Int)
+        /// ⇧-click on an item toggles it once the mouse comes back up; a
+        /// drag adds it and moves the selection.
+        case toggle(index: Int, startPoint: CGPoint)
         /// A press on text with the Text tool: a drag moves it, a click edits.
         case pendingText(index: Int, startPoint: CGPoint)
     }
@@ -146,6 +157,8 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
     /// On a video: the playhead, in seconds of the source. `nil` on photos.
     private(set) var currentTime: Double?
 
+    /// Image pixels per media point, so a nudge moves one pixel.
+    var pixelScale: CGFloat = 1
     /// What markup is placed against; a video saved cropped changes it.
     var naturalMediaSize: CGSize {
         didSet { contentFrameDidChange() }
@@ -307,7 +320,8 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
 
     // MARK: Keys
 
-    /// ⌫ deletes the selection, ⌘D duplicates it, ⌘A selects everything.
+    /// ⌫ deletes the selection, ⌘D duplicates it, ⌘A selects everything,
+    /// and the arrows nudge it (⇧: further).
     func handleKeyDown(_ event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
         let key = event.charactersIgnoringModifiers?.lowercased()
@@ -322,6 +336,13 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
         if modifiers == .command, key == "d", !selectedIndices.isEmpty {
             duplicateSelectionInPlace()
             return true
+        }
+        if modifiers.isEmpty || modifiers == .shift, let step = Self.arrowKeySteps[event.keyCode] {
+            return nudgeSelection(
+                by: step,
+                pixels: modifiers == .shift ? Self.largeNudge : 1,
+                continuing: event.isARepeat
+            )
         }
         guard modifiers.isEmpty,
               event.keyCode == 51 || event.keyCode == 117,
@@ -450,7 +471,7 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
                 return
             }
             if extending {
-                interaction = .toggle(index: index)
+                interaction = .toggle(index: index, startPoint: point)
                 return
             }
             if event.clickCount == 2, annotations[index].kind == .text {
@@ -487,7 +508,12 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
         guard let interaction else { return }
         switch interaction {
         case .move(let originals, let startPoint, _, _):
-            let moved = move(originals, by: CGPoint(x: point.x - startPoint.x, y: point.y - startPoint.y))
+            var delta = CGPoint(x: point.x - startPoint.x, y: point.y - startPoint.y)
+            // ⇧ keeps the move straight across or up and down.
+            if shift {
+                if abs(delta.x) >= abs(delta.y) { delta.y = 0 } else { delta.x = 0 }
+            }
+            let moved = move(originals, by: delta)
             moved.forEach { setShown($0.value, at: $0.key) }
         case .handle(let handle, let index, let original, let startPoint):
             setShown(
@@ -505,8 +531,11 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
             setSelection([index])
             beginMove(from: startPoint, duplicating: false)
             mouseDragged(with: event)
-        case .toggle:
-            break
+        case .toggle(let index, let startPoint):
+            guard distance(point, startPoint) >= Self.dragThreshold else { return }
+            setSelection(selectedIndices.union([index]))
+            beginMove(from: startPoint, duplicating: event.modifierFlags.contains(.option))
+            mouseDragged(with: event)
         }
     }
 
@@ -554,7 +583,7 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
             if !isDragging {
                 setSelection(baseSelection)
             }
-        case .toggle(let index):
+        case .toggle(let index, _):
             setSelection(selectedIndices.symmetricDifference([index]))
         case .pendingText(let index, _):
             beginTextEditing(editing: index)
@@ -595,6 +624,25 @@ final class CaptureViewerAnnotationView: NSView, NSTextViewDelegate {
         )
         NSCursor.closedHand.set()
         hoverCursorActive = true
+    }
+
+    /// Moves what's selected by whole image pixels, as a group within the
+    /// crop. A held key's repeats join its first press's undo.
+    private func nudgeSelection(by step: CGVector, pixels: CGFloat, continuing: Bool) -> Bool {
+        guard interaction == nil, draft == nil, textEditing == nil else { return false }
+        let originals = Dictionary(uniqueKeysWithValues: selectedIndices.compactMap { index in
+            display(index).map { (index, $0) }
+        })
+        guard !originals.isEmpty else { return false }
+        let length = pixels / max(pixelScale, .ulpOfOne) * displayScale
+        let before = annotations
+        move(originals, by: CGPoint(x: step.dx * length, y: step.dy * length))
+            .forEach { setShown($0.value, at: $0.key) }
+        let changed = changes(since: before, among: Set(originals.keys))
+        if !changed.isEmpty, !continuing {
+            registerUndoRestoring(changed, actionName: "Move")
+        }
+        return true
     }
 
     private func duplicateSelectionInPlace() {

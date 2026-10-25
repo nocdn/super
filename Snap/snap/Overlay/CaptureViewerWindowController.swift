@@ -1651,6 +1651,7 @@ private final class CaptureViewerContentView: NSView {
         cropView.gestureTarget = mediaView
         cropView.mediaSize = fullMediaSize
         cropView.pixelScale = CGFloat(sourceImage.width) / max(1, fullMediaSize.width)
+        annotationView.pixelScale = cropView.pixelScale
         cropView.imageFrameProvider = { [weak self] in self?.imageFrame ?? .zero }
         cropView.onChange = { [weak self] _ in self?.toolOptions[.crop]?.refresh() }
         // Drawing a crop freely (⌘) has no use for its options: they close
@@ -3661,7 +3662,7 @@ private final class CaptureViewerContentView: NSView {
     /// While cropping: Return applies the crop, M turns Measure on (or
     /// off) and L puts it where the last one was, as their tiles do (on a
     /// photo, in place of the Line tool's key and Markup's on a video).
-    /// The arrows nudge the handle last pressed a pixel.
+    /// The arrows nudge the handle last pressed a pixel (⇧: ten).
     private func handleCropShortcut(_ event: NSEvent) -> Bool {
         guard isCropping else { return false }
         if event.keyCode == 36 || event.keyCode == 76 {
@@ -3669,14 +3670,12 @@ private final class CaptureViewerContentView: NSView {
             return true
         }
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
-        guard modifiers.isEmpty else { return false }
-        let arrows: [UInt16: CGVector] = [
-            123: CGVector(dx: -1, dy: 0), 124: CGVector(dx: 1, dy: 0),
-            125: CGVector(dx: 0, dy: -1), 126: CGVector(dx: 0, dy: 1),
-        ]
-        if let step = arrows[event.keyCode], cropView.nudgeHandle(by: step) {
+        if modifiers.isEmpty || modifiers == .shift,
+           let step = CaptureViewerAnnotationView.arrowKeySteps[event.keyCode],
+           cropView.nudgeHandle(by: step, pixels: modifiers == .shift ? CaptureViewerAnnotationView.largeNudge : 1) {
             return true
         }
+        guard modifiers.isEmpty else { return false }
         switch event.charactersIgnoringModifiers?.lowercased() {
         case "m":
             if !event.isARepeat {
@@ -4480,7 +4479,7 @@ private final class CaptureViewerTitlebarDragView: NSView, NSTextFieldDelegate {
         color: NSColor,
         truncation: NSLineBreakMode
     ) -> NSTextField {
-        let label = NSTextField(labelWithString: "")
+        let label = CaptureViewerFileNameField(labelWithString: "")
         label.font = .systemFont(ofSize: NSFont.systemFontSize)
         label.textColor = color
         label.lineBreakMode = truncation
@@ -4519,6 +4518,40 @@ private final class CaptureViewerTitlebarDragView: NSView, NSTextFieldDelegate {
             return
         }
         window.performDrag(with: event)
+    }
+}
+
+/// A label that edits as a file name: a double-click picks the name or the
+/// extension alone (on the dot, all of it), where the system would take
+/// "name.png" as one word.
+@MainActor
+private final class CaptureViewerFileNameField: NSTextField {
+    override class var cellClass: AnyClass? {
+        get { Cell.self }
+        set {}
+    }
+
+    private final class Cell: NSTextFieldCell {
+        private lazy var editor: NSTextView = {
+            let editor = Editor()
+            editor.isFieldEditor = true
+            editor.allowsUndo = true
+            return editor
+        }()
+
+        override func fieldEditor(for controlView: NSView) -> NSTextView? { editor }
+    }
+
+    private final class Editor: NSTextView {
+        override func selectionRange(
+            forProposedRange proposedCharRange: NSRange,
+            granularity: NSSelectionGranularity
+        ) -> NSRange {
+            guard granularity == .selectByWord else {
+                return super.selectionRange(forProposedRange: proposedCharRange, granularity: granularity)
+            }
+            return PreviewSaveRequest.wordSelectionRange(in: string, around: proposedCharRange)
+        }
     }
 }
 

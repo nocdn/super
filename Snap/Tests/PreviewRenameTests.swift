@@ -29,6 +29,20 @@ private enum PreviewRenameTests {
         let unicodeName = "📸 holiday.v2.png"
         precondition((unicodeName as NSString).substring(with: PreviewSaveRequest.stemRange(in: unicodeName)) == "📸 holiday.v2")
         precondition((unicodeName as NSString).substring(with: PreviewSaveRequest.extensionRange(in: unicodeName)!) == "png")
+        func doubleClicked(_ name: String, at location: Int, length: Int = 0) -> String {
+            (name as NSString).substring(with: PreviewSaveRequest.wordSelectionRange(
+                in: name, around: NSRange(location: location, length: length)))
+        }
+        let screenshot = "Screenshot 2026-10-25 at 10.32.15.png"
+        precondition(doubleClicked(screenshot, at: 3) == "Screenshot 2026-10-25 at 10.32.15")
+        precondition(doubleClicked(screenshot, at: 30) == "Screenshot 2026-10-25 at 10.32.15")
+        precondition(doubleClicked(screenshot, at: 35) == "png")
+        precondition(doubleClicked(screenshot, at: 37) == "png")
+        precondition(doubleClicked(screenshot, at: 33) == screenshot)
+        precondition(doubleClicked(screenshot, at: 30, length: 6) == screenshot)
+        precondition(doubleClicked(unicodeName, at: 1) == "📸 holiday.v2")
+        precondition(doubleClicked("v2.0 notes", at: 0) == "v2.0 notes")
+        precondition(doubleClicked("name.", at: 5) == "name.")
 
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

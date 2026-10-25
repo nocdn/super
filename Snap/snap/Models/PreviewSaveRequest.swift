@@ -55,6 +55,21 @@ nonisolated struct PreviewSaveRequest: Equatable, Sendable {
             ?? (name as NSString).length)
     }
 
+    /// What a double-click (word selection) over `range` picks in a file
+    /// name: the name or the extension it falls in, or all of it from the
+    /// dot between them or a drag across both.
+    static func wordSelectionRange(in name: String, around range: NSRange) -> NSRange {
+        let length = (name as NSString).length
+        guard length > 0 else { return range }
+        let all = NSRange(location: 0, length: length)
+        guard let extensionRange = extensionRange(in: name) else { return all }
+        let dot = extensionRange.location - 1
+        let start = min(range.location, length - 1)
+        let end = max(start + 1, min(range.location + range.length, length))
+        if start <= dot, end > dot { return all }
+        return start < dot ? NSRange(location: 0, length: dot) : extensionRange
+    }
+
     /// Where `name` (as typed) shows an extension that isn't one of
     /// `supportedExtensions`, to colour it; an empty one ("name.") isn't.
     static func unsupportedExtensionRange(in name: String, supportedExtensions: Set<String>) -> NSRange? {

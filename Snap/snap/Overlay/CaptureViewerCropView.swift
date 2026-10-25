@@ -22,8 +22,8 @@
 //  found). The handles go while a crop is drawn, tightened or grown.
 //
 //  The arrow keys nudge the edge or corner handle last pressed (nothing
-//  marks it) one image pixel at a time: a side handle across, the top and
-//  bottom up and down, a corner either way.
+//  marks it) one image pixel at a time (⇧: ten): a side handle across, the
+//  top and bottom up and down, a corner either way.
 //
 
 import AppKit
@@ -632,7 +632,7 @@ final class CaptureViewerCropView: NSView {
     /// grid, kept inside the image, a pixel wide at least and to any set
     /// shape. A side handle takes only the arrows along its way; a corner
     /// takes all four. Returns whether the key was the handle's.
-    func nudgeHandle(by step: CGVector) -> Bool {
+    func nudgeHandle(by step: CGVector, pixels: CGFloat = 1) -> Bool {
         guard let handle = nudgedHandle, drag == nil, isCropping,
               (step.dx != 0 && handle.x != 0) || (step.dy != 0 && handle.y != 0)
         else { return false }
@@ -653,8 +653,8 @@ final class CaptureViewerCropView: NSView {
         let anchor = CGPoint(x: handle.x > 0 ? points.minX : points.maxX, y: handle.y > 0 ? points.minY : points.maxY)
         var target = CGPoint(x: handle.x > 0 ? points.maxX : points.minX, y: handle.y > 0 ? points.maxY : points.minY)
         func stepped(_ value: CGFloat, _ direction: CGFloat) -> CGFloat {
-            let pixels = value / pixel
-            return (direction > 0 ? (pixels + 0.001).rounded(.down) + 1 : (pixels - 0.001).rounded(.up) - 1) * pixel
+            let current = value / pixel
+            return (direction > 0 ? (current + 0.001).rounded(.down) + pixels : (current - 0.001).rounded(.up) - pixels) * pixel
         }
         if handle.x != 0, step.dx != 0 {
             target.x = stepped(target.x, step.dx)
