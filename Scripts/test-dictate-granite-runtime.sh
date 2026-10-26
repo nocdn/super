@@ -10,6 +10,7 @@ fi
 export PYTHONPATH="$SUPPORT/vendor"
 export PYTHONDONTWRITEBYTECODE=1
 export HF_HUB_OFFLINE=1
+"$SUPPORT/venv/bin/python" "$ROOT/Tests/DictateGraniteSetupTests.py"
 "$SUPPORT/venv/bin/python" "$ROOT/Tests/DictateGraniteWorkerTests.py"
 "$SUPPORT/venv/bin/python" "$ROOT/Tests/DictateGraniteDraftTests.py"
 "$SUPPORT/venv/bin/python" "$ROOT/Tests/DictateGraniteDecodeTests.py"

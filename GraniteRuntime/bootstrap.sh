@@ -5,7 +5,7 @@ TARGET="$1"
 shift
 [[ "$(uname -m)" == arm64 ]] || { echo "Granite Speech requires Apple silicon." >&2; exit 1; }
 mkdir -p "$TARGET/bin"
-printf '%s\n' '{"event":"setup","stage":"Preparing local speech tools…"}'
+printf '%s\n' '{"event":"setup","stage":"Preparing"}'
 UV=""
 for candidate in "$TARGET/bin/uv" /opt/homebrew/bin/uv /usr/local/bin/uv; do
   if [[ -x "$candidate" ]]; then UV="$candidate"; break; fi
@@ -26,7 +26,7 @@ export UV_PYTHON_INSTALL_DIR="$TARGET/python"
 export UV_CACHE_DIR="$TARGET/cache"
 export HF_HUB_DISABLE_TELEMETRY=1
 export PYTHONDONTWRITEBYTECODE=1
-printf '%s\n' '{"event":"setup","stage":"Installing the local speech runtime…"}'
+printf '%s\n' '{"event":"setup","stage":"Setting up runtime"}'
 if [[ ! -x "$TARGET/venv/bin/python" ]]; then
   "$UV" venv --managed-python --python 3.12.13 "$TARGET/venv"
 fi

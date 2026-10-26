@@ -42,42 +42,10 @@ nonisolated enum DictateGraniteFiles {
             return (try? manager.attributesOfItem(atPath: path)[.size] as? NSNumber)?.intValue == file.size
         }
     }
-    static func install(progress: @escaping @Sendable (String) -> Void) async throws {
+    static func install(progress: @escaping @MainActor @Sendable (String) -> Void) async throws {
         let script = resources.appendingPathComponent("bootstrap.sh")
         guard FileManager.default.fileExists(atPath: script.path) else { throw DictateGraniteError.needsSetup }
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            DispatchQueue.global(qos: .utility).async {
-                do {
-                    let process = Process(), pipe = Pipe()
-                    process.executableURL = URL(fileURLWithPath: "/bin/bash")
-                    process.arguments = [script.path, directory.path]
-                    process.standardOutput = pipe
-                    process.standardError = pipe
-                    try process.run()
-                    var pending = Data(), tail = Data()
-                    let handle = pipe.fileHandleForReading
-                    while let data = try handle.read(upToCount: 16_384), !data.isEmpty {
-                        tail.append(data)
-                        if tail.count > 8_192 { tail = tail.suffix(8_192) }
-                        pending.append(data)
-                        while let end = pending.firstIndex(of: 0x0a) {
-                            let line = pending.prefix(upTo: end)
-                            pending.removeSubrange(...end)
-                            if let json = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                               let stage = json["stage"] as? String { progress(stage) }
-                        }
-                        if pending.count > 65_536 { pending.removeAll() }
-                    }
-                    process.waitUntilExit()
-                    guard process.terminationStatus == 0 else {
-                        throw DictateGraniteError.unavailable(
-                            String(decoding: tail, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-                        )
-                    }
-                    continuation.resume()
-                } catch { continuation.resume(throwing: error) }
-            }
-        }
+        try await DictateGraniteSetup.install(script: script, directory: directory, progress: progress)
     }
 }
 
@@ -102,12 +70,12 @@ final class DictateGranite: ObservableObject {
     func install() {
         guard setupTask == nil else { return }
         isInstalling = true
+        statusText = "Preparing"
         setupTask = Task { [weak self] in
             defer { self?.setupTask = nil; self?.isInstalling = false }
             do {
-                let owner = self
-                try await DictateGraniteFiles.install { stage in
-                    Task { @MainActor in owner?.statusText = stage }
+                try await DictateGraniteFiles.install { [weak self] stage in
+                    self?.statusText = stage
                 }
                 self?.refresh()
                 try await self?.ensureReady()
@@ -121,7 +89,7 @@ final class DictateGranite: ObservableObject {
         if isReady, await worker.isReady() { return }
         if let startup { return try await startup.value }
         guard DictateGraniteFiles.isInstalled else { throw DictateGraniteError.needsSetup }
-        isReady = false; statusText = "Loading and warming…"
+        isReady = false; statusText = "Loading model"
         let task = Task { [worker] in try await worker.prepare() }
         startup = task
         defer { startup = nil }

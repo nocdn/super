@@ -6,6 +6,10 @@ needed by the app. Bootstrap uses uv (verified pinned download if absent)
 and a managed Python 3.12.13. Setup checks every model file against the
 manifest before marking installation complete.
 
+The settings status updates live through preparation, runtime setup, model
+download (percentage of total model bytes), file checks, and model loading.
+Cached files and resumed downloads count toward the percentage.
+
 The optimized inference sources come from the local 2026-10-24 benchmark.
 Target weights stay BF16; encoder/projector compute in FP16, drafting head
 uses int8, and every speculative token is verified against target argmax.
@@ -65,3 +69,7 @@ recording. No audio-silence shortcut or approximate token acceptance is used.
 vendored dependencies to check draft equivalence, verified decoding/EOS/KV
 rollback, and worker races without loading weights or accessing credentials,
 app preferences, microphone, or network.
+
+`Scripts/test-dictate-granite-setup.sh` checks immediate, ordered setup status
+delivery using a tiny local subprocess. The runtime tests also check download
+percentages for HTTP resumption and Xet without downloading any files.

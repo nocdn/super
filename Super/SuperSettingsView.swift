@@ -1188,6 +1188,7 @@ private struct DictateSettingsView: View {
                         )
                         Spacer()
                         Text(granite.statusText)
+                            .monospacedDigit()
                             .foregroundStyle(.secondary)
                             .lineLimit(3)
                         if !granite.isInstalled {
