@@ -6,23 +6,29 @@ import CoreML
 import PhononCoreML
 #endif
 
-/// Phonon-2 by Fermion Research, derived from NVIDIA Parakeet v3.
-/// CC-BY-4.0 weights are downloaded separately with their NOTICE and licence.
+/// Phonon 2.5 English by Fermion Research, derived from NVIDIA Parakeet v3,
+/// in Phonon 2's optimized Core ML graph (palettized Neural Engine encoder,
+/// static 3–35 s functions). CC-BY-4.0 weights are downloaded separately with
+/// their NOTICE and licences.
 nonisolated enum DictatePhononModel {
-    static let revision = "1143812fd4236522232a8c33e3115f0577e3cd7d"
+    static let revision = "948fac942444637c2549e40246844cea49b6ad1c"
     static var directory: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("bartoszbak.org.Super/Phonon-2-CoreML", isDirectory: true)
+            .appendingPathComponent("bartoszbak.org.Super/Phonon-2.5-English-CoreML", isDirectory: true)
+    }
+    /// Phonon 2's bundle, removed once Phonon 2.5 is in place.
+    static var legacyDirectory: URL {
+        directory.deletingLastPathComponent().appendingPathComponent("Phonon-2-CoreML", isDirectory: true)
     }
 
-    // Pinned to the publisher's SHA256SUMS for the revision above.
+    // Pinned to the SHA256SUMS for the revision above.
     static let files: [(path: String, sha256: String)] = [
-        ("manifest.json", "ab3fb5dfd3fc07b1d8a24379d04418f458d0443ba6359d3a5ab2f098a7d64089"),
-        ("decoder.bin", "36fa7202dda85c603af60d930ab88d7e9f0d2a619490aff46f5384db924cfa70"),
-        ("Phonon-2.mlpackage/Manifest.json", "6ebc9309aea0e16bda9c7558521fef6307fac0afba9a5b4959fea45ed7cd0429"),
-        ("Phonon-2.mlpackage/Data/com.apple.CoreML/model.mlmodel", "4f6790ec94fe4429b10397c013563d0a51119953ff6d3da466bbcb23a25dee2a"),
-        ("Phonon-2.mlpackage/Data/com.apple.CoreML/weights/weight.bin", "93aa991318a00ed492fdbb724e7bca4e6a69c6cf671ab4f14a14ef6101e7648b"),
-        ("NOTICE", "b468a23a1ce2c5181ea4050432bb68713a6468ce2e452927228d24f3d56226be"),
+        ("manifest.json", "9c00b1f0b8f057324def830f337d27510dd4ffb8cf2fae86f56f690f02577242"),
+        ("decoder.bin", "a1b92232ab6c40c5b3dd3621236fdff5d44b936e51b3d4050b039e2bdb79bd62"),
+        ("Phonon-2.5.mlpackage/Manifest.json", "6ebc9309aea0e16bda9c7558521fef6307fac0afba9a5b4959fea45ed7cd0429"),
+        ("Phonon-2.5.mlpackage/Data/com.apple.CoreML/model.mlmodel", "6e61f4e06a7a7136ab80658fa654bd86425258c06da9a1bb58648503fc4157ba"),
+        ("Phonon-2.5.mlpackage/Data/com.apple.CoreML/weights/weight.bin", "71f69ad6f1a77781ff024c52755482a0aa7eb4bf63df50f34568f1affe75be57"),
+        ("NOTICE", "7d68c45cee1f555ad7b35c37a79aefc3257828203b032183d540a91b552c6fe9"),
         ("LICENSE-WEIGHTS-CC-BY-4.0.txt", "9ba9550ad48438d0836ddab3da480b3b69ffa0aac7b7878b5a0039e7ab429411"),
         ("LICENSE-CODE-Apache-2.0.txt", "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"),
     ]
@@ -34,12 +40,12 @@ nonisolated enum DictatePhononModel {
     static func download(progress: @escaping @Sendable (String) -> Void) async throws {
         for (index, file) in files.enumerated() {
             try Task.checkCancellation()
-            progress("Downloading Phonon 2 (\(index + 1)/\(files.count))…")
+            progress("Downloading Phonon 2.5 (\(index + 1)/\(files.count))…")
             let target = directory.appendingPathComponent(file.path)
             if let data = try? Data(contentsOf: target, options: .mappedIfSafe), digest(data) == file.sha256 {
                 continue
             }
-            let url = URL(string: "https://huggingface.co/FermionResearch/Phonon-2-CoreML/resolve/\(revision)/\(file.path)")!
+            let url = URL(string: "https://huggingface.co/Kayetic/Phonon-2.5-English-CoreML/resolve/\(revision)/\(file.path)")!
             var request = URLRequest(url: url)
             request.timeoutInterval = 600
             let (temporary, response) = try await URLSession.shared.download(for: request)
@@ -52,6 +58,7 @@ nonisolated enum DictatePhononModel {
             try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             try data.write(to: target, options: .atomic)
         }
+        try? FileManager.default.removeItem(at: legacyDirectory)
     }
 
     private static func digest(_ data: Data) -> String {
@@ -64,10 +71,10 @@ nonisolated enum DictatePhononError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .needsDownload: return "Download Phonon 2 in Dictate settings first."
-        case .runtimeUnavailable: return "Phonon 2 requires the native Core ML runtime and an Apple silicon Mac."
-        case .downloadFailed: return "Phonon 2 could not be downloaded. Try again in Dictate settings."
-        case .checksumMismatch: return "The Phonon 2 download failed its integrity check. Try again."
+        case .needsDownload: return "Download Phonon 2.5 in Dictate settings first."
+        case .runtimeUnavailable: return "Phonon 2.5 requires the native Core ML runtime and an Apple silicon Mac."
+        case .downloadFailed: return "Phonon 2.5 could not be downloaded. Try again in Dictate settings."
+        case .checksumMismatch: return "The Phonon 2.5 download failed its integrity check. Try again."
         }
     }
 }
@@ -94,8 +101,8 @@ nonisolated final class DictatePhononWorker: @unchecked Sendable {
                         options.singleShotMaxSeconds = 34.95
                         options.progress = { phase, _ in
                             progress(phase == "compiling"
-                                ? "Preparing Phonon 2 for this Mac (first run only)…"
-                                : "Preparing Phonon 2: \(phase)…")
+                                ? "Preparing Phonon 2.5 for this Mac (first run only)…"
+                                : "Preparing Phonon 2.5: \(phase)…")
                         }
                         let loaded = try Transcriber(bundle: DictatePhononModel.directory, options: options)
                         try loaded.preloadAllFunctions()
@@ -137,7 +144,7 @@ nonisolated final class DictatePhononWorker: @unchecked Sendable {
                     let milliseconds = (ContinuousClock.now - start) / .milliseconds(1)
                     let audioSeconds = result.audioSeconds
                     Task { @MainActor in
-                        SuperLog.info("Dictate Phonon 2 finished; milliseconds=\(Int(milliseconds)); audioSeconds=\(audioSeconds)")
+                        SuperLog.info("Dictate Phonon 2.5 finished; milliseconds=\(Int(milliseconds)); audioSeconds=\(audioSeconds)")
                     }
                     continuation.resume(returning: result.text.trimmingCharacters(in: .whitespacesAndNewlines))
                     #else
@@ -165,7 +172,7 @@ nonisolated final class DictatePhononWorker: @unchecked Sendable {
 @MainActor
 final class DictatePhonon: ObservableObject {
     static let shared = DictatePhonon()
-    @Published private(set) var statusText = DictatePhononModel.isInstalled ? "Not loaded" : "Download needed (345 MB)"
+    @Published private(set) var statusText = DictatePhononModel.isInstalled ? "Not loaded" : "Download needed (424 MB)"
     @Published private(set) var isPreparing = false
     @Published private(set) var isReady = false
     private let worker = DictatePhononWorker()
@@ -175,7 +182,7 @@ final class DictatePhonon: ObservableObject {
         self?.isReady = false
         self?.statusText = reason == .idle ? "Not loaded · idle" : "Not loaded"
         await worker.unload()
-        SuperLog.info("Dictate Phonon 2 unloaded after \(reason.rawValue)")
+        SuperLog.info("Dictate Phonon 2.5 unloaded after \(reason.rawValue)")
     }
 
     init(idleUnloadDelay: Duration = .seconds(60)) {
@@ -219,7 +226,7 @@ final class DictatePhonon: ObservableObject {
         if let startup { return try await startup.value }
         guard DictatePhononModel.isInstalled else { throw DictatePhononError.needsDownload }
         isPreparing = true
-        statusText = "Loading Phonon 2 on the Neural Engine…"
+        statusText = "Loading Phonon 2.5 on the Neural Engine…"
         let task = Task { [worker] in
             try await worker.prepare { [self] text in
                 Task { @MainActor in if isPreparing && !isReady { statusText = text } }

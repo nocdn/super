@@ -607,9 +607,10 @@ nonisolated enum DictateProviderCatalog {
         cleanup: .optional
     )
 
+    // Phonon 2.5 since October 2026; the id stays so existing selections carry over.
     static let phononLocal = DictateModel(
         id: "phonon-2",
-        displayName: "Phonon 2 (Neural Engine, English)",
+        displayName: "Phonon 2.5 (Neural Engine, English)",
         cleanup: .optional
     )
 

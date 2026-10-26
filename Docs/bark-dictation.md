@@ -10,7 +10,7 @@ The model loads while the shortcut is held, in about 0.2 s plus a one-time GPU k
 
 ## Results on this Mac, 2026-10-21
 
-The setup matches [Phonon 2 dictation](phonon-dictation.md):
+The setup matches [Phonon dictation](phonon-dictation.md):
 - Apple M5 Pro, 24 GB RAM, macOS 27.2.
 - 890 exported personal dictations, scored against MAI Transcribe 2 with Whisper's English normalizer (64,117 reference words).
 - Speed is measured on the same 40 clips, best of 5 passes per clip, with model loading excluded.
@@ -80,6 +80,8 @@ These changes did not help:
 ```sh
 Scripts/test-dictate-bark.sh --download /tmp/bark-check MANIFEST.jsonl out.jsonl 5
 Scripts/test-dictate-networking.sh
+python Scripts/score-dictate-models.py "$HOME/dictation-dataset/wispr-flow"
 ./run.sh
 ```
 
+The benchmark scripts are in `~/dictation-dataset/bark-benchmark/`. That covers the Python and Swift variants, the A/B timing harness and the mlx-audio-swift patch. All transcripts are in `~/dictation-dataset/wispr-flow/transcripts/bark-3.0-*.jsonl`.

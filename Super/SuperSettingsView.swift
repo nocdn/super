@@ -1207,7 +1207,7 @@ private struct DictateSettingsView: View {
                    preferences.currentModelID == DictateProviderCatalog.phononLocal.id {
                     HStack {
                         SettingLabel(
-                            title: "Phonon 2 status",
+                            title: "Phonon 2.5 status",
                             subtitle: "English · Apple Neural Engine. First setup prepares this Mac once. Fermion Research, based on NVIDIA Parakeet v3 (CC-BY-4.0)."
                         )
                         Spacer()
