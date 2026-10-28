@@ -26,7 +26,7 @@ final class DictateController {
     private var clipboardPreparationTask: Task<Void, Never>?
     private var clipboardPreparationID: UUID?
     private var assemblyAILiveUpload: DictateAssemblyAILiveUpload?
-    /// Cartesia, Microsoft MAI or Mistral realtime socket for the current hold.
+    /// Cartesia, Microsoft MAI, Mistral or Fish Audio realtime socket for the current hold.
     private var realtimeStream: DictateRealtimeStream?
     private var appleSpeechStream: DictateAppleSpeechStream?
     private var localChunks: (any DictateLocalAudioSession)?
@@ -464,6 +464,12 @@ final class DictateController {
                 language: preferences.mistralLanguage,
                 contextBias: preferences.dictionaryTerms(for: .mistral)
             )
+        case .fishAudio:
+            return DictateFishAudioRealtimeAdapter.stream(
+                apiKey: apiKey,
+                turnMode: preferences.fishAudioTurnMode,
+                terms: preferences.dictionaryTerms(for: .fishAudio)
+            )
         default:
             return nil
         }
@@ -634,7 +640,8 @@ final class DictateController {
 
     /// Starts this dictation's context at key-down: the target app, the
     /// user's recent dictations into it, and the focused window's title and
-    /// field text, read off the main thread. Kept when Super Cleanup will
+    /// field text (plus, for training data, its Accessibility text), read off
+    /// the main thread. Kept when Super Cleanup will
     /// use it or the dictation is saved for training.
     private func startDictationContext() {
         let preferences = DictatePreferences.shared
@@ -646,12 +653,25 @@ final class DictateController {
             return
         }
         let application = NSWorkspace.shared.frontmostApplication
+        // Training data only: the window's own text, to compare with OCR.
+        let accessibilityText = preferences.saveDictationsForTraining
+            ? application.map { application in
+                let processID = application.processIdentifier
+                return Task.detached(priority: .utility) { () -> DictateAccessibilityText.Snapshot? in
+                    let snapshot = DictateAccessibilityText.capture(applicationPID: processID)
+                        "Dictate accessibility text captured; lines=\(snapshot?.lines.count ?? 0); elements=\(snapshot?.elements ?? 0); truncated=\(snapshot?.truncated ?? false); milliseconds=\(snapshot?.milliseconds ?? 0)"
+                    )
+                    return snapshot
+                }
+            }
+            : nil
         dictationContext = DictateDictationContext(
             app: application?.localizedName,
             bundleID: application?.bundleIdentifier,
             processID: application?.processIdentifier,
             dictionary: preferences.cleanupDictionaryTerms,
-            recent: DictateDictationLog.shared.recent(app: application?.bundleIdentifier ?? application?.localizedName)
+            recent: DictateDictationLog.shared.recent(app: application?.bundleIdentifier ?? application?.localizedName),
+            accessibilityText: accessibilityText
         )
     }
 
@@ -1054,7 +1074,7 @@ final class DictateController {
         switch configuration.provider {
         case .assemblyAI, .assemblyAISync:
             uploadMode = liveUpload != nil ? "live" : "single"
-        case .cartesia, .microsoftMAI, .mistral:
+        case .cartesia, .microsoftMAI, .mistral, .fishAudio:
             uploadMode = realtimeStream != nil ? "websocket" : "single"
         case .apple:
             uploadMode = appleSpeechStream != nil ? "on-device-stream" : "on-device-file"
@@ -1142,7 +1162,7 @@ final class DictateController {
                             configuration: configuration,
                             liveStream: appleSpeechStream
                         )
-                    } else if configuration.provider == .microsoftMAI || configuration.provider == .mistral {
+                    } else if [.microsoftMAI, .mistral, .fishAudio].contains(configuration.provider) {
                         transcript = try await Self.transcribeRealtimeWithBatchFallback(
                             preparedAudio: preparedAudio,
                             configuration: configuration,
@@ -1357,7 +1377,7 @@ final class DictateController {
         }
     }
 
-    /// Realtime fast path (Cartesia, Microsoft MAI, Mistral): the socket has been
+    /// Realtime fast path (Cartesia, Microsoft MAI, Mistral, Fish Audio): the socket has been
     /// transcribing since key-down and `endAudio()` already sent the finish
     /// command at key-up, so this only waits for the provider's answer. A
     /// failed or blank stream falls back to the provider's batch API with
@@ -1382,7 +1402,8 @@ final class DictateController {
                 SuperLog.warning("Dictate realtime stream returned an empty transcript; provider=\(configuration.provider.rawValue); falling back to batch")
                 return try await batch()
             }
-            return transcript
+            // Turn-based providers (Fish Audio) join commits with spaces.
+            return transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as DictateTranscriptionError where error.isUnauthorized {

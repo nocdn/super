@@ -50,9 +50,12 @@ private enum DictateDictationRecordTests {
         let log = DictateDictationLog(directory: directory)
         let legacy = "{\"event\":\"dictation\",\"id\":\"legacy\",\"screen\":\"old compact OCR\"}\n"
         try Data(legacy.utf8).write(to: directory.appendingPathComponent("dictations.jsonl"))
-        let context = makeContext(audio: prepared, original: original)
+        var context = makeContext(audio: prepared, original: original)
         // A late OCR result must be retained without blocking recordPaste.
         let (gate, continuation) = AsyncStream<Void>.makeStream()
+        let accessibility = DictateAccessibilityText.Snapshot(lines: ["Exact mlx-lm", "Shared"], elements: 9, truncated: false, milliseconds: 56)
+        precondition(accessibility.text == "Exact mlx-lm\nShared")
+        context = makeContext(audio: prepared, original: original, accessibility: Task { accessibility })
         let screen = Task<DictateScreenContext.Snapshot?, Never> {
             for await _ in gate { break }
             return snapshot
@@ -64,7 +67,10 @@ private enum DictateDictationRecordTests {
         continuation.yield(()); continuation.finish()
         let record = try await waitForRecord(context.id, in: directory)
         let backgroundNanoseconds = DispatchTime.now().uptimeNanoseconds - backgroundStartedAt
-        precondition(record["schemaVersion"] as? Int == 2)
+        precondition(record["schemaVersion"] as? Int == 3)
+        precondition(record["screenAccessibility"] as? String == accessibility.text)
+        precondition(record["screenAccessibilityLineCount"] as? Int == 2 && record["screenAccessibilityElements"] as? Int == 9)
+        precondition(record["screenAccessibilityTruncated"] as? Bool == false && record["screenAccessibilityMilliseconds"] as? Int == 56)
         precondition(record["screen"] as? String == snapshot.text)
         precondition(record["screenFull"] as? String == lines.joined(separator: "\n"))
         precondition(record["screenTruncated"] as? Bool == true)
@@ -94,6 +100,7 @@ private enum DictateDictationRecordTests {
         let withoutAudio = try await waitForRecord(noAudio.id, in: directory)
         precondition(withoutAudio["audio"] == nil && withoutAudio["audioWAV"] == nil && withoutAudio["audioOriginal"] == nil)
         precondition(withoutAudio["screenFull"] as? String == snapshot.fullText)
+        precondition(withoutAudio["screenAccessibility"] == nil, "no Accessibility text without a capture")
         precondition(noAudio.takeOriginalAudio() == nil)
         let savedFiles = try FileManager.default.contentsOfDirectory(atPath: directory.appendingPathComponent("audio").path)
         precondition(savedFiles.count == 3)
@@ -117,8 +124,14 @@ private enum DictateDictationRecordTests {
         print("Dictate dictation record tests passed")
     }
 
-    private static func makeContext(audio: DictatePreparedAudio, original: DictateAudioAccumulator.SealedCapture.OriginalAudio) -> DictateDictationContext {
-        let context = DictateDictationContext(app: "Test", bundleID: "test.invalid", processID: nil, dictionary: ["Fixture"], recent: [])
+    private static func makeContext(
+        audio: DictatePreparedAudio,
+        original: DictateAudioAccumulator.SealedCapture.OriginalAudio,
+        accessibility: Task<DictateAccessibilityText.Snapshot?, Never>? = nil
+    ) -> DictateDictationContext {
+        let context = DictateDictationContext(
+            app: "Test", bundleID: "test.invalid", processID: nil, dictionary: ["Fixture"], recent: [], accessibilityText: accessibility
+        )
         context.recordAudio(audio)
         context.recordOriginalAudio(original)
         context.recordCleanup(raw: "Raw text", cleaned: "Cleaned text", model: "none", milliseconds: 0)

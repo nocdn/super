@@ -30,6 +30,10 @@ nonisolated enum DictateDictionary {
             return Limits(maximumTerms: 100, maximumTotalCharacters: 8_000, maximumEstimatedTokens: nil)
         case .deepgram:
             return Limits(maximumTerms: 100, maximumTotalCharacters: nil, maximumEstimatedTokens: 500)
+        case .fishAudio:
+            // Fish caps `context.terms` at 100, each up to 32 characters;
+            // longer entries are skipped when the config is built.
+            return Limits(maximumTerms: 100, maximumTotalCharacters: nil, maximumEstimatedTokens: nil)
         case .mistral:
             // Context bias shares the model's window with the audio and has
             // no documented cap; Super keeps it to Deepgram-sized lists.
@@ -210,6 +214,7 @@ nonisolated enum DictateProvider: String, CaseIterable, Identifiable, Sendable {
     case cartesia
     case microsoftMAI = "microsoft-mai"
     case mistral
+    case fishAudio = "fish-audio"
     case assemblyAI = "assemblyai"
     case assemblyAISync = "assemblyai-sync"
     case apple
@@ -225,6 +230,7 @@ nonisolated enum DictateProvider: String, CaseIterable, Identifiable, Sendable {
         case .cartesia: return "Cartesia"
         case .microsoftMAI: return "Microsoft AI"
         case .mistral: return "Mistral"
+        case .fishAudio: return "Fish Audio"
         case .assemblyAI: return "AssemblyAI"
         case .assemblyAISync: return "AssemblyAI Sync"
         case .apple: return "Apple (on-device)"
@@ -596,6 +602,11 @@ nonisolated enum DictateProviderCatalog {
         displayName: "Voxtral Mini Transcribe Realtime 3",
         cleanup: .optional
     )
+    static let fishTranscribeStream1 = DictateModel(
+        id: DictateFishAudio.realtimeModelID,
+        displayName: "Transcribe Stream 1 (Preview)",
+        cleanup: .optional
+    )
     static let appleSpeechTranscriber = DictateModel(
         id: "apple-speech-transcriber",
         displayName: "SpeechTranscriber",
@@ -632,6 +643,7 @@ nonisolated enum DictateProviderCatalog {
         case .smallestAI: return [pulsePro]
         case .microsoftMAI: return [maiTranscribe2Streaming]
         case .mistral: return [voxtralRealtime3]
+        case .fishAudio: return [fishTranscribeStream1]
         case .deepgram: return [nova3, nova2]
         case .cartesia: return [cartesiaInk2, cartesiaInkPreview]
         case .assemblyAI: return [assemblyDictation]
@@ -1030,6 +1042,12 @@ final class DictatePreferences: ObservableObject {
         }
     }
 
+    @Published var fishAudioTurnMode: DictateFishAudioTurnMode {
+        didSet {
+            defaults.set(fishAudioTurnMode.rawValue, forKey: PreferenceKey.fishAudioTurnMode)
+        }
+    }
+
     @Published private(set) var openRouterModels: [DictateModel]
     @Published private(set) var openRouterModelID: String
     @Published private(set) var smallestAIModelID: String
@@ -1077,6 +1095,7 @@ final class DictatePreferences: ObservableObject {
     @Published private(set) var deepgramAPIKey: String
     @Published private(set) var cartesiaAPIKey: String
     @Published private(set) var mistralAPIKey: String
+    @Published private(set) var fishAudioAPIKey: String
     @Published private(set) var assemblyAIAPIKey: String
     @Published private(set) var s1MiniStatusText: String
     @Published private(set) var superCleanupStatusText: String
@@ -1159,6 +1178,12 @@ final class DictatePreferences: ObservableObject {
             loadedMistralAPIKey = try keyStore.apiKey(for: .mistral)
         } catch {
             keyStoreErrors[.mistral] = error.localizedDescription
+        }
+        var loadedFishAudioAPIKey = ""
+        do {
+            loadedFishAudioAPIKey = try keyStore.apiKey(for: .fishAudio)
+        } catch {
+            keyStoreErrors[.fishAudio] = error.localizedDescription
         }
         do {
             loadedAssemblyAIAPIKey = try keyStore.apiKey(for: .assemblyAI)
@@ -1255,6 +1280,9 @@ final class DictatePreferences: ObservableObject {
         mistralDelay = DictateMistralDelay(
             rawValue: defaults.integer(forKey: PreferenceKey.mistralDelay)
         ) ?? .balanced
+        fishAudioTurnMode = DictateFishAudioTurnMode(
+            rawValue: defaults.string(forKey: PreferenceKey.fishAudioTurnMode) ?? ""
+        ) ?? .smart
         assemblyAIModelID = storedAssemblyAIModelID
         assemblyAISyncModelID = storedAssemblyAISyncModelID
         appleModelID = Self.storedAppleModelID(defaults.string(forKey: PreferenceKey.appleModel))
@@ -1273,6 +1301,7 @@ final class DictatePreferences: ObservableObject {
         deepgramAPIKey = loadedDeepgramAPIKey
         cartesiaAPIKey = loadedCartesiaAPIKey
         mistralAPIKey = loadedMistralAPIKey
+        fishAudioAPIKey = loadedFishAudioAPIKey
         assemblyAIAPIKey = loadedAssemblyAIAPIKey
         apiKeyStorageErrors = keyStoreErrors
         s1MiniStatusText = "Local rewrite is not running."
@@ -1394,6 +1423,7 @@ final class DictatePreferences: ObservableObject {
         case .smallestAI: return [DictateProviderCatalog.pulsePro]
         case .microsoftMAI: return [DictateProviderCatalog.maiTranscribe2Streaming]
         case .mistral: return [DictateProviderCatalog.voxtralRealtime3]
+        case .fishAudio: return [DictateProviderCatalog.fishTranscribeStream1]
         case .deepgram: return DictateProviderCatalog.models(for: .deepgram)
         case .cartesia: return DictateProviderCatalog.models(for: .cartesia)
         case .assemblyAI: return [DictateProviderCatalog.assemblyDictation]
@@ -1409,6 +1439,7 @@ final class DictatePreferences: ObservableObject {
         case .smallestAI: return smallestAIModelID
         case .microsoftMAI: return DictateProviderCatalog.maiTranscribe2Streaming.id
         case .mistral: return DictateProviderCatalog.voxtralRealtime3.id
+        case .fishAudio: return DictateProviderCatalog.fishTranscribeStream1.id
         case .deepgram: return deepgramModelID
         case .cartesia: return cartesiaModelID
         case .assemblyAI: return assemblyAIModelID
@@ -1435,7 +1466,7 @@ final class DictatePreferences: ObservableObject {
             defaults.set(modelID, forKey: PreferenceKey.smallestAIModel)
         case .microsoftMAI:
             break // One model; the deployment name is set separately.
-        case .mistral:
+        case .mistral, .fishAudio:
             break // One model.
         case .deepgram:
             guard deepgramModelID != modelID else { return }
@@ -1485,6 +1516,7 @@ final class DictatePreferences: ObservableObject {
         case .smallestAI: return smallestAIAPIKey
         case .microsoftMAI: return microsoftMAIAPIKey
         case .mistral: return mistralAPIKey
+        case .fishAudio: return fishAudioAPIKey
         case .deepgram: return deepgramAPIKey
         case .cartesia: return cartesiaAPIKey
         case .assemblyAI, .assemblyAISync: return assemblyAIAPIKey
@@ -1510,6 +1542,8 @@ final class DictatePreferences: ObservableObject {
                 microsoftMAIAPIKey = apiKey
             case .mistral:
                 mistralAPIKey = apiKey
+            case .fishAudio:
+                fishAudioAPIKey = apiKey
             case .deepgram:
                 deepgramAPIKey = apiKey
             case .cartesia:
@@ -1642,6 +1676,8 @@ final class DictatePreferences: ObservableObject {
             return "MAI-Transcribe-2-Streaming transcribes while you speak and finishes the last words when you let go."
         case .mistral:
             return "Voxtral Mini Transcribe Realtime 3 streams while you speak, so the text is ready when you let go."
+        case .fishAudio:
+            return "Transcribe Stream 1 streams while you speak and commits each finished turn, so the text is ready when you let go."
         case .deepgram:
             return "Nova-3 and Nova-2 batch transcription models are available."
         case .cartesia:
@@ -1929,6 +1965,7 @@ final class DictatePreferences: ObservableObject {
         static let cartesiaLanguage = "super.dictate.cartesia.language"
         static let mistralLanguage = "super.dictate.mistral.language"
         static let mistralDelay = "super.dictate.mistral.delay"
+        static let fishAudioTurnMode = "super.dictate.fish-audio.turn-mode"
         static let assemblyAIModel = "super.dictate.assemblyai.model"
         static let assemblyAISyncModel = "super.dictate.assemblyai-sync.model"
         static let appleModel = "super.dictate.apple.model"

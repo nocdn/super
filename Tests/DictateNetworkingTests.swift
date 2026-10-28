@@ -15,6 +15,9 @@ private enum DictateNetworkingTests {
         microsoftMAIRealtimeSpeaksTheFoundryProtocol()
         try await MicrosoftMAIRealtimeMock.runTests()
         mistralRealtimeSpeaksTheVoxtralProtocol()
+        messagePackRoundTripsFishAudioMessages()
+        fishAudioRealtimeSpeaksTheMessagePackProtocol()
+        try await FishAudioRealtimeMock.runTests()
         groqCleanupRequestsQwenWithoutReasoning()
         assemblyAICatalogContainsOnlyDictation()
         assemblyAIResponsesPreferTheRewrite()
@@ -273,6 +276,140 @@ private enum DictateNetworkingTests {
         )
         expect(
             (try? DictateMistral.batchTranscript(from: Data(#"{"text":" Hi there.","model":"m"}"#.utf8))) == "Hi there.",
+            "the batch fallback reads text"
+        )
+    }
+
+    private static func messagePackRoundTripsFishAudioMessages() {
+        let values: [DictateMessagePack] = [
+            .null, .bool(true), .bool(false), .int(0), .int(127), .int(128), .int(255), .int(256), .int(65_536),
+            .int(Int64(UInt32.max) + 1), .int(-1), .int(-32), .int(-33), .int(-129), .int(-40_000), .int(Int64.min),
+            .double(1.5), .string(""), .string("żółw ✓"), .string(String(repeating: "a", count: 40)),
+            .string(String(repeating: "b", count: 300)), .binary(Data()), .binary(Data(repeating: 7, count: 70_000)),
+            .array((0..<20).map { .int(Int64($0)) }),
+            .map(Dictionary(uniqueKeysWithValues: (0..<20).map { ("k\($0)", DictateMessagePack.int(Int64($0))) })),
+        ]
+        for value in values {
+            expect((try? DictateMessagePack.decode(value.encoded)) == value, "MessagePack round trip: \(value)")
+        }
+        expect(DictateMessagePack.int(5).encoded == Data([0x05]), "positive fixint")
+        expect(DictateMessagePack.int(-1).encoded == Data([0xff]), "negative fixint")
+        expect(DictateMessagePack.int(16_000).encoded == Data([0xcd, 0x3e, 0x80]), "uint16 is big-endian")
+        expect(DictateMessagePack.string("ab").encoded == Data([0xa2, 0x61, 0x62]), "fixstr")
+        expect(DictateMessagePack.binary(Data([1, 2])).encoded == Data([0xc4, 0x02, 0x01, 0x02]), "bin8, never base64")
+        expect(
+            DictateMessagePack.map(["b": .int(1), "a": .int(2)]).encoded == Data([0x82, 0xa1, 0x61, 0x02, 0xa1, 0x62, 0x01]),
+            "maps encode with sorted keys"
+        )
+        expect((try? DictateMessagePack.decode(Data([0xca, 0x3f, 0xc0, 0x00, 0x00]))) == .double(1.5), "float32 decodes")
+        expect((try? DictateMessagePack.decode(Data([0xd6, 0xff, 0, 0, 0, 1]))) == .null, "timestamps are skipped")
+        expect((try? DictateMessagePack.decode(Data([0xa3, 0x61]))) == nil, "a truncated string is rejected")
+        expect((try? DictateMessagePack.decode(Data([0x01, 0x02]))) == nil, "trailing bytes are rejected")
+        expect((try? DictateMessagePack.decode(Data([0xdf, 0xff, 0xff, 0xff, 0xff]))) == nil, "a huge declared map is rejected")
+    }
+
+    private static func fishAudioRealtimeSpeaksTheMessagePackProtocol() {
+        expect(DictateProvider.pickerProviders.contains(.fishAudio), "Fish Audio is an online provider")
+        expect(DictateProvider.fishAudio.requiresAPIKey, "Fish Audio needs an API key")
+        expect(
+            DictateProviderCatalog.models(for: .fishAudio).map(\.id) == ["transcribe-stream-1"],
+            "Fish Audio offers Transcribe Stream 1"
+        )
+        expect(
+            DictateFishAudioRealtimeAdapter.stream(apiKey: "", turnMode: .smart, terms: []) == nil,
+            "no key, no socket"
+        )
+        let longTerm = String(repeating: "x", count: 33)
+        let adapter = DictateFishAudioRealtimeAdapter(apiKey: "key", turnMode: .pauses, terms: ["Super", longTerm, "Fish Audio"])
+        expect(adapter.request.url?.absoluteString == "wss://api.fish.audio/v1/asr/realtime", "Fish realtime endpoint")
+        expect(adapter.request.value(forHTTPHeaderField: "Authorization") == "Bearer key", "Fish uses bearer auth")
+        expect(adapter.request.value(forHTTPHeaderField: "model") == "transcribe-stream-1", "the model is a header")
+        expect(!adapter.waitsForOpened && adapter.waitsForReady && adapter.requiresCompletion, "config at once; audio after session_started")
+        expect(adapter.minimumChunkBytes == 3_200 && adapter.maximumChunkBytes == 3_200, "100 ms audio messages")
+
+        guard case .data(let configData)? = adapter.openingMessages.first,
+              let config = try? DictateMessagePack.decode(configData) else {
+            preconditionFailure("Fish Audio must send a MessagePack config first")
+        }
+        expect(config["type"] == .string("config") && config["protocol_version"] == .int(1), "config, protocol 1")
+        expect(
+            config["audio"] == .map(["format": .string("pcm_s16le"), "sample_rate": .int(16_000), "channels": .int(1)]),
+            "audio is 16 kHz mono PCM16"
+        )
+        expect(
+            config["turn_detection"] == .map(["mode": .string("vad"), "silence_timeout_ms": .int(1_000)]),
+            "On pauses is VAD with a 1 s silence"
+        )
+        expect(config["results"] == .map(["drafts": .bool(false), "diarize": .bool(false)]), "plain final text only")
+        expect(
+            config["context"] == .map(["terms": .array([.string("Super"), .string("Fish Audio")])]),
+            "dictionary terms over 32 characters are skipped"
+        )
+        let smart = try? DictateMessagePack.decode(DictateFishAudio.configMessage(turnMode: .smart, terms: []))
+        expect(smart?["turn_detection"] == .map(["mode": .string("auto")]) && smart?["context"] == nil, "Smart is auto; no empty context")
+        expect(
+            DictateFishAudio.contextTerms((0..<150).map { "t\($0)" }).count == 100,
+            "at most 100 terms"
+        )
+
+        guard case .data(let audio) = adapter.audioMessage(Data([1, 2, 3, 4])),
+              let decodedAudio = try? DictateMessagePack.decode(audio) else {
+            preconditionFailure("audio must be MessagePack")
+        }
+        expect(decodedAudio == .map(["type": .string("audio"), "data": .binary(Data([1, 2, 3, 4]))]), "audio goes as raw bin")
+        expect(
+            adapter.finishMessage == .data(DictateMessagePack.map(["type": .string("audio_done")]).encoded),
+            "key-up sends audio_done"
+        )
+
+        func event(_ map: [String: DictateMessagePack]) -> DictateRealtimeEvent {
+            adapter.parse(DictateMessagePack.map(map).encoded).event
+        }
+        expect(event(["type": .string("session_started"), "session_id": .string("s"), "seq": .int(0)]) == .ready, "session_started unlocks audio")
+        expect(
+            event(["type": .string("committed"), "turn_index": .int(0), "text": .string("Hello there."), "user_turn": .bool(true), "turn_kind": .string("user")])
+                == .text("Hello there.", isFinal: true),
+            "the first commit is final text"
+        )
+        expect(
+            event(["type": .string("committed"), "turn_index": .int(2), "text": .string(" Next one. "), "turn_kind": .string("user")])
+                == .text(" Next one.", isFinal: true),
+            "later commits are joined with one space"
+        )
+        expect(
+            event(["type": .string("committed"), "turn_index": .int(1), "text": .string("Mm-hm."), "turn_kind": .string("backchannel")])
+                == .text(" Mm-hm.", isFinal: true),
+            "backchannels are still the speaker's words"
+        )
+        expect(event(["type": .string("committed"), "turn_index": .int(1), "text": .string("(noise)"), "turn_kind": .string("other")]) == .ignored, "other voices are dropped")
+        expect(event(["type": .string("committed"), "turn_index": .int(1), "text": .string("")]) == .ignored, "empty commits are dropped")
+        expect(event(["type": .string("draft"), "text": .string("hello")]) == .ignored, "drafts are not used")
+        expect(event(["type": .string("session_done"), "stats": .map(["turns": .int(2)])]) == .completed(nil), "session_done completes")
+        expect(
+            event(["type": .string("error"), "error_type": .string("engine_error"), "message": .string("busy"), "recoverable": .bool(true)]) == .ignored,
+            "recoverable errors keep the session"
+        )
+        expect(
+            event(["type": .string("error"), "code": .int(4400), "error_type": .string("invalid_config"), "message": .string("bad field"), "recoverable": .bool(false)])
+                == .failed(statusCode: nil, message: "invalid_config: bad field"),
+            "fatal errors fail the stream"
+        )
+        expect(
+            event(["type": .string("error"), "code": .int(401), "error_type": .string("unauthorized"), "message": .string("Invalid API key")])
+                == .failed(statusCode: 401, message: "unauthorized: Invalid API key"),
+            "a rejected key is surfaced"
+        )
+        expect(adapter.parse(Data("{\"type\":\"committed\"}".utf8)).event == .ignored, "JSON frames are not Fish messages")
+
+        let batch = DictateFishAudio.batchRequest(audioData: Data([1]), mimeType: "audio/wav", apiKey: "key", boundary: "B")
+        let body = String(decoding: batch.httpBody ?? Data(), as: UTF8.self)
+        expect(batch.url?.absoluteString == "https://api.fish.audio/v1/asr" && batch.httpMethod == "POST", "the batch fallback posts a file")
+        expect(batch.value(forHTTPHeaderField: "model") == "transcribe-1-pro", "the batch fallback names Transcribe 1 Pro in a header")
+        expect(batch.value(forHTTPHeaderField: "Authorization") == "Bearer key", "the batch fallback uses bearer auth")
+        expect(body.contains("name=\"diarize\"\r\n\r\nfalse\r\n") && body.contains("name=\"tag_audio_events\"\r\n\r\nfalse\r\n"), "plain text from the batch fallback")
+        expect(body.contains("name=\"audio\"; filename=\"audio.wav\""), "the WAV is the audio field")
+        expect(
+            (try? DictateFishAudio.batchTranscript(from: Data(#"{"text":" Hi there. ","duration":1.2,"segments":[]}"#.utf8))) == "Hi there.",
             "the batch fallback reads text"
         )
     }
@@ -575,6 +712,7 @@ private enum DictateNetworkingTests {
             (.assemblyAI, "https://dictation.assemblyai.com/warm"),
             (.openRouter, "https://openrouter.ai/api/v1/models?limit=1"),
             (.mistral, "https://api.mistral.ai/"),
+            (.fishAudio, "https://api.fish.audio/"),
         ]
         for (provider, endpoint) in endpoints {
             let request = DictateTranscriptionClient.warmupRequest(
