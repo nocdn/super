@@ -736,6 +736,8 @@ private struct DictateSettingsView: View {
             return "MAI-Transcribe-2-Streaming transcribes while you speak and finishes the last words when you let go. Requires a Microsoft Foundry deployment."
         case .mistral:
             return "Voxtral Mini Transcribe Realtime 3 streams while you speak, so only the last moment is left when you let go. If the stream fails, the recording goes to Voxtral Small Transcribe 3."
+        case .fishAudio:
+            return "Transcribe Stream 1 (preview) streams while you speak and commits each finished turn, so little is left when you let go. If the stream fails, the recording goes to Transcribe 1 Pro."
         case .assemblyAI:
             return "Dictation API on Universal-3.5 Pro. Returns cleaned dictation ready to send."
         case .assemblyAISync:
@@ -763,6 +765,8 @@ private struct DictateSettingsView: View {
             return base + " AssemblyAI uses the first 100 terms."
         case .mistral:
             return base + " Mistral uses the first 100 terms as context."
+        case .fishAudio:
+            return base + " Fish Audio uses the first 100 terms of up to 32 characters while streaming."
         case .deepgram:
             guard preferences.currentModelID == DictateProviderCatalog.nova3.id else {
                 return base + " Deepgram only uses it with Nova-3."
@@ -1140,6 +1144,19 @@ private struct DictateSettingsView: View {
                 ) {
                     ForEach(DictateMistralDelay.allCases) { delay in
                         Text(delay.displayName).tag(delay)
+                    }
+                }
+            }
+
+            if preferences.provider == .fishAudio {
+                SettingsMenuRow(
+                    title: "Turn splitting",
+                    subtitle: "Finished turns are final while you speak, so less is left when you let go. Smart splits at finished thoughts, On pauses after a 1 s pause, and Off keeps one turn (still split every 60 s).",
+                    selection: $preferences.fishAudioTurnMode,
+                    menuWidth: 160
+                ) {
+                    ForEach(DictateFishAudioTurnMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
                     }
                 }
             }

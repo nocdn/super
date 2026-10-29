@@ -94,13 +94,15 @@ Scripts/test-dictate-super-cleanup.sh /tmp/ft/mlx-RUN-trim-4bit /tmp/ft/test_tra
 
 With **Save dictations for training** on (the default), each dictation that is pasted or copied adds lines to `super-cleanup-data/dictations.jsonl`. With **Save dictation audio** on (also the default), new recordings also save `audio/<id>.wav` (the exact prepared recognizer WAV), `audio/<id>-original.wav` (the full native-rate Float32 mono capture), and the existing `audio/<id>.m4a`. Nothing leaves the Mac, and the folder is not in git.
 
-Since 2026-10-24, new records have `schemaVersion: 2` and preserve full OCR alongside the existing compact text. Original WAVs keep edge silence and every mono Float32 sample without resampling or integer quantization. Super already averages input channels to mono during capture; these files preserve that capture, not separate hardware channels. The original buffers are retained without copying at release, and all file encoding/writes run on a utility worker after pasting. At 48 kHz the three audio files use about 14 MB per recorded minute (the prepared files can be smaller after silence trimming). The existing save switches still control persistence. Earlier M4As and compact OCR records cannot recover discarded samples or text; they are left as they are.
+Since 2026-10-28, new records have `schemaVersion: 3` and also save the focused window's Accessibility text (`screenAccessibility`), so prompts can later be trained on OCR, Accessibility text or both. Reading it sets `AXManualAccessibility` on the target app so Electron apps expose their content. A 2026-10-28 check on 10 open windows found Vision's language correction does not hurt names (81.9% of technical tokens exact with it on, 81.3% off), so OCR is unchanged.
+
+Since 2026-10-24, records have had `schemaVersion: 2` and preserve full OCR alongside the existing compact text. Original WAVs keep edge silence and every mono Float32 sample without resampling or integer quantization. Super already averages input channels to mono during capture; these files preserve that capture, not separate hardware channels. The original buffers are retained without copying at release, and all file encoding/writes run on a utility worker after pasting. At 48 kHz the three audio files use about 14 MB per recorded minute (the prepared files can be smaller after silence trimming). The existing save switches still control persistence. Earlier M4As and compact OCR records cannot recover discarded samples or text; they are left as they are.
 
 A `"event": "dictation"` line:
 
 | Field | Meaning |
 | --- | --- |
-| `schemaVersion` | `2` for records preserving original WAV and full OCR; absent in older records |
+| `schemaVersion` | `3` adds Accessibility text; `2` for records preserving original WAV and full OCR; absent in older records |
 | `id` | UUID shared with the audio file and the matching `edit` line |
 | `date` | key-down time (ISO 8601, UTC) |
 | `provider`, `transcriptionModel` | the speech recognizer (e.g. `local-parakeet` with the Phonon or Parakeet model id) |
@@ -110,6 +112,8 @@ A `"event": "dictation"` line:
 | `screenFull` | all Vision-recognized lines in reading order, joined by newlines, with repetitions and recognized whitespace preserved and no text-length cap; stored locally, not substituted into cleanup prompts |
 | `screenLineCount`, `screenFullLineCount`, `screenTruncated` | compact/full OCR line counts and whether the compact version was capped (present when capture succeeded) |
 | `screenCaptureMilliseconds`, `screenOCRMilliseconds` | screen capture and recognition timings |
+| `screenAccessibility` | the focused window's own text read through Accessibility at key-down (values, titles and descriptions of elements inside the window, secure fields skipped, de-duplicated, in tree order). Exact characters where OCR misreads (`mlx-lm` → `mlx-Im`), but apps expose different amounts, so it is saved alongside OCR, not instead of it. Training data only: never in cleanup prompts |
+| `screenAccessibilityLineCount`, `screenAccessibilityElements`, `screenAccessibilityTruncated`, `screenAccessibilityMilliseconds` | its line and element counts, whether the 1.5 s / 20,000-element / 50,000-character budget cut it short, and how long it took |
 | `recent` | the previous dictations into the same app within 10 minutes, as pasted |
 | `field` | the focused field's text before the cursor at key-down (already cut to 600 chars) |
 | `raw` | the recognizer's transcript, before cleanup |

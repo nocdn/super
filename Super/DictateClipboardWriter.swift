@@ -336,14 +336,20 @@ final class DictateTextInserter {
         }
         holdsClipboardTransaction = true
         let currentChangeCount = pasteboard.changeCount
-        let snapshot = try await captureSnapshot(
-            expectedChangeCount: currentChangeCount
-        )
-
-        let preservation = DictatePreparedClipboard(
-            changeCount: currentChangeCount,
-            snapshot: snapshot
-        )
+        let snapshot: DictateClipboardSnapshot?
+        do {
+            snapshot = try await captureSnapshot(
+                expectedChangeCount: currentChangeCount
+            )
+        } catch let error as DictateTextInserterError
+            where error == .clipboardTooLarge || error == .clipboardHelperMessageTooLarge
+        {
+            // Large images can exceed the bounded preservation helper. Prefer
+            // delivering the dictation and retaining it for manual paste to
+            // aborting before the transcript ever reaches the clipboard.
+            snapshot = nil
+            log("Dictate clipboard preservation skipped; reason=size-limit; transcriptWillRemainInClipboard=true; error=\(error.localizedDescription)")
+        }
         discardPreparedSnapshot()
 
         try Task.checkCancellation()
@@ -361,11 +367,20 @@ final class DictateTextInserter {
         do {
             transcriptChangeCount = try transcriptWriter(text, pasteboard)
         } catch let writeFailure as DictateTranscriptWriteFailure {
+            guard let snapshot else {
+                mutationCoordinator.end(
+                    transaction,
+                    finalOwnedChangeCount: writeFailure.ownedChangeCount
+                )
+                holdsClipboardTransaction = false
+                restorationState.abandonSeries()
+                throw DictateTextInserterError.transcriptWriteFailed
+            }
             let worker = snapshotWorker
             let recovery = Task.detached(priority: .userInitiated) {
                 try await restoreClipboardWithPreMutationRetries(
                     worker: worker,
-                    preservation.snapshot,
+                    snapshot,
                     expectedChangeCount: writeFailure.ownedChangeCount
                 )
             }
@@ -377,7 +392,7 @@ final class DictateTextInserter {
                         finalOwnedChangeCount: recoveredChangeCount
                     )
                     restorationState.rebaseAfterImmediateRecovery(
-                        previousChangeCount: preservation.changeCount,
+                        previousChangeCount: currentChangeCount,
                         recoveredChangeCount: recoveredChangeCount
                     )
                 } else {
@@ -388,7 +403,7 @@ final class DictateTextInserter {
                 where error.isConfirmedPreMutationFailure
             {
                 let generation = restorationState.registerRecovery(
-                    snapshot: preservation.snapshot,
+                    snapshot: snapshot,
                     expectedChangeCount: writeFailure.ownedChangeCount,
                     transaction: transaction
                 )
@@ -421,7 +436,15 @@ final class DictateTextInserter {
         restorationTask?.cancel()
         restorationTask = nil
         restorationTaskID = nil
-        if keepInClipboard {
+        if !keepInClipboard, let snapshot {
+            restorationGeneration = restorationState.register(
+                previous: snapshot,
+                previousChangeCount: currentChangeCount,
+                transcriptChangeCount: transcriptChangeCount,
+                transaction: transaction
+            )
+            holdsClipboardTransaction = false
+        } else {
             restorationState.abandonSeries()
             mutationCoordinator.end(
                 transaction,
@@ -429,14 +452,6 @@ final class DictateTextInserter {
             )
             holdsClipboardTransaction = false
             restorationGeneration = nil
-        } else {
-            restorationGeneration = restorationState.register(
-                previous: preservation.snapshot,
-                previousChangeCount: preservation.changeCount,
-                transcriptChangeCount: transcriptChangeCount,
-                transaction: transaction
-            )
-            holdsClipboardTransaction = false
         }
         restorationState.releaseInsertionLease()
         holdsInsertionLease = false

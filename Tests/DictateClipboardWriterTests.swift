@@ -51,6 +51,10 @@ private enum DictateTextInserterTests {
         try await changedClipboardCancelsStaleInFlightPreparation()
         try await prepareSkipsWhileRestoreTransactionIsActive()
         try await keepModePreservesBeforeWritingAnOrdinaryString()
+        try await oversizedClipboardStillPastesAndRetainsTranscript()
+        try await oversizedClipboardRetainsTranscriptWhenPasteFails()
+        try await oversizedClipboardFallbackHonorsCancellationAndExternalCopies()
+        try await failedWriteWithoutSnapshotReleasesClipboardTransaction()
         try await externalCopyDuringTargetPreparationIsNotOverwritten()
         try await unavailablePasteTargetLeavesTranscriptOnClipboard()
         try await pasteDispatchNotificationPrecedesVerification()
@@ -1155,6 +1159,147 @@ private enum DictateTextInserterTests {
     }
 
     @MainActor
+    private static func oversizedClipboardStillPastesAndRetainsTranscript() async throws {
+        let oversizedData = Data(repeating: 0, count: DictateClipboardSnapshotLimit.flavorBytes + 1)
+        for useHelper in [false, true] {
+            for keepInClipboard in [false, true] {
+                let pasteboard = makePasteboard()
+                defer { pasteboard.releaseGlobally() }
+                pasteboard.clearContents()
+                precondition(pasteboard.setData(oversizedData, forType: .tiff))
+                let worker: any DictateClipboardSnapshotWorking = useHelper
+                    ? DictatePasteboardSnapshotWorker(pasteboardName: pasteboard.name.rawValue)
+                    : DictateInProcessPasteboardSnapshotWorker(pasteboardName: pasteboard.name.rawValue)
+                let coordinator = DictateClipboardMutationCoordinator()
+                var pastedText: String?
+                let inserter = makeInserter(
+                    pasteboard: pasteboard,
+                    snapshotWorker: worker,
+                    postPaste: { pastedText = pasteboard.string(forType: .string) },
+                    mutationCoordinator: coordinator
+                )
+                // Exercise the same speculative backup used while speaking.
+                await inserter.prepare()
+                let outcome = try await inserter.insert("recovered dictation", keepInClipboard: keepInClipboard)
+                precondition(outcome == .inserted)
+                precondition(pastedText == "recovered dictation", "Paste must receive the actual transcript")
+                precondition(pasteboard.string(forType: .string) == pastedText)
+                precondition(coordinator.contains(pasteboard.changeCount, for: pasteboard.name))
+                precondition(!coordinator.isActive(for: pasteboard.name))
+                precondition(!coordinator.hasPendingRestoration(for: pasteboard.name))
+                let flushed = await inserter.prepareForTermination()
+                precondition(flushed)
+                precondition(pasteboard.string(forType: .string) == "recovered dictation")
+
+                // A fallback must not poison restoration for the next dictation.
+                _ = try await inserter.insert("next dictation", keepInClipboard: false)
+                precondition(pastedText == "next dictation")
+                let nextFlushed = await inserter.prepareForTermination()
+                precondition(nextFlushed)
+                precondition(pasteboard.string(forType: .string) == "recovered dictation")
+            }
+        }
+    }
+
+    @MainActor
+    private static func oversizedClipboardRetainsTranscriptWhenPasteFails() async throws {
+        for reason in [DictatePasteFallbackReason.noEditableTarget, .pastePostFailed, .pasteNotObserved] {
+            let pasteboard = makePasteboard()
+            defer { pasteboard.releaseGlobally() }
+            writeString("original", to: pasteboard)
+            let worker = FailingCaptureWorker(error: .clipboardHelperMessageTooLarge)
+            let coordinator = DictateClipboardMutationCoordinator()
+            var postCount = 0
+            let inserter = makeInserter(
+                pasteboard: pasteboard,
+                snapshotWorker: worker,
+                postPaste: {
+                    postCount += 1
+                    if reason == .pastePostFailed { throw FixtureError() }
+                },
+                pasteTargetChecker: StubPasteTargetChecker(
+                    isAvailable: reason != .noEditableTarget,
+                    acceptance: .rejected
+                ),
+                mutationCoordinator: coordinator
+            )
+            let outcome = try await inserter.insert("manual paste", keepInClipboard: false)
+            precondition(outcome == .copiedToClipboard(reason))
+            precondition(postCount == (reason == .noEditableTarget ? 0 : 1))
+            let flushed = await inserter.prepareForTermination()
+            precondition(flushed)
+            precondition(pasteboard.string(forType: .string) == "manual paste")
+            precondition(!coordinator.isActive(for: pasteboard.name))
+            precondition(!coordinator.hasPendingRestoration(for: pasteboard.name))
+        }
+    }
+
+    @MainActor
+    private static func oversizedClipboardFallbackHonorsCancellationAndExternalCopies() async throws {
+        for boundary in ["cancel", "supersede", "external-copy"] {
+            let pasteboard = makePasteboard()
+            defer { pasteboard.releaseGlobally() }
+            writeString("original", to: pasteboard)
+            let coordinator = DictateClipboardMutationCoordinator()
+            var postCount = 0
+            let inserter = makeInserter(
+                pasteboard: pasteboard,
+                snapshotWorker: FailingCaptureWorker(error: .clipboardTooLarge),
+                postPaste: { postCount += 1 },
+                pasteTargetChecker: StubPasteTargetChecker(onPrepare: {
+                    if boundary == "external-copy" { writeString("external", to: pasteboard) }
+                    if boundary == "cancel" { withUnsafeCurrentTask { $0?.cancel() } }
+                }),
+                mutationCoordinator: coordinator
+            )
+            let insertion = Task { @MainActor in
+                try await inserter.insert("must not paste", keepInClipboard: false,
+                    commit: { boundary != "supersede" })
+            }
+            do {
+                _ = try await insertion.value
+                preconditionFailure("The fallback must respect insertion boundaries")
+            } catch is CancellationError {
+                precondition(boundary != "external-copy")
+            } catch let error as DictateTextInserterError {
+                precondition(boundary == "external-copy" && error == .clipboardChangedDuringCapture)
+            }
+            precondition(postCount == 0)
+            precondition(pasteboard.string(forType: .string) == (boundary == "external-copy" ? "external" : "original"))
+            precondition(!coordinator.isActive(for: pasteboard.name))
+        }
+    }
+
+    @MainActor
+    private static func failedWriteWithoutSnapshotReleasesClipboardTransaction() async throws {
+        let pasteboard = makePasteboard()
+        defer { pasteboard.releaseGlobally() }
+        writeString("original", to: pasteboard)
+        let coordinator = DictateClipboardMutationCoordinator()
+        var postCount = 0
+        let inserter = makeInserter(
+            pasteboard: pasteboard,
+            snapshotWorker: FailingCaptureWorker(error: .clipboardTooLarge),
+            postPaste: { postCount += 1 },
+            transcriptWriter: { _, pasteboard in
+                throw DictateTranscriptWriteFailure(ownedChangeCount: pasteboard.clearContents())
+            },
+            mutationCoordinator: coordinator
+        )
+        do {
+            _ = try await inserter.insert("failed write", keepInClipboard: false)
+            preconditionFailure("A failed write must not be reported as pasted")
+        } catch let error as DictateTextInserterError {
+            precondition(error == .transcriptWriteFailed)
+        }
+        precondition(postCount == 0)
+        precondition(!coordinator.isActive(for: pasteboard.name))
+        precondition(!coordinator.hasPendingRestoration(for: pasteboard.name))
+        let flushed = await inserter.prepareForTermination()
+        precondition(flushed)
+    }
+
+    @MainActor
     private static func externalCopyDuringTargetPreparationIsNotOverwritten() async throws {
         let pasteboard = makePasteboard()
         defer { pasteboard.releaseGlobally() }
@@ -2223,6 +2368,25 @@ private final class UnavailablePasteboardDataProvider: NSObject, NSPasteboardIte
         provideDataForType type: NSPasteboard.PasteboardType
     ) {
         // Reproduce a declared format whose source cannot supply any data.
+    }
+}
+
+private actor FailingCaptureWorker: DictateClipboardSnapshotWorking {
+    private let error: DictateTextInserterError
+
+    init(error: DictateTextInserterError) {
+        self.error = error
+    }
+
+    func capture(expectedChangeCount: Int) throws -> DictateClipboardSnapshot {
+        throw error
+    }
+
+    func restore(
+        _ snapshot: DictateClipboardSnapshot,
+        ifCurrentChangeCount expectedChangeCount: Int
+    ) -> DictateClipboardRestoreResult {
+        preconditionFailure("A failed capture must never restore a fabricated snapshot")
     }
 }
 

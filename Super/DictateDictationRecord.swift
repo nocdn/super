@@ -28,17 +28,27 @@ nonisolated final class DictateDictationContext: @unchecked Sendable {
     let dictionary: [String]
     let recent: [String]
     let focus: Task<Focus, Never>
+    /// The focused window's Accessibility text, read only for training data.
+    let accessibilityText: Task<DictateAccessibilityText.Snapshot?, Never>?
     private let lock = NSLock()
     private var cleanupResult: Cleanup?
     private var preparedAudio: DictatePreparedAudio?
     private var originalAudio: DictateAudioAccumulator.SealedCapture.OriginalAudio?
 
-    init(app: String?, bundleID: String?, processID: pid_t?, dictionary: [String], recent: [String]) {
+    init(
+        app: String?,
+        bundleID: String?,
+        processID: pid_t?,
+        dictionary: [String],
+        recent: [String],
+        accessibilityText: Task<DictateAccessibilityText.Snapshot?, Never>? = nil
+    ) {
         self.app = app
         self.bundleID = bundleID
         self.processID = processID
         self.dictionary = dictionary
         self.recent = recent
+        self.accessibilityText = accessibilityText
         focus = Task.detached(priority: .userInitiated) {
             guard let processID else { return Focus() }
             let started = CACurrentMediaTime()
@@ -164,13 +174,14 @@ final class DictateDictationLog {
         Task.detached(priority: .utility) {
             let focus = await context.focus.value
             let snapshot = await screen?.value
+            let accessibility = await context.accessibilityText?.value
             // A cleanup whose text was not the one pasted (a discarded
             // release speculation) says nothing about this paste.
             let cleanup = context.cleanup.flatMap {
                 $0.cleaned.trimmingCharacters(in: .whitespacesAndNewlines) == text ? $0 : nil
             }
             var record: [String: Any] = [
-                "schemaVersion": 2,
+                "schemaVersion": 3,
                 "id": context.id.uuidString,
                 "event": "dictation",
                 "date": ISO8601DateFormatter().string(from: context.startedAt),
@@ -193,6 +204,13 @@ final class DictateDictationLog {
                 record["screenTruncated"] = snapshot.truncated
                 record["screenCaptureMilliseconds"] = snapshot.captureMilliseconds
                 record["screenOCRMilliseconds"] = snapshot.ocrMilliseconds
+            }
+            if let accessibility {
+                record["screenAccessibility"] = accessibility.text
+                record["screenAccessibilityLineCount"] = accessibility.lines.count
+                record["screenAccessibilityElements"] = accessibility.elements
+                record["screenAccessibilityTruncated"] = accessibility.truncated
+                record["screenAccessibilityMilliseconds"] = accessibility.milliseconds
             }
             if let cleanup {
                 record["raw"] = cleanup.raw
