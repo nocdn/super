@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 
 enum OpenCodeSearchTool {
+    static let pluginID = "super.quick-chat"
     static let searchID = "super_web_search"
     static let readPagesID = "super_web_read_pages"
     static let allowedIDs = Set([searchID, readPagesID])
@@ -18,28 +19,42 @@ enum OpenCodeSearchTool {
         }
     }
 
+    struct Installation {
+        let pluginDirectory: URL
+        let configurationURL: URL
+    }
+
+    /// Writes Super's OpenCode 2 plugin (web search, page reading and the
+    /// clock) and the private search configuration it reads per request.
     static func install(
         in runtimeDirectory: URL,
         configuration: Configuration
-    ) throws -> URL {
-        let toolDirectory = runtimeDirectory
-            .appendingPathComponent("config/opencode/tool", isDirectory: true)
+    ) throws -> Installation {
+        let pluginDirectory = runtimeDirectory
+            .appendingPathComponent("plugins/super-quick-chat", isDirectory: true)
         try FileManager.default.createDirectory(
-            at: toolDirectory,
+            at: pluginDirectory,
             withIntermediateDirectories: true
         )
-
-        let toolURL = toolDirectory.appendingPathComponent("super_web.js")
-        try source.write(to: toolURL, atomically: true, encoding: .utf8)
+        try pluginSource.write(
+            to: pluginDirectory.appendingPathComponent("index.js"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try source.write(
+            to: pluginDirectory.appendingPathComponent("super_web.js"),
+            atomically: true,
+            encoding: .utf8
+        )
         try QuickChatDateTimeTool.openCodeSource.write(
-            to: toolDirectory.appendingPathComponent("\(QuickChatDateTimeTool.name).js"),
+            to: pluginDirectory.appendingPathComponent("\(QuickChatDateTimeTool.name).js"),
             atomically: true,
             encoding: .utf8
         )
 
         let configurationURL = runtimeDirectory.appendingPathComponent("web-search-config.json")
         try updateConfiguration(configuration, at: configurationURL)
-        return configurationURL
+        return Installation(pluginDirectory: pluginDirectory, configurationURL: configurationURL)
     }
 
     static func updateConfiguration(
@@ -62,6 +77,43 @@ enum OpenCodeSearchTool {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
     }
+
+    /// Plugin tools are not gated by tool name, so each execution asserts its
+    /// own permission action; Quick Chat's session rules deny everything
+    /// except the tools enabled for that request. Code Mode is denied, so
+    /// tools are listed directly.
+    private static let pluginSource = #"""
+    import dateTimeTool from "./get_date_time.js"
+    import { readPagesTool, searchTool } from "./super_web.js"
+
+    const tools = [searchTool, readPagesTool, dateTimeTool]
+
+    export default {
+      id: "super.quick-chat",
+      async setup(ctx) {
+        await ctx.tool.transform((editor) => {
+          for (const tool of tools) {
+            editor.add({
+              name: tool.name,
+              description: tool.description,
+              input: tool.input,
+              options: { codemode: false },
+              async execute(input, context) {
+                await ctx.permission.assert({
+                  sessionID: context.sessionID,
+                  agent: context.agent,
+                  source: { type: "tool", messageID: context.messageID, id: context.id },
+                  action: tool.name,
+                  resources: ["*"],
+                })
+                return tool.execute(input, context)
+              },
+            })
+          }
+        })
+      },
+    }
+    """#
 
     private static let source = #"""
     import { readFile } from "node:fs/promises"
@@ -119,7 +171,7 @@ enum OpenCodeSearchTool {
 
     async function post(config, endpoint, body, context) {
       const signals = [AbortSignal.timeout(45_000)]
-      if (context?.abort) signals.push(context.abort)
+      if (context?.signal) signals.push(context.signal)
       const headers = { "Content-Type": "application/json" }
       if (config.provider === "parallel") headers["x-api-key"] = config.apiKey
       else headers.Authorization = `Bearer ${config.apiKey}`
@@ -200,17 +252,23 @@ enum OpenCodeSearchTool {
       return [...byURL.values()]
     }
 
-    export const search = {
+    export const searchTool = {
+      name: "super_web_search",
       description: "Search the live public web with Super's configured search provider when current or externally verifiable information would improve the answer.",
-      args: {
-        query: {
-          type: "string",
-          maxLength: 500,
-          description: "A concise, self-contained web search query.",
+      input: {
+        type: "object",
+        properties: {
+          query: {
+            type: "string",
+            maxLength: 500,
+            description: "A concise, self-contained web search query.",
+          },
         },
+        required: ["query"],
+        additionalProperties: false,
       },
       async execute(args, context) {
-        const query = String(args.query ?? "").trim()
+        const query = String(args?.query ?? "").trim()
         if (!query) throw new Error("A non-empty search query is required.")
         if (query.length > 500) throw new Error("Search queries must be 500 characters or fewer.")
         const config = await configuration()
@@ -255,35 +313,40 @@ enum OpenCodeSearchTool {
             }).join("\n\n")
           : "No results found."
         return {
-          title: `Search: ${query}`,
-          output: clip(output, 12000),
+          content: clip(output, 12000),
           metadata: { sources },
         }
       },
     }
 
-    export const read_pages = {
+    export const readPagesTool = {
+      name: "super_web_read_pages",
       description: "Read focused content from up to four public HTTP(S) URLs with Super's configured search provider after search excerpts are insufficient.",
-      args: {
-        urls: {
-          type: "array",
-          items: { type: "string", maxLength: 4096 },
-          minItems: 1,
-          maxItems: 4,
-          description: "One to four public HTTP(S) URLs to read.",
+      input: {
+        type: "object",
+        properties: {
+          urls: {
+            type: "array",
+            items: { type: "string", maxLength: 4096 },
+            minItems: 1,
+            maxItems: 4,
+            description: "One to four public HTTP(S) URLs to read.",
+          },
+          objective: {
+            type: "string",
+            maxLength: 500,
+            description: "What information to extract from these pages.",
+          },
         },
-        objective: {
-          type: "string",
-          maxLength: 500,
-          description: "What information to extract from these pages.",
-        },
+        required: ["urls"],
+        additionalProperties: false,
       },
       async execute(args, context) {
-        const urls = [...new Set((Array.isArray(args.urls) ? args.urls : [])
+        const urls = [...new Set((Array.isArray(args?.urls) ? args.urls : [])
           .map((value) => validURL(String(value)))
           .filter(Boolean))].slice(0, 4)
         if (!urls.length) throw new Error("At least one valid public HTTP(S) URL is required.")
-        const objective = String(args.objective ?? "").trim()
+        const objective = String(args?.objective ?? "").trim()
         if (objective.length > 500) throw new Error("Page-reading objectives must be 500 characters or fewer.")
         const config = await configuration()
         consumeBudget(context, urls.length)
@@ -359,8 +422,7 @@ enum OpenCodeSearchTool {
           if (detail) output.push(`Error: ${detail}`)
         }
         return {
-          title: `Read ${sources.length} web page${sources.length === 1 ? "" : "s"}`,
-          output: clip(`Objective: ${objective}\n\n${output.join("\n\n")}`, 16000),
+          content: clip(`Objective: ${objective}\n\n${output.join("\n\n")}`, 16000),
           metadata: { sources: mergedSources(sources) },
         }
       },

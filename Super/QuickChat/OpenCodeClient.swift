@@ -168,21 +168,31 @@ final class OpenCodeServerManager {
             ) else {
                 throw ServerError(message: "Super could not secure OpenCode's temporary runtime.")
             }
-            let searchConfigurationURL = try OpenCodeSearchTool.install(
+            let installation = try OpenCodeSearchTool.install(
                 in: runtimeDirectory,
                 configuration: activeSearchConfiguration ?? searchConfiguration
             )
-            self.searchConfigurationURL = searchConfigurationURL
+            self.searchConfigurationURL = installation.configurationURL
 
             let port = Int.random(in: 49_152...65_535)
-            let username = "super"
             let password = UUID().uuidString + UUID().uuidString
             let validationNonce = UUID().uuidString + UUID().uuidString
-            let credentials = Data("\(username):\(password)".utf8).base64EncodedString()
+            // OpenCode 2 always uses the "opencode" username for HTTP Basic auth.
+            let credentials = Data("opencode:\(password)".utf8).base64EncodedString()
             let connection = Connection(
                 baseURL: URL(string: "http://127.0.0.1:\(port)/")!,
                 authorizationHeader: "Basic \(credentials)"
             )
+
+            let logURL = runtimeDirectory.appendingPathComponent("server.log")
+            guard FileManager.default.createFile(
+                atPath: logURL.path,
+                contents: nil,
+                attributes: [.posixPermissions: 0o600]
+            ), let logHandle = try? FileHandle(forWritingTo: logURL) else {
+                throw ServerError(message: "Super could not prepare OpenCode's startup log.")
+            }
+            defer { try? logHandle.close() }
 
             let lifetimePipe = Pipe()
             let process = Process()
@@ -192,8 +202,6 @@ final class OpenCodeServerManager {
                 Self.watchdogScript,
                 "super-opencode-watchdog",
                 executableURL.path,
-                // Configured plugins are disabled; built-in auth plugins remain for existing OAuth sessions.
-                "--pure",
                 "serve",
                 "--hostname", "127.0.0.1",
                 "--port", String(port),
@@ -201,13 +209,13 @@ final class OpenCodeServerManager {
             process.currentDirectoryURL = workingDirectory
             process.standardInput = lifetimePipe
             process.standardOutput = FileHandle.nullDevice
-            process.standardError = FileHandle.nullDevice
+            process.standardError = logHandle
             process.environment = try serverEnvironment(
                 runtimeDirectory: runtimeDirectory,
-                username: username,
                 password: password,
                 validationNonce: validationNonce,
-                searchConfigurationURL: searchConfigurationURL,
+                pluginDirectory: installation.pluginDirectory,
+                searchConfigurationURL: installation.configurationURL,
                 disabledMCPNames: disabledMCPNames
             )
             serverLifetimePipe = lifetimePipe
@@ -219,43 +227,37 @@ final class OpenCodeServerManager {
                 startupStage = "health"
                 if try await waitUntilReady(process: process, connection: connection) {
                     startupStage = "configuration"
-                    let configuration = try await runtimeConfiguration(connection)
-                    guard configuration.instructions?.isEmpty != false else {
-                        throw ConfigurationError(
-                            message: "OpenCode supplied external instructions that cannot be isolated for Quick Chat."
-                        )
-                    }
-                    guard configuration.defaultAgent == openCodeQuickChatAgentName,
-                          let agent = configuration.agents?[openCodeQuickChatAgentName],
-                          agent.prompt == openCodeQuickChatIsolationPrompt,
-                          agent.description == validationNonce,
-                          agent.mode == "primary",
-                          agent.steps == nil,
-                          agent.hasOnlyExpectedKeys,
-                          agent.permission?.isDenyAll == true else {
-                        throw ConfigurationError(
-                            message: "OpenCode overrode Super's isolated Quick Chat agent configuration."
-                        )
-                    }
-
-                    let enabledMCPNames = Set(
-                        (configuration.mcp ?? [:]).compactMap { name, configuration in
-                            configuration.enabled == false ? nil : name
-                        }
-                    )
+                    let layers = try await configurationLayers(connection)
+                    let enabledMCPNames = layers.enabledMCPServerNames.subtracting(disabledMCPNames)
                     if !enabledMCPNames.isEmpty {
-                        disabledMCPNames.formUnion((configuration.mcp ?? [:]).keys)
+                        disabledMCPNames.formUnion(enabledMCPNames)
                         lastError = ServerError(
                             message: "Restarting OpenCode with external MCP servers disabled."
+                        )
+                        HotkeyLogger.log(
+                            "OpenCode restarting with external MCP servers disabled count=\(enabledMCPNames.count)"
                         )
                         stopProcess(ifCurrent: process)
                         continue
                     }
-                    startupStage = "tools"
-                    let toolIDs = try await registeredToolIDs(connection)
-                    guard OpenCodeSearchTool.allowedIDs.union([QuickChatDateTimeTool.name]).isSubset(of: toolIDs) else {
+                    guard !layers.hasExternalInstructions else {
                         throw ConfigurationError(
-                            message: "OpenCode could not load Super's isolated Quick Chat tools."
+                            message: "OpenCode supplied external instructions that cannot be isolated for Quick Chat."
+                        )
+                    }
+
+                    startupStage = "tools"
+                    try await waitForIsolatedPlugin(connection)
+
+                    startupStage = "agent"
+                    let agent = try await quickChatAgent(connection)
+                    guard agent.system == openCodeQuickChatIsolationPrompt,
+                          agent.description == validationNonce,
+                          agent.mode == "primary",
+                          agent.steps == nil,
+                          Self.permissionsEndWithIsolation(agent.permissions ?? []) else {
+                        throw ConfigurationError(
+                            message: "OpenCode overrode Super's isolated Quick Chat agent configuration."
                         )
                     }
 
@@ -269,13 +271,21 @@ final class OpenCodeServerManager {
                     )
                     return connection
                 }
+                let detail = Self.lastLogLine(at: logURL)
                 lastError = ServerError(
                     message: "The local OpenCode server exited before it became ready."
+                        + (detail.map { " \($0)" } ?? "")
+                )
+                HotkeyLogger.log(
+                    "OpenCode startup failed attempt=\(attempt) stage=\(startupStage) ms=\(HotkeyLogger.ms(since: attemptStartedAt)) error=\(lastError?.localizedDescription ?? "")"
                 )
             } catch is CancellationError {
                 stopProcess(ifCurrent: process)
                 throw CancellationError()
             } catch let error as ConfigurationError {
+                HotkeyLogger.log(
+                    "OpenCode isolation check failed stage=\(startupStage) error=\(error.localizedDescription)"
+                )
                 stopProcess(ifCurrent: process)
                 throw error
             } catch {
@@ -295,84 +305,131 @@ final class OpenCodeServerManager {
 
     private func serverEnvironment(
         runtimeDirectory: URL,
-        username: String,
         password: String,
         validationNonce: String,
+        pluginDirectory: URL,
         searchConfigurationURL: URL,
         disabledMCPNames: Set<String>
     ) throws -> [String: String] {
         let userHome = FileManager.default.homeDirectoryForCurrentUser.path
-        var environment = ProcessInfo.processInfo.environment
-        environment.removeValue(forKey: "OPENCODE_CONFIG")
-        environment.removeValue(forKey: "OPENCODE_CONFIG_DIR")
-        environment.removeValue(forKey: "OPENCODE_TEST_HOME")
+        // Inherited OpenCode settings (including a parent session's) never
+        // reach the isolated server; only the values below are passed.
+        var environment = ProcessInfo.processInfo.environment.filter {
+            !$0.key.hasPrefix("OPENCODE")
+        }
+        let dataHome = environment["XDG_DATA_HOME"]
+            ?? URL(fileURLWithPath: userHome).appendingPathComponent(".local/share").path
         environment["HOME"] = runtimeDirectory.appendingPathComponent("home").path
         environment["XDG_CONFIG_HOME"] = runtimeDirectory.appendingPathComponent("config").path
-        // Keep OpenCode-owned authentication while isolating configuration, cache, state, and sessions.
-        environment["XDG_DATA_HOME"] = environment["XDG_DATA_HOME"]
-            ?? URL(fileURLWithPath: userHome)
-                .appendingPathComponent(".local/share").path
+        environment["XDG_DATA_HOME"] = dataHome
         environment["XDG_CACHE_HOME"] = runtimeDirectory.appendingPathComponent("cache").path
         environment["XDG_STATE_HOME"] = runtimeDirectory.appendingPathComponent("state").path
-        environment["OPENCODE_SERVER_USERNAME"] = username
-        environment["OPENCODE_SERVER_PASSWORD"] = password
+        environment["OPENCODE_PASSWORD"] = password
+        // OpenCode 2 keeps provider credentials and well-known provider
+        // configuration in its database. A standalone server defaults to an
+        // in-memory database, so point it at the shared one explicitly.
+        // Configuration, cache and state stay isolated, and Quick Chat
+        // removes its temporary sessions after each response.
+        environment["OPENCODE_DB"] = URL(fileURLWithPath: dataHome)
+            .appendingPathComponent("opencode/opencode.db").path
         environment["SUPER_WEB_SEARCH_CONFIG_PATH"] = searchConfigurationURL.path
         environment["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
         environment["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
         environment["OPENCODE_DISABLE_EXTERNAL_SKILLS"] = "1"
-        environment["OPENCODE_DISABLE_LSP_DOWNLOAD"] = "1"
-        environment["OPENCODE_DISABLE_EMBEDDED_WEB_UI"] = "1"
         environment["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
-        environment["OPENCODE_DISABLE_SHARE"] = "1"
-        environment["OPENCODE_DB"] = ":memory:"
 
-        let mcp = Dictionary(uniqueKeysWithValues: disabledMCPNames.map {
-            ($0, ["enabled": false])
+        let servers = Dictionary(uniqueKeysWithValues: disabledMCPNames.map {
+            ($0, ["disabled": true])
         })
         let configuration: [String: Any] = [
-            "agent": [
+            "agents": [
                 openCodeQuickChatAgentName: [
                     "description": validationNonce,
                     "mode": "primary",
-                    "prompt": openCodeQuickChatIsolationPrompt,
-                    "permission": ["*": "deny"],
+                    "system": openCodeQuickChatIsolationPrompt,
+                    "permissions": OpenCodeClient.isolationPermissions(
+                        allowing: OpenCodeSearchTool.allowedIDs.union([QuickChatDateTimeTool.name])
+                    ),
                 ],
             ],
-            "autoupdate": false,
             "default_agent": openCodeQuickChatAgentName,
             "instructions": [],
-            "mcp": mcp,
-            "plugin": [],
+            "mcp": ["servers": servers],
+            "plugins": [["package": pluginDirectory.path]],
             "share": "disabled",
-            "snapshot": false,
+            "snapshots": false,
+            "update": "disable",
         ]
         let data = try JSONSerialization.data(withJSONObject: configuration)
         environment["OPENCODE_CONFIG_CONTENT"] = String(decoding: data, as: UTF8.self)
         return environment
     }
 
-    private func runtimeConfiguration(
-        _ connection: Connection
-    ) async throws -> RuntimeConfiguration {
-        var request = connection.request(path: "/config")
+    private func configurationLayers(_ connection: Connection) async throws -> ConfigurationLayers {
+        let data = try await validatedData(connection, path: "/api/config")
+        let layers = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] ?? []
+        return ConfigurationLayers(documents: layers.compactMap { $0["info"] as? [String: Any] })
+    }
+
+    /// Super's tools load from a plugin that activates shortly after the
+    /// server is listening; external plugins would run unisolated code.
+    private func waitForIsolatedPlugin(_ connection: Connection) async throws {
+        for _ in 0..<60 {
+            try Task.checkCancellation()
+            let data = try await validatedData(connection, path: "/api/plugin")
+            let envelope = try JSONDecoder().decode(Envelope<[PluginInfo]>.self, from: data)
+            let external = envelope.data.filter { $0.source.type != "builtin" }
+            guard external.allSatisfy({ $0.id == OpenCodeSearchTool.pluginID }) else {
+                throw ConfigurationError(
+                    message: "OpenCode loaded external plugins that cannot be isolated for Quick Chat."
+                )
+            }
+            switch external.first?.state.status {
+            case "active":
+                return
+            case "failed", "error":
+                throw ConfigurationError(
+                    message: "OpenCode could not load Super's isolated Quick Chat tools."
+                )
+            default:
+                try await Task.sleep(for: .milliseconds(100))
+            }
+        }
+        throw ConfigurationError(message: "OpenCode could not load Super's isolated Quick Chat tools.")
+    }
+
+    private func quickChatAgent(_ connection: Connection) async throws -> AgentInfo {
+        let data = try await validatedData(
+            connection,
+            path: "/api/agent/\(openCodeQuickChatAgentName)"
+        )
+        return try JSONDecoder().decode(Envelope<AgentInfo>.self, from: data).data
+    }
+
+    /// Agent rules are appended after OpenCode's defaults and any
+    /// well-known configuration, and the last matching rule wins. Require
+    /// Super's deny-all rule to come after every rule except Super's own
+    /// tool grants and further denies, so nothing earlier can grant access.
+    static func permissionsEndWithIsolation(_ rules: [OpenCodeClient.PermissionRule]) -> Bool {
+        guard let denyAll = rules.lastIndex(of: OpenCodeClient.PermissionRule.denyAll) else {
+            return false
+        }
+        let grantable = OpenCodeSearchTool.allowedIDs.union([QuickChatDateTimeTool.name])
+        return rules[rules.index(after: denyAll)...].allSatisfy { rule in
+            rule.effect == "deny"
+                || (rule.effect == "allow" && rule.resource == "*" && grantable.contains(rule.action))
+        }
+    }
+
+    private func validatedData(_ connection: Connection, path: String) async throws -> Data {
+        var request = connection.request(path: path)
         request.timeoutInterval = 30
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse,
               (200...299).contains(http.statusCode) else {
             throw ServerError(message: "OpenCode could not validate its isolated configuration.")
         }
-        return try JSONDecoder().decode(RuntimeConfiguration.self, from: data)
-    }
-
-    private func registeredToolIDs(_ connection: Connection) async throws -> Set<String> {
-        var request = connection.request(path: "/experimental/tool/ids")
-        request.timeoutInterval = 30
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse,
-              (200...299).contains(http.statusCode) else {
-            throw ServerError(message: "OpenCode could not validate its isolated tools.")
-        }
-        return Set(try JSONDecoder().decode([String].self, from: data))
+        return data
     }
 
     private func waitUntilReady(
@@ -382,7 +439,7 @@ final class OpenCodeServerManager {
         for _ in 0..<60 {
             try Task.checkCancellation()
             guard process.isRunning else { return false }
-            if await isHealthy(connection) {
+            if try await isHealthy(connection) {
                 return true
             }
             try await Task.sleep(for: .milliseconds(100))
@@ -390,16 +447,32 @@ final class OpenCodeServerManager {
         return false
     }
 
-    private func isHealthy(_ connection: Connection) async -> Bool {
-        var request = connection.request(path: "/global/health")
+    private func isHealthy(_ connection: Connection) async throws -> Bool {
+        var request = connection.request(path: "/api/info")
         request.timeoutInterval = 1
+        let response: URLResponse
         do {
-            let (_, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse else { return false }
-            return (200...299).contains(http.statusCode)
+            (_, response) = try await URLSession.shared.data(for: request)
         } catch {
             return false
         }
+        guard let http = response as? HTTPURLResponse else { return false }
+        if http.statusCode == 404 {
+            throw ConfigurationError(
+                message: "Quick Chat needs OpenCode 2. Update OpenCode, then refresh the models."
+            )
+        }
+        return (200...299).contains(http.statusCode)
+    }
+
+    /// The final line OpenCode wrote before exiting, such as an unknown flag.
+    private static func lastLogLine(at url: URL) -> String? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        let line = String(decoding: data.suffix(2_048), as: UTF8.self)
+            .split(whereSeparator: \.isNewline)
+            .last
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        return line.flatMap { $0.isEmpty ? nil : String($0.prefix(300)) }
     }
 
     private func locateExecutable() throws -> URL {
@@ -514,99 +587,56 @@ final class OpenCodeServerManager {
         var errorDescription: String? { message }
     }
 
-    private struct RuntimeConfiguration: Decodable {
-        let instructions: [String]?
-        let mcp: [String: MCPConfiguration]?
-        let defaultAgent: String?
-        let agents: [String: AgentConfiguration]?
+    /// Merged configuration documents reported by `GET /api/config`,
+    /// including well-known (organization) configuration.
+    private struct ConfigurationLayers {
+        let documents: [[String: Any]]
 
-        private enum CodingKeys: String, CodingKey {
-            case instructions, mcp, agents = "agent"
-            case defaultAgent = "default_agent"
+        var hasExternalInstructions: Bool {
+            documents.contains { ($0["instructions"] as? [Any])?.isEmpty == false }
+        }
+
+        /// V2 nests servers under `mcp.servers` with `disabled`; supported
+        /// V1 documents put them directly under `mcp` with `enabled`.
+        var enabledMCPServerNames: Set<String> {
+            var names = Set<String>()
+            for document in documents {
+                guard let mcp = document["mcp"] as? [String: Any] else { continue }
+                for (name, value) in mcp {
+                    if name == "servers", let servers = value as? [String: Any] {
+                        for (server, configuration) in servers
+                        where (configuration as? [String: Any])?["disabled"] as? Bool != true {
+                            names.insert(server)
+                        }
+                    } else if name != "timeout",
+                              let configuration = value as? [String: Any],
+                              configuration["enabled"] as? Bool != false {
+                        names.insert(name)
+                    }
+                }
+            }
+            return names
         }
     }
 
-    private struct MCPConfiguration: Decodable {
-        let enabled: Bool?
+    private struct Envelope<Value: Decodable>: Decodable {
+        let data: Value
     }
 
-    private struct AgentConfiguration: Decodable {
+    private struct PluginInfo: Decodable {
+        struct Source: Decodable { let type: String }
+        struct State: Decodable { let status: String }
+        let id: String
+        let source: Source
+        let state: State
+    }
+
+    private struct AgentInfo: Decodable {
+        let system: String?
         let description: String?
-        let prompt: String?
         let mode: String?
         let steps: Int?
-        let permission: PermissionConfiguration?
-        let hasOnlyExpectedKeys: Bool
-
-        private struct Key: CodingKey {
-            let stringValue: String
-            let intValue: Int? = nil
-
-            init?(stringValue: String) {
-                self.stringValue = stringValue
-            }
-
-            init?(intValue: Int) {
-                return nil
-            }
-        }
-
-        init(from decoder: Decoder) throws {
-            let container = try decoder.container(keyedBy: Key.self)
-            description = try container.decodeIfPresent(
-                String.self,
-                forKey: Key(stringValue: "description")!
-            )
-            prompt = try container.decodeIfPresent(
-                String.self,
-                forKey: Key(stringValue: "prompt")!
-            )
-            mode = try container.decodeIfPresent(
-                String.self,
-                forKey: Key(stringValue: "mode")!
-            )
-            steps = try container.decodeIfPresent(
-                Int.self,
-                forKey: Key(stringValue: "steps")!
-            )
-            permission = try container.decodeIfPresent(
-                PermissionConfiguration.self,
-                forKey: Key(stringValue: "permission")!
-            )
-            let optionsKey = Key(stringValue: "options")!
-            let options = try container.nestedContainer(keyedBy: Key.self, forKey: optionsKey)
-            let expectedKeys = Set([
-                "description", "prompt", "mode", "permission", "options",
-            ])
-            hasOnlyExpectedKeys = options.allKeys.isEmpty
-                && Set(container.allKeys.map(\.stringValue)) == expectedKeys
-        }
-    }
-
-    private struct PermissionConfiguration: Decodable {
-        let isDenyAll: Bool
-
-        private struct Key: CodingKey {
-            let stringValue: String
-            let intValue: Int? = nil
-
-            init?(stringValue: String) {
-                self.stringValue = stringValue
-            }
-
-            init?(intValue: Int) {
-                return nil
-            }
-        }
-
-        init(from decoder: Decoder) throws {
-            let container = try decoder.container(keyedBy: Key.self)
-            let wildcard = try container.decodeIfPresent(
-                String.self,
-                forKey: Key(stringValue: "*")!
-            )
-            isDenyAll = container.allKeys.count == 1 && wildcard == "deny"
-        }
+        let permissions: [OpenCodeClient.PermissionRule]?
     }
 
     private static let watchdogScript = """
@@ -641,59 +671,80 @@ enum OpenCodeClient {
         let connectedProviderCount: Int
     }
 
+    /// One ordered OpenCode 2 permission rule; the last matching rule wins.
+    nonisolated struct PermissionRule: Codable, Equatable, Sendable {
+        let action: String
+        let resource: String
+        let effect: String
+
+        static let denyAll = PermissionRule(action: "*", resource: "*", effect: "deny")
+
+        static func allow(_ action: String) -> PermissionRule {
+            PermissionRule(action: action, resource: "*", effect: "allow")
+        }
+
+        var dictionary: [String: String] {
+            ["action": action, "resource": resource, "effect": effect]
+        }
+    }
+
+    static func isolationPermissions(allowing tools: Set<String>) -> [[String: String]] {
+        ([PermissionRule.denyAll] + tools.sorted().map(PermissionRule.allow)).map(\.dictionary)
+    }
+
     static func availableModels(restartServer: Bool = false) async throws -> ModelCatalog {
         let connection = if restartServer {
             try await OpenCodeServerManager.shared.restart()
         } else {
             try await OpenCodeServerManager.shared.connect()
         }
-        let providerData = try await requestData(
-            connection: connection,
-            path: "/provider"
+        let decoder = JSONDecoder()
+        let models = try decoder.decode(
+            Envelope<[Model]>.self,
+            from: try await requestData(connection: connection, path: "/api/model")
+        ).data
+        let providers = (try? await requestData(connection: connection, path: "/api/provider"))
+            .flatMap { try? decoder.decode(Envelope<[Provider]>.self, from: $0).data } ?? []
+        let providerNames = Dictionary(
+            providers.map { ($0.id, $0.name) },
+            uniquingKeysWith: { first, _ in first }
         )
-        let response = try JSONDecoder().decode(ProviderListResponse.self, from: providerData)
-        var configuredModel: String?
-        if let configData = try? await requestData(connection: connection, path: "/config") {
-            configuredModel = try? JSONDecoder().decode(ConfigResponse.self, from: configData).model
-        }
+        let defaultModel = (try? await requestData(connection: connection, path: "/api/model/default"))
+            .flatMap { try? decoder.decode(Envelope<Model>.self, from: $0).data }
 
-        let connected = Set(response.connected)
-        var models: [QuickChatModel] = []
+        var catalog: [QuickChatModel] = []
         var providerIDsWithModels = Set<String>()
-        for provider in response.all where connected.contains(provider.id) {
-            for model in provider.models.values {
-                guard model.capabilities.input.text,
-                      model.capabilities.output.text,
-                      model.status != "deprecated" else {
-                    continue
-                }
-                let providerID = model.providerID ?? provider.id
-                let fullID = "\(providerID)/\(model.id)"
-                let availableVariants = Set(model.variants?.names ?? [])
-                let variants = QuickChatReasoningEffort.allCases.filter {
-                    $0 != .automatic &&
-                    availableVariants.contains($0.rawValue)
-                }
-                models.append(QuickChatModel(
-                    id: fullID,
-                    displayName: "\(model.name) (\(provider.name))",
-                    pickerDisplayName: model.name,
-                    reasoningEfforts: [.automatic] + variants,
-                    supportsAttachments: model.capabilities.input.image,
-                    supportsTools: model.capabilities.toolcall ?? false
-                ))
-                providerIDsWithModels.insert(provider.id)
+        for model in models {
+            guard model.enabled != false,
+                  model.status != "deprecated",
+                  model.capabilities.input.contains("text"),
+                  model.capabilities.output.contains("text") else {
+                continue
             }
+            let availableVariants = Set((model.variants ?? []).map(\.id))
+            let variants = QuickChatReasoningEffort.allCases.filter {
+                $0 != .automatic && availableVariants.contains($0.rawValue)
+            }
+            let providerName = providerNames[model.providerID] ?? model.providerID
+            catalog.append(QuickChatModel(
+                id: "\(model.providerID)/\(model.id)",
+                displayName: "\(model.name) (\(providerName))",
+                pickerDisplayName: model.name,
+                reasoningEfforts: [.automatic] + variants,
+                supportsAttachments: model.capabilities.input.contains("image"),
+                supportsTools: model.capabilities.tools ?? false
+            ))
+            providerIDsWithModels.insert(model.providerID)
         }
-        models.sort {
+        catalog.sort {
             $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
         }
 
-        let defaultModelID = configuredModel.flatMap { candidate in
-            models.contains(where: { $0.id == candidate }) ? candidate : nil
-        } ?? models.first?.id
+        let defaultModelID = defaultModel.map { "\($0.providerID)/\($0.id)" }.flatMap { candidate in
+            catalog.contains(where: { $0.id == candidate }) ? candidate : nil
+        } ?? catalog.first?.id
         return ModelCatalog(
-            models: models,
+            models: catalog,
             defaultModelID: defaultModelID,
             connectedProviderCount: providerIDsWithModels.count
         )
@@ -737,19 +788,25 @@ enum OpenCodeClient {
             searchEnabled: configuration.searchTool != nil,
             dateTimeEnabled: configuration.isDateTimeToolEnabled
         )
-        emit(.openCodePrepared)
 
         do {
+            // OpenCode 2 has no per-prompt system field; a keyed session
+            // instruction carries Super's system prompt into this session.
+            _ = try await requestData(
+                connection: connection,
+                path: "/api/experimental/session/\(sessionID)/instructions/entries/\(quickChatInstructionKey)",
+                method: "PUT",
+                body: ["value": requestSystemPrompt(configuration: configuration)]
+            )
+            emit(.openCodePrepared)
             let answer = try await streamResponse(
                 connection: connection,
                 sessionID: sessionID,
-                providerID: providerID,
-                modelID: modelID,
-                variant: configuration.reasoningVariant,
-                messages: messages,
-                lastUserIndex: lastUserIndex,
-                images: images,
-                systemPrompt: requestSystemPrompt(configuration: configuration),
+                prompt: promptInput(
+                    messages: messages,
+                    lastUserIndex: lastUserIndex,
+                    images: images
+                ),
                 searchConfiguration: configuration.searchTool,
                 dateTimeEnabled: configuration.isDateTimeToolEnabled,
                 emit: emit
@@ -758,13 +815,15 @@ enum OpenCodeClient {
             return answer
         } catch {
             let cleanupTask = Task { @MainActor in
-                try? await abortSession(connection: connection, sessionID: sessionID)
+                try? await interruptSession(connection: connection, sessionID: sessionID)
                 try? await deleteSession(connection: connection, sessionID: sessionID)
             }
             await cleanupTask.value
             throw error
         }
     }
+
+    private static let quickChatInstructionKey = "super-quick-chat"
 
     private static func createSession(
         connection: OpenCodeServerManager.Connection,
@@ -783,33 +842,30 @@ enum OpenCodeClient {
         }
         let body: [String: Any] = [
             "title": "Super Quick Chat",
+            "agent": openCodeQuickChatAgentName,
             "model": model,
-            "permission": sessionPermissions(searchEnabled: searchEnabled, dateTimeEnabled: dateTimeEnabled),
+            // Session rules are evaluated after the agent's, so this grants
+            // only the tools enabled for this request.
+            "permissions": sessionPermissions(searchEnabled: searchEnabled, dateTimeEnabled: dateTimeEnabled),
         ]
         let data = try await requestData(
             connection: connection,
-            path: "/session",
+            path: "/api/session",
             method: "POST",
             body: body
         )
-        return try JSONDecoder().decode(SessionResponse.self, from: data).id
+        return try JSONDecoder().decode(Envelope<SessionInfo>.self, from: data).data.id
     }
 
     private static func streamResponse(
         connection: OpenCodeServerManager.Connection,
         sessionID: String,
-        providerID: String,
-        modelID: String,
-        variant: String?,
-        messages: [QuickChatClient.Message],
-        lastUserIndex: Int,
-        images: [String],
-        systemPrompt: String,
+        prompt: [String: Any],
         searchConfiguration: QuickChatSearchConfiguration?,
         dateTimeEnabled: Bool,
         emit: (QuickChatClient.StreamEvent) -> Void
     ) async throws -> String {
-        var eventRequest = connection.request(path: "/event")
+        var eventRequest = connection.request(path: "/api/event")
         eventRequest.timeoutInterval = 600
         eventRequest.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         let (bytes, response) = try await URLSession.shared.bytes(for: eventRequest)
@@ -820,58 +876,31 @@ enum OpenCodeClient {
             )
         }
 
-        let userMessageID = "msg_" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
-        var body: [String: Any] = [
-            "messageID": userMessageID,
-            "model": [
-                "providerID": providerID,
-                "modelID": modelID,
-            ],
-            "agent": openCodeQuickChatAgentName,
-            "system": systemPrompt,
-            "parts": promptParts(
-                messages: messages,
-                lastUserIndex: lastUserIndex,
-                images: images
-            ),
-        ]
-        if let variant {
-            body["variant"] = variant
-        }
         _ = try await requestData(
             connection: connection,
-            path: "/session/\(sessionID)/prompt_async",
+            path: "/api/session/\(sessionID)/prompt",
             method: "POST",
-            body: body
+            body: prompt
         )
 
         var answer = ""
-        var partKinds: [String: String] = [:]
-        var pendingPartDeltas: [String: [String]] = [:]
-        var snapshotValues: [String: String] = [:]
-        var partsWithDeltas = Set<String>()
-        var startedToolPartIDs = Set<String>()
-        var finishedToolPartIDs = Set<String>()
+        var streamedParts = Set<String>()
+        var toolNames: [String: String] = [:]
+        var startedToolIDs = Set<String>()
+        var finishedToolIDs = Set<String>()
+        var outputTokenCount: Int?
+        var firstTextAt: Date?
+        var lastTextAt: Date?
         var didFinish = false
 
-        func emitDelta(_ delta: String, kind: String) {
-            guard !delta.isEmpty else { return }
-            if kind == "reasoning" {
-                emit(.reasoningDelta(delta))
-            } else if kind == "text" {
-                answer += delta
-                emit(.text(delta))
-            }
+        func noteText() {
+            let now = Date()
+            if firstTextAt == nil { firstTextAt = now }
+            lastTextAt = now
         }
 
-        func flushPendingDeltas(for partID: String) {
-            guard let kind = partKinds[partID],
-                  let deltas = pendingPartDeltas.removeValue(forKey: partID) else {
-                return
-            }
-            for delta in deltas {
-                emitDelta(delta, kind: kind)
-            }
+        func partKey(_ data: [String: Any]) -> String {
+            "\(data["assistantMessageID"] as? String ?? ""):\(jsonInteger(data["ordinal"]) ?? 0)"
         }
 
         func webSources(from values: Any?) -> [QuickChatWebSource] {
@@ -895,19 +924,14 @@ enum OpenCodeClient {
             }
         }
 
-        func activity(for part: [String: Any], state: [String: Any]) -> QuickChatClient.AgentActivity? {
-            guard let partID = part["id"] as? String,
-                  let tool = part["tool"] as? String else {
-                return nil
-            }
-            let input = state["input"] as? [String: Any] ?? [:]
+        func activity(id: String, tool: String, input: [String: Any]) -> QuickChatClient.AgentActivity? {
             switch tool {
             case OpenCodeSearchTool.searchID:
                 let query = (input["query"] as? String)?
                     .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let displayQuery = String(query.prefix(180))
                 return QuickChatClient.AgentActivity(
-                    id: partID,
+                    id: id,
                     kind: .search,
                     title: query.isEmpty ? "Searching the web" : "Searching: \(displayQuery)",
                     details: query.isEmpty ? [] : [String(query.prefix(500))],
@@ -921,7 +945,7 @@ enum OpenCodeClient {
                     .prefix(4)
                     .map { String($0.prefix(4_096)) }
                 return QuickChatClient.AgentActivity(
-                    id: partID,
+                    id: id,
                     kind: .readPages,
                     title: objective.isEmpty ? "Reading web pages" : "Reading pages: \(displayObjective)",
                     details: urls,
@@ -932,53 +956,57 @@ enum OpenCodeClient {
             }
         }
 
-        func consumeToolPart(_ part: [String: Any]) throws {
-            guard let partID = part["id"] as? String,
-                  let tool = part["tool"] as? String,
-                  let state = part["state"] as? [String: Any],
-                  let status = state["status"] as? String else {
-                throw QuickChatClient.StreamError(
-                    message: "OpenCode returned a malformed tool event."
-                )
-            }
-            let isAllowed = tool == QuickChatDateTimeTool.name
+        func isGranted(_ tool: String) -> Bool {
+            tool == QuickChatDateTimeTool.name
                 ? dateTimeEnabled
                 : searchConfiguration != nil && OpenCodeSearchTool.allowedIDs.contains(tool)
-            guard isAllowed else {
+        }
+
+        func startActivityIfNeeded(id: String, input: [String: Any]) {
+            guard let tool = toolNames[id],
+                  startedToolIDs.insert(id).inserted,
+                  let activity = activity(id: id, tool: tool, input: input) else {
+                return
+            }
+            emit(.activityStarted(activity))
+        }
+
+        func consumeToolEvent(_ type: String, data: [String: Any]) throws {
+            guard let id = data["id"] as? String else {
+                throw QuickChatClient.StreamError(message: "OpenCode returned a malformed tool event.")
+            }
+            if let name = data["name"] as? String {
+                guard isGranted(name) else {
+                    throw QuickChatClient.StreamError(
+                        message: "OpenCode attempted to invoke a tool that Quick Chat does not grant."
+                    )
+                }
+                toolNames[id] = name
+            }
+            guard toolNames[id] != nil else {
                 throw QuickChatClient.StreamError(
                     message: "OpenCode attempted to invoke a tool that Quick Chat does not grant."
                 )
             }
-            guard !finishedToolPartIDs.contains(partID) else { return }
-
-            func startActivityIfNeeded() {
-                guard startedToolPartIDs.insert(partID).inserted,
-                      let activity = activity(for: part, state: state) else {
-                    return
-                }
-                emit(.activityStarted(activity))
-            }
-
-            switch status {
-            case "pending":
+            guard !finishedToolIDs.contains(id) else { return }
+            switch type {
+            case "session.tool.input.started", "session.tool.input.delta", "session.tool.input.ended":
                 break
-            case "running":
-                startActivityIfNeeded()
-            case "completed":
-                startActivityIfNeeded()
-                if let metadata = state["metadata"] as? [String: Any] {
+            case "session.tool.called":
+                startActivityIfNeeded(id: id, input: data["input"] as? [String: Any] ?? [:])
+            case "session.tool.success":
+                startActivityIfNeeded(id: id, input: [:])
+                if let metadata = data["metadata"] as? [String: Any] {
                     emit(.sourcesDiscovered(webSources(from: metadata["sources"])))
                 }
-                finishedToolPartIDs.insert(partID)
-                emit(.activityFinished(id: partID, status: .completed))
-            case "error":
-                startActivityIfNeeded()
-                finishedToolPartIDs.insert(partID)
-                emit(.activityFinished(id: partID, status: .failed))
+                finishedToolIDs.insert(id)
+                emit(.activityFinished(id: id, status: .completed))
+            case "session.tool.failed", "session.tool.error":
+                startActivityIfNeeded(id: id, input: [:])
+                finishedToolIDs.insert(id)
+                emit(.activityFinished(id: id, status: .failed))
             default:
-                throw QuickChatClient.StreamError(
-                    message: "OpenCode returned an unknown tool state."
-                )
+                break
             }
         }
 
@@ -986,82 +1014,61 @@ enum OpenCodeClient {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             guard line.hasPrefix("data:") else { return }
             let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-            guard let data = payload.data(using: .utf8),
-                  let event = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+            guard let json = payload.data(using: .utf8),
+                  let event = try JSONSerialization.jsonObject(with: json) as? [String: Any],
                   let type = event["type"] as? String,
-                  let properties = event["properties"] as? [String: Any] else {
+                  let data = event["data"] as? [String: Any],
+                  data["sessionID"] as? String == sessionID else {
                 return
             }
-            let eventSessionID = properties["sessionID"] as? String
-                ?? (properties["part"] as? [String: Any])?["sessionID"] as? String
-            guard eventSessionID == sessionID else { return }
 
-            switch type {
-            case "message.updated":
-                guard let info = properties["info"] as? [String: Any],
-                      info["role"] as? String == "assistant",
-                      let error = info["error"] else {
-                    return
-                }
-                throw QuickChatClient.StreamError(
-                    message: errorMessage(from: error)
-                        ?? "OpenCode could not complete the response."
-                )
-            case "message.part.updated":
-                guard let part = properties["part"] as? [String: Any],
-                      let partID = part["id"] as? String,
-                      let kind = part["type"] as? String,
-                      part["messageID"] as? String != userMessageID else {
-                    return
-                }
-                if kind == "tool" {
-                    try consumeToolPart(part)
-                    return
-                }
-                partKinds[partID] = kind
-                flushPendingDeltas(for: partID)
-                guard (kind == "text" || kind == "reasoning"),
-                      let fullValue = part["text"] as? String else {
-                    return
-                }
-                guard !partsWithDeltas.contains(partID) else { return }
-
-                let previous = snapshotValues[partID] ?? ""
-                guard fullValue != previous else { return }
-                guard fullValue.unicodeScalars.starts(with: previous.unicodeScalars) else {
-                    throw QuickChatClient.StreamError(
-                        message: "OpenCode rewrote a streamed response after it was displayed."
-                    )
-                }
-                snapshotValues[partID] = fullValue
-                let suffix = fullValue.unicodeScalars.dropFirst(previous.unicodeScalars.count)
-                emitDelta(String(suffix), kind: kind)
-            case "message.part.delta":
-                guard let partID = properties["partID"] as? String,
-                      let field = properties["field"] as? String,
-                      field == "text",
-                      let delta = properties["delta"] as? String,
-                      properties["messageID"] as? String != userMessageID else {
-                    return
-                }
-                partsWithDeltas.insert(partID)
-                if let kind = partKinds[partID] {
-                    emitDelta(delta, kind: kind)
-                } else {
-                    pendingPartDeltas[partID, default: []].append(delta)
-                }
-            case "session.idle":
-                didFinish = true
-            case "session.error":
-                throw QuickChatClient.StreamError(
-                    message: errorMessage(from: properties["error"])
-                        ?? "OpenCode could not complete the response."
-                )
-            case "permission.updated", "permission.v2.asked", "permission.asked",
-                 "question.asked", "session.next.shell.started":
+            if type.hasPrefix("session.tool.") {
+                try consumeToolEvent(type, data: data)
+                return
+            }
+            // Quick Chat grants no permission prompts, forms, or shells.
+            if type.hasPrefix("session.permission.") || type.hasPrefix("session.form.")
+                || type.hasPrefix("session.shell.") {
                 throw QuickChatClient.StreamError(
                     message: "OpenCode requested a permission that Quick Chat does not grant."
                 )
+            }
+
+            switch type {
+            case "session.text.delta":
+                guard let delta = data["delta"] as? String, !delta.isEmpty else { return }
+                streamedParts.insert(partKey(data))
+                noteText()
+                answer += delta
+                emit(.text(delta))
+            case "session.text.ended":
+                guard !streamedParts.contains(partKey(data)),
+                      let text = data["text"] as? String, !text.isEmpty else { return }
+                noteText()
+                answer += text
+                emit(.text(text))
+            case "session.reasoning.delta":
+                guard let delta = data["delta"] as? String, !delta.isEmpty else { return }
+                streamedParts.insert("reasoning:" + partKey(data))
+                emit(.reasoningDelta(delta))
+            case "session.reasoning.ended":
+                guard !streamedParts.contains("reasoning:" + partKey(data)),
+                      let text = data["text"] as? String, !text.isEmpty else { return }
+                emit(.reasoningDelta(text))
+            case "session.usage.updated":
+                // Totals are cumulative for the session, which is fresh per response.
+                if let tokens = data["tokens"] as? [String: Any] {
+                    outputTokenCount = jsonInteger(tokens["output"]) ?? outputTokenCount
+                }
+            case "session.execution.succeeded":
+                didFinish = true
+            case "session.execution.failed":
+                throw QuickChatClient.StreamError(
+                    message: errorMessage(from: data["error"])
+                        ?? "OpenCode could not complete the response."
+                )
+            case "session.execution.interrupted":
+                throw QuickChatClient.StreamError(message: "OpenCode stopped the response.")
             default:
                 break
             }
@@ -1078,36 +1085,32 @@ enum OpenCodeClient {
             )
         }
 
-        let finalResponse: FinalAssistantResponse?
-        do {
-            finalResponse = try await finalAssistantResponse(
-                connection: connection,
-                sessionID: sessionID
-            )
-        } catch {
-            finalResponse = nil
-            HotkeyLogger.log(
-                "OpenCode final response metadata unavailable: \(error.localizedDescription)"
-            )
-        }
         if answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            guard let finalText = finalResponse?.text, !finalText.isEmpty else {
+            let finalText = try? await finalAssistantText(connection: connection, sessionID: sessionID)
+            guard let finalText, !finalText.isEmpty else {
                 throw QuickChatClient.StreamError(message: "OpenCode returned an empty response.")
             }
             answer = finalText
             emit(.text(finalText))
         }
-        if let metrics = finalResponse?.metrics {
+        var duration: TimeInterval?
+        if let firstTextAt, let lastTextAt, lastTextAt > firstTextAt {
+            duration = lastTextAt.timeIntervalSince(firstTextAt)
+        }
+        if let metrics = QuickChatResponseMetrics(
+            outputTokenCount: outputTokenCount,
+            generationDuration: duration
+        ) {
             emit(.responseMetrics(metrics))
         }
         return answer
     }
 
-    private static func promptParts(
+    private static func promptInput(
         messages: [QuickChatClient.Message],
         lastUserIndex: Int,
         images: [String]
-    ) -> [[String: Any]] {
+    ) -> [String: Any] {
         let priorMessages = messages[..<lastUserIndex]
         let current = messages[lastUserIndex]
         let transcript = priorMessages.compactMap { message -> String? in
@@ -1134,20 +1137,16 @@ enum OpenCodeClient {
             """
         }
 
-        var parts: [[String: Any]] = [[
-            "type": "text",
-            "text": prompt,
-        ]]
-        for (index, dataURL) in images.enumerated() {
-            let mime = imageMIMEType(from: dataURL)
-            parts.append([
-                "type": "file",
-                "mime": mime,
-                "filename": "quick-chat-image-\(index + 1).\(fileExtension(for: mime))",
-                "url": dataURL,
-            ])
+        var input: [String: Any] = ["text": prompt]
+        if !images.isEmpty {
+            input["files"] = images.enumerated().map { index, dataURL in
+                [
+                    "uri": dataURL,
+                    "name": "quick-chat-image-\(index + 1).\(fileExtension(for: imageMIMEType(from: dataURL)))",
+                ]
+            }
         }
-        return parts
+        return input
     }
 
     private static func requestSystemPrompt(
@@ -1172,106 +1171,39 @@ enum OpenCodeClient {
     }
 
     static func sessionPermissions(searchEnabled: Bool, dateTimeEnabled: Bool = false) -> [[String: String]] {
-        var permissions = [[
-            "permission": "*",
-            "pattern": "*",
-            "action": "deny",
-        ]]
+        var tools = Set<String>()
         if searchEnabled {
-            permissions.append(contentsOf: OpenCodeSearchTool.allowedIDs.sorted().map { id in
-                [
-                    "permission": id,
-                    "pattern": "*",
-                    "action": "allow",
-                ]
-            })
+            tools.formUnion(OpenCodeSearchTool.allowedIDs)
         }
         if dateTimeEnabled {
-            permissions.append([
-                "permission": QuickChatDateTimeTool.name,
-                "pattern": "*",
-                "action": "allow",
-            ])
+            tools.insert(QuickChatDateTimeTool.name)
         }
-        return permissions
+        return isolationPermissions(allowing: tools)
     }
 
-    private struct FinalAssistantResponse {
-        let text: String
-        let metrics: QuickChatResponseMetrics?
-    }
-
-    private static func finalAssistantResponse(
+    /// Fallback for a response whose text never streamed.
+    private static func finalAssistantText(
         connection: OpenCodeServerManager.Connection,
         sessionID: String
-    ) async throws -> FinalAssistantResponse? {
+    ) async throws -> String? {
         let data = try await requestData(
             connection: connection,
-            path: "/session/\(sessionID)/message",
+            path: "/api/session/\(sessionID)/message",
             timeout: 10
         )
-        guard let messages = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let messages = object["data"] as? [[String: Any]] else {
             return nil
         }
-        for message in messages.reversed() {
-            guard let info = message["info"] as? [String: Any],
-                  info["role"] as? String == "assistant",
-                  let parts = message["parts"] as? [[String: Any]] else {
-                continue
-            }
-            let textParts = parts.filter { $0["type"] as? String == "text" }
-            let text = textParts.compactMap { part in
+        for message in messages where message["type"] as? String == "assistant" {
+            let text = (message["content"] as? [[String: Any]] ?? []).compactMap { part in
                 part["type"] as? String == "text" ? part["text"] as? String : nil
             }.joined()
-            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                continue
+            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return text
             }
-
-            let tokens = info["tokens"] as? [String: Any]
-            let outputTokenCount = jsonInteger(tokens?["output"])
-            let duration = textGenerationDuration(from: textParts)
-                ?? messageGenerationDuration(from: info)
-            return FinalAssistantResponse(
-                text: text,
-                metrics: QuickChatResponseMetrics(
-                    outputTokenCount: outputTokenCount,
-                    generationDuration: duration
-                )
-            )
         }
         return nil
-    }
-
-    private static func textGenerationDuration(
-        from parts: [[String: Any]]
-    ) -> TimeInterval? {
-        let intervals = parts.compactMap { part -> (Double, Double)? in
-            guard let time = part["time"] as? [String: Any],
-                  let start = jsonDouble(time["start"]),
-                  let end = jsonDouble(time["end"]),
-                  end > start else {
-                return nil
-            }
-            return (start, end)
-        }
-        guard let start = intervals.map(\.0).min(),
-              let end = intervals.map(\.1).max(),
-              end > start else {
-            return nil
-        }
-        return (end - start) / 1_000
-    }
-
-    private static func messageGenerationDuration(
-        from info: [String: Any]
-    ) -> TimeInterval? {
-        guard let time = info["time"] as? [String: Any],
-              let created = jsonDouble(time["created"]),
-              let completed = jsonDouble(time["completed"]),
-              completed > created else {
-            return nil
-        }
-        return (completed - created) / 1_000
     }
 
     private static func jsonInteger(_ value: Any?) -> Int? {
@@ -1279,18 +1211,13 @@ enum OpenCodeClient {
         return (value as? NSNumber)?.intValue
     }
 
-    private static func jsonDouble(_ value: Any?) -> Double? {
-        if let value = value as? Double { return value }
-        return (value as? NSNumber)?.doubleValue
-    }
-
-    private static func abortSession(
+    private static func interruptSession(
         connection: OpenCodeServerManager.Connection,
         sessionID: String
     ) async throws {
         _ = try await requestData(
             connection: connection,
-            path: "/session/\(sessionID)/abort",
+            path: "/api/session/\(sessionID)/interrupt",
             method: "POST",
             timeout: 2
         )
@@ -1302,7 +1229,7 @@ enum OpenCodeClient {
     ) async throws {
         _ = try await requestData(
             connection: connection,
-            path: "/session/\(sessionID)",
+            path: "/api/session/\(sessionID)",
             method: "DELETE",
             timeout: 2
         )
@@ -1344,7 +1271,7 @@ enum OpenCodeClient {
            let message = data["message"] as? String {
             return message
         }
-        return error["name"] as? String
+        return error["name"] as? String ?? error["_tag"] as? String
     }
 
     private static func imageMIMEType(from dataURL: String) -> String {
@@ -1364,68 +1291,36 @@ enum OpenCodeClient {
         }
     }
 
-    private struct ProviderListResponse: Decodable {
-        let all: [Provider]
-        let connected: [String]
+    private struct Envelope<Value: Decodable>: Decodable {
+        let data: Value
     }
 
     private struct Provider: Decodable {
         let id: String
         let name: String
-        let models: [String: Model]
     }
 
     private struct Model: Decodable {
+        struct Capabilities: Decodable {
+            let tools: Bool?
+            let input: [String]
+            let output: [String]
+        }
+
+        struct Variant: Decodable {
+            let id: String
+        }
+
         let id: String
-        let providerID: String?
+        let providerID: String
         let name: String
         let capabilities: Capabilities
-        let status: String
-        let variants: VariantNames?
+        let status: String?
+        let enabled: Bool?
+        let variants: [Variant]?
     }
 
-    private struct Capabilities: Decodable {
-        let input: InputCapabilities
-        let output: OutputCapabilities
-        let toolcall: Bool?
-    }
-
-    private struct InputCapabilities: Decodable {
-        let text: Bool
-        let image: Bool
-    }
-
-    private struct OutputCapabilities: Decodable {
-        let text: Bool
-    }
-
-    private struct VariantNames: Decodable {
-        let names: [String]
-
-        init(from decoder: Decoder) throws {
-            let container = try decoder.container(keyedBy: DynamicCodingKey.self)
-            names = container.allKeys.map(\.stringValue)
-        }
-    }
-
-    private struct DynamicCodingKey: CodingKey {
-        let stringValue: String
-        let intValue: Int? = nil
-
-        init?(stringValue: String) {
-            self.stringValue = stringValue
-        }
-
-        init?(intValue: Int) {
-            return nil
-        }
-    }
-
-    private struct ConfigResponse: Decodable {
-        let model: String?
-    }
-
-    private struct SessionResponse: Decodable {
+    private struct SessionInfo: Decodable {
         let id: String
     }
 }

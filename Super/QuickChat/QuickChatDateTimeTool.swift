@@ -43,12 +43,13 @@ nonisolated enum QuickChatDateTimeTool {
         return String(decoding: try JSONSerialization.data(withJSONObject: values, options: [.sortedKeys]), as: UTF8.self)
     }
 
-    // OpenCode runs this local implementation in its isolated tool runtime.
-    // A default export gives the tool the exact filename-based get_date_time ID.
+    // OpenCode runs this local implementation through Super's isolated plugin,
+    // which registers it as the get_date_time tool.
     static let openCodeSource = #"""
     export default {
+      name: "get_date_time",
       description: "Get the current local date, full date, time with seconds, weekday, time zone, UTC offset, UTC timestamp, and Unix timestamp from the user's computer. Takes no arguments.",
-      args: {},
+      input: { type: "object", properties: {}, additionalProperties: false },
       async execute(args) {
         if (Object.keys(args ?? {}).length) throw new Error("get_date_time takes no arguments.")
         const now = new Date()
@@ -57,7 +58,7 @@ nonisolated enum QuickChatDateTimeTool {
         const time = `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`
         const minutes = -now.getTimezoneOffset()
         const offset = minutes === 0 ? "Z" : `${minutes < 0 ? "-" : "+"}${pad(Math.floor(Math.abs(minutes) / 60))}:${pad(Math.abs(minutes) % 60)}`
-        return JSON.stringify({
+        return { content: JSON.stringify({
           date_time: `${date}T${time}.${pad(now.getMilliseconds(), 3)}${offset}`,
           date,
           full_date: new Intl.DateTimeFormat("en-US", { calendar: "gregory", weekday: "long", year: "numeric", month: "long", day: "numeric" }).format(now),
@@ -67,7 +68,7 @@ nonisolated enum QuickChatDateTimeTool {
           utc_offset: offset,
           utc_date_time: now.toISOString(),
           unix_timestamp: now.getTime() / 1000,
-        })
+        }) }
       },
     }
     """#

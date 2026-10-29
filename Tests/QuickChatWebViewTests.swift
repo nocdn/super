@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import os
+import SwiftUI
 import WebKit
 @testable import Super
 
@@ -157,8 +158,9 @@ enum QuickChatWebViewTests {
         check(configuration.isDateTimeToolEnabled && configuration.hasTools && configuration.searchTool == nil, "date and time is independent of Command-Return search activation")
         check(UserDefaults.standard.bool(forKey: "super.quick-chat.date-time.enabled"), "date and time switch persists")
         let enabled = OpenCodeClient.sessionPermissions(searchEnabled: false, dateTimeEnabled: true)
-        check(enabled.filter { $0["action"] == "allow" }.map { $0["permission"] } == ["get_date_time"], "OpenCode grants only the enabled clock tool")
-        check(!OpenCodeClient.sessionPermissions(searchEnabled: false).contains { $0["action"] == "allow" }, "OpenCode denies clock access when disabled")
+        check(enabled.first == ["action": "*", "resource": "*", "effect": "deny"], "OpenCode sessions start from deny-all")
+        check(enabled.filter { $0["effect"] == "allow" }.map { $0["action"] } == ["get_date_time"], "OpenCode grants only the enabled clock tool")
+        check(!OpenCodeClient.sessionPermissions(searchEnabled: false).contains { $0["effect"] == "allow" }, "OpenCode denies clock access when disabled")
         preferences.isDateTimeToolEnabled = false
         check(!preferences.configuration(promptContext: context, allowsWebSearch: false).hasTools, "disabling the clock restores tool-free requests")
     }
@@ -218,9 +220,10 @@ enum QuickChatWebViewTests {
         var dismissals = 0
         controller.onRequestDismiss = { dismissals += 1 }
         controller.prewarm()
-        guard let window = NSApp.windows.first(where: { $0.contentViewController is QuickChatWebController }),
-              let webController = window.contentViewController as? QuickChatWebController else {
-            fail("missing prewarmed Quick Chat panel")
+        guard let window = NSApp.windows.first(where: {
+            $0.contentViewController is NSHostingController<EmptyRectangleOverlay>
+        }) else {
+            fail("missing prewarmed native Quick Chat panel")
         }
         check(window.animationBehavior == .none, "Quick Chat disables window ordering animations")
         window.alphaValue = 0
@@ -243,14 +246,14 @@ enum QuickChatWebViewTests {
               && UserDefaults.standard.bool(forKey: "super.quick-chat.debug.always-keeps-window-open"), "switches persist")
         check(!controller.shouldDismissAfterApplicationResign(), "application focus loss is ignored")
         NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
-        webController.model.escape()
+        controller.requestEscapeDismiss()
         controller.requestDismiss() // Shared by external-link/settings actions.
         pump(0.05)
         check(dismissals == 0 && controller.isVisible, "unfocused Escape, focus loss and UI dismissal requests keep the window open")
 
         window.makeKeyAndOrderFront(nil)
         check(window.isKeyWindow, "test panel can receive focused Escape")
-        webController.model.escape()
+        controller.requestEscapeDismiss()
         pump(0.05)
         check(dismissals == 1, "focused Escape dismisses the debug keep-open panel")
 

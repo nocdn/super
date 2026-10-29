@@ -2,7 +2,7 @@
 //  EmptyRectangleOverlay.swift
 //  testing-chat
 //
-//  Floating chat panel + Liquid Glass composer + provider streaming chat.
+//  Floating chat panel + composer + provider streaming chat.
 //
 
 import AppKit
@@ -63,7 +63,7 @@ private final class InlineMessageFocusRequest {
     var isActive = true
 }
 
-/// Floating chat surface with a bottom-anchored Liquid Glass message field.
+/// Floating chat surface with the message field below a divider at the bottom.
 struct EmptyRectangleOverlay: View {
     static var size: CGSize { QuickChatPreferences.shared.windowSize }
     /// Moderate continuous corner radius — a bit softer than a standard card.
@@ -104,6 +104,8 @@ struct EmptyRectangleOverlay: View {
 
     var composerFocus: OverlayComposerFocus
     var onRequestDismiss: () -> Void
+    /// Escape hides the panel even when debug keep-open ignores other requests.
+    var onRequestEscapeDismiss: () -> Void
     var onPreservePanelForExternalLink: (Bool) -> Void
 
     @State private var chat = ChatSession()
@@ -233,10 +235,10 @@ struct EmptyRectangleOverlay: View {
                     chatTranscript
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
 
+                    Divider()
+                        .padding(.horizontal, Self.edgePadding)
+
                     chatComposer
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, 12)
-                        .padding(.top, 8)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .animation(nil, value: chat.conversationID)
@@ -882,7 +884,7 @@ struct EmptyRectangleOverlay: View {
                         .id(Self.transcriptBottomID)
                 }
                 .scrollTargetLayout()
-                .padding(.horizontal, 22)
+                .padding(.horizontal, Self.edgePadding)
                 .padding(.top, 22)
                 .padding(.bottom, 16)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1682,11 +1684,14 @@ struct EmptyRectangleOverlay: View {
 
     // MARK: - Composer
 
-    /// Full-width input that grows vertically when files are attached.
-    /// Slightly shorter chrome; text field keeps `.body` font size.
-    /// See: https://developer.apple.com/documentation/swiftui/view/glasseffect(_:in:)
+    /// Inset from the window's sides and bottom edge for the transcript,
+    /// divider and composer, so the edges look even.
+    private static let edgePadding: CGFloat = 14
+
+    /// Input under the divider, with attach, model and search pills on the
+    /// left and the send button at the bottom right.
     private var chatComposer: some View {
-        VStack(alignment: .leading, spacing: draftAttachments.isEmpty ? 0 : 8) {
+        VStack(alignment: .leading, spacing: 0) {
             if !draftAttachments.isEmpty {
                 AttachmentStrip(
                     attachments: draftAttachments,
@@ -1695,72 +1700,110 @@ struct EmptyRectangleOverlay: View {
                     placement: .composer,
                     onRemove: removeAttachment
                 )
+                .padding(.bottom, 10)
             }
 
-            ComposerControlRowLayout(spacing: 7) {
+            ComposerTextEditor(
+                text: $draftMessage,
+                isFocused: isInputFocused,
+                isNavigatingPromptHistory: promptHistoryIndex != nil,
+                resetGeneration: composerResetGeneration,
+                controller: composerTextEditorController,
+                onFocusChange: { isInputFocused = $0 },
+                onMarkedTextChange: { composerHasMarkedText = $0 },
+                onHeightChange: updateComposerInputHeight,
+                onPasteAttachments: pasteAttachments,
+                onUserEdit: handleComposerUserEdit,
+                onSubmit: { intent in
+                    handlePrimarySendAction(intent: intent)
+                },
+                onPreviousPrompt: recallPreviousPrompt,
+                onNextPrompt: recallNextPrompt,
+                onEscape: { _ = handleEscapeKey() }
+            )
+            .frame(maxWidth: .infinity)
+            .frame(height: composerInputHeight)
+
+            HStack(alignment: .center, spacing: 6) {
                 Button(action: attachTapped) {
                     Image(systemName: "plus")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 26, height: 26)
-                        .contentShape(Circle())
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(width: ComposerPillButtonStyle.height)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(ComposerPillButtonStyle())
                 .help("Add files")
                 .accessibilityLabel("Add files")
 
-                ComposerTextEditor(
-                    text: $draftMessage,
-                    isFocused: isInputFocused,
-                    isNavigatingPromptHistory: promptHistoryIndex != nil,
-                    resetGeneration: composerResetGeneration,
-                    controller: composerTextEditorController,
-                    onFocusChange: { isInputFocused = $0 },
-                    onMarkedTextChange: { composerHasMarkedText = $0 },
-                    onHeightChange: updateComposerInputHeight,
-                    onPasteAttachments: pasteAttachments,
-                    onUserEdit: handleComposerUserEdit,
-                    onSubmit: { intent in
-                        handlePrimarySendAction(intent: intent)
-                    },
-                    onPreviousPrompt: recallPreviousPrompt,
-                    onNextPrompt: recallNextPrompt,
-                    onEscape: { _ = handleEscapeKey() }
+                composerModelButton
+
+                SearchToolIndicator(
+                    isVisible: quickChatPreferences.isSearchToolEnabled
+                        && (chat.isSearchEnabled || isCommandHeld)
                 )
-                .frame(maxWidth: .infinity)
-                .frame(height: composerInputHeight)
 
-                // A bit more space than the leading + inset so Max sits farther from send.
-                HStack(alignment: .center, spacing: 12) {
-                    HStack(spacing: 6) {
-                        SearchToolIndicator(
-                            isVisible: quickChatPreferences.isSearchToolEnabled
-                                && (chat.isSearchEnabled || isCommandHeld)
-                        )
-                        composerModelButton
-                    }
+                Spacer(minLength: 12)
 
-                    Button {
-                        handlePrimarySendAction(intent: .standard)
-                    } label: {
-                        sendButtonLabel
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!sendButtonEnabled)
-                    .help(sendButtonHelp)
-                    .accessibilityLabel(sendButtonHelp)
+                Button {
+                    handlePrimarySendAction(intent: .standard)
+                } label: {
+                    sendButtonLabel
                 }
+                .buttonStyle(SendButtonStyle())
+                .disabled(!sendButtonEnabled)
+                .help(sendButtonHelp)
+                .accessibilityLabel(sendButtonHelp)
+            }
+            .padding(.top, 10)
+        }
+        .padding(.horizontal, Self.edgePadding)
+        .padding(.top, 8)
+        .padding(.bottom, Self.edgePadding)
+        .animation(nil, value: draftMessage)
+    }
+
+    /// The plain style dims disabled buttons; the send button draws its own
+    /// inactive gray, so it only responds to presses.
+    private struct SendButtonStyle: ButtonStyle {
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label
+                .opacity(configuration.isPressed ? 0.8 : 1)
+        }
+    }
+
+    /// Soft filled rounded-square pill for the composer's controls.
+    private struct ComposerPillButtonStyle: ButtonStyle {
+        static let height: CGFloat = 24
+
+        func makeBody(configuration: Configuration) -> some View {
+            Pill(configuration: configuration)
+        }
+
+        private struct Pill: View {
+            let configuration: Configuration
+            @Environment(\.isEnabled) private var isEnabled
+            @State private var isHovering = false
+
+            private var shape: RoundedRectangle {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+            }
+
+            var body: some View {
+                configuration.label
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Color.primary.opacity(isEnabled ? 0.82 : 0.4))
+                    .frame(height: ComposerPillButtonStyle.height)
+                    .background {
+                        shape.fill(
+                            Color.primary.opacity(
+                                configuration.isPressed ? 0.12 : isHovering ? 0.085 : 0.055
+                            )
+                        )
+                    }
+                    .contentShape(shape)
+                    .onHover { isHovering = $0 && isEnabled }
+                    .animation(.easeOut(duration: 0.12), value: isHovering)
             }
         }
-        .padding(.leading, 6)
-        .padding(.trailing, 7)
-        .padding(.top, draftAttachments.isEmpty ? 6 : 0)
-        .padding(.bottom, 6)
-        .glassEffect(
-            .regular.interactive(),
-            in: RoundedRectangle(cornerRadius: 22, style: .continuous)
-        )
-        .animation(nil, value: draftMessage)
     }
 
     private var sendButtonHelp: String {
@@ -1839,26 +1882,34 @@ struct EmptyRectangleOverlay: View {
         let dismissalGeneration: Int
 
         @State private var isPresented = false
-        @State private var isHovering = false
+
+        private var modelTitle: String {
+            let id = preferences.currentModelID
+            if let model = preferences.modelsForCurrentProvider.first(where: { $0.id == id }) {
+                return model.pickerDisplayName
+            }
+            if preferences.isLoadingOpenCodeModels { return "Loading…" }
+            return id.isEmpty ? preferences.provider.displayName : id
+        }
 
         var body: some View {
             Button {
                 isPresented.toggle()
             } label: {
-                Text(reasoningEffort.title)
-                    .font(EmptyRectangleOverlay.chatBodyFont)
-                    .contentTransition(.numericText())
-                    .animation(.easeOut(duration: 0.22), value: reasoningEffort)
-                    .foregroundStyle(
-                        isHovering
-                            ? Color.primary
-                            : EmptyRectangleOverlay.reasoningEffortLabelColor
-                    )
-                    .contentShape(Rectangle())
+                HStack(spacing: 5) {
+                    Text(modelTitle)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Text("·")
+                        .foregroundStyle(EmptyRectangleOverlay.reasoningEffortLabelColor)
+                    Text(reasoningEffort.title)
+                        .fixedSize()
+                        .contentTransition(.numericText())
+                        .animation(.easeOut(duration: 0.22), value: reasoningEffort)
+                }
+                .padding(.horizontal, 9)
             }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .onHover { isHovering = $0 }
+            .buttonStyle(ComposerPillButtonStyle())
             .popover(
                 isPresented: $isPresented,
                 attachmentAnchor: .rect(.bounds),
@@ -1877,10 +1928,7 @@ struct EmptyRectangleOverlay: View {
                 isPresented = false
             }
             .onChange(of: isEnabled) { _, enabled in
-                if !enabled {
-                    isPresented = false
-                    isHovering = false
-                }
+                if !enabled { isPresented = false }
             }
         }
     }
@@ -1976,20 +2024,18 @@ struct EmptyRectangleOverlay: View {
         }
     }
 
-    private static let sendCircleSize: CGFloat = 25
+    private static let sendButtonSize: CGFloat = 30
+    private static let sendButtonShape = RoundedRectangle(cornerRadius: 9, style: .continuous)
 
-    /// Fixed blue circle; only the inner glyph animates (snap play↔pause motion).
+    /// Fixed rounded square; only the inner glyph animates (snap play↔pause motion).
     private var sendButtonLabel: some View {
-        ZStack {
+        let isActive = (hasComposerContent && !isPreparingAttachments)
+            || sendButtonMode != .send
+        return ZStack {
             // Stable chrome — never resizes or moves with icon transitions.
-            // Inactive is only slightly softer than full bubble blue (not aggressive).
-            Circle()
-                .fill(
-                    (hasComposerContent && !isPreparingAttachments)
-                        || sendButtonMode != .send
-                        ? Self.sendButtonBlue
-                        : Self.sendButtonBlue.opacity(0.78)
-                )
+            Self.sendButtonShape
+                .fill(isActive ? Self.sendButtonBlue : Color.primary.opacity(0.2))
+                .animation(.easeOut(duration: 0.15), value: isActive)
 
             // Icons only — same spring + opacity/scale/blur as snap VideoPlaybackIcon.
             ZStack {
@@ -2014,11 +2060,11 @@ struct EmptyRectangleOverlay: View {
                 }
             }
             // One box for every glyph, so none resizes the others mid-swap.
-            .frame(width: Self.sendCircleSize, height: Self.sendCircleSize)
+            .frame(width: Self.sendButtonSize, height: Self.sendButtonSize)
             .animation(Self.sendIconSpring, value: sendButtonMode)
         }
-        .frame(width: Self.sendCircleSize, height: Self.sendCircleSize)
-        .contentShape(Circle())
+        .frame(width: Self.sendButtonSize, height: Self.sendButtonSize)
+        .contentShape(Self.sendButtonShape)
     }
 
     // MARK: - Actions
@@ -2038,7 +2084,7 @@ struct EmptyRectangleOverlay: View {
             return .handled
         }
         HotkeyLogger.log("Escape pressed — hiding overlay")
-        dismissOverlay()
+        dismissOverlay(onRequestEscapeDismiss)
         return .handled
     }
 
@@ -2608,10 +2654,10 @@ struct EmptyRectangleOverlay: View {
         }
     }
 
-    private func dismissOverlay() {
+    private func dismissOverlay(_ request: (() -> Void)? = nil) {
         finalizeComposerMarkedText()
         presentedSourcesMessageID = nil
-        onRequestDismiss()
+        (request ?? onRequestDismiss)()
     }
 
     private func startNewChatFromShortcut() {
@@ -3511,83 +3557,6 @@ private final class ComposerNSTextView: NSTextView {
     }
 }
 
-/// Keeps the attachment button on the first input line while pinning the model
-/// and send controls to the composer's bottom edge as the input grows.
-private struct ComposerControlRowLayout: Layout {
-    let spacing: CGFloat
-
-    func sizeThatFits(
-        proposal: ProposedViewSize,
-        subviews: Subviews,
-        cache: inout ()
-    ) -> CGSize {
-        guard subviews.count == 3 else { return .zero }
-
-        let leadingSize = subviews[0].sizeThatFits(.unspecified)
-        let trailingSize = subviews[2].sizeThatFits(.unspecified)
-        let idealInputSize = subviews[1].sizeThatFits(.unspecified)
-        let width = proposal.width
-            ?? leadingSize.width + idealInputSize.width + trailingSize.width
-                + spacing * 2
-        let inputWidth = max(
-            0,
-            width - leadingSize.width - trailingSize.width - spacing * 2
-        )
-        let inputSize = subviews[1].sizeThatFits(
-            ProposedViewSize(width: inputWidth, height: nil)
-        )
-
-        return CGSize(
-            width: width,
-            height: max(
-                leadingSize.height,
-                max(inputSize.height, trailingSize.height)
-            )
-        )
-    }
-
-    func placeSubviews(
-        in bounds: CGRect,
-        proposal: ProposedViewSize,
-        subviews: Subviews,
-        cache: inout ()
-    ) {
-        guard subviews.count == 3 else { return }
-
-        let leadingSize = subviews[0].sizeThatFits(.unspecified)
-        let trailingSize = subviews[2].sizeThatFits(.unspecified)
-        let inputWidth = max(
-            0,
-            bounds.width - leadingSize.width - trailingSize.width - spacing * 2
-        )
-
-        subviews[0].place(
-            at: bounds.origin,
-            anchor: .topLeading,
-            proposal: ProposedViewSize(
-                width: leadingSize.width,
-                height: leadingSize.height
-            )
-        )
-        subviews[1].place(
-            at: CGPoint(
-                x: bounds.minX + leadingSize.width + spacing,
-                y: bounds.minY
-            ),
-            anchor: .topLeading,
-            proposal: ProposedViewSize(width: inputWidth, height: nil)
-        )
-        subviews[2].place(
-            at: CGPoint(x: bounds.maxX, y: bounds.maxY),
-            anchor: .bottomTrailing,
-            proposal: ProposedViewSize(
-                width: trailingSize.width,
-                height: trailingSize.height
-            )
-        )
-    }
-}
-
 private struct HistoryBackspaceCapture: NSViewRepresentable {
     let isEnabled: Bool
     let action: () -> Void
@@ -3860,7 +3829,6 @@ private struct AttachmentStrip: View {
                 alignment: placement == .message ? .trailing : .leading
             )
             .padding(.top, placement == .composer ? 2 : 0)
-            .padding(.leading, placement == .composer ? 6 : 0)
             .padding(.trailing, placement == .composer ? 2 : 0)
         }
         .scrollIndicators(.never)
@@ -4907,8 +4875,7 @@ private final class KeyablePanel: NSPanel {
 @MainActor
 final class OverlayPanelController {
     private var panel: NSPanel?
-    private var webController: QuickChatWebController?
-    private var lastInactivityGeneration = 0
+    private var didPrewarmMarkdown = false
     private var panelDidBecomeKeyObserver: NSObjectProtocol?
     private var panelDidResignKeyObserver: NSObjectProtocol?
     private var externalLinkFocusPolicy = ExternalLinkFocusPolicy.none
@@ -4968,6 +4935,10 @@ final class OverlayPanelController {
     func prewarm() {
         let startedAt = Date()
         _ = makePanelIfNeeded()
+        if !didPrewarmMarkdown {
+            didPrewarmMarkdown = true
+            EmptyRectangleOverlay.prewarmMarkdownRendering()
+        }
         HotkeyLogger.log(
             "perf.ui.panel.prewarm ms=\(HotkeyLogger.ms(since: startedAt))"
         )
@@ -4989,16 +4960,7 @@ final class OverlayPanelController {
             lastForeignPromptContext = capturedContext
         }
         panel.makeKeyAndOrderFront(nil)
-        if let webView = webController?.webView {
-            panel.makeFirstResponder(webView)
-        }
         composerFocus.requestFocus(promptContext: lastForeignPromptContext)
-        webController?.presented(
-            context: lastForeignPromptContext,
-            reset: composerFocus.inactivityNewChatGeneration != lastInactivityGeneration,
-            commandHeld: NSEvent.modifierFlags.contains(.command)
-        )
-        lastInactivityGeneration = composerFocus.inactivityNewChatGeneration
         HotkeyLogger.log(
             "Panel ordered front. isVisible=\(panel.isVisible) frame=\(NSStringFromRect(panel.frame)) level=\(panel.level.rawValue) focusGen=\(composerFocus.generation) orderMs=\(orderMilliseconds) ms=\(HotkeyLogger.ms(since: showStartedAt))"
         )
@@ -5008,7 +4970,6 @@ final class OverlayPanelController {
         HotkeyLogger.log("OverlayPanelController.hide() isVisible=\(panel?.isVisible == true)")
         setPreservesVisibilityAfterExternalLink(false)
         composerFocus.prepareForPanelHide()
-        webController?.hidden()
         panel?.childWindows?.forEach { $0.orderOut(nil) }
         panel?.orderOut(nil)
     }
@@ -5029,13 +4990,21 @@ final class OverlayPanelController {
         }
 
         HotkeyLogger.log("Creating KeyablePanel")
-        let hosting = QuickChatWebController()
-        hosting.model.onDismiss = { [weak self] in self?.requestDismiss() }
-        hosting.model.onEscapeDismiss = { [weak self] in self?.requestEscapeDismiss() }
-        hosting.model.onPreserveForLink = { [weak self] preserves in
-            self?.setPreservesVisibilityAfterExternalLink(preserves)
-        }
-        webController = hosting
+        let hosting = NSHostingController(
+            rootView: EmptyRectangleOverlay(
+                composerFocus: composerFocus,
+                onRequestDismiss: { [weak self] in
+                    self?.requestDismiss()
+                },
+                onRequestEscapeDismiss: { [weak self] in
+                    self?.requestEscapeDismiss()
+                },
+                onPreservePanelForExternalLink: { [weak self] preserves in
+                    self?.setPreservesVisibilityAfterExternalLink(preserves)
+                }
+            )
+        )
+        hosting.sizingOptions = []
         hosting.view.frame = NSRect(origin: .zero, size: EmptyRectangleOverlay.size)
         hosting.view.wantsLayer = true
         hosting.view.layer?.backgroundColor = NSColor.clear.cgColor
@@ -5078,7 +5047,6 @@ final class OverlayPanelController {
             queue: .main
         ) { [weak self, weak panel] _ in
             DispatchQueue.main.async {
-                self?.webController?.model.updateCommand(false)
                 guard let self,
                       let panel,
                       panel.isVisible,
@@ -5691,6 +5659,7 @@ private final class InlineMessageTextView: NSTextView {
     EmptyRectangleOverlay(
         composerFocus: OverlayComposerFocus(),
         onRequestDismiss: {},
+        onRequestEscapeDismiss: {},
         onPreservePanelForExternalLink: { _ in }
     )
 }

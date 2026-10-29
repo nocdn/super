@@ -537,7 +537,10 @@ private struct Host {
     let session: ChatSession, focus: OverlayComposerFocus, monitor: QuickChatPerformanceMonitor
     @MainActor
     static func make(messages: [ChatMessage], focus: OverlayComposerFocus) -> Host {
-        let overlay = EmptyRectangleOverlay(composerFocus: focus, onRequestDismiss: {}, onPreservePanelForExternalLink: { _ in })
+        let overlay = EmptyRectangleOverlay(
+            composerFocus: focus, onRequestDismiss: {}, onRequestEscapeDismiss: {},
+            onPreservePanelForExternalLink: { _ in }
+        )
         if !messages.isEmpty {
             (QuickChatTranscriptLoadingTests.extract(overlay, "_chat") as ChatSession?)?
                 .loadConversation(id: UUID(), messages: messages, isSearchEnabled: false)

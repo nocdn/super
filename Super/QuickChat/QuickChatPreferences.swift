@@ -648,6 +648,7 @@ final class QuickChatPreferences: ObservableObject {
             openCodeModels = []
             openCodeConnectedProviderCount = 0
             openCodeModelsError = error.localizedDescription
+            HotkeyLogger.log("OpenCode models unavailable: \(error.localizedDescription)")
         }
     }
 

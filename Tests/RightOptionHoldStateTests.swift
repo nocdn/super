@@ -6,6 +6,7 @@ private enum RightOptionHoldStateTests {
         normalReleaseWaitsForToggleGrace()
         secondPressLatchesUntilThirdPress()
         handsFreeSwitchLatchesMidHold()
+        handsFreeSwitchLatchesDuringReleaseGrace()
         handsFreeSwitchIgnoresOtherPhases()
         pillConfirmFinishesOnlyLatchedSessions()
         nonExclusiveSecondPressCancels()
@@ -126,16 +127,18 @@ private enum RightOptionHoldStateTests {
         _ = latched.rightOptionChanged(isDown: true, isExclusiveModifier: true)
         expect(latched.latchHeldTrigger(), equals: [])
         expect(latched.isActive, equals: true)
+    }
 
-        var pendingEnd = RightOptionHoldState()
-        _ = pendingEnd.setEnabled(true)
-        _ = pendingEnd.rightOptionChanged(isDown: true, isExclusiveModifier: true)
-        _ = pendingEnd.rightOptionChanged(isDown: false, isExclusiveModifier: false)
-        expect(pendingEnd.latchHeldTrigger(), equals: [])
-        expect(
-            pendingEnd.completionDelayElapsed(),
-            equals: [.end(.released)]
-        )
+    private static func handsFreeSwitchLatchesDuringReleaseGrace() {
+        var state = RightOptionHoldState()
+        _ = state.setEnabled(true)
+        _ = state.rightOptionChanged(isDown: true, isExclusiveModifier: true)
+        _ = state.rightOptionChanged(isDown: false, isExclusiveModifier: false)
+        expect(state.latchHeldTrigger(), equals: [.cancelScheduledEnd, .latch])
+        expect(state.completionDelayElapsed(), equals: [])
+        expect(state.isActive, equals: true)
+        expect(state.finishLatched(), equals: [.end(.released)])
+        expect(state.latchHeldTrigger(), equals: [])
     }
 
     private static func nonExclusiveSecondPressCancels() {
@@ -267,6 +270,32 @@ private enum RightOptionHoldStateTests {
             ),
             equals: .valid
         )
+
+        var reconciler = RightOptionHoldPhysicalStateReconciler()
+        // Command is physically down before its queued event can latch.
+        expect(reconciler.resolve(
+            triggerIsPhysicallyDown: true, physicalHoldIsValid: false, at: 10
+        ), equals: .awaitingEvents)
+        expect(reconciler.resolve(
+            triggerIsPhysicallyDown: true, physicalHoldIsValid: false, at: 10.05
+        ), equals: .awaitingEvents)
+        expect(reconciler.resolve(
+            triggerIsPhysicallyDown: true, physicalHoldIsValid: true, at: 10.06
+        ), equals: .valid)
+        // A later, genuinely missed release still gets repaired after grace.
+        expect(reconciler.resolve(
+            triggerIsPhysicallyDown: false, physicalHoldIsValid: false, at: 11
+        ), equals: .awaitingEvents)
+        expect(reconciler.resolve(
+            triggerIsPhysicallyDown: false, physicalHoldIsValid: false, at: 11.11
+        ), equals: .released)
+        reconciler.reset()
+        expect(reconciler.resolve(
+            triggerIsPhysicallyDown: true, physicalHoldIsValid: false, at: 12
+        ), equals: .awaitingEvents)
+        expect(reconciler.resolve(
+            triggerIsPhysicallyDown: true, physicalHoldIsValid: false, at: 12.11
+        ), equals: .cancelled)
     }
 
     private static func captureStartPolicy() {

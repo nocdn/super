@@ -4,6 +4,7 @@ import CoreGraphics
 
 nonisolated enum RightOptionHoldPhysicalStateResolution: Equatable {
     case valid
+    case awaitingEvents
     case released
     case cancelled
 
@@ -13,6 +14,36 @@ nonisolated enum RightOptionHoldPhysicalStateResolution: Equatable {
     ) -> Self {
         guard triggerIsPhysicallyDown else { return .released }
         return physicalHoldIsValid ? .valid : .cancelled
+    }
+}
+
+/// Live key state can run ahead of queued NSEvents, especially while the
+/// microphone starts. Let those events arrive before repairing a missed edge.
+nonisolated struct RightOptionHoldPhysicalStateReconciler {
+    private var mismatchBeganAt: CFTimeInterval?
+
+    mutating func resolve(
+        triggerIsPhysicallyDown: Bool,
+        physicalHoldIsValid: Bool,
+        at timestamp: CFTimeInterval
+    ) -> RightOptionHoldPhysicalStateResolution {
+        let resolution = RightOptionHoldPhysicalStateResolution.resolve(
+            triggerIsPhysicallyDown: triggerIsPhysicallyDown,
+            physicalHoldIsValid: physicalHoldIsValid
+        )
+        guard resolution != .valid else {
+            reset()
+            return .valid
+        }
+        guard let mismatchBeganAt else {
+            self.mismatchBeganAt = timestamp
+            return .awaitingEvents
+        }
+        return timestamp - mismatchBeganAt >= 0.1 ? resolution : .awaitingEvents
+    }
+
+    mutating func reset() {
+        mismatchBeganAt = nil
     }
 }
 
@@ -38,6 +69,7 @@ final class RightOptionHoldMonitor {
     private static let toggleGraceDuration = Duration.milliseconds(70)
 
     private var state = RightOptionHoldState()
+    private var physicalStateReconciler = RightOptionHoldPhysicalStateReconciler()
     private var shortcut = DictateShortcut.defaultRightOption
     private var handsFreeShortcut = DictateShortcut.defaultRightCommand
     private var localMonitor: Any?
@@ -124,15 +156,19 @@ final class RightOptionHoldMonitor {
 
     @discardableResult
     func reconcilePhysicalState() -> Bool {
-        guard state.isRightOptionDown else { return state.isActive }
+        guard state.isRightOptionDown else {
+            physicalStateReconciler.reset()
+            return state.isActive
+        }
 
         let holdIsValid = physicalHoldIsValid()
         let triggerIsDown = holdIsValid || triggerIsPhysicallyDown()
-        switch RightOptionHoldPhysicalStateResolution.resolve(
+        switch physicalStateReconciler.resolve(
             triggerIsPhysicallyDown: triggerIsDown,
-            physicalHoldIsValid: holdIsValid
+            physicalHoldIsValid: holdIsValid,
+            at: ProcessInfo.processInfo.systemUptime
         ) {
-        case .valid:
+        case .valid, .awaitingEvents:
             return true
         case .released:
             SuperLog.info("Dictate shortcut physical state reconciled as released")
@@ -235,6 +271,7 @@ final class RightOptionHoldMonitor {
         uncertainModifierFlags = []
         lastObservedModifierFlags = []
         triggerDownTimestamp = nil
+        physicalStateReconciler.reset()
     }
 
     private func process(
@@ -261,20 +298,30 @@ final class RightOptionHoldMonitor {
             return
         }
 
-        // The hands-free switch: pressing it mid-hold latches the
-        // recording so the trigger can be released. Ignored (and left to
-        // normal processing) unless a hold is actually active.
-        if isHandsFreeSwitchEvent(type: type, keyCode: keyCode, flags: flags) {
+        let handsFreeWasDown = trackedModifierKeyCodes.contains(handsFreeShortcut.keyCode)
+        if type == .flagsChanged {
+            updateModifierTracking(keyCode: keyCode, flags: flags)
+        }
+
+        // Track even consumed modifier events, and latch only on a press,
+        // not the switch's release. A quick roll may release the trigger first.
+        if !isARepeat, isHandsFreeSwitchEvent(
+            type: type,
+            keyCode: keyCode,
+            flags: flags,
+            wasDown: handsFreeWasDown
+        ) {
             let actions = state.latchHeldTrigger()
             if !actions.isEmpty {
-                SuperLog.info("Dictate hands-free switch pressed; latching held recording")
+                let timing = triggerDownTimestamp.map {
+                    String(format: "%.1f", max(0, eventTimestamp - $0) * 1_000)
+                } ?? "unavailable"
+                SuperLog.info(
+                    "Dictate hands-free switch pressed; latching held recording; triggerToSwitchMilliseconds=\(timing)"
+                )
                 handle(actions)
                 return
             }
-        }
-
-        if type == .flagsChanged {
-            updateModifierTracking(keyCode: keyCode, flags: flags)
         }
 
         if shortcut.isModifierOnly {
@@ -431,11 +478,13 @@ final class RightOptionHoldMonitor {
     private func isHandsFreeSwitchEvent(
         type: NSEvent.EventType,
         keyCode: UInt16,
-        flags: NSEvent.ModifierFlags
+        flags: NSEvent.ModifierFlags,
+        wasDown: Bool
     ) -> Bool {
         guard handsFreeShortcut != shortcut else { return false }
         if handsFreeShortcut.isModifierOnly {
             return type == .flagsChanged && keyCode == handsFreeShortcut.keyCode
+                && !wasDown && trackedModifierKeyCodes.contains(keyCode)
         }
         return type == .keyDown
             && keyCode == handsFreeShortcut.keyCode
@@ -449,10 +498,12 @@ final class RightOptionHoldMonitor {
         for action in actions {
             switch action {
             case .begin:
+                physicalStateReconciler.reset()
                 SuperLog.info("Dictate shortcut hold began")
                 startWatchdog()
                 onHoldBegan?(triggerDownTimestamp ?? ProcessInfo.processInfo.systemUptime)
             case .scheduleEnd:
+                physicalStateReconciler.reset()
                 SuperLog.info("Dictate shortcut release grace began")
                 cancelWatchdogTask()
                 scheduleEndAfterToggleGrace()
@@ -464,9 +515,12 @@ final class RightOptionHoldMonitor {
                     startWatchdog()
                 }
             case .latch:
+                physicalStateReconciler.reset()
+                cancelWatchdogTask()
                 SuperLog.info("Dictate recording latched")
                 onHoldLatched?()
             case let .end(reason):
+                physicalStateReconciler.reset()
                 SuperLog.info("Dictate shortcut hold ended; reason=\(reason)")
                 cancelScheduledEndTask()
                 cancelWatchdogTask()

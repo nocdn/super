@@ -45,7 +45,8 @@ private enum QuickChatOpenAIStreamingTests {
         const RealDate = Date;
         globalThis.Date = class extends RealDate { constructor(...args) { super(...(args.length ? args : ['2026-09-09T23:05:06Z'])); } };
         const { default: tool } = await import('data:text/javascript;base64,\(Data(QuickChatDateTimeTool.openCodeSource.utf8).base64EncodedString())');
-        assert.deepEqual(JSON.parse(await tool.execute({})), \(result));
+        assert.equal(tool.name, 'get_date_time');
+        assert.deepEqual(JSON.parse((await tool.execute({})).content), \(result));
         await assert.rejects(tool.execute({unexpected: true}));
         """
         let process = Process()

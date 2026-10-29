@@ -99,15 +99,15 @@ nonisolated struct RightOptionHoldState {
         return actions
     }
 
-    /// Latches an actively held trigger into hands-free recording (the
-    /// hands-free switch key pressed mid-hold). The still-physical trigger
-    /// press is consumed: its eventual release is a no-op, and the next
-    /// deliberate press ends the latched session as usual.
+    /// Latches a held trigger, or a quick roll onto the hands-free switch
+    /// during release grace. The original press/release is consumed; the
+    /// next deliberate trigger press ends the latched session as usual.
     mutating func latchHeldTrigger() -> [Action] {
-        guard isEnabled, isRightOptionDown, phase == .active else { return [] }
+        guard isEnabled, phase == .active || phase == .pendingEnd else { return [] }
+        let wasPendingEnd = phase == .pendingEnd
         phase = .latched
         isRightOptionDown = false
-        return [.latch]
+        return wasPendingEnd ? [.cancelScheduledEnd, .latch] : [.latch]
     }
 
     /// Ends a latched (hands-free) session as a deliberate press would, for
