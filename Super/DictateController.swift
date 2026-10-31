@@ -2323,8 +2323,9 @@ private final class TemporaryMicrophoneCaptureController {
     private var accumulator: DictateAudioAccumulator?
     private var configurationObserver: NSObjectProtocol?
     private var hardwareShutdown: Task<Void, Never>?
+    private var helperSession: DictateMicrophoneHelper.Session?
 
-    var isCapturing: Bool { engine?.isRunning == true }
+    var isCapturing: Bool { engine?.isRunning == true || helperSession != nil }
 
     /// The tap hook runs on the realtime audio thread and must only touch
     /// the hook itself, never actor state; pass a closure that captures a
@@ -2340,6 +2341,20 @@ private final class TemporaryMicrophoneCaptureController {
         await hardwareShutdown?.value
         try Task.checkCancellation()
         hardwareShutdown = nil
+
+        if DictatePreferences.shared.keepsAirPodsOnOtherDevices,
+           DictateMicrophoneHelper.shared.isAvailable {
+            do {
+                return try await startInHelper(
+                    tapHook: tapHook,
+                    targetSampleSink: targetSampleSink,
+                    preparationChunkDuration: preparationChunkDuration
+                )
+            } catch DictateMicrophoneHelper.Failure.unavailable(let reason) {
+                SuperLog.warning("Dictate microphone helper unavailable; recording in Super instead; reason=\(reason)")
+                try Task.checkCancellation()
+            }
+        }
 
         let engine = AVAudioEngine()
         let inputNode = engine.inputNode
@@ -2420,6 +2435,94 @@ private final class TemporaryMicrophoneCaptureController {
         return CaptureSession(levelSource: levelSource, format: format)
     }
 
+    /// Records in `SuperMicrophone` so starting a recording doesn't take
+    /// AirPods from another device. Same contract as the in-process path:
+    /// buffers reach the accumulator, level meter and `tapHook` off the main
+    /// actor, here on the helper's reader thread.
+    private func startInHelper(
+        tapHook: ((AVAudioPCMBuffer) -> Void)?,
+        targetSampleSink: DictateTargetSampleSink?,
+        preparationChunkDuration: TimeInterval?
+    ) async throws -> CaptureSession {
+        let session = DictateMicrophoneHelper.Session()
+        helperSession = session
+        let started: DictateMicrophoneHelper.Started
+        do {
+            started = try await DictateMicrophoneHelper.shared.start(session)
+        } catch DictateMicrophoneHelper.Failure.startFailed(let code, let message) {
+            SuperLog.warning("Dictate microphone helper could not start; code=\(code); message=\(message)")
+            stopAndDiscard()
+            switch code {
+            case DictateMicrophoneHelper.FailureCode.noInputDevice: throw DictateAudioCaptureError.noInputDevice
+            case DictateMicrophoneHelper.FailureCode.unsupportedInputFormat: throw DictateAudioCaptureError.unsupportedInputFormat
+            default: throw DictateAudioCaptureError.engineDidNotStart
+            }
+        } catch {
+            if helperSession === session { helperSession = nil }
+            session.close()
+            throw error
+        }
+        guard helperSession === session else {
+            session.close()
+            throw CancellationError()
+        }
+        guard DictateAudioAccumulator.supportsCaptureSampleRate(started.sampleRate),
+              let format = AVAudioFormat(standardFormatWithSampleRate: started.sampleRate, channels: 1) else {
+            stopAndDiscard()
+            throw DictateAudioCaptureError.unsupportedInputFormat
+        }
+
+        let levelSource = DictateAudioLevelSource()
+        let accumulator = DictateAudioAccumulator(
+            sampleRate: format.sampleRate,
+            preparesIncrementally: true,
+            targetSampleSink: targetSampleSink,
+            preparationChunkDuration: preparationChunkDuration
+        )
+        SuperLog.info(
+            "Dictate microphone capture starting; helper=SuperMicrophone; input=\(started.deviceName); defaultInput=\(Self.defaultAudioInputName() ?? "none"); format=\(format)"
+        )
+        self.levelSource = levelSource
+        self.accumulator = accumulator
+        session.attach(
+            samples: { [weak self] samples in
+                guard !samples.isEmpty,
+                      let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)),
+                      let channel = buffer.floatChannelData?[0] else { return }
+                buffer.frameLength = AVAudioFrameCount(samples.count)
+                samples.withUnsafeBufferPointer { channel.update(from: $0.baseAddress!, count: samples.count) }
+                if accumulator.append(from: buffer, onAcceptedBuffer: {
+                    levelSource.update(from: buffer)
+                    tapHook?(buffer)
+                }) {
+                    let terminalError: DictateAudioCaptureError = accumulator.hasCaptureError
+                        ? .captureStorageFailed
+                        : .durationLimitReached
+                    DispatchQueue.main.async { [weak self, weak accumulator] in
+                        MainActor.assumeIsolated {
+                            guard let self,
+                                  let accumulator,
+                                  self.accumulator === accumulator else { return }
+                            self.onCaptureTerminated?(terminalError)
+                        }
+                    }
+                }
+            },
+            invalidated: { [weak self] in
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.helperSession === session else { return }
+                        SuperLog.warning(
+                            "Dictate microphone capture was invalidated; helper=SuperMicrophone; defaultInput=\(Self.defaultAudioInputName() ?? "none"); availableInputs=\(Self.availableAudioInputNames().joined(separator: ", ")); previousFormat=\(format)"
+                        )
+                        self.onCaptureInvalidated?()
+                    }
+                }
+            }
+        )
+        return CaptureSession(levelSource: levelSource, format: format)
+    }
+
     /// Native-rate samples captured so far from `start` on, without stopping
     /// capture, plus their sample rate.
     func recentSamples(from start: Int) -> (samples: [Float], sampleRate: Double)? {
@@ -2452,6 +2555,14 @@ private final class TemporaryMicrophoneCaptureController {
             NotificationCenter.default.removeObserver(configurationObserver)
         }
         levelSource?.markCaptureStopped()
+        if let helperSession {
+            helperSession.close()
+            self.helperSession = nil
+            hardwareShutdown = Task.detached(priority: .userInitiated) {
+                await DictateMicrophoneHelper.shared.stop()
+            }
+            return
+        }
         guard let engine else { return }
         let shutdown = DictateMicrophoneHardwareShutdown(engine: engine, inputNode: inputNode)
         hardwareShutdown = Task.detached(priority: .userInitiated) {
@@ -2461,6 +2572,7 @@ private final class TemporaryMicrophoneCaptureController {
 
     private func clearCaptureReferences() {
         configurationObserver = nil
+        helperSession = nil
         inputNode = nil
         engine = nil
         levelSource = nil

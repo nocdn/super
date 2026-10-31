@@ -922,6 +922,12 @@ private struct DictateSettingsView: View {
             }
 
             SwitchSettingRow(
+                isOn: $preferences.keepsAirPodsOnOtherDevices,
+                title: "Keep AirPods on your iPhone",
+                subtitle: "Dictating doesn't take AirPods or Beats from your iPhone. When they're the input, Dictate records with the Mac's microphone instead."
+            )
+
+            SwitchSettingRow(
                 isOn: Binding(
                     get: { !preferences.useOnlineModels },
                     set: { preferences.setUseOnlineModels(!$0) }

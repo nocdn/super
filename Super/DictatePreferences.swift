@@ -816,6 +816,13 @@ final class DictatePreferences: ObservableObject {
         }
     }
     @Published private(set) var recordingSoundVolumePercent: Int
+    /// Record in the SuperMicrophone helper with the Mac's microphone, so
+    /// dictating doesn't take AirPods from the iPhone.
+    @Published var keepsAirPodsOnOtherDevices: Bool {
+        didSet {
+            defaults.set(keepsAirPodsOnOtherDevices, forKey: PreferenceKey.keepsAirPodsOnOtherDevices)
+        }
+    }
 
     func setRecordingSoundVolumePercent(_ percent: Int) {
         guard (1...100).contains(percent), percent != recordingSoundVolumePercent else { return }
@@ -1204,6 +1211,9 @@ final class DictatePreferences: ObservableObject {
         )
         recordingSoundVolumePercent = (1...100).contains(storedRecordingSoundVolume)
             ? storedRecordingSoundVolume : 100
+        keepsAirPodsOnOtherDevices = defaults.object(
+            forKey: PreferenceKey.keepsAirPodsOnOtherDevices
+        ) as? Bool ?? true
         copyTranscriptToClipboard = defaults.bool(
             forKey: PreferenceKey.copyTranscriptToClipboard
         )
@@ -1993,6 +2003,7 @@ final class DictatePreferences: ObservableObject {
         // Keep the original key so saved start-sound choices apply to both cues.
         static let recordingSoundsEnabled = "super.dictate.recording-start-sound.enabled"
         static let recordingSoundVolumePercent = "super.dictate.recording-sounds.volume-percent"
+        static let keepsAirPodsOnOtherDevices = "super.dictate.microphone.keep-airpods-on-other-devices"
         static let copyTranscriptToClipboard = "super.dictate.copy-to-clipboard"
         static let pillPosition = "super.dictate.pill-position"
     }
