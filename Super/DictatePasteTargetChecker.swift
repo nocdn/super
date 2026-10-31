@@ -20,6 +20,13 @@ nonisolated enum DictatePasteTargetDecision {
         "AXSecureTextField",
     ]
 
+    static func textIsTerminalOutput(bundleID: String?, role: String?) -> Bool {
+        // Ghostty's terminal surface exposes cached screen/scrollback text,
+        // not the editable input owned by the program running in the terminal.
+        // Its native search fields should still use ordinary verification.
+        bundleID == "com.mitchellh.ghostty" && role == "AXTextArea"
+    }
+
     static func isViable(
         accessibilityTrusted: Bool,
         role: String?,
@@ -42,7 +49,8 @@ nonisolated enum DictatePasteEvidenceDecision {
         previousValue: String?,
         currentValue: String?,
         previousSelectedRange: CFRange?,
-        currentSelectedRange: CFRange?
+        currentSelectedRange: CFRange?,
+        textIsTerminalOutput: Bool = false
     ) -> DictatePasteAcceptance {
         guard targetMatches else { return .unknown }
 
@@ -82,6 +90,11 @@ nonisolated enum DictatePasteEvidenceDecision {
         } else if cursorMatches {
             return .accepted
         }
+
+        // An unchanged terminal snapshot doesn't establish that a paste
+        // failed: Ghostty can keep returning cached output after input lands.
+        // Let the existing sustained, same-target unknown path resolve it.
+        guard !textIsTerminalOutput else { return .unknown }
 
         if let previousValue, let currentValue, currentValue == previousValue {
             if let previousSelectedRange, let currentSelectedRange {
@@ -420,6 +433,7 @@ final class DictateAccessibilityPasteTargetChecker: DictatePasteTargetChecking {
         let element: AXUIElement
         let value: String?
         let selectedRange: CFRange?
+        let textIsTerminalOutput: Bool
     }
 
     private var observation: Observation?
@@ -533,13 +547,19 @@ final class DictateAccessibilityPasteTargetChecker: DictatePasteTargetChecking {
         )
         var focusedPID: pid_t = 0
         AXUIElementGetPid(focused, &focusedPID)
-        log("Dictate paste target checked; frontmostPID=\(frontmostPID); focusedPID=\(focusedPID); role=\(attributes.role ?? "none"); subrole=\(attributes.subrole ?? "none"); selectedTextSettable=\(selectedTextIsSettable.map { String($0) } ?? "not-queried"); valueSettable=\(valueIsSettable.map { String($0) } ?? "not-queried"); viable=\(viable)")
+        let focusedBundleID = NSRunningApplication(processIdentifier: focusedPID)?.bundleIdentifier
+        let textIsTerminalOutput = DictatePasteTargetDecision.textIsTerminalOutput(
+            bundleID: focusedBundleID,
+            role: attributes.role
+        )
+        log("Dictate paste target checked; frontmostPID=\(frontmostPID); focusedPID=\(focusedPID); bundleID=\(focusedBundleID ?? "none"); role=\(attributes.role ?? "none"); subrole=\(attributes.subrole ?? "none"); selectedTextSettable=\(selectedTextIsSettable.map { String($0) } ?? "not-queried"); valueSettable=\(valueIsSettable.map { String($0) } ?? "not-queried"); textIsTerminalOutput=\(textIsTerminalOutput); viable=\(viable)")
         guard viable else { return false }
 
         observation = Observation(
             element: focused,
             value: attributes.value,
-            selectedRange: attributes.selectedRange
+            selectedRange: attributes.selectedRange,
+            textIsTerminalOutput: textIsTerminalOutput
         )
         return true
     }
@@ -562,7 +582,8 @@ final class DictateAccessibilityPasteTargetChecker: DictatePasteTargetChecking {
             previousValue: observation.value,
             currentValue: attributes.value,
             previousSelectedRange: observation.selectedRange,
-            currentSelectedRange: attributes.selectedRange
+            currentSelectedRange: attributes.selectedRange,
+            textIsTerminalOutput: observation.textIsTerminalOutput
         )
         if acceptance == .accepted {
             unverifiedTracker.reset()

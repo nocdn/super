@@ -20,6 +20,7 @@ private enum DictateTextInserterTests {
         semanticKeyResolverChoosesTheMatchingCandidate()
         pasteTargetDecisionRequiresEditableFocus()
         pasteEvidenceRequiresExactTargetSpecificChange()
+        terminalOutputDoesNotFalselyRejectPastes()
         unverifiedAcceptanceNeedsSustainedMatchedUnknowns()
         appVerificationMemorySkipsAfterSustainedUnknowns()
         skipPollCounterFiresOnTheNthInconclusivePoll()
@@ -282,6 +283,47 @@ private enum DictateTextInserterTests {
             previousSelectedRange: selection,
             currentSelectedRange: CFRange(location: 5, length: 0)
         ) == .unknown)
+    }
+
+    private static func terminalOutputDoesNotFalselyRejectPastes() {
+        let terminalOutput = DictatePasteTargetDecision.textIsTerminalOutput(
+            bundleID: "com.mitchellh.ghostty", role: "AXTextArea"
+        )
+        precondition(terminalOutput)
+        precondition(!DictatePasteTargetDecision.textIsTerminalOutput(
+            bundleID: "com.mitchellh.ghostty", role: "AXTextField"
+        ), "Ghostty's native text fields still need ordinary verification")
+        precondition(!DictatePasteTargetDecision.textIsTerminalOutput(
+            bundleID: "com.apple.TextEdit", role: "AXTextArea"
+        ))
+        precondition(!DictatePasteTargetDecision.textIsTerminalOutput(
+            bundleID: nil, role: "AXTextArea"
+        ))
+
+        // Ghostty can report the same cached output, with no editable cursor,
+        // on every poll even though the terminal program received the paste.
+        for range in [nil, CFRange(location: 0, length: 0)] as [CFRange?] {
+            let acceptance = DictatePasteEvidenceDecision.acceptance(
+                targetMatches: true,
+                pastedText: "Please fix this.",
+                previousValue: "Cached terminal output",
+                currentValue: "Cached terminal output",
+                previousSelectedRange: range,
+                currentSelectedRange: range,
+                textIsTerminalOutput: terminalOutput
+            )
+            precondition(acceptance == .unknown, "stale terminal output cannot prove rejection")
+            var tracker = DictateUnverifiedAcceptanceTracker()
+            for attempt in 1...DictateUnverifiedAcceptanceTracker.defaultThreshold {
+                precondition(tracker.note(acceptance: acceptance, targetMatches: true)
+                    == (attempt == DictateUnverifiedAcceptanceTracker.defaultThreshold))
+            }
+            tracker.reset()
+            for _ in 0..<DictateUnverifiedAcceptanceTracker.defaultThreshold {
+                precondition(!tracker.note(acceptance: acceptance, targetMatches: false),
+                    "losing the terminal focus must not accept the paste")
+            }
+        }
     }
 
     private static func unverifiedAcceptanceNeedsSustainedMatchedUnknowns() {
