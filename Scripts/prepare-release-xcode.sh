@@ -2,13 +2,13 @@
 # One-time interactive administrator setup; the runner itself never uses sudo.
 set -euo pipefail
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
-[[ -d "$DEVELOPER_DIR" ]] || { echo 'Install Xcode 27.1 first.' >&2; exit 1; }
-[[ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' /Applications/Xcode.app/Contents/Info.plist)" == 27.1 ]] || {
-  echo 'The release workflow currently requires Xcode 27.1.' >&2
+[[ -d "$DEVELOPER_DIR" ]] || { echo 'Install Xcode 27.2 first.' >&2; exit 1; }
+[[ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' /Applications/Xcode.app/Contents/Info.plist)" == 27.2 ]] || {
+  echo 'The release workflow currently requires Xcode 27.2.' >&2
   exit 1
 }
 sudo -v
-echo 'Selecting Xcode 27.1...'
+echo 'Selecting Xcode 27.2...'
 sudo /usr/bin/xcode-select --switch "$DEVELOPER_DIR"
 echo 'Accepting the Xcode license...'
 echo 'If this is silent for a minute, press Control+C, open Xcode in Applications, and finish its first-run setup there. Then rerun this script.'

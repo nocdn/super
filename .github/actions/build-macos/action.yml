@@ -31,9 +31,9 @@ runs:
       env:
         VERSION: ${{ steps.version.outputs.version }}
         # Reuse package sources locally; do not upload caches to Actions storage.
-        SPM_CACHE_DIR: ${{ runner.tool_cache }}/super/spm-xcode27.1
+        SPM_CACHE_DIR: ${{ runner.tool_cache }}/super/spm-xcode27.2
       run: |
-        RELEASE_DERIVED_DATA="$RUNNER_TOOL_CACHE/super/derived-xcode27.1-super" \
+        RELEASE_DERIVED_DATA="$RUNNER_TOOL_CACHE/super/derived-xcode27.2-super" \
           bash Scripts/build-release.sh super "$VERSION" "$GITHUB_RUN_NUMBER" release-output
-        RELEASE_DERIVED_DATA="$RUNNER_TOOL_CACHE/super/derived-xcode27.1-snap" \
+        RELEASE_DERIVED_DATA="$RUNNER_TOOL_CACHE/super/derived-xcode27.2-snap" \
           bash Scripts/build-release.sh snap "$VERSION" "$GITHUB_RUN_NUMBER" release-output

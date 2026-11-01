@@ -2,8 +2,10 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import plistlib
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -26,6 +28,60 @@ def release_metadata(payload=b"archive"):
             "digest": "sha256:" + hashlib.sha256(payload).hexdigest(),
         }],
     }
+
+
+class ReleaseHostTests(unittest.TestCase):
+    def check_host(self, version="27.2", metal_available=True, first_launch_complete=True):
+        # Exercise the actual shell check without installing Xcode or running
+        # machine setup. Only the external tool responses are fixtures.
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            metal = "echo 'Apple metal version 33000'" if metal_available else (
+                "echo 'cannot execute metal due to missing Metal Toolchain' >&2; exit 1"
+            )
+            tools = {
+                "uname": 'case "$1" in -s) echo Darwin;; -m) echo arm64;; esac',
+                "xcodebuild": f'case "$1" in -version) printf "Xcode {version}\\nBuild version 27B52\\n";; -checkFirstLaunchStatus) exit {0 if first_launch_complete else 69};; esac',
+                "xcrun": f'if [ "$3" = metal ]; then {metal}; else echo 27.2; fi',
+                "python3": "echo 'Python 3.13'",
+                "gh": "exit 0",
+                "sw_vers": "echo 'ProductVersion: 27.2'",
+            }
+            for name, body in tools.items():
+                path = directory / name
+                path.write_text("#!/bin/sh\n" + body + "\n")
+                path.chmod(0o755)
+            return subprocess.run(
+                ["bash", str(SCRIPT.with_name("check-release-host.sh"))],
+                env={**os.environ, "PATH": temp + os.pathsep + os.environ["PATH"]},
+                capture_output=True, text=True, timeout=5,
+            )
+
+    def test_pinned_xcode_passes_with_working_metal(self):
+        result = self.check_host()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Apple metal version", result.stdout)
+        self.assertIn("Xcode 27.2", result.stdout)
+
+    def test_other_xcode_versions_still_fail_closed(self):
+        for version in ["27.1", "27.3", "27.20"]:
+            with self.subTest(version=version):
+                result = self.check_host(version=version)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Install Xcode 27.2", result.stderr)
+                self.assertIn("Xcode " + version, result.stderr)
+
+    def test_correct_xcode_without_metal_is_not_ready(self):
+        result = self.check_host(metal_available=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing Metal Toolchain", result.stderr)
+        self.assertIn("xcodebuild -downloadComponent MetalToolchain", result.stderr)
+
+    def test_incomplete_first_launch_explains_the_administrator_step(self):
+        result = self.check_host(first_launch_complete=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("sudo env DEVELOPER_DIR=", result.stderr)
+        self.assertIn("xcodebuild -runFirstLaunch", result.stderr)
 
 
 class ReleaseRunnerTests(unittest.TestCase):

@@ -65,7 +65,7 @@ keeps its original version. Keep the workflow file rather than replacing it with
 a new workflow, which would reset GitHub's numbering.
 
 All jobs use `[self-hosted, macOS, ARM64, super-release]`, so neither macOS nor
-Linux hosted minutes are needed. Builds use Xcode **27.1** at
+Linux hosted minutes are needed. Builds use Xcode **27.2** at
 `/Applications/Xcode.app`, Release configuration, and a 26.0 deployment target.
 The SDK change does not change the minimum supported macOS. Swift dependencies
 are locked in the committed `Package.resolved`; the web UI uses `npm ci` and its
@@ -104,8 +104,8 @@ Existing artifacts from older hosted runs retain their original expiration.
 ## Set up a build Mac once
 
 The Mac needs Apple silicon, enough free space for Xcode and build caches, and a
-logged-in macOS user session. The current Xcode pin is 27.1, which requires macOS
-26.6 or later. Install the Apple-signed Xcode app at `/Applications/Xcode.app`
+logged-in macOS user session. The current Xcode pin is 27.2. Install the
+Apple-signed Xcode app at `/Applications/Xcode.app`
 from the Mac App Store or Apple Developer Downloads, then complete its one-time
 administrator setup in Terminal (or run `bash Scripts/prepare-release-xcode.sh`
 from this checkout to perform these steps):
@@ -184,6 +184,10 @@ so incremental builds can reuse compiled dependencies without creating another
 cache for every release. Old checked-out products and temporary ZIPs are cleaned
 by checkout and the final cleanup step. Stop the runner before manually removing
 its caches to reclaim space.
+
+After upgrading Xcode, complete its first-launch packages and install the matching
+Metal Toolchain again. Update the version pin and cache paths together; `doctor`
+checks the installed version, first-launch status, and actual Metal compiler.
 
 ## One-time Apple signing setup
 
