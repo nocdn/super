@@ -278,28 +278,59 @@ nonisolated struct DictateAccessibilityWarmGate: Sendable {
 nonisolated enum DictateAXElementResolver {
     private static let messagingTimeout: Float = 0.25
 
-    /// Electron does not always expose its text fields until an accessibility
-    /// client opts in. Unsupported/native applications are left unchanged.
-    static func enableManualAccessibility(
+    /// Chromium wrappers do not all expose the same activation attribute.
+    /// Some accept the setter without implementing its getter. Unsupported
+    /// attributes simply fail; an unreadable status must not skip activation.
+    static func enableApplicationAccessibility(
         for processID: pid_t,
-        readEnabled: (AXUIElement) -> Bool? = { application in
+        readEnabled: (AXUIElement, CFString) -> Bool? = { application, attribute in
             var value: CFTypeRef?
             guard AXUIElementCopyAttributeValue(
-                application, "AXManualAccessibility" as CFString, &value
+                application, attribute, &value
             ) == .success else { return nil }
             return value as? Bool
         },
-        enable: (AXUIElement) -> AXError = { application in
+        isSettable: (AXUIElement, CFString) -> Bool = { application, attribute in
+            isAttributeSettable(attribute, on: application)
+        },
+        enable: (AXUIElement, CFString) -> AXError = { application, attribute in
             AXUIElementSetAttributeValue(
-                application, "AXManualAccessibility" as CFString, kCFBooleanTrue
+                application, attribute, kCFBooleanTrue
             )
         }
-    ) -> Bool {
-        guard processID > 0 else { return false }
+    ) -> String? {
+        guard processID > 0 else { return nil }
         let application = AXUIElementCreateApplication(processID)
-        guard AXUIElementSetMessagingTimeout(application, messagingTimeout) == .success,
-              readEnabled(application) == false else { return false }
-        return enable(application) == .success
+        guard AXUIElementSetMessagingTimeout(application, messagingTimeout) == .success else { return nil }
+        for name in ["AXManualAccessibility", "AXEnhancedUserInterface"] {
+            let attribute = name as CFString
+            let current = readEnabled(application, attribute)
+            if current == true { return nil }
+            guard current == false || isSettable(application, attribute) else { continue }
+            let status = enable(application, attribute)
+            // Some bridges change the value but report notImplemented.
+            if status == .success || readEnabled(application, attribute) == true {
+                return name
+            }
+            guard status == .attributeUnsupported || status == .notImplemented else { return nil }
+        }
+        return nil
+    }
+
+    static func isAttributeSettable(_ attribute: CFString, on element: AXUIElement) -> Bool {
+        var settable = DarwinBoolean(false)
+        return AXUIElementIsAttributeSettable(element, attribute, &settable) == .success && settable.boolValue
+    }
+
+    static func hasFocusedTextEntry() -> Bool {
+        guard let focused = focusedElement() else { return false }
+        let attributes = DictateAXTextAttributes.read(from: focused, includingRole: true)
+        if DictatePasteTargetDecision.isViable(
+            accessibilityTrusted: true, role: attributes.role, subrole: attributes.subrole,
+            selectedTextIsSettable: false, valueIsSettable: false
+        ) { return true }
+        return isAttributeSettable(kAXSelectedTextAttribute as CFString, on: focused)
+            || isAttributeSettable(kAXValueAttribute as CFString, on: focused)
     }
 
     static func checkedElement(from value: CFTypeRef?) -> AXUIElement? {
@@ -483,7 +514,15 @@ final class DictateAccessibilityPasteTargetChecker: DictatePasteTargetChecking {
             await inFlight.task.value
             return
         }
-        guard warmGate.shouldWarm(pid: processID) else { return }
+        if !warmGate.shouldWarm(pid: processID) {
+            // A renderer can drop its tree after navigation/reload while the
+            // app's warm-up is still fresh. Missing focus overrides the cache.
+            let hasFocus = await Task.detached(priority: .userInitiated) {
+                DictateAXElementResolver.hasFocusedTextEntry()
+            }.value
+            if hasFocus { return }
+            log("Dictate accessibility focus unavailable; refreshing application accessibility; processID=\(processID)")
+        }
         let id = UUID()
         let task = Task<Void, Never> { @MainActor [weak self] in
             guard let self else { return }
@@ -495,15 +534,36 @@ final class DictateAccessibilityPasteTargetChecker: DictatePasteTargetChecking {
     }
 
     private func enableAccessibility(for processID: pid_t) async {
-        let enabled = await Task.detached(priority: .userInitiated) {
-            DictateAXElementResolver.enableManualAccessibility(for: processID)
+        let activatedAttribute = await Task.detached(priority: .userInitiated) {
+            DictateAXElementResolver.enableApplicationAccessibility(for: processID)
         }.value
-        // Already enabled counts as warm too; only a failed opt-in retries.
         warmGate.noteWarmed(pid: processID)
-        guard enabled else { return }
-        log("Dictate enabled application accessibility; processID=\(processID)")
-        // Renderer accessibility trees are populated asynchronously after opt-in.
-        try? await Task.sleep(for: .milliseconds(50))
+        if let activatedAttribute {
+            log("Dictate requested application accessibility; processID=\(processID); attribute=\(activatedAttribute)")
+        }
+        // Tree construction is asynchronous. Give missing focus a bounded
+        // settle window before prepareForPaste decides there is no input.
+        // Enhanced accessibility can take longer to build a Chromium tree;
+        // this warm-up normally happens while the user is still dictating.
+        let budget: Duration = activatedAttribute == "AXEnhancedUserInterface" ? .seconds(2) : .milliseconds(150)
+        let deadline = ContinuousClock.now + budget
+        while true {
+            guard !Task.isCancelled,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == processID else { return }
+            let hasFocus = await Task.detached(priority: .userInitiated) {
+                DictateAXElementResolver.hasFocusedTextEntry()
+            }.value
+            if hasFocus { return }
+            guard ContinuousClock.now < deadline else {
+                log("Dictate accessibility editor is not ready after warm-up; processID=\(processID)")
+                return
+            }
+            do {
+                try await Task.sleep(for: .milliseconds(50))
+            } catch {
+                return
+            }
+        }
     }
 
     func prepareForPaste() -> Bool {
@@ -532,10 +592,10 @@ final class DictateAccessibilityPasteTargetChecker: DictatePasteTargetChecking {
         )
         // Recognized text-entry roles already satisfy the existing policy.
         // Only custom elements need the two additional mutability requests.
-        let selectedTextIsSettable = isTextEntry ? nil : isAttributeSettable(
+        let selectedTextIsSettable = isTextEntry ? nil : DictateAXElementResolver.isAttributeSettable(
             kAXSelectedTextAttribute as CFString, on: focused
         )
-        let valueIsSettable = isTextEntry ? nil : isAttributeSettable(
+        let valueIsSettable = isTextEntry ? nil : DictateAXElementResolver.isAttributeSettable(
             kAXValueAttribute as CFString, on: focused
         )
         let viable = DictatePasteTargetDecision.isViable(
@@ -681,18 +741,6 @@ final class DictateAccessibilityPasteTargetChecker: DictatePasteTargetChecking {
 
     private func focusedElement() -> AXUIElement? {
         DictateAXElementResolver.focusedElement()
-    }
-
-    private func isAttributeSettable(
-        _ attribute: CFString,
-        on element: AXUIElement
-    ) -> Bool {
-        var settable = DarwinBoolean(false)
-        return AXUIElementIsAttributeSettable(
-            element,
-            attribute,
-            &settable
-        ) == .success && settable.boolValue
     }
 
 }

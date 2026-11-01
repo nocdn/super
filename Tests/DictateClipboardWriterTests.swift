@@ -28,7 +28,7 @@ private enum DictateTextInserterTests {
         try await modifierWaitIsBounded()
         accessibilityElementConversionChecksTypeIDs()
         batchedAccessibilityValuesPreservePartialResults()
-        manualAccessibilityOnlyEnablesSupportedDisabledApplications()
+        applicationAccessibilitySupportsWriteOnlyAndEnhancedActivation()
         keyboardFocusTakesPrecedenceOverFrontmostApplication()
         clipboardLimitsBoundSnapshotAndWireAmplification()
         markerDetectionRecognizesCGAndNSEvents()
@@ -489,27 +489,59 @@ private enum DictateTextInserterTests {
         precondition(empty.value == nil && empty.selectedRange == nil)
     }
 
-    private static func manualAccessibilityOnlyEnablesSupportedDisabledApplications() {
+    private static func applicationAccessibilitySupportsWriteOnlyAndEnhancedActivation() {
         let processID = ProcessInfo.processInfo.processIdentifier
-        var enableCount = 0
-        precondition(DictateAXElementResolver.enableManualAccessibility(
+        var enabled: [String] = []
+        precondition(DictateAXElementResolver.enableApplicationAccessibility(
             for: processID,
-            readEnabled: { _ in false },
-            enable: { _ in enableCount += 1; return .success }
-        ))
-        for existingValue: Bool? in [true, nil] {
-            precondition(!DictateAXElementResolver.enableManualAccessibility(
+            readEnabled: { _, attribute in attribute as String == "AXEnhancedUserInterface" },
+            isSettable: { _, _ in true },
+            enable: { _, attribute in enabled.append(attribute as String); return .success }
+        ) == "AXManualAccessibility")
+        precondition(enabled == ["AXManualAccessibility"])
+
+        // Codex/Chromium-style activation can be write-only or expose only
+        // enhanced accessibility. A nil getter must still try both setters.
+        for supported in ["AXManualAccessibility", "AXEnhancedUserInterface"] {
+            enabled = []
+            precondition(DictateAXElementResolver.enableApplicationAccessibility(
                 for: processID,
-                readEnabled: { _ in existingValue },
-                enable: { _ in enableCount += 1; return .success }
-            ))
+                readEnabled: { _, _ in nil },
+                isSettable: { _, attribute in attribute as String == supported },
+                enable: { _, attribute in
+                    enabled.append(attribute as String)
+                    return attribute as String == supported ? .success : .attributeUnsupported
+                }
+            ) == supported)
+            precondition(enabled == [supported])
         }
-        precondition(enableCount == 1)
-        precondition(!DictateAXElementResolver.enableManualAccessibility(
+        precondition(DictateAXElementResolver.enableApplicationAccessibility(
             for: processID,
-            readEnabled: { _ in false },
-            enable: { _ in .cannotComplete }
-        ))
+            readEnabled: { _, _ in true },
+            isSettable: { _, _ in preconditionFailure("Already enabled attributes need no capability probe") },
+            enable: { _, _ in preconditionFailure("Already enabled attributes must not be set again") }
+        ) == nil)
+        precondition(DictateAXElementResolver.enableApplicationAccessibility(
+            for: processID,
+            readEnabled: { _, _ in nil },
+            isSettable: { _, _ in false },
+            enable: { _, _ in preconditionFailure("Native apps with no activation capability must be left alone") }
+        ) == nil)
+        for error in [AXError.attributeUnsupported, .cannotComplete] {
+            precondition(DictateAXElementResolver.enableApplicationAccessibility(
+                for: processID,
+                readEnabled: { _, _ in nil },
+                isSettable: { _, _ in true },
+                enable: { _, _ in error }
+            ) == nil)
+        }
+        var activated = false
+        precondition(DictateAXElementResolver.enableApplicationAccessibility(
+            for: processID,
+            readEnabled: { _, _ in activated },
+            isSettable: { _, _ in true },
+            enable: { _, _ in activated = true; return .notImplemented }
+        ) == "AXManualAccessibility", "Confirmed activation must survive an inaccurate setter status")
     }
 
     private static func keyboardFocusTakesPrecedenceOverFrontmostApplication() {
