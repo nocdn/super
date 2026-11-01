@@ -20,6 +20,7 @@ import Foundation
 //   A  mono Float32 LE samples at that rate
 //   E  start failed: code (UInt8) then a UTF-8 message
 //   C  the audio configuration changed; this recording is no longer valid
+//   R  a compatible configuration change was recovered; UTF-8 diagnostics
 //   S  stopped (after `stop`)
 // The tool exits when stdin closes.
 
@@ -28,6 +29,7 @@ enum Frame {
     static let audio: UInt8 = 0x41
     static let failed: UInt8 = 0x45
     static let configurationChanged: UInt8 = 0x43
+    static let configurationRecovered: UInt8 = 0x52
     static let stopped: UInt8 = 0x53
 }
 
@@ -64,11 +66,23 @@ func setAudioOpen(_ open: Bool) {
 }
 
 final class Recorder {
+    // Notifications arrive on AVAudioEngine's internal queue. Never stop,
+    // restart or tear down the engine there, or race the stdin commands.
+    private let controlQueue = DispatchQueue(label: "SuperMicrophone.control")
     private var engine: AVAudioEngine?
     private var observer: NSObjectProtocol?
+    private var restartAttempts = 0
 
     func start() {
-        stop(reply: false)
+        controlQueue.sync { startRecording() }
+    }
+
+    func stop(reply: Bool) {
+        controlQueue.sync { stopRecording(reply: reply) }
+    }
+
+    private func startRecording() {
+        stopRecording(reply: false)
         let engine = AVAudioEngine()
         let input = engine.inputNode
         var deviceName = AudioDevices.defaultInput.flatMap(AudioDevices.name) ?? "default"
@@ -89,6 +103,7 @@ final class Recorder {
             fail(FailureCode.unsupportedInputFormat, "\(format)")
             return
         }
+        let deviceID = input.auAudioUnit.deviceID
         input.installTap(onBus: 0, bufferSize: 1_024, format: format) { buffer, _ in
             guard let channels = buffer.floatChannelData else { return }
             let frames = Int(buffer.frameLength)
@@ -108,14 +123,19 @@ final class Recorder {
             forName: .AVAudioEngineConfigurationChange,
             object: engine,
             queue: nil
-        ) { _ in
-            send(Frame.configurationChanged)
+        ) { [weak self, weak engine] _ in
+            self?.controlQueue.async { [weak self, weak engine] in
+                guard let self, let engine, self.engine === engine else { return }
+                self.configurationChanged(engine, deviceID: deviceID, format: format)
+            }
         }
         do {
             engine.prepare()
             try engine.start()
         } catch {
-            input.removeTap(onBus: 0)
+            // Give stopRecording ownership even when startup failed.
+            self.engine = engine
+            stopRecording(reply: false)
             fail(FailureCode.engineDidNotStart, error.localizedDescription)
             return
         }
@@ -125,7 +145,46 @@ final class Recorder {
         setAudioOpen(true)
     }
 
-    func stop(reply: Bool) {
+    private func configurationChanged(_ engine: AVAudioEngine, deviceID: AudioDeviceID, format: AVAudioFormat) {
+        let input = engine.inputNode
+        let currentDevice = input.auAudioUnit.deviceID
+        let currentFormat = input.outputFormat(forBus: 0)
+        let action = MicrophoneConfigurationRecovery.action(
+            originalDevice: deviceID,
+            currentDevice: currentDevice,
+            originalFormat: format,
+            currentFormat: currentFormat,
+            isRunning: engine.isRunning,
+            restartAttempts: restartAttempts
+        )
+        switch action {
+        case .keepRecording:
+            send(Frame.configurationRecovered, Data("inputDevice=\(deviceID); restarted=false; format=\(format)".utf8))
+        case .restart:
+            restartAttempts += 1
+            do {
+                try engine.start()
+                guard engine.isRunning,
+                      input.auAudioUnit.deviceID == deviceID,
+                      input.outputFormat(forBus: 0).isEqual(format) else {
+                    invalidate("input changed while restarting")
+                    return
+                }
+                send(Frame.configurationRecovered, Data("inputDevice=\(deviceID); restarted=true; attempt=\(restartAttempts); format=\(format)".utf8))
+            } catch {
+                invalidate("restart failed: \(error.localizedDescription)")
+            }
+        case .invalidate:
+            invalidate("inputDevice=\(currentDevice); previousDevice=\(deviceID); format=\(currentFormat); previousFormat=\(format); restartAttempts=\(restartAttempts)")
+        }
+    }
+
+    private func invalidate(_ reason: String) {
+        stopRecording(reply: false)
+        send(Frame.configurationChanged, Data(reason.utf8))
+    }
+
+    private func stopRecording(reply: Bool) {
         setAudioOpen(false)
         if let observer {
             NotificationCenter.default.removeObserver(observer)
@@ -137,6 +196,7 @@ final class Recorder {
             engine.reset()
         }
         engine = nil
+        restartAttempts = 0
         if reply {
             send(Frame.stopped)
         }

@@ -223,10 +223,19 @@ nonisolated final class DictateMicrophoneHelper: @unchecked Sendable {
             let message = String(decoding: payload.dropFirst(), as: UTF8.self)
             takePendingStart()?.resume(throwing: Failure.startFailed(code: code, message: message))
         case 0x43: // C: configuration changed
+            let reason = String(decoding: payload, as: UTF8.self)
+            DispatchQueue.main.async {
+                SuperLog.warning("Dictate microphone helper configuration invalidated; \(reason)")
+            }
             lock.lock()
             let session = current
             lock.unlock()
             session?.invalidate()
+        case 0x52: // R: configuration recovered, with the same input and format
+            let details = String(decoding: payload, as: UTF8.self)
+            DispatchQueue.main.async {
+                SuperLog.info("Dictate microphone helper configuration recovered; \(details)")
+            }
         case 0x53: // S: stopped
             resumePendingStops()
         default:
