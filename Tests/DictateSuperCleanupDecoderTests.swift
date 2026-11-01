@@ -34,6 +34,7 @@ private enum DictateSuperCleanupDecoderTests {
             : samples
 
         let context = try await LLMModelFactory.shared.load(from: directory, using: DictateSuperCleanupTokenizerLoader())
+        print("few-row kernel layers: \(DictateSuperCleanupKernels.install(in: context.model)); draft length \(DictateSuperCleanupModel.draftLength)")
         var stops = context.configuration.eosTokenIds
         if let eos = context.tokenizer.eosTokenId { stops.insert(eos) }
         if let end = context.tokenizer.convertTokenToId("<|im_end|>") { stops.insert(end) }
@@ -77,6 +78,11 @@ private enum DictateSuperCleanupDecoderTests {
         precondition(DictateSuperCleanupModel.endsInLoop(run + run + run))
         precondition(!DictateSuperCleanupModel.endsInLoop([0, 0, 0] + run + run))
 
+        // Transcript drafts keep their place when the cleanup adds case and punctuation.
+        var drafter = DictateSuperCleanupModel.TranscriptDrafter(transcript: "okay right you know how in this new panel uh when I press command T", tokenizer: context.tokenizer)
+        let expected = Array(context.tokenizer.encode(text: " you know how in this new panel uh when I press command T", addSpecialTokens: false).prefix(DictateSuperCleanupModel.draftLength))
+        precondition(drafter.propose(after: context.tokenizer.encode(text: "Okay, right,", addSpecialTokens: false)) == expected)
+
         /// A block finished while speaking: the transcript up to the word
         /// boundary nearest 60% of it, or nil for short dictations.
         func firstBlock(_ transcript: String) -> String? {
@@ -95,11 +101,12 @@ private enum DictateSuperCleanupDecoderTests {
                 precondition(added > 0, "a block must extend the prefill")
             }
             guard let length = prompt.rewind(toPrefixOf: full) else { preconditionFailure("the prefill must be a prefix of the prompt") }
-            let source = context.tokenizer.encode(text: item.transcript, addSpecialTokens: false)
+            let drafter = DictateSuperCleanupModel.TranscriptDrafter(transcript: item.transcript, tokenizer: context.tokenizer)
+            let source = drafter.source
             let input = Array(full[length...])
             let started = CACurrentMediaTime()
             let decoded = speculative
-                ? DictateSuperCleanupModel.decodeSpeculative(model: context.model, input: input, cache: prompt.cache, source: source, stopTokens: stops, maxTokens: source.count * 3 / 2 + 32)
+                ? DictateSuperCleanupModel.decodeSpeculative(model: context.model, input: input, cache: prompt.cache, drafter: drafter, stopTokens: stops, maxTokens: source.count * 3 / 2 + 32)
                 : try DictateSuperCleanupModel.decodeGreedy(model: context.model, input: input, cache: prompt.cache, stopTokens: stops, maxTokens: source.count * 3 / 2 + 32)
             let milliseconds = (CACurrentMediaTime() - started) * 1000
             return (context.tokenizer.decode(tokenIds: decoded.tokens, skipSpecialTokens: true), decoded, milliseconds, input.count)
@@ -114,12 +121,12 @@ private enum DictateSuperCleanupDecoderTests {
             let stagedLength = prompt.tokens.count
             let full = try DictateSuperCleanupModel.promptTokens(context.tokenizer, context: .init(app: long.app), sections: sections, transcript: long.transcript)
             precondition(prompt.rewind(toPrefixOf: full) == stagedLength)
-            let source = context.tokenizer.encode(text: long.transcript, addSpecialTokens: false)
+            let drafter = DictateSuperCleanupModel.TranscriptDrafter(transcript: long.transcript, tokenizer: context.tokenizer)
             func run() -> [Int] {
                 let mark = DictateSuperCleanupModel.CacheSnapshot(prompt.cache)
                 defer { mark.restore(prompt.cache) }
                 return DictateSuperCleanupModel.decodeSpeculative(model: context.model, input: Array(full[stagedLength...]), cache: prompt.cache,
-                                                                  source: source, stopTokens: stops, maxTokens: source.count * 2).tokens
+                                                                  drafter: drafter, stopTokens: stops, maxTokens: drafter.source.count * 2).tokens
             }
             precondition(run() == run(), "a rewound cache must give the same output again")
             let diverged = try DictateSuperCleanupModel.promptTokens(context.tokenizer, context: .init(app: long.app), sections: sections, transcript: "Different words. " + long.transcript)
@@ -140,6 +147,9 @@ private enum DictateSuperCleanupDecoderTests {
             greedyTimes.append(greedy.milliseconds)
             speculativeTimes.append(speculative.milliseconds)
             identical += greedy.text == speculative.text ? 1 : 0
+            if greedy.text != speculative.text {
+                print("differs, greedy:      \(greedy.text)\ndiffers, speculative: \(speculative.text)\n")
+            }
             tokens += speculative.decoded.tokens.count
             passes += speculative.decoded.passes
             drafted += speculative.decoded.draftedTokens

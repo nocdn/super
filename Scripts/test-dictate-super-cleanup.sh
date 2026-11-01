@@ -7,7 +7,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/super-cleanup-checks.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/Sources/Checks"
-cp "$ROOT/Super/DictateSuperCleanupModel.swift" "$ROOT/Super/DictateSuperCleanupNumbers.swift" "$ROOT/Tests/DictateSuperCleanupDecoderTests.swift" "$WORK/Sources/Checks/"
+cp "$ROOT/Super/DictateSuperCleanupModel.swift" "$ROOT/Super/DictateSuperCleanupKernels.swift" "$ROOT/Super/DictateSuperCleanupNumbers.swift" "$ROOT/Tests/DictateSuperCleanupDecoderTests.swift" "$WORK/Sources/Checks/"
 cat > "$WORK/Package.swift" <<'SWIFT'
 // swift-tools-version: 6.0
 import PackageDescription
@@ -21,6 +21,7 @@ let package = Package(
     ],
     targets: [.executableTarget(name: "Checks", dependencies: [
         .product(name: "MLX", package: "mlx-swift"),
+        .product(name: "MLXNN", package: "mlx-swift"),
         .product(name: "MLXLLM", package: "mlx-swift-lm"),
         .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
         .product(name: "Tokenizers", package: "swift-transformers"),

@@ -137,8 +137,8 @@ actor DictateSuperCleanup {
         let started = CACurrentMediaTime()
         // A cleanup is never much longer than what was said; one that runs
         // on has looped, and the raw transcript is the better text.
-        let transcriptTokens = context.tokenizer.encode(text: transcript, addSpecialTokens: false)
-        let decoded = try decode(context, input: input, cache: cache, source: transcriptTokens, maxTokens: transcriptTokens.count * 3 / 2 + 32)
+        let drafter = DictateSuperCleanupModel.TranscriptDrafter(transcript: transcript, tokenizer: context.tokenizer)
+        let decoded = try decode(context, input: input, cache: cache, drafter: drafter, maxTokens: drafter.source.count * 3 / 2 + 32)
         switch decoded.stop {
         case .endOfText: break
         case .tokenLimit: throw CleanupError.unfinished
@@ -176,20 +176,23 @@ actor DictateSuperCleanup {
             // Keep freed GPU buffers for reuse across dictations, but bounded.
             Memory.cacheLimit = 256 * 1024 * 1024
             let loaded = try await LLMModelFactory.shared.load(from: directory, using: DictateSuperCleanupTokenizerLoader())
+            let fewRowLayers = DictateSuperCleanupKernels.install(in: loaded.model)
             var stops = loaded.configuration.eosTokenIds
             if let eos = loaded.tokenizer.eosTokenId { stops.insert(eos) }
             if let end = loaded.tokenizer.convertTokenToId("<|im_end|>") { stops.insert(end) }
             if let unknown = loaded.tokenizer.unknownTokenId { stops.insert(unknown) }
             stopTokenIDs = stops
             sections = DictateSuperCleanupModel.sections(in: directory)
-            // Compiles the Metal kernels for both single-token and multi-token
-            // passes now rather than on the first dictation.
+            // Compiles the Metal kernels for single-token, multi-token and
+            // full-length verify passes (two 16-row tiles) now rather than
+            // on the first dictation.
+            DictateSuperCleanupModel.process(model: loaded.model, tokens: Array(repeating: 0, count: DictateSuperCleanupModel.draftLength * 2 + 1), cache: try loaded.model.newCache(parameters: nil))
             let transcript = "Um, testing one two three, testing."
             let warmup = try DictateSuperCleanupModel.promptTokens(loaded.tokenizer, context: .init(app: "Notes"), sections: sections, transcript: transcript)
-            _ = try decode(loaded, input: warmup, cache: loaded.model.newCache(parameters: nil), source: loaded.tokenizer.encode(text: transcript, addSpecialTokens: false), maxTokens: 16)
+            _ = try decode(loaded, input: warmup, cache: loaded.model.newCache(parameters: nil), drafter: .init(transcript: transcript, tokenizer: loaded.tokenizer), maxTokens: 16)
             context = loaded
             let milliseconds = Int((CACurrentMediaTime() - started) * 1000)
-            await SuperLog.info("Dictate Super Cleanup loaded; milliseconds=\(milliseconds); path=\(directory.path); sections=\(sections.map(\.rawValue).joined(separator: ","))")
+            await SuperLog.info("Dictate Super Cleanup loaded; milliseconds=\(milliseconds); path=\(directory.path); fewRowLayers=\(fewRowLayers); sections=\(sections.map(\.rawValue).joined(separator: ","))")
             await Self.publishStatus("Super Cleanup is ready (Qwen3.5-2B fine-tune, MLX, on-device).")
         } catch {
             await SuperLog.error("Dictate Super Cleanup failed to load; error=\(error.localizedDescription)")
@@ -199,9 +202,9 @@ actor DictateSuperCleanup {
     }
 
     /// Speculative when every cache layer can be rewound, greedy otherwise.
-    private func decode(_ context: ModelContext, input: [Int], cache: [KVCache], source: [Int], maxTokens: Int) throws -> DictateSuperCleanupModel.Decoded {
+    private func decode(_ context: ModelContext, input: [Int], cache: [KVCache], drafter: DictateSuperCleanupModel.TranscriptDrafter, maxTokens: Int) throws -> DictateSuperCleanupModel.Decoded {
         if DictateSuperCleanupModel.canRewind(cache) {
-            return DictateSuperCleanupModel.decodeSpeculative(model: context.model, input: input, cache: cache, source: source, stopTokens: stopTokenIDs, maxTokens: maxTokens)
+            return DictateSuperCleanupModel.decodeSpeculative(model: context.model, input: input, cache: cache, drafter: drafter, stopTokens: stopTokenIDs, maxTokens: maxTokens)
         }
         return try DictateSuperCleanupModel.decodeGreedy(model: context.model, input: input, cache: cache, stopTokens: stopTokenIDs, maxTokens: maxTokens)
     }

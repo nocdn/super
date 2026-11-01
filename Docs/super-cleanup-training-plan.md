@@ -17,6 +17,8 @@ v7 steps 1–8 below are done; their scripts are in `super-cleanup/v7/` (labels,
 
 Speed on an M5 Pro (`Scripts/test-dictate-super-cleanup.sh`, 150 items): median 183 ms, p90 469 ms per cleanup (v6: 174 / 461 ms) with prompt-lookup speculative decoding.
 
+Since 2026-10-30, drafts come from `TranscriptDrafter`, which keeps its place in the transcript word by word, ignoring case and punctuation. Verify passes of 5–32 rows run on the M5's neural accelerators (`DictateSuperCleanupKernels`, ported from Locals' NAX kernel). Each weight is read once for all rows, so drafts are 8 tokens instead of 4. On 194 eval7 dictations, decoding took 0.46 of greedy's time instead of 0.63: speculative median 81 → 67 ms and p90 402 → 263 ms. The release cost with a finished block prefilled went from 202 to 144 ms median. 188 of 194 outputs match greedy (190 before); the rest are near-tie commas and word choices. GPUs without neural accelerators fail the kernel's startup check and keep MLX's kernels with 4-token drafts. `SUPER_CLEANUP_NAX=0` forces that path.
+
 ### The prompt
 
 The system prompt is `DictateSuperCleanupModel.systemPrompt`, word for word as in training. The user message has one section per kind of context, in this order, each `(none)` when empty:
@@ -66,28 +68,34 @@ A folder without the file is treated as v5 (`app, dictionary, screen, field`). T
 
 ### Restoring the pipeline
 
-The scripts use absolute `/tmp/ft` and `/tmp/rewrite` paths, from when they were written. To run them again:
+The canonical research workspace is `~/dictation-dataset/`; start with its `README.md`. Prepared datasets are under `super-cleanup/datasets/`, saved PyTorch/MLX models under `super-cleanup/checkpoints/`, and speed studies under `super-cleanup/benchmarks/`. The original `ft/` paths remain compatibility symlinks where needed. The research scripts now use persistent paths instead of depending on `/tmp/ft` or `/tmp/rewrite`.
+
+To recreate the training environment if needed:
 
 ```sh
-ln -s ~/dictation-dataset/super-cleanup/ft /tmp/ft
-ln -s ~/dictation-dataset/super-cleanup/rewrite /tmp/rewrite
-uv venv /tmp/ft/.venv && uv pip install --python /tmp/ft/.venv/bin/python -r ~/dictation-dataset/super-cleanup/requirements.txt
+uv venv ~/dictation-dataset/super-cleanup/ft/.venv
+uv pip install --python ~/dictation-dataset/super-cleanup/ft/.venv/bin/python -r ~/dictation-dataset/super-cleanup/requirements.txt
 ```
+
+The v7 learned-drafter experiment lives entirely in `~/dictation-dataset/super-cleanup/drafter/v7-2026-10-31/`: source scripts, local teacher outputs, data splits, downloaded cloud checkpoints, MLX conversions, isolated Swift benchmarks and results. Its `README.md` records the training limits and reproduction commands. Temporary results from earlier chats were moved to `~/dictation-dataset/archives/tmp/2026-10-31/`; its manifest maps their old paths. Important research output must not be stored in system temporary directories.
+
+The first learned edit drafter (7.68M parameters, 4,094 training prompts, 20 epochs on a Modal L4) used $0.03 of credits (about $0.023 of compute) and did not demonstrate a speedup: on 194 held-out dictations over three interleaved native Swift rounds, median release latency was 65.2 ms for the current drafter and 69.3 ms for the learned candidate, including live inference. Aggregate latency was 1.6% higher (paired 95% interval for the ratio: 0.986–1.052); acceptance stayed about 58.4%. The epoch-15 FP16 checkpoint won validation over 4/8-bit variants. All checkpoints and measurements are retained; the app keeps its existing transcript drafter. See the experiment's `results/REPORT.md`.
 
 Accounts and tools these steps assume:
 
 - **Labeling model:** Muse Spark, through OpenCode Go (`rewrite/muse.py`). The key is read from `~/.local/share/opencode/auth.json` at run time and is never stored in a script. Muse returns 503 under load; every batch script resumes by skipping finished ids.
-- **Training:** Modal (`ft/modal_train.py`). Launch with `FT_DATA=/tmp/ft/data6 nohup modal run --detach modal_train.py --run NAME --base Qwen/Qwen3.5-2B --epochs 2 --lr 2e-5 > NAME.log &`, and never kill the local client: even with `--detach`, a SIGTERM cancelled a run. Download each file of a run with `modal volume get` into a directory.
+- **Training:** Modal (`ft/modal_train.py`). From the `ft/` directory, launch with `FT_DATA="$HOME/dictation-dataset/super-cleanup/datasets/data6" nohup modal run --detach modal_train.py --run NAME --base Qwen/Qwen3.5-2B --epochs 2 --lr 2e-5 > NAME.log &`, and never kill the local client: even with `--detach`, a SIGTERM cancelled a run. Download each file of a run with `modal volume get` into a directory under `super-cleanup/checkpoints/`.
 - **Hugging Face:** the `hf` CLI, logged in as `Kayetic`.
 
 ### Turning a checkpoint into a Super model
 
 ```sh
-python -I trim_vocab.py /tmp/ft/RUN /tmp/ft/RUN-trim50k 50000            # 248K → ~53K tokens
-mlx_lm convert --hf-path /tmp/ft/RUN-trim50k --mlx-path /tmp/ft/mlx-RUN-trim-4bit -q --q-bits 4 --q-group-size 64
+CLEANUP_ROOT="$HOME/dictation-dataset/super-cleanup"
+python -I "$CLEANUP_ROOT/ft/trim_vocab.py" "$CLEANUP_ROOT/checkpoints/pytorch/RUN" "$CLEANUP_ROOT/checkpoints/pytorch/RUN-trim50k" 50000  # 248K → ~53K tokens
+mlx_lm convert --hf-path "$CLEANUP_ROOT/checkpoints/pytorch/RUN-trim50k" --mlx-path "$CLEANUP_ROOT/checkpoints/mlx/mlx-RUN-trim-4bit" -q --q-bits 4 --q-group-size 64
 # then set "tokenizer_class": "Qwen2Tokenizer" in tokenizer_config.json,
 # and write super-cleanup.json with the version and sections
-Scripts/test-dictate-super-cleanup.sh /tmp/ft/mlx-RUN-trim-4bit /tmp/ft/test_transcripts.json
+Scripts/test-dictate-super-cleanup.sh "$CLEANUP_ROOT/checkpoints/mlx/mlx-RUN-trim-4bit" "$CLEANUP_ROOT/ft/test_transcripts.json"
 ```
 
 ## What Super now saves about each dictation
@@ -277,3 +285,7 @@ Keep only pairs whose recognizer output differs from the clean text in a realist
 ## Privacy
 
 Everything in `super-cleanup-data` (text, screen OCR, field text and audio) stays on this Mac, and is not in git or on Hugging Face. Only the labeling steps send dictation text and context to Muse (OpenCode Go, Contributor terms), and the reference step sends audio to MAI. Both were accepted for this project. The public v6 model was trained partly on the user's own dictations; its model card says so.
+
+2026-11-01: a learned conditional drafter (v7's final hidden state, newest token and the copy window; trained on v7's own top-16 probabilities; per-category confidence gates) cut verify passes 18.5% on eval7 and 9.5% on the newest dictations, but in Swift each call costs ~1–1.2 ms of small-kernel latency plus extra re-fed rows, so decode time was break-even. Not shipped; details in `~/dictation-dataset/super-cleanup/drafter/v7-conditional-2026-11-01/results/REPORT.md`.
+
+2026-11-01: verify passes cost ~8 ms flat from 5 to 16 rows but 12.5–15 ms from 17 (the few-row kernel's two-tile path), and rejected passes re-feed accepted tokens, so 15% of passes crossed it. `maximumPassRows = 16` cuts the draft to stay under: −9.2% total decode time on eval7 (interleaved, 3 rounds), p90 −7%. With the cap, the learned drafter is −3.4% on eval7 but +3.4% on the newest dictations, so it stays out.

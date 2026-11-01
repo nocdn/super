@@ -14,10 +14,18 @@ nonisolated enum DictateSuperCleanupModel {
     /// The field's text before the cursor is cut to its last this many
     /// characters at a word start, as in training.
     static let maximumFieldCharacters = 600
-    /// Draft tokens per verify pass. A pass over 4 tokens costs about one
-    /// single-token step on both the 0.8B and 2B; longer drafts cost more
-    /// than their extra accepted tokens save (2026-10-16 sweep).
-    static let draftLength = 4
+    /// Draft tokens per verify pass. With MLX's kernels a pass over 4 tokens
+    /// costs about one single-token step and longer drafts cost more than
+    /// their extra accepted tokens save (2026-10-16 sweep). On GPUs with
+    /// neural accelerators `DictateSuperCleanupKernels` checks up to 32 rows
+    /// for about the same cost, so 8-token drafts win there: on 194 eval
+    /// dictations, decoding took 0.46 of greedy's time vs 0.63 (2026-10-30).
+    /// Most tokens a verify pass feeds: up to 16 rows the few-row kernels
+    /// cost the same (~8 ms), from 17 they take a slower two-tile path
+    /// (~13-15 ms), so a longer draft costs more than it saves.
+    static let maximumPassRows = DictateSuperCleanupKernels.available ? 16 : Int.max
+
+    static let draftLength = DictateSuperCleanupKernels.available ? 8 : 4
 
     /// Each recent dictation is cut to its last this many characters, and
     /// at most `maximumRecentDictations` of them are shown.
@@ -223,9 +231,9 @@ nonisolated enum DictateSuperCleanupModel {
         cache.allSatisfy { $0 is MambaCache || $0.isTrimmable }
     }
 
-    /// Greedy decoding with prompt-lookup speculation. A cleanup mostly copies
-    /// the transcript, so the tokens that followed the current position in
-    /// the transcript are drafted and the model checks them all in one pass:
+    /// Greedy decoding with transcript speculation. A cleanup mostly copies
+    /// the transcript, so what follows the current position in the
+    /// transcript is drafted (`TranscriptDrafter`) and the model checks it all in one pass:
     /// about 3 tokens per pass and half the time of `decodeGreedy` on the
     /// 0.8B and 2B (2026-10-16).
     ///
@@ -234,9 +242,9 @@ nonisolated enum DictateSuperCleanupModel {
     /// plus the model's correction lead the next pass, so a rejection costs no
     /// extra pass. Matches `decodeGreedy` except where batched and
     /// single-token kernels round a near-tie differently.
-    static func decodeSpeculative(model: any LanguageModel, input: [Int], cache: [KVCache], source: [Int], stopTokens: Set<Int>, maxTokens: Int) -> Decoded {
+    static func decodeSpeculative(model: any LanguageModel, input: [Int], cache: [KVCache], drafter: TranscriptDrafter, stopTokens: Set<Int>, maxTokens: Int) -> Decoded {
         var result = Decoded()
-        var lookup = PromptLookup(source: source, length: draftLength)
+        var drafter = drafter
         // Sampled tokens the cache does not hold yet; the last is always unchecked.
         var pending = [predict(model, input, cache, lastOnly: true)[0]]
         result.passes = 1
@@ -259,7 +267,9 @@ nonisolated enum DictateSuperCleanupModel {
                 result.stop = commit(pending.prefix(maxTokens - result.tokens.count)) ? .tokenLimit : .loop
                 return result
             }
-            let draft = lookup.propose(after: result.tokens + pending)
+            // Rejected passes re-feed their accepted tokens, so pending grows; the
+            // draft is cut so a pass stays within `maximumPassRows`.
+            let draft = Array(drafter.propose(after: result.tokens + pending).prefix(max(0, maximumPassRows - pending.count)))
             let snapshot = CacheSnapshot(cache)
             let fed = pending + draft
             let predicted = predict(model, fed, cache, lastOnly: false)
@@ -369,6 +379,121 @@ nonisolated enum DictateSuperCleanupModel {
                     layer.trim(layer.offset - offsets[index])
                 }
             }
+        }
+    }
+
+    /// Drafts what the transcript says next. It first finds the output's
+    /// last words in the transcript ignoring case and punctuation, so a
+    /// cleanup that wrote "Right," or "Command" still continues from
+    /// "right" or "command"; token lookup alone loses its place there. When
+    /// the words are not found it falls back to `PromptLookup`. On v7's
+    /// eval outputs this cuts verify passes by 5% with 4-token drafts and
+    /// 10% with 8 (2026-10-30 replay).
+    struct TranscriptDrafter {
+        let source: [Int]
+        private let transcript: String
+        private let words: [(key: String, range: Range<String.Index>)]
+        /// The source token that starts at each transcript position, when the
+        /// tokens spell the transcript one by one (they do for ASCII text), so
+        /// most drafts are a slice of `source` rather than a fresh encode.
+        private let tokenStarts: [String.Index: Int]
+        private let tokenizer: any MLXLMCommon.Tokenizer
+        private var lookup: PromptLookup
+        /// Each output token's text, decoded once.
+        private var pieces: [Int: String] = [:]
+        /// Transcript word after the last match.
+        private var cursor = 0
+
+        init(transcript: String, tokenizer: any MLXLMCommon.Tokenizer) {
+            self.transcript = transcript
+            self.tokenizer = tokenizer
+            source = tokenizer.encode(text: transcript, addSpecialTokens: false)
+            lookup = PromptLookup(source: source, length: draftLength)
+            words = Self.words(in: transcript).map { (transcript[$0].lowercased(), $0) }
+            var starts: [String.Index: Int] = [:]
+            var position = transcript.startIndex
+            for (index, token) in source.enumerated() {
+                let piece = tokenizer.decode(tokenIds: [token], skipSpecialTokens: false)
+                guard transcript[position...].hasPrefix(piece) else {
+                    starts = [:]
+                    break
+                }
+                starts[position] = index
+                position = transcript.index(position, offsetBy: piece.count)
+            }
+            tokenStarts = starts
+        }
+
+        mutating func propose(after context: [Int]) -> [Int] {
+            if let rest = alignedRest(after: context) {
+                if let start = tokenStarts[rest.startIndex] {
+                    return Array(source[start..<min(source.count, start + draftLength)])
+                }
+                let draft = Array(tokenizer.encode(text: String(rest), addSpecialTokens: false).prefix(draftLength))
+                if !draft.isEmpty { return draft }
+            }
+            return lookup.propose(after: context)
+        }
+
+        /// The transcript after the output's last (up to 3) words, cut to a
+        /// few more words than a draft can use; nil when they are not found.
+        private mutating func alignedRest(after context: [Int]) -> Substring? {
+            // The last few tokens hold the last words; the first may be cut.
+            let window = 24
+            var text = ""
+            for token in context.suffix(window) {
+                if pieces[token] == nil { pieces[token] = tokenizer.decode(tokenIds: [token], skipSpecialTokens: true) }
+                text += pieces[token]!
+            }
+            var tail = Self.words(in: text).map { text[$0].lowercased() }
+            if context.count > window, !tail.isEmpty { tail.removeFirst() }
+            guard let last = tail.last, !words.isEmpty else { return nil }
+            // The output may end inside a word ("Bark 3." then "0").
+            let partial = text.last.map(Self.isWordCharacter) ?? false
+
+            var best: (distance: Int, index: Int)?
+            for n in stride(from: min(3, tail.count), through: 1, by: -1) where words.count >= n {
+                let want = tail.suffix(n)
+                for start in 0...(words.count - n) {
+                    let index = start + n - 1
+                    let key = words[index].key
+                    guard partial ? key.hasPrefix(last) : key == last,
+                          zip(words[start..<index], want.dropLast()).allSatisfy({ $0.key == $1 }) else { continue }
+                    let distance = abs(index - cursor)
+                    if best == nil || distance < best!.distance { best = (distance, index) }
+                }
+                if best != nil { break }
+            }
+            guard let index = best?.index else { return nil }
+            cursor = index + 1
+            let word = words[index]
+            let cut = partial && word.key != last
+                ? transcript.index(word.range.lowerBound, offsetBy: last.count, limitedBy: word.range.upperBound) ?? word.range.upperBound
+                : word.range.upperBound
+            // Each draft token takes at least one word, so 2 x draft length words cover it.
+            let stop = index + 1 + 2 * draftLength
+            let end = stop < words.count ? words[stop].range.lowerBound : transcript.endIndex
+            let rest = transcript[cut..<end]
+            return rest.isEmpty ? nil : rest
+        }
+
+        private static func isWordCharacter(_ character: Character) -> Bool {
+            character.isLetter || character.isNumber || character == "'"
+        }
+
+        private static func words(in text: String) -> [Range<String.Index>] {
+            var ranges: [Range<String.Index>] = []
+            var start: String.Index?
+            for index in text.indices {
+                if isWordCharacter(text[index]) {
+                    if start == nil { start = index }
+                } else if let begin = start {
+                    ranges.append(begin..<index)
+                    start = nil
+                }
+            }
+            if let begin = start { ranges.append(begin..<text.endIndex) }
+            return ranges
         }
     }
 
