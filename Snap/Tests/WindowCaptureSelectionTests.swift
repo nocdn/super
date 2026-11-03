@@ -13,6 +13,7 @@ private enum WindowCaptureSelectionTests {
         incoherentSnapshotsAreRejected()
         frontmostWindowWinsWithoutAccessibility()
         foreignWindowsAreNeverUsedAsFallback()
+        windowCaptureUsesHostingDisplayScale()
         malformedCaptureDimensionsAreRejected()
         print("Window capture selection tests passed")
     }
@@ -79,6 +80,14 @@ private enum WindowCaptureSelectionTests {
         )
 
         expect(selectedID([frontmost, background]), equals: frontmost.windowID)
+    }
+
+    private static func windowCaptureUsesHostingDisplayScale() {
+        // DisplayLink: a 1× display can expose a stale 2× window filter.
+        expect(WindowCaptureGeometry.outputScale(displayScale: 1, filterScale: 2), equals: 1)
+        // Keep Retina captures sharp, and retain the filter as an off-screen fallback.
+        expect(WindowCaptureGeometry.outputScale(displayScale: 2, filterScale: 2), equals: 2)
+        expect(WindowCaptureGeometry.outputScale(displayScale: nil, filterScale: 2), equals: 2)
     }
 
     private static func malformedCaptureDimensionsAreRejected() {

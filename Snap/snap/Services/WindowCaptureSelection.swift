@@ -103,6 +103,12 @@ enum WindowCaptureSelection {
 }
 
 enum WindowCaptureGeometry {
+    /// A window filter can retain a Retina scale on a non-Retina DisplayLink
+    /// display. Size the image for the display actually hosting the window.
+    static func outputScale(displayScale: CGFloat?, filterScale: CGFloat) -> CGFloat {
+        max(1, displayScale ?? filterScale)
+    }
+
     static func hasExpectedImageSize(
         actualWidth: Int,
         actualHeight: Int,

@@ -14,6 +14,7 @@ xcrun swiftc \
   "${ROOT}/snap/Models/MeasurementEditHistory.swift" \
   "${ROOT}/snap/Models/PostSelectionShortcutPolicy.swift" \
   "${ROOT}/snap/Models/EscapeHotKeyPolicy.swift" \
+  "${ROOT}/snap/Overlay/SelectionActionBarLayout.swift" \
   "${ROOT}/snap/Services/GuideCaptureGeometry.swift" \
   "${ROOT}/snap/Services/PixelBuffer.swift" \
   "${ROOT}/snap/Services/EdgeDetector.swift" \

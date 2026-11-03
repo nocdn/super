@@ -204,8 +204,8 @@ final class OverlayWindowController: NSObject {
         interactionWindow.orderFrontRegardless()
         orderHeldMeasurementInteractionsFront()
         applyOverlayInvisibilityIfNeeded()
-        // What can be done with the area, underneath it.
-        SelectionActionBarController.shared.show(below: selection.standardized)
+        // What can be done with the area, below it or above when space is tight.
+        SelectionActionBarController.shared.show(for: selection.standardized)
         if focus {
             SnapApplicationActivation.activateForTransientUI()
             interactionWindow.makeKey()

@@ -18,7 +18,7 @@
 //
 //  The same bar, with what can be done with an area, sits under a measure-
 //  mode selection once it has closed in (SelectionActionBarController),
-//  coming down into place, its popovers opening downwards.
+//  moving above it when there isn't room below.
 //
 
 import AppKit
@@ -95,9 +95,9 @@ final class CaptureToolbarController {
     }
 }
 
-// MARK: - Under a selection
+// MARK: - Alongside a selection
 
-/// Under a measure-mode selection once it has closed in: what can be done
+/// Alongside a measure-mode selection once it has closed in: what can be done
 /// with that area (copy, save, record, its text, its size), in the capture
 /// toolbar's style, coming down into place. It follows the selection as ⌥
 /// resizes it, and goes when the selection does.
@@ -111,13 +111,9 @@ final class SelectionActionBarController {
     /// Gone for a key that ends the selection: it stays gone, even if the
     /// selection is shown again on the way out, until the next one.
     private var isDismissedForAction = false
-    /// Between the selection's bottom edge and the bar.
-    private static let gap: CGFloat = 10
-    private static let screenInset: CGFloat = 8
-
-    /// Under `selection` (global coordinates): comes in the first time,
-    /// then follows it.
-    func show(below selection: CGRect) {
+    /// Below `selection` (global coordinates), or above if it won't fit:
+    /// comes in the first time, then follows it.
+    func show(for selection: CGRect) {
         guard !isDismissedForAction else { return }
         let barView = barView ?? CaptureToolbarView(
             groups: CaptureToolbarView.selectionGroups,
@@ -159,7 +155,12 @@ final class SelectionActionBarController {
             barView.setRecording(false, animated: true)
         }
         if isShown {
-            panel.move(to: Self.frame(for: panel.barSize, below: selection))
+            let layout = Self.layout(for: panel.barSize, selection: selection)
+            barView.popoverEdge = layout.isAboveSelection ? .maxY : .minY
+            panel.move(to: layout.frame)
+            // The selection's input window is ordered front on each update.
+            // Keep the buttons clickable even if neither side has room.
+            panel.orderFrontRegardless()
             return
         }
         isShown = true
@@ -170,9 +171,13 @@ final class SelectionActionBarController {
             selection.width < barView.fullBarWidth,
             expandable: AppState.shared.selectionVisualStyle != .recording
         )
-        let target = Self.frame(for: barView.frame.size, below: selection)
-        // Coming down into place.
-        panel.present(at: target, entranceOffset: CaptureToolbarPanel.entranceTravel)
+        let layout = Self.layout(for: barView.frame.size, selection: selection)
+        barView.popoverEdge = layout.isAboveSelection ? .maxY : .minY
+        panel.present(
+            at: layout.frame,
+            entranceOffset: layout.isAboveSelection
+                ? -CaptureToolbarPanel.entranceTravel : CaptureToolbarPanel.entranceTravel
+        )
         // Kept out of the selection's own captures, should it overlap.
         let excluded = CaptureExclusionRegistry.shared.windowNumbers
         Task { await ScreenCaptureService.shared.setExcludedWindowNumbers(excluded) }
@@ -218,7 +223,9 @@ final class SelectionActionBarController {
               let selection = MeasurementSession.shared.committedSelectionRect else { return }
         let shown = panel.barFrame
         let size = barView.size(compact: false)
-        let target = Self.frame(for: size, below: selection)
+        let layout = Self.layout(for: size, selection: selection)
+        let target = layout.frame
+        barView.popoverEdge = layout.isAboveSelection ? .maxY : .minY
         panel.disableScreenUpdatesUntilFlush()
         panel.setFrame(panel.windowFrame(forBar: target), display: false)
         barView.frame = CGRect(origin: CGPoint(x: 0, y: CaptureToolbarPanel.motionRoom), size: size)
@@ -234,7 +241,7 @@ final class SelectionActionBarController {
     func reappear() {
         isDismissedForAction = false
         if let selection = MeasurementSession.shared.committedSelectionRect {
-            show(below: selection)
+            show(for: selection)
         }
     }
 
@@ -259,18 +266,12 @@ final class SelectionActionBarController {
         }
     }
 
-    /// Centred under the selection, kept on its screen; inside the
-    /// selection's bottom edge when there's no room beneath it.
-    private static func frame(for size: CGSize, below selection: CGRect) -> CGRect {
-        let screen = NSScreen.screens.first { $0.frame.contains(CGPoint(x: selection.midX, y: selection.midY)) }
-            ?? NSScreen.main
-        let area = (screen?.frame ?? selection).insetBy(dx: screenInset, dy: screenInset)
-        var y = selection.minY - gap - size.height
-        if y < area.minY {
-            y = max(area.minY, selection.minY + gap)
-        }
-        let x = min(max(selection.midX - size.width / 2, area.minX), area.maxX - size.width)
-        return CGRect(x: x.rounded(), y: y.rounded(), width: size.width, height: size.height)
+    private static func layout(for size: CGSize, selection: CGRect) -> SelectionActionBarLayout {
+        SelectionActionBarLayout(
+            size: size,
+            selection: selection,
+            visibleFrame: ScreenGeometry.screen(for: selection)?.visibleFrame ?? selection
+        )
     }
 }
 
@@ -711,9 +712,14 @@ private final class CaptureToolbarView: NSView {
     private typealias Slot = CaptureToolbarSlot
 
     private let groups: [[Slot]]
-    /// Where its popovers (and names) open: up from a bar at the bottom,
-    /// down from one under a selection.
-    private let popoverEdge: NSRectEdge
+    /// Popovers and names open away from the selection as the bar switches sides.
+    var popoverEdge: NSRectEdge {
+        didSet {
+            guard popoverEdge != oldValue else { return }
+            dismissPopovers()
+            hint.preferredEdge = popoverEdge
+        }
+    }
     private let performKey: (Key, CaptureOptions?) -> Void
     private let onClose: () -> Void
     private let onExpand: (() -> Void)?

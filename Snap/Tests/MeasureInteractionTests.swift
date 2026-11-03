@@ -21,7 +21,30 @@ private enum MeasureInteractionTests {
         measurementSessionPolicy()
         postSelectionShortcutPolicy()
         menuSuspendsEscapeHotKey()
+        selectionActionBarPlacement()
         print("Measure interaction tests passed")
+    }
+
+    private static func selectionActionBarPlacement() {
+        let visible = CGRect(x: -1440, y: 40, width: 1440, height: 860)
+        let size = CGSize(width: 300, height: 52)
+        let middle = CGRect(x: -800, y: 300, width: 400, height: 200)
+        let below = SelectionActionBarLayout(size: size, selection: middle, visibleFrame: visible)
+        expect(below.isAboveSelection, equals: false)
+        expect(below.frame.maxY, equals: middle.minY - 10)
+        expect(below.frame.midX, equals: middle.midX)
+
+        // Near the bottom-right edge, including space reserved for the Dock:
+        // go above the capture, not inside its mouse-intercepting selection.
+        let bottom = CGRect(x: -220, y: 42, width: 200, height: 380)
+        let above = SelectionActionBarLayout(size: size, selection: bottom, visibleFrame: visible)
+        expect(above.isAboveSelection, equals: true)
+        expect(above.frame.minY, equals: bottom.maxY + 10)
+        expect(above.frame.intersects(bottom), equals: false)
+        expect(above.frame.maxX, equals: visible.maxX - 8)
+
+        let fullScreen = SelectionActionBarLayout(size: size, selection: visible, visibleFrame: visible)
+        expect(visible.contains(fullScreen.frame), equals: true)
     }
 
     private static func postSelectionShortcutPolicy() {

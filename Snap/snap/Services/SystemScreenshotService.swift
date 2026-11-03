@@ -958,13 +958,22 @@ enum SystemScreenshotService {
         // when the screenshot request excludes it.
         let effectiveShowsCursor = showsCursor && (pickerLease?.showsSystemCursor ?? true)
         let filter = SCContentFilter(desktopIndependentWindow: window)
-        let scale = max(1, CGFloat(filter.pointPixelScale))
+        let screen = ScreenGeometry.screen(for: appKitFrame)
+        let filterScale = max(1, CGFloat(filter.pointPixelScale))
+        let scale = WindowCaptureGeometry.outputScale(
+            displayScale: screen?.backingScaleFactor,
+            filterScale: filterScale
+        )
         let width = max(1, Int((CGFloat(window.frame.width) * scale).rounded()))
         let height = max(1, Int((CGFloat(window.frame.height) * scale).rounded()))
+        let needsScaleCorrection = abs(scale - filterScale) > 0.01
         let captured: CGImage
 
         // macOS 26+: dedicated screenshot config can strip shadow + framing padding.
-        if #available(macOS 26.0, *) {
+        // With mismatched display/window scales, use the stream configuration's
+        // explicit scaling instead: a correctly sized canvas alone does not
+        // guarantee the window fills it in the dedicated screenshot API.
+        if #available(macOS 26.0, *), !needsScaleCorrection {
             let config = SCScreenshotConfiguration()
             config.width = width
             config.height = height
@@ -1012,6 +1021,14 @@ enum SystemScreenshotService {
                 )
             }
         } else {
+            if needsScaleCorrection {
+                SnapLog.notice(
+                    .capture,
+                    "window capture correcting scale window=\(window.windowID) "
+                        + "display=\(screen?.displayID ?? 0) filterScale=\(filterScale) "
+                        + "displayScale=\(scale) output=\(width)×\(height)"
+                )
+            }
             captured = try await captureWindowWithStreamConfiguration(
                 filter: filter,
                 width: width,
@@ -1061,6 +1078,10 @@ enum SystemScreenshotService {
             height: height,
             showsCursor: showsCursor
         )
+        // Independent window capture must fill the requested pixel dimensions,
+        // even when its source surface and the display report different scales.
+        config.scalesToFit = true
+        config.preservesAspectRatio = true
         // Window bounds only — no drop shadow / framing padding around the window.
         if #available(macOS 14.0, *) {
             config.ignoreShadowsSingleWindow = true
