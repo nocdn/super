@@ -11,3 +11,11 @@ xcrun swiftc -parse-as-library -swift-version 5 -warnings-as-errors \
   "$ROOT/Tests/MicrophoneConfigurationRecoveryTests.swift" \
   -framework AVFoundation -framework CoreAudio -o "$WORK/checks"
 "$WORK/checks"
+
+# Exercise the real subprocess transport with a fake microphone process.
+xcrun swiftc -parse-as-library -swift-version 5 \
+  "$ROOT/Super/DictateMicrophoneHelper.swift" \
+  "$ROOT/Super/SuperLog.swift" \
+  "$ROOT/Tests/DictateMicrophoneHelperTests.swift" \
+  -o "$WORK/transport-checks"
+"$WORK/transport-checks"

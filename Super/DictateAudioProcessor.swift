@@ -20,7 +20,7 @@ nonisolated struct DictateRawAudio: Sendable {
 }
 
 nonisolated final class DictateAudioAccumulator: @unchecked Sendable {
-    static let defaultMaximumDuration: TimeInterval = 5 * 60
+    static let defaultMaximumDuration: TimeInterval = 10 * 60
     static let maximumSupportedCaptureSampleRate: Double = 96_000
 
     fileprivate static let chunkDuration: TimeInterval = 0.75
@@ -1355,7 +1355,7 @@ nonisolated enum DictateAudioProcessorError: LocalizedError, Sendable {
         case .recordingTooShort:
             return "The recording is too short to dictate."
         case .recordingTooLong:
-            return "Dictate recordings are limited to five minutes."
+            return "Dictate recordings are limited to ten minutes."
         case .noMeaningfulSpeech:
             return "No speech was detected in the recording."
         case .conversionFailed:
@@ -1379,10 +1379,11 @@ nonisolated enum DictateAudioProcessorError: LocalizedError, Sendable {
 
 nonisolated enum DictateAudioProcessor {
     static let targetSampleRate: Double = 16_000
-    static let maximumDuration: TimeInterval = 5 * 60
+    static let maximumDuration = DictateAudioAccumulator.defaultMaximumDuration
     static let maximumSupportedCaptureSampleRate =
         DictateAudioAccumulator.maximumSupportedCaptureSampleRate
-    static let maximumPayloadBytes = 16 * 1_024 * 1_024
+    // Ten minutes of 16 kHz mono PCM16 is 19.2 MB before the WAV header.
+    static let maximumPayloadBytes = 32 * 1_024 * 1_024
 
     fileprivate static let maximumInputBytes = 512 * 1_024 * 1_024
     fileprivate static let minimumInputDuration: TimeInterval = 0.12

@@ -128,6 +128,17 @@ nonisolated struct RightOptionHoldState {
         return actions
     }
 
+    /// A full recording completes normally, even while the shortcut is still
+    /// held. Consume that release so it cannot finish or restart it again.
+    mutating func finishAtRecordingLimit(rightOptionIsDown: Bool) -> [Action] {
+        guard isEnabled else { return [] }
+        let actions = cancellationActions(reason: .released)
+        isRightOptionDown = rightOptionIsDown
+        phase = rightOptionIsDown ? .suppressedUntilRelease : .idle
+        isActive = false
+        return actions
+    }
+
     mutating func completionDelayElapsed() -> [Action] {
         guard isEnabled, !isRightOptionDown, phase == .pendingEnd else { return [] }
         phase = .idle

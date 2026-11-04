@@ -154,6 +154,14 @@ final class RightOptionHoldMonitor {
         startSuppressedReleaseWatchdogIfNeeded()
     }
 
+    func finishAtRecordingLimit() {
+        let triggerIsDown = state.isRightOptionDown && triggerIsPhysicallyDown()
+        let actions = state.finishAtRecordingLimit(rightOptionIsDown: triggerIsDown)
+        triggerDownTimestamp = nil
+        handle(actions)
+        startSuppressedReleaseWatchdogIfNeeded()
+    }
+
     @discardableResult
     func reconcilePhysicalState() -> Bool {
         guard state.isRightOptionDown else {

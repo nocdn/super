@@ -91,10 +91,17 @@ nonisolated final class DictateMicrophoneHelper: @unchecked Sendable {
     private var process: Process?
     private var commands: FileHandle?
     private var current: Session?
+    private var pendingStartID: UUID?
     private var pendingStart: CheckedContinuation<Started, Error>?
     private var pendingStops: [CheckedContinuation<Void, Never>] = []
+    private let executableOverride: URL?
+
+    init(executableURL: URL? = nil) {
+        executableOverride = executableURL
+    }
 
     private var executableURL: URL? {
+        if let executableOverride { return executableOverride }
         guard let url = Bundle.main.executableURL?
             .deletingLastPathComponent()
             .appendingPathComponent("SuperMicrophone"),
@@ -107,23 +114,33 @@ nonisolated final class DictateMicrophoneHelper: @unchecked Sendable {
     /// Starts recording into `session`. Throws `.unavailable` when the tool
     /// can't be reached, so the caller can record in-process instead.
     func start(_ session: Session) async throws -> Started {
+        try Task.checkCancellation()
         try launchIfNeeded()
-        let timeout = Task { [weak self] in
-            try await Task.sleep(for: Self.startTimeout)
-            self?.failPendingStart(.unavailable("no reply within \(Self.startTimeout)"), restart: true)
-        }
-        defer { timeout.cancel() }
-        return try await withCheckedThrowingContinuation { continuation in
-            lock.lock()
-            if let previous = pendingStart {
-                previous.resume(throwing: Failure.unavailable("superseded"))
+        let id = UUID()
+        return try await withTaskCancellationHandler {
+            let timeout = Task { [weak self] in
+                try await Task.sleep(for: Self.startTimeout)
+                self?.failPendingStart(.unavailable("no reply within \(Self.startTimeout)"), restart: true, id: id)
             }
-            pendingStart = continuation
-            current?.close()
-            current = session
-            let commands = commands
-            lock.unlock()
-            send("start", to: commands)
+            defer { timeout.cancel() }
+            return try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                guard !Task.isCancelled else {
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                pendingStart?.resume(throwing: CancellationError())
+                pendingStart = continuation
+                pendingStartID = id
+                current?.close()
+                current = session
+                let commands = commands
+                lock.unlock()
+                send("start", to: commands)
+            }
+        } onCancel: { [weak self] in
+            self?.cancelPendingStart(id: id)
         }
     }
 
@@ -187,6 +204,10 @@ nonisolated final class DictateMicrophoneHelper: @unchecked Sendable {
             let kind = header[header.startIndex]
             let length = header.dropFirst().withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self)) }
             guard let payload = length == 0 ? Data() : read(Int(length), from: reader) else { break }
+            lock.lock()
+            let isCurrentProcess = process === child
+            lock.unlock()
+            guard isCurrentProcess else { break }
             handleFrame(kind: kind, payload: payload)
         }
         lock.lock()
@@ -248,17 +269,36 @@ nonisolated final class DictateMicrophoneHelper: @unchecked Sendable {
         defer { lock.unlock() }
         let continuation = pendingStart
         pendingStart = nil
+        pendingStartID = nil
         return continuation
     }
 
-    private func failPendingStart(_ failure: Failure, restart: Bool) {
-        guard let continuation = takePendingStart() else { return }
-        continuation.resume(throwing: failure)
-        guard restart else { return }
+    private func failPendingStart(_ failure: Failure, restart: Bool, id: UUID? = nil) {
+        finishPendingStart(throwing: failure, restart: restart, id: id)
+    }
+
+    private func cancelPendingStart(id: UUID) {
+        finishPendingStart(throwing: CancellationError(), restart: true, id: id)
+    }
+
+    private func finishPendingStart(throwing error: Error, restart: Bool, id: UUID?) {
         lock.lock()
-        let child = process
+        guard let continuation = pendingStart, id == nil || pendingStartID == id else {
+            lock.unlock()
+            return
+        }
+        pendingStart = nil
+        pendingStartID = nil
+        let child = restart ? process : nil
+        if restart {
+            process = nil
+            commands = nil
+            current?.close()
+            current = nil
+        }
         lock.unlock()
         child?.terminate()
+        continuation.resume(throwing: error)
     }
 
     private func resumePendingStops() {

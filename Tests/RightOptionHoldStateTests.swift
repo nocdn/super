@@ -14,11 +14,41 @@ private enum RightOptionHoldStateTests {
         otherInputEndsActiveHold()
         disablingEndsEveryActivePhase()
         explicitCancellationDoesNotCompleteHold()
+        recordingLimitCompletesEveryActivePhaseOnce()
         physicalStateReconciliation()
         holdAdmissionBlocksProcessing()
         captureStartPolicy()
         completionRequiresActiveCapture()
         print("Right Option hold state tests passed")
+    }
+
+    private static func recordingLimitCompletesEveryActivePhaseOnce() {
+        for phase in ["held", "latched", "releaseGrace"] {
+            for physicallyDown in [false, true] {
+                var state = RightOptionHoldState()
+                _ = state.setEnabled(true)
+                _ = state.rightOptionChanged(isDown: true, isExclusiveModifier: true)
+                if phase == "latched" {
+                    _ = state.latchHeldTrigger()
+                } else if phase == "releaseGrace" {
+                    _ = state.rightOptionChanged(isDown: false, isExclusiveModifier: true)
+                }
+                let expected: [RightOptionHoldState.Action] = phase == "releaseGrace"
+                    ? [.cancelScheduledEnd, .end(.released)]
+                    : [.end(.released)]
+                expect(state.finishAtRecordingLimit(rightOptionIsDown: physicallyDown), equals: expected)
+                expect(state.isActive, equals: false)
+                expect(state.completionDelayElapsed(), equals: [])
+                expect(state.finishAtRecordingLimit(rightOptionIsDown: physicallyDown), equals: [])
+                // Neither auto-repeat nor the final physical release may
+                // restart or cancel the completed dictation.
+                if physicallyDown {
+                    expect(state.rightOptionChanged(isDown: true, isExclusiveModifier: true), equals: [])
+                }
+                expect(state.rightOptionChanged(isDown: false, isExclusiveModifier: true), equals: [])
+                expect(state.rightOptionChanged(isDown: true, isExclusiveModifier: true), equals: [.begin])
+            }
+        }
     }
 
     private static func normalReleaseWaitsForToggleGrace() {

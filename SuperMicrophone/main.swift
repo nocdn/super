@@ -70,6 +70,7 @@ final class Recorder {
     // restart or tear down the engine there, or race the stdin commands.
     private let controlQueue = DispatchQueue(label: "SuperMicrophone.control")
     private var engine: AVAudioEngine?
+    private var deviceCapture: DeviceMicrophoneCapture?
     private var observer: NSObjectProtocol?
     private var restartAttempts = 0
 
@@ -83,17 +84,26 @@ final class Recorder {
 
     private func startRecording() {
         stopRecording(reply: false)
+        let deviceName = AudioDevices.defaultInput.flatMap(AudioDevices.name) ?? "default"
+        if let builtIn = AudioDevices.builtInReplacementForBluetoothDefaultInput() {
+            guard let uid = AudioDevices.uid(of: builtIn) else {
+                fail(FailureCode.noInputDevice, "built-in microphone has no device UID")
+                return
+            }
+            let capture = DeviceMicrophoneCapture()
+            do {
+                let sampleRate = try capture.start(deviceUID: uid) { send(Frame.audio, $0) }
+                deviceCapture = capture
+                var rate = sampleRate.bitPattern.littleEndian
+                send(Frame.started, Data(bytes: &rate, count: 8) + Data((AudioDevices.name(of: builtIn) ?? "built-in microphone").utf8))
+                setAudioOpen(true)
+            } catch {
+                fail(FailureCode.engineDidNotStart, error.localizedDescription)
+            }
+            return
+        }
         let engine = AVAudioEngine()
         let input = engine.inputNode
-        var deviceName = AudioDevices.defaultInput.flatMap(AudioDevices.name) ?? "default"
-        if let builtIn = AudioDevices.builtInReplacementForBluetoothDefaultInput() {
-            do {
-                try input.auAudioUnit.setDeviceID(builtIn)
-                deviceName = AudioDevices.name(of: builtIn) ?? "built-in microphone"
-            } catch {
-                deviceName += " (built-in microphone unavailable: \(error.localizedDescription))"
-            }
-        }
         let format = input.outputFormat(forBus: 0)
         guard format.channelCount > 0, format.sampleRate > 0 else {
             fail(FailureCode.noInputDevice, "no input device")
@@ -190,6 +200,8 @@ final class Recorder {
             NotificationCenter.default.removeObserver(observer)
         }
         observer = nil
+        deviceCapture?.stop()
+        deviceCapture = nil
         if let engine {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
@@ -208,6 +220,13 @@ final class Recorder {
 }
 
 enum AudioDevices {
+    static func uid(of device: AudioDeviceID) -> CFString? {
+        var address = address(kAudioDevicePropertyDeviceUID)
+        var uid: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &uid) == noErr else { return nil }
+        return uid?.takeRetainedValue()
+    }
     static var defaultInput: AudioDeviceID? {
         let device: AudioDeviceID? = value(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultInputDevice)
         return device == kAudioObjectUnknown ? nil : device

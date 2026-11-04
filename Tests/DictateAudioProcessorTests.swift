@@ -12,6 +12,8 @@ private enum DictateAudioProcessorTests {
         try sparePoolExhaustionFailsClosed()
         try sealedCaptureTransfersAudioOnlyOnce()
         try await preservesOriginalAudioAcrossPreparation()
+        try await cappedRecordingsKeepRecoveryAudioAfterFailureOrCancellation()
+        try preparesFullTenMinuteRecording()
         unsupportedCaptureSampleRatesFailClosedWithoutTrapping()
         try acceptsQuietContinuousSpeechWithoutEdgeSilence()
         try wavHeaderUsesPCM16AndClipsSamples()
@@ -23,7 +25,7 @@ private enum DictateAudioProcessorTests {
         rejectsShortTransient()
         rejectsSilence()
         rejectsNonfiniteSamples()
-        rejectsOverlongMetadataWithoutAllocatingFiveMinutes()
+        rejectsOverlongMetadataWithoutAllocatingTenMinutes()
         print("Dictate audio processor tests passed")
     }
 
@@ -150,8 +152,8 @@ private enum DictateAudioProcessorTests {
             maximumDuration: 30 * 60
         )
         precondition(
-            clamped.maximumDuration == 5 * 60,
-            "callers must not raise the five-minute capture cap"
+            clamped.maximumDuration == 10 * 60,
+            "callers must not raise the ten-minute capture cap"
         )
     }
 
@@ -775,7 +777,7 @@ private enum DictateAudioProcessorTests {
         }
     }
 
-    private static func rejectsOverlongMetadataWithoutAllocatingFiveMinutes() {
+    private static func rejectsOverlongMetadataWithoutAllocatingTenMinutes() {
         let raw = DictateRawAudio(
             samples: [0],
             sampleRate: 16_000,
@@ -789,6 +791,66 @@ private enum DictateAudioProcessorTests {
         } catch {
             preconditionFailure("Unexpected duration-cap error: \(error)")
         }
+    }
+
+    private static func preparesFullTenMinuteRecording() throws {
+        let rate = 16_000.0
+        let count = Int(rate * 10 * 60)
+        let samples = (0..<count).map { frame in
+            Float(sin(Double(frame) * 2 * .pi * 173 / rate)) * 0.2
+        }
+        let prepared = try DictateAudioProcessor.prepare(DictateRawAudio(samples: samples, sampleRate: rate))
+        precondition(prepared.originalDuration == 600)
+        precondition(prepared.data.count > 16 * 1_024 * 1_024, "the former payload cap must not reject ten minutes")
+        precondition(prepared.data.count <= DictateAudioProcessor.maximumPayloadBytes)
+    }
+
+    private static func cappedRecordingsKeepRecoveryAudioAfterFailureOrCancellation() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("super-dictation-recovery-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        for cancelled in [false, true] {
+            let rate = 16_000.0
+            let samples = (0..<32_000).map { frame -> Float in
+                cancelled ? Float(sin(Double(frame) * 2 * .pi * 173 / rate)) * 0.2 : 0
+            }
+            let accumulator = DictateAudioAccumulator(sampleRate: rate, maximumDuration: 2, preparesIncrementally: true)
+            precondition(accumulator.append(from: makeMonoBuffer(samples: samples[...], sampleRate: rate)))
+            let capture = accumulator.seal()
+            precondition(capture.limitReached && capture.captureIsComplete)
+            let task = Task.detached {
+                if cancelled { withUnsafeCurrentTask { $0?.cancel() } }
+                let url = try DictateAudioRecovery.save(capture, directory: directory)
+                do {
+                    _ = try await capture.prepare()
+                    preconditionFailure("silence or cancellation must fail transcription preparation")
+                } catch is CancellationError {
+                    precondition(cancelled)
+                } catch DictateAudioProcessorError.noMeaningfulSpeech {
+                    precondition(!cancelled)
+                }
+                return url
+            }
+            let url = try await task.value
+            let file = try AVAudioFile(forReading: url)
+            precondition(file.length == samples.count && file.fileFormat.sampleRate == rate)
+            let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length))!
+            var offset = 0
+            while file.framePosition < file.length {
+                try file.read(into: buffer)
+                precondition(buffer.frameLength > 0)
+                for frame in 0..<Int(buffer.frameLength) {
+                    precondition(
+                        buffer.floatChannelData![0][frame].bitPattern == samples[offset + frame].bitPattern,
+                        "backup sample mismatch; cancelled=\(cancelled); frame=\(offset + frame); actual=\(buffer.floatChannelData![0][frame]); expected=\(samples[offset + frame])"
+                    )
+                }
+                offset += Int(buffer.frameLength)
+            }
+            precondition(offset == samples.count)
+            precondition(!FileManager.default.fileExists(atPath: url.deletingPathExtension().path + "-pending.wav"))
+        }
+        let saved = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        precondition(saved.count == 2)
     }
 
     private static func appendSilence(

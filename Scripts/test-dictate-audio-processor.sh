@@ -17,6 +17,7 @@ xcrun swiftc \
   -framework AVFoundation \
   -framework AudioToolbox \
   "${ROOT}/Super/DictateAudioProcessor.swift" \
+  "${ROOT}/Super/DictateAudioRecovery.swift" \
   "${ROOT}/Tests/DictateAudioProcessorTests.swift" \
   -o "${OUTPUT}"
 

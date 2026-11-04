@@ -98,8 +98,14 @@ final class DictateController {
         }
         audioCapture.onCaptureTerminated = { [weak self] error in
             guard let self else { return }
-            reportCaptureFailure(error)
-            holdMonitor.cancelUntilRelease()
+            switch error {
+            case .durationLimitReached:
+                SuperLog.info("Dictate recording limit reached; finishing and transcribing captured audio")
+                holdMonitor.finishAtRecordingLimit()
+            default:
+                reportCaptureFailure(error)
+                holdMonitor.cancelUntilRelease()
+            }
         }
     }
 
@@ -375,6 +381,9 @@ final class DictateController {
                 realtime?.cancel()
                 appleSpeech?.cancel()
                 localChunks?.cancel()
+                // A superseded startup can finish after the user has already
+                // begun another attempt. Its failure must not cancel that one.
+                guard !Task.isCancelled, activeHoldID == holdID else { return }
                 let failure = DictateOperationFailure(error)
                 SuperLog.error(
                     "Dictate microphone capture could not start; error=\(failure.message)"
@@ -939,18 +948,6 @@ final class DictateController {
             pillPresenter.dismiss()
             return
         }
-        guard !recording.limitReached else {
-            liveUpload?.cancel()
-            realtime?.cancel()
-            appleSpeech?.cancel()
-            localChunks?.cancel()
-            releaseSpeculation?.cancel()
-            Self.discard(recording)
-            reportCaptureFailure(DictateAudioCaptureError.durationLimitReached)
-            pillPresenter.dismiss()
-            return
-        }
-
         let keepInClipboard = DictatePreferences.shared.copyTranscriptToClipboard
         let offlineFallbackEnabled = DictatePreferences.shared.offlineFallbackActive
         if let dictation,
@@ -1091,6 +1088,22 @@ final class DictateController {
             var preparedAudio: DictatePreparedAudio?
             var prepareDuration: TimeInterval = 0
             var networkDuration: TimeInterval = 0
+
+            // Preserve capped audio before preparation can consume it, even
+            // if this task was cancelled or provider configuration is invalid.
+            // This backup is independent of the training-data preferences.
+            if recording.limitReached {
+                do {
+                    let url = try DictateAudioRecovery.save(recording, id: dictation?.id ?? operationID)
+                    await SuperLog.info("Dictate recording backup saved; path=\(url.path)")
+                } catch {
+                    await MainActor.run {
+                        SuperLog.error("Dictate recording backup failed; error=\(error.localizedDescription)")
+                        DictatePreferences.shared.setRuntimeError(DictateOperationFailure(error))
+                        NSSound.beep()
+                    }
+                }
+            }
 
             do {
                 try Task.checkCancellation()
@@ -2166,7 +2179,7 @@ private nonisolated struct DictateOperationFailure: LocalizedError, Sendable {
     var errorDescription: String? { message }
 }
 
-final class DictateAudioLevelSource: @unchecked Sendable {
+nonisolated final class DictateAudioLevelSource: @unchecked Sendable {
     /// Enough mono history for the bottom pill's spectrum FFT at 48 kHz.
     static let recentSampleCapacity = 4_096
 
@@ -2324,6 +2337,8 @@ private final class TemporaryMicrophoneCaptureController {
     private var configurationObserver: NSObjectProtocol?
     private var hardwareShutdown: Task<Void, Never>?
     private var helperSession: DictateMicrophoneHelper.Session?
+    private var hardwareStartup: Task<DictateMicrophoneHardwareCapture, Error>?
+    private var startupID: UUID?
 
     var isCapturing: Bool { engine?.isRunning == true || helperSession != nil }
 
@@ -2336,6 +2351,8 @@ private final class TemporaryMicrophoneCaptureController {
         preparationChunkDuration: TimeInterval? = nil
     ) async throws -> CaptureSession {
         stopAndDiscard()
+        let startupID = UUID()
+        self.startupID = startupID
         // A rapid new hold waits for the previous engine to finish closing.
         // This wait happens at startup, never before the finished audio transcribes.
         await hardwareShutdown?.value
@@ -2356,83 +2373,54 @@ private final class TemporaryMicrophoneCaptureController {
             }
         }
 
-        let engine = AVAudioEngine()
-        let inputNode = engine.inputNode
-        let format = inputNode.outputFormat(forBus: 0)
-        guard format.channelCount > 0, format.sampleRate > 0 else {
-            throw DictateAudioCaptureError.noInputDevice
-        }
-        guard format.commonFormat == .pcmFormatFloat32,
-              DictateAudioAccumulator.supportsCaptureSampleRate(format.sampleRate) else {
-            throw DictateAudioCaptureError.unsupportedInputFormat
-        }
-
-        let levelSource = DictateAudioLevelSource()
-        let accumulator = DictateAudioAccumulator(
-            sampleRate: format.sampleRate,
-            preparesIncrementally: true,
-            targetSampleSink: targetSampleSink,
+        // Opening a Bluetooth input can block in Core Audio for seconds.
+        // Keep that work off MainActor so release/cancel events run on time.
+        let startup = DictateMicrophoneHardwareStartup(
+            tapHook: tapHook, targetSampleSink: targetSampleSink,
             preparationChunkDuration: preparationChunkDuration
         )
-        SuperLog.info(
-            "Dictate microphone capture starting; defaultInput=\(Self.defaultAudioInputName() ?? "none"); format=\(format)"
-        )
-        self.engine = engine
-        self.inputNode = inputNode
-        self.levelSource = levelSource
-        self.accumulator = accumulator
-        let engineID = ObjectIdentifier(engine)
-        let startedFormat = format
-        configurationObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange,
-            object: engine,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self,
-                      self.engine.map(ObjectIdentifier.init) == engineID else { return }
-                SuperLog.warning(
-                    "Dictate microphone capture was invalidated; defaultInput=\(Self.defaultAudioInputName() ?? "none"); availableInputs=\(Self.availableAudioInputNames().joined(separator: ", ")); previousFormat=\(startedFormat)"
-                )
-                self.onCaptureInvalidated?()
-            }
-        }
-        // No snapshot needed: the hook is fixed before the engine starts.
-        inputNode.installTap(
-            onBus: 0,
-            bufferSize: 1_024,
-            format: format
-        ) { buffer, _ in
-            if accumulator.append(from: buffer, onAcceptedBuffer: {
-                levelSource.update(from: buffer)
-                tapHook?(buffer)
-            }) {
-                let terminalError: DictateAudioCaptureError = accumulator.hasCaptureError
-                    ? .captureStorageFailed
-                    : .durationLimitReached
+        let opening = Task.detached(priority: .userInitiated) { [weak self] in
+            try startup.run { [weak self] accumulator, error in
                 DispatchQueue.main.async { [weak self, weak accumulator] in
-                    MainActor.assumeIsolated {
-                        guard let self,
-                              let accumulator,
-                              self.accumulator === accumulator else { return }
-                        self.onCaptureTerminated?(terminalError)
-                    }
+                    guard let self, let accumulator, self.accumulator === accumulator else { return }
+                    self.onCaptureTerminated?(error)
                 }
             }
         }
-
+        hardwareStartup = opening
+        let capture: DictateMicrophoneHardwareCapture
         do {
-            engine.prepare()
-            try engine.start()
-            guard engine.isRunning else {
-                throw DictateAudioCaptureError.engineDidNotStart
-            }
+            capture = try await opening.value
         } catch {
-            stopAndDiscard()
+            guard self.startupID == startupID, !Task.isCancelled else { throw CancellationError() }
+            hardwareStartup = nil
             throw error
         }
-
-        return CaptureSession(levelSource: levelSource, format: format)
+        // stopAndDiscard transfers a cancelled startup to the shutdown task.
+        guard self.startupID == startupID else { throw CancellationError() }
+        hardwareStartup = nil
+        if Task.isCancelled {
+            hardwareShutdown = Task.detached { capture.stop() }
+            throw CancellationError()
+        }
+        let engine = capture.engine
+        let format = capture.format
+        self.engine = engine
+        inputNode = capture.inputNode
+        levelSource = capture.levelSource
+        accumulator = capture.accumulator
+        let engineID = ObjectIdentifier(engine)
+        configurationObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.engine.map(ObjectIdentifier.init) == engineID else { return }
+                SuperLog.warning("Dictate microphone capture was invalidated; previousFormat=\(format)")
+                self.onCaptureInvalidated?()
+            }
+        }
+        SuperLog.info("Dictate microphone capture starting; defaultInput=\(Self.defaultAudioInputName() ?? "none"); format=\(format)")
+        return CaptureSession(levelSource: capture.levelSource, format: format)
     }
 
     /// Records in `SuperMicrophone` so starting a recording doesn't take
@@ -2540,12 +2528,26 @@ private final class TemporaryMicrophoneCaptureController {
     }
 
     func stopAndDiscard() {
+        if let opening = hardwareStartup {
+            hardwareStartup = nil
+            hardwareShutdown = Task.detached(priority: .userInitiated) {
+                if let capture = try? await opening.value { capture.stop() }
+            }
+        }
         let discardedRecording = accumulator?.seal()
         stopHardwareCapture()
         clearCaptureReferences()
         if let discardedRecording {
             Task.detached(priority: .utility) {
-                _ = discardedRecording
+                // Cancellation can race the queued limit callback. A full
+                // recording must still survive that path on disk.
+                guard discardedRecording.limitReached else { return }
+                do {
+                    let url = try DictateAudioRecovery.save(discardedRecording)
+                    await SuperLog.info("Dictate recording backup saved after cancellation; path=\(url.path)")
+                } catch {
+                    await SuperLog.error("Dictate recording backup failed after cancellation; error=\(error.localizedDescription)")
+                }
             }
         }
     }
@@ -2571,12 +2573,81 @@ private final class TemporaryMicrophoneCaptureController {
     }
 
     private func clearCaptureReferences() {
+        startupID = nil
         configurationObserver = nil
         helperSession = nil
         inputNode = nil
         engine = nil
         levelSource = nil
         accumulator = nil
+    }
+}
+
+/// Owns hardware while startup runs outside MainActor, including cleanup if
+/// the user ends the hold before Core Audio finishes opening the input.
+private nonisolated final class DictateMicrophoneHardwareCapture: @unchecked Sendable {
+    let engine: AVAudioEngine
+    let inputNode: AVAudioInputNode
+    let format: AVAudioFormat
+    let levelSource: DictateAudioLevelSource
+    let accumulator: DictateAudioAccumulator
+
+    init(engine: AVAudioEngine, inputNode: AVAudioInputNode, format: AVAudioFormat,
+         levelSource: DictateAudioLevelSource, accumulator: DictateAudioAccumulator) {
+        self.engine = engine
+        self.inputNode = inputNode
+        self.format = format
+        self.levelSource = levelSource
+        self.accumulator = accumulator
+    }
+
+    func stop() { DictateMicrophoneHardwareShutdown(engine: engine, inputNode: inputNode).run() }
+}
+
+private nonisolated final class DictateMicrophoneHardwareStartup: @unchecked Sendable {
+    private let tapHook: ((AVAudioPCMBuffer) -> Void)?
+    private let targetSampleSink: DictateTargetSampleSink?
+    private let preparationChunkDuration: TimeInterval?
+
+    init(tapHook: ((AVAudioPCMBuffer) -> Void)?, targetSampleSink: DictateTargetSampleSink?, preparationChunkDuration: TimeInterval?) {
+        self.tapHook = tapHook
+        self.targetSampleSink = targetSampleSink
+        self.preparationChunkDuration = preparationChunkDuration
+    }
+
+    func run(onTerminated: @escaping @Sendable (DictateAudioAccumulator, DictateAudioCaptureError) -> Void) throws -> DictateMicrophoneHardwareCapture {
+        let engine = AVAudioEngine()
+        let input = engine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        guard format.channelCount > 0, format.sampleRate > 0 else { throw DictateAudioCaptureError.noInputDevice }
+        guard format.commonFormat == .pcmFormatFloat32,
+              DictateAudioAccumulator.supportsCaptureSampleRate(format.sampleRate) else {
+            throw DictateAudioCaptureError.unsupportedInputFormat
+        }
+        let level = DictateAudioLevelSource()
+        let accumulator = DictateAudioAccumulator(
+            sampleRate: format.sampleRate, preparesIncrementally: true,
+            targetSampleSink: targetSampleSink, preparationChunkDuration: preparationChunkDuration
+        )
+        let tapHook = tapHook
+        input.installTap(onBus: 0, bufferSize: 1_024, format: format) { buffer, _ in
+            if accumulator.append(from: buffer, onAcceptedBuffer: {
+                level.update(from: buffer)
+                tapHook?(buffer)
+            }) {
+                onTerminated(accumulator, accumulator.hasCaptureError ? .captureStorageFailed : .durationLimitReached)
+            }
+        }
+        let capture = DictateMicrophoneHardwareCapture(engine: engine, inputNode: input, format: format, levelSource: level, accumulator: accumulator)
+        do {
+            engine.prepare()
+            try engine.start()
+            guard engine.isRunning else { throw DictateAudioCaptureError.engineDidNotStart }
+            return capture
+        } catch {
+            capture.stop()
+            throw error
+        }
     }
 }
 
@@ -2598,7 +2669,7 @@ nonisolated private final class DictateMicrophoneHardwareShutdown: @unchecked Se
     }
 }
 
-private enum DictateAudioCaptureError: LocalizedError {
+private nonisolated enum DictateAudioCaptureError: LocalizedError {
     case noInputDevice
     case engineDidNotStart
     case unsupportedInputFormat
@@ -2614,7 +2685,7 @@ private enum DictateAudioCaptureError: LocalizedError {
         case .unsupportedInputFormat:
             return "The selected microphone format is not supported by Dictate."
         case .durationLimitReached:
-            return "Dictate recordings are limited to five minutes."
+            return "Dictate recordings are limited to ten minutes."
         case .captureStorageFailed:
             return "The microphone recording could not be buffered safely."
         }
