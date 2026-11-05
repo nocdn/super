@@ -10,6 +10,8 @@ final class MiddleClickController {
     private var activeTap: ThreeFingerTapCandidate?
     private var sequenceStartTime: TimeInterval?
     private var suppressedUntilAllTouchesEnd = false
+    private var contactFilter = MiddleClickContactFilter()
+    private let postClick: () -> Void
 
     private let targetFingerCount = 3
     private let maxFingerGatherDuration: TimeInterval = 0.20
@@ -17,7 +19,8 @@ final class MiddleClickController {
     private let maxCentroidTravel: CGFloat = 0.05
     private let maxFingerTravel: CGFloat = 0.08
 
-    init() {
+    init(postClick: (() -> Void)? = nil) {
+        self.postClick = postClick ?? MiddleMouseClickSynthesizer.postClick
         multitouchListener.delegate = self
         SuperLog.info("MiddleClickController initialized")
     }
@@ -60,6 +63,7 @@ final class MiddleClickController {
         authorizationRetryCount = 0
 
         resetTouchState(reason: "feature disabled")
+        contactFilter.reset()
         multitouchListener.stop()
     }
 
@@ -108,18 +112,21 @@ final class MiddleClickController {
         }
     }
 
-    private func handleFrame(_ frame: TrackpadTouchFrame) {
-        guard isEnabled else {
-            return
+    /// Processes a copied contact frame; listening, permissions and event posting
+    /// stay separate so gesture regressions can be tested without real input.
+    func processTouches(_ touches: [TrackpadTouch], at now: TimeInterval, frame: Int) {
+        let previousIgnoredIDs = contactFilter.ignoredTouchIDs
+        let contacts = contactFilter.contacts(in: touches)
+        if previousIgnoredIDs != contactFilter.ignoredTouchIDs {
+            SuperLog.info(
+                "middle click edge contact filter updated; ignoredIDs=\(contactFilter.ignoredTouchIDs.sorted()); frame=\(frame)"
+            )
         }
-
-        let contacts = frame.touches.filter(\.isContact)
         let contactCount = contacts.count
-        let now = ProcessInfo.processInfo.systemUptime
 
         if contactCount == 0 {
             if let activeTap {
-                finishTap(activeTap, at: now, frame: frame.frame)
+                finishTap(activeTap, at: now, frame: frame)
             }
 
             resetTouchState(reason: "all touches ended", logCandidate: false)
@@ -134,8 +141,15 @@ final class MiddleClickController {
             return
         }
 
+        // Also reject gestures that start with four fingers, rather than
+        // accidentally starting a three-finger tap as one of them lifts.
+        guard contactCount <= targetFingerCount else {
+            cancelTap(reason: "contact count changed to \(contactCount)", suppressUntilAllTouchesEnd: true)
+            return
+        }
+
         if activeTap != nil {
-            continueTap(with: contacts, contactCount: contactCount, at: now, frame: frame.frame)
+            continueTap(with: contacts, contactCount: contactCount, at: now, frame: frame)
             return
         }
 
@@ -148,7 +162,7 @@ final class MiddleClickController {
             return
         }
 
-        startTap(with: contacts, at: now, frame: frame.frame)
+        startTap(with: contacts, at: now, frame: frame)
     }
 
     private func startTap(with touches: [TrackpadTouch], at time: TimeInterval, frame: Int) {
@@ -251,7 +265,7 @@ final class MiddleClickController {
         }
 
         SuperLog.info("middle click three-finger tap recognized; duration=\(String(format: "%.3f", duration)); startFrame=\(candidate.startFrame); endFrame=\(frame); maxCentroidTravel=\(Self.describe(candidate.maxCentroidTravel)); maxFingerTravel=\(Self.describe(candidate.maxFingerTravel))")
-        MiddleMouseClickSynthesizer.postClick()
+        postClick()
     }
 
     private func cancelTap(reason: String, suppressUntilAllTouchesEnd: Bool) {
@@ -319,7 +333,8 @@ final class MiddleClickController {
 
 extension MiddleClickController: MultitouchDeviceListenerDelegate {
     fileprivate func multitouchDeviceListener(_ listener: MultitouchDeviceListener, didReceive frame: TrackpadTouchFrame) {
-        handleFrame(frame)
+        guard isEnabled else { return }
+        processTouches(frame.touches, at: ProcessInfo.processInfo.systemUptime, frame: frame.frame)
     }
 }
 
@@ -389,30 +404,6 @@ private struct TrackpadTouchFrame {
     let touches: [TrackpadTouch]
     let timestamp: Double
     let frame: Int
-}
-
-private struct TrackpadTouch {
-    let id: Int32
-    let state: Int32
-    let x: Float
-    let y: Float
-    let total: Float
-    let pressure: Float
-
-    var isContact: Bool {
-        state == MTTouchState.makeTouch.rawValue || state == MTTouchState.touching.rawValue
-    }
-}
-
-private enum MTTouchState: Int32 {
-    case notTracking = 0
-    case startInRange = 1
-    case hoverInRange = 2
-    case makeTouch = 3
-    case touching = 4
-    case breakTouch = 5
-    case lingerInRange = 6
-    case outOfRange = 7
 }
 
 private final class MultitouchDeviceListener {
