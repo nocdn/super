@@ -2766,6 +2766,7 @@ private final class CaptureViewerContentView: NSView {
                 self.followVideoCrop()
                 self.saveState = .idle
                 self.updateSaveButton()
+                SnapLog.error(.capture, "viewer save failed; source=\(source?.lastPathComponent ?? "unsaved"); error=\((error as NSError).description)")
                 let alert = NSAlert()
                 let verb = converts ? "Convert" : "Save"
                 alert.messageText = reloadsVideo ? (self.isAudio ? "Couldn't \(verb) the Audio" : "Couldn't \(verb) the Video")

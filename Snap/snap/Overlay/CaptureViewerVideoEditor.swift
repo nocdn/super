@@ -654,7 +654,10 @@ final class CaptureViewerVideoEditor {
         progress: (@Sendable (Double) -> Void)? = nil
     ) async throws {
         let asset = AVURLAsset(url: source)
-        let (composition, audioTracks) = try await Self.composition(of: asset, adding: added, ranges: ranges, retimes: retimes, includesFrames: true)
+        let (composition, sourceAudioTracks) = try await Self.composition(of: asset, adding: added, ranges: ranges, retimes: retimes, includesFrames: true)
+        let (audioTracks, trackVolumes) = CaptureViewerExportTracks.removeEmpty(
+            from: composition, audioTracks: sourceAudioTracks, trackVolumes: trackVolumes
+        )
         var mix = audioMix(for: audioTracks, volumes: volumes, trackVolumes: trackVolumes)
         // Players often play just the first sound track, and an export
         // keeps each apart: with tracks laid in, they're all mixed into
@@ -730,12 +733,15 @@ final class CaptureViewerVideoEditor {
         in folder: URL,
         progress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> URL {
-        let (composition, tracks) = try await Self.composition(
+        let (composition, sourceTracks) = try await Self.composition(
             of: AVURLAsset(url: source),
             adding: added,
             ranges: ranges,
             retimes: retimes,
             includesFrames: false
+        )
+        let (tracks, trackVolumes) = CaptureViewerExportTracks.removeEmpty(
+            from: composition, audioTracks: sourceTracks, trackVolumes: trackVolumes
         )
         let mix = audioMix(for: tracks, volumes: volumes, trackVolumes: trackVolumes)
         let output = folder.appendingPathComponent(UUID().uuidString).appendingPathExtension(pathExtension)
