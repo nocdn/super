@@ -89,6 +89,16 @@ private struct SuperMenuBarContent: View {
         .help("Hold \(dictateShortcutPreferences.shortcut.displayString) to record. Release and press it again immediately to keep recording, then press once more to transcribe and insert.")
 
         Toggle(
+            "App wheel",
+            isOn: Binding(
+                get: { appState.appWheelEnabled },
+                set: { appState.setAppWheelEnabled($0) }
+            )
+        )
+        .disabled(!appState.featurePermissionsGranted)
+        .help("Opens a wheel of your running apps around the cursor, so you can switch between them.")
+
+        Toggle(
             "Middle click",
             isOn: Binding(
                 get: { appState.middleClickEnabled },

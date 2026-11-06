@@ -17,6 +17,7 @@ enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
     case miniBrowser
     case quickChat
     case dictate
+    case appWheel
     case middleClick
     case stableMouse
     case windowManagement
@@ -40,6 +41,7 @@ enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
         case .miniBrowser: return "Mini Browser"
         case .quickChat: return "Quick Chat"
         case .dictate: return "Dictate"
+        case .appWheel: return "App Wheel"
         case .middleClick: return "Middle Click"
         case .stableMouse: return "Stable Mouse"
         case .windowManagement: return "Window Management"
@@ -147,6 +149,8 @@ struct SuperSettingsView: View {
             QuickChatSettingsView()
         case .dictate:
             DictateSettingsView()
+        case .appWheel:
+            AppWheelSettingsView()
         case .middleClick:
             MiddleClickSettingsView()
         case .stableMouse:
@@ -1546,6 +1550,46 @@ private struct DictateSettingsView: View {
         guard preferences.provider == .openRouter,
               !preferences.isLoadingOpenRouterModels else { return }
         preferences.refreshOpenRouterModels()
+    }
+}
+
+private struct AppWheelSettingsView: View {
+    @ObservedObject private var appState = SuperAppState.shared
+    @ObservedObject private var settings = SuperSettings.shared
+
+    var body: some View {
+        SettingsPage {
+            SwitchSettingRow(
+                isOn: Binding(
+                    get: { appState.appWheelEnabled },
+                    set: { appState.setAppWheelEnabled($0) }
+                ),
+                title: "Enable App Wheel",
+                subtitle: "Opens a wheel of your running apps around the cursor, so you can switch between them."
+            )
+            .disabled(!appState.featurePermissionsGranted)
+
+            AppWheelShortcutRow()
+
+            SwitchSettingRow(
+                isOn: $settings.appWheelFourFingerHoldEnabled,
+                title: "Hold four fingers on the trackpad",
+                subtitle: "Slide the fingers to move the pointer and lift them to switch. Works best with four-finger swipes turned off in Trackpad settings."
+            )
+
+            HStack(spacing: 12) {
+                SettingLabel(
+                    title: "Learned positions",
+                    subtitle: "Apps settle where you choose them most, and keep those spots as other apps open and close."
+                )
+                Spacer()
+                Button("Forget") {
+                    settings.appWheelPlacementMemory = AppWheelPlacementMemory()
+                }
+                .disabled(settings.appWheelPlacementMemory.isEmpty)
+                .accessibilityLabel("Forget learned App Wheel positions")
+            }
+        }
     }
 }
 

@@ -15,6 +15,7 @@ final class SuperAppState: ObservableObject {
     @Published private(set) var dictateMicrophoneStatusText: String
     @Published private(set) var middleClickEnabled: Bool
     @Published private(set) var stableMouseEnabled: Bool
+    @Published private(set) var appWheelEnabled: Bool
     @Published private(set) var windowManagementEnabled: Bool
     @Published private(set) var brightScreenEnabled: Bool
     /// Reflects the kernel flag, or the requested state while a change is in flight.
@@ -54,6 +55,7 @@ final class SuperAppState: ObservableObject {
     private let globalHotKeyController: SuperGlobalHotKeyController
     private let middleClickController: MiddleClickController
     private let stableMouseController: StableMouseController
+    private let appWheelController: AppWheelController
     private let windowManagementController: WindowManagementController
     private let brightScreenController: BrightScreenController
     private let brightScreenReminderController: BrightScreenReminderController
@@ -86,6 +88,7 @@ final class SuperAppState: ObservableObject {
     private let dictateDefaultsKey = "dictateEnabled"
     private let middleClickDefaultsKey = "middleClickEnabled"
     private let stableMouseDefaultsKey = "stableMouseEnabled"
+    private let appWheelDefaultsKey = "appWheelEnabled"
     private let windowManagementDefaultsKey = "windowManagementEnabled"
     private let brightScreenDefaultsKey = "brightScreenEnabled"
     private let clipboardJSDefaultsKey = "clipboardJSEnabled"
@@ -110,6 +113,7 @@ final class SuperAppState: ObservableObject {
         globalHotKeyController: SuperGlobalHotKeyController = .shared,
         middleClickController: MiddleClickController = MiddleClickController(),
         stableMouseController: StableMouseController = StableMouseController(),
+        appWheelController: AppWheelController = AppWheelController(),
         windowManagementController: WindowManagementController = WindowManagementController(),
         brightScreenController: BrightScreenController = BrightScreenController(),
         brightScreenReminderController: BrightScreenReminderController = BrightScreenReminderController(),
@@ -131,6 +135,7 @@ final class SuperAppState: ObservableObject {
         self.globalHotKeyController = globalHotKeyController
         self.middleClickController = middleClickController
         self.stableMouseController = stableMouseController
+        self.appWheelController = appWheelController
         self.windowManagementController = windowManagementController
         self.brightScreenController = brightScreenController
         self.brightScreenReminderController = brightScreenReminderController
@@ -166,6 +171,7 @@ final class SuperAppState: ObservableObject {
 
         self.middleClickEnabled = UserDefaults.standard.bool(forKey: middleClickDefaultsKey)
         self.stableMouseEnabled = UserDefaults.standard.bool(forKey: stableMouseDefaultsKey)
+        self.appWheelEnabled = UserDefaults.standard.bool(forKey: appWheelDefaultsKey)
 
         if UserDefaults.standard.object(forKey: windowManagementDefaultsKey) == nil {
             self.windowManagementEnabled = true
@@ -206,6 +212,7 @@ final class SuperAppState: ObservableObject {
         self.globalHotKeyController.onShortcutRecordingChanged = { [weak self] isRecording in
             self?.windowManagementController.setShortcutRecordingActive(isRecording)
             self?.dictateController.setShortcutRecordingActive(isRecording)
+            self?.appWheelController.setShortcutRecordingActive(isRecording)
         }
         self.dictateController.onMicrophoneAuthorizationChanged = { [weak self] status in
             self?.dictateMicrophoneStatusText = status
@@ -425,6 +432,17 @@ final class SuperAppState: ObservableObject {
         stableMouseEnabled = isEnabled
         UserDefaults.standard.set(isEnabled, forKey: stableMouseDefaultsKey)
         stableMouseController.setEnabled(isEnabled)
+    }
+
+    func setAppWheelEnabled(_ isEnabled: Bool) {
+        guard canSetFeatureEnabled(isEnabled, featureName: "App Wheel") else {
+            return
+        }
+
+        SuperLog.info("App Wheel toggle requested; isEnabled=\(isEnabled)")
+        appWheelEnabled = isEnabled
+        UserDefaults.standard.set(isEnabled, forKey: appWheelDefaultsKey)
+        appWheelController.setEnabled(isEnabled)
     }
 
     func setWindowManagementEnabled(_ isEnabled: Bool) {
@@ -1111,6 +1129,7 @@ final class SuperAppState: ObservableObject {
             quickChatController.setEnabled(false)
             dictateController.setEnabled(false)
             middleClickController.setEnabled(false)
+            appWheelController.setEnabled(false)
             windowManagementController.setEnabled(false)
             purePasteController.setEnabled(false)
             folderCopyMonitorController.stopWatching()
@@ -1126,6 +1145,7 @@ final class SuperAppState: ObservableObject {
             dictateController.requestMicrophoneAccess()
         }
         middleClickController.setEnabled(middleClickEnabled)
+        appWheelController.setEnabled(appWheelEnabled)
         windowManagementController.setEnabled(windowManagementEnabled)
         purePasteController.setEnabled(purePasteEnabled)
         globalHotKeyController.shortcutsDidChange()

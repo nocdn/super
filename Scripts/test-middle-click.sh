@@ -8,6 +8,7 @@ trap 'rm -rf "${TEMP_DIRECTORY}"' EXIT
 xcrun swiftc \
   "${ROOT}/Super/MiddleClickContactFilter.swift" \
   "${ROOT}/Super/MiddleClickController.swift" \
+  "${ROOT}/Super/TrackpadMultitouch.swift" \
   "${ROOT}/Tests/MiddleClickContactFilterTests.swift" \
   -framework AppKit \
   -framework ApplicationServices \

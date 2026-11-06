@@ -24,6 +24,9 @@ nonisolated enum SuperPreferenceKey {
     static let lowerFanSpeedShortcut = "super.shortcuts.lower-fan-speed"
     static let agentQuotaUsageShortcut = "super.shortcuts.agent-quota-usage"
     static let addToDictationDictionaryShortcut = "super.shortcuts.add-to-dictation-dictionary"
+    static let appWheelShortcut = "super.shortcuts.app-wheel"
+    static let appWheelFourFingerHold = "super.app-wheel.four-finger-hold"
+    static let appWheelPlacementMemory = "super.app-wheel.placement-memory"
 }
 
 nonisolated enum ReminderDelay: Int, CaseIterable, Identifiable, Sendable {
@@ -228,6 +231,27 @@ final class SuperSettings: ObservableObject {
         }
     }
 
+    /// Nil means the wheel has no keyboard shortcut.
+    @Published var appWheelShortcut: AppWheelShortcut? {
+        didSet {
+            let data = try? JSONEncoder().encode(StoredAppWheelShortcut(shortcut: appWheelShortcut))
+            defaults.set(data, forKey: SuperPreferenceKey.appWheelShortcut)
+        }
+    }
+
+    @Published var appWheelFourFingerHoldEnabled: Bool {
+        didSet {
+            defaults.set(appWheelFourFingerHoldEnabled, forKey: SuperPreferenceKey.appWheelFourFingerHold)
+        }
+    }
+
+    @Published var appWheelPlacementMemory: AppWheelPlacementMemory {
+        didSet {
+            let data = try? JSONEncoder().encode(appWheelPlacementMemory)
+            defaults.set(data, forKey: SuperPreferenceKey.appWheelPlacementMemory)
+        }
+    }
+
     private let defaults: UserDefaults
 
     private init(defaults: UserDefaults = .standard) {
@@ -257,6 +281,7 @@ final class SuperSettings: ObservableObject {
             SuperPreferenceKey.lowerFanSpeedShortcut: Self.encodedShortcut(.defaultLowerFanSpeed),
             SuperPreferenceKey.agentQuotaUsageShortcut: Self.encodedShortcut(.defaultAgentQuotaUsage),
             SuperPreferenceKey.addToDictationDictionaryShortcut: Self.encodedShortcut(.defaultAddToDictationDictionary),
+            SuperPreferenceKey.appWheelFourFingerHold: true,
         ])
 
         brightScreenReminderDelay = ReminderDelay(
@@ -289,6 +314,16 @@ final class SuperSettings: ObservableObject {
         ) as? Bool ?? ContextMenuPreferences.isTranscribeEnabled()
         clipboardJSScript = defaults.string(forKey: SuperPreferenceKey.clipboardJSScript)
             ?? Self.defaultClipboardJSScript
+
+        if let data = defaults.data(forKey: SuperPreferenceKey.appWheelShortcut),
+           let stored = try? JSONDecoder().decode(StoredAppWheelShortcut.self, from: data) {
+            appWheelShortcut = stored.shortcut
+        } else {
+            appWheelShortcut = .defaultShortcut
+        }
+        appWheelFourFingerHoldEnabled = defaults.bool(forKey: SuperPreferenceKey.appWheelFourFingerHold)
+        appWheelPlacementMemory = defaults.data(forKey: SuperPreferenceKey.appWheelPlacementMemory)
+            .flatMap { try? JSONDecoder().decode(AppWheelPlacementMemory.self, from: $0) } ?? AppWheelPlacementMemory()
 
         // Seed the shared Application Support plist used by the Finder Sync extension.
         ContextMenuPreferences.writeAirDropEnabled(contextMenuAirDropEnabled)
@@ -405,6 +440,20 @@ final class SuperSettings: ObservableObject {
         for shortcut: SuperShortcut,
         excluding excludedAction: SuperShortcutAction
     ) -> String? {
+        if SuperAppState.shared.appWheelEnabled, appWheelShortcut?.sharedShortcut == shortcut {
+            return "App Wheel"
+        }
+        return conflictWithFeatureShortcuts(for: shortcut, excluding: excludedAction)
+    }
+
+    func conflictDescription(forAppWheel shortcut: AppWheelShortcut) -> String? {
+        shortcut.sharedShortcut.flatMap { conflictWithFeatureShortcuts(for: $0, excluding: nil) }
+    }
+
+    private func conflictWithFeatureShortcuts(
+        for shortcut: SuperShortcut,
+        excluding excludedAction: SuperShortcutAction?
+    ) -> String? {
         if DictateShortcutPreferences.shared.shortcut.sharedShortcut == shortcut {
             return "Dictate"
         }
@@ -456,5 +505,17 @@ final class SuperSettings: ObservableObject {
     private func shortcutDidChange(_ shortcut: SuperShortcut?, key: String) {
         defaults.set(Self.encodedShortcut(shortcut), forKey: key)
         SuperGlobalHotKeyController.shared.shortcutsDidChange()
+    }
+}
+
+private extension AppWheelShortcut {
+    /// The same keys without the left/right distinction, for comparing with Super's other shortcuts.
+    var sharedShortcut: SuperShortcut? {
+        guard !modifierFlags.contains(.function) else { return nil }
+        return SuperShortcut(
+            keyCode: UInt32(keyCode),
+            modifiers: DictateShortcutPolicy.eventModifierFlags(from: modifierFlags),
+            keyLabel: keyLabel
+        )
     }
 }
