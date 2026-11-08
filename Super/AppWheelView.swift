@@ -18,6 +18,7 @@ final class AppWheelView: NSView {
         static let band = NSColor(white: 0, alpha: 0.06).cgColor
         static let wedge = NSColor(white: 1, alpha: 0.55).cgColor
         static let highlight = NSColor.white.cgColor
+        static let label = NSColor(white: 0, alpha: 0.72).cgColor
     }
 
     /// A heavier, clearer blur than any public material offers.
@@ -34,6 +35,10 @@ final class AppWheelView: NSView {
         static let stiffness: CGFloat = 720
         static let damping: CGFloat = 42
         static let highlightDuration: TimeInterval = 0.08
+        static let switchScale: CGFloat = 0.95
+        static let switchStiffness: CGFloat = 1400
+        static let switchDamping: CGFloat = 30
+        static let crossfadeDuration: TimeInterval = 0.1
     }
 
     override init(frame: NSRect) {
@@ -67,41 +72,72 @@ final class AppWheelView: NSView {
         NSCursor.arrow.set()
     }
 
-    func configure(geometry: AppWheelGeometry, apps: [NSRunningApplication], scale: CGFloat) {
+    /// `crossfade` swaps the wedges in place on a wheel that's already showing.
+    func configure(geometry: AppWheelGeometry, apps: [NSRunningApplication], scale: CGFloat, crossfade: Bool = false) {
         self.scale = scale
+        let runningApps = Set(apps.map(\.processIdentifier))
+        renderedIcons = renderedIcons.filter { runningApps.contains($0.key) }
+        build(geometry: geometry, crossfade: crossfade) { [self] index, center in
+            iconLayer(for: apps[index], index: index, center: center, geometry: geometry)
+        }
+    }
 
+    /// Replaces the apps with `actions` for `app`, whose icon sits in the hub, with a crossfade.
+    func configureActions(_ actions: [AppWheelAction], for app: NSRunningApplication, geometry: AppWheelGeometry) {
+        build(geometry: geometry, crossfade: true) { [self] index, center in
+            actionLayer(for: actions[index], index: index, center: center, geometry: geometry)
+        }
+        guard let canvas = artwork.layer else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let size = min(geometry.holeRadius * 1.25, 64)
+        let hub = CALayer()
+        hub.frame = CGRect(x: (bounds.midX - size / 2).rounded(), y: (bounds.midY - size / 2).rounded(), width: size, height: size)
+        hub.contentsScale = scale
+        hub.contents = renderedIcon(for: app, size: size)
+        canvas.addSublayer(hub)
+        CATransaction.commit()
+    }
+
+    private func build(geometry: AppWheelGeometry, crossfade: Bool, content: (Int, CGPoint) -> CALayer) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
 
-        // AppKit lays layer-backed views out from a bottom-left anchor; the rotor needs its
-        // centre as the anchor so that it scales and spins around the cursor.
-        rotor.layer?.removeAllAnimations()
-        rotor.layer?.anchorPoint = .zero
-        rotor.layer?.position = .zero
-        rotor.frame = bounds
-        blur.frame = rotor.bounds
-        artwork.frame = rotor.bounds
         let center = CGPoint(x: bounds.midX, y: bounds.midY)
-        rotor.layer?.anchorPoint = CGPoint(x: 0.5, y: 0.5)
-        rotor.layer?.position = center
+        if !crossfade {
+            // AppKit lays layer-backed views out from a bottom-left anchor; the rotor needs its
+            // centre as the anchor so that it scales and spins around the cursor.
+            rotor.layer?.removeAllAnimations()
+            rotor.layer?.anchorPoint = .zero
+            rotor.layer?.position = .zero
+            rotor.frame = bounds
+            blur.frame = rotor.bounds
+            artwork.frame = rotor.bounds
+            rotor.layer?.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+            rotor.layer?.position = center
 
-        blur.maskImage = Self.maskImage(for: geometry, in: bounds.size)
-        pointerCatcher.position = center
-        pointerCatcher.path = CGPath(ellipseIn: CGRect(x: -geometry.radius, y: -geometry.radius,
-                                                       width: geometry.radius * 2, height: geometry.radius * 2), transform: nil)
+            blur.maskImage = Self.maskImage(for: geometry, in: bounds.size)
+            pointerCatcher.position = center
+            pointerCatcher.path = CGPath(ellipseIn: CGRect(x: -geometry.radius, y: -geometry.radius,
+                                                           width: geometry.radius * 2, height: geometry.radius * 2), transform: nil)
+        }
 
         guard let canvas = artwork.layer else { return }
+        if crossfade {
+            let fade = CATransition()
+            fade.type = .fade
+            fade.duration = Motion.crossfadeDuration
+            canvas.add(fade, forKey: kCATransition)
+        }
         canvas.sublayers = nil
         highlightLayers = []
-        let runningApps = Set(apps.map(\.processIdentifier))
-        renderedIcons = renderedIcons.filter { runningApps.contains($0.key) }
 
         let band = shapeLayer(path: geometry.platePath(), center: center)
         band.fillColor = Palette.band
         canvas.addSublayer(band)
 
-        for (index, app) in apps.enumerated() {
+        for index in 0..<geometry.count {
             let path = geometry.wedgePath(index: index)
 
             let wedge = shapeLayer(path: path, center: center)
@@ -114,8 +150,20 @@ final class AppWheelView: NSView {
             canvas.addSublayer(highlight)
             highlightLayers.append(highlight)
 
-            canvas.addSublayer(iconLayer(for: app, index: index, center: center, geometry: geometry))
+            canvas.addSublayer(content(index, center))
         }
+    }
+
+    /// A quick, slight squash and spring back, for when the wheel swaps what it shows.
+    func playSwitchAnimation() {
+        guard let layer = rotor.layer else { return }
+        let animation = CASpringAnimation(keyPath: "transform.scale")
+        animation.fromValue = Motion.switchScale
+        animation.toValue = 1
+        animation.stiffness = Motion.switchStiffness
+        animation.damping = Motion.switchDamping
+        animation.duration = animation.settlingDuration
+        layer.add(animation, forKey: "scale")
     }
 
     func playOpenAnimation() {
@@ -190,6 +238,25 @@ final class AppWheelView: NSView {
         return layer
     }
 
+    private func actionLayer(for action: AppWheelAction, index: Int, center: CGPoint, geometry: AppWheelGeometry) -> CALayer {
+        let offset = geometry.iconCenter(ofWedge: index)
+        let font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        let width: CGFloat = 120
+        let height = ceil(font.ascender - font.descender + font.leading)
+
+        let label = CATextLayer()
+        label.frame = CGRect(x: (center.x + offset.x - width / 2).rounded(),
+                             y: (center.y + offset.y - height / 2).rounded(),
+                             width: width, height: height)
+        label.contentsScale = scale
+        label.string = action.title
+        label.font = font
+        label.fontSize = font.pointSize
+        label.foregroundColor = Palette.label
+        label.alignmentMode = .center
+        return label
+    }
+
     /// Icons are cached because drawing them is most of the work of opening the wheel.
     private func renderedIcon(for app: NSRunningApplication, size: CGFloat) -> CGImage? {
         let pixels = Int((size * scale).rounded(.up))
@@ -225,6 +292,19 @@ final class AppWheelView: NSView {
             context.setFillColor(NSColor.black.cgColor)
             context.fillPath(using: .evenOdd)
             return true
+        }
+    }
+}
+
+/// What the wheel offers for an app once a fourth finger taps down over it.
+enum AppWheelAction: CaseIterable {
+    case minimize
+    case quit
+
+    var title: String {
+        switch self {
+        case .minimize: "Minimize"
+        case .quit: "Quit"
         }
     }
 }

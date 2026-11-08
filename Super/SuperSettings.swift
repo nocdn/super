@@ -25,7 +25,8 @@ nonisolated enum SuperPreferenceKey {
     static let agentQuotaUsageShortcut = "super.shortcuts.agent-quota-usage"
     static let addToDictationDictionaryShortcut = "super.shortcuts.add-to-dictation-dictionary"
     static let appWheelShortcut = "super.shortcuts.app-wheel"
-    static let appWheelFourFingerHold = "super.app-wheel.four-finger-hold"
+    // Keep the stored key so existing users retain their trackpad toggle preference.
+    static let appWheelThreeFingerHold = "super.app-wheel.four-finger-hold"
     static let appWheelPlacementMemory = "super.app-wheel.placement-memory"
 }
 
@@ -239,9 +240,9 @@ final class SuperSettings: ObservableObject {
         }
     }
 
-    @Published var appWheelFourFingerHoldEnabled: Bool {
+    @Published var appWheelThreeFingerHoldEnabled: Bool {
         didSet {
-            defaults.set(appWheelFourFingerHoldEnabled, forKey: SuperPreferenceKey.appWheelFourFingerHold)
+            defaults.set(appWheelThreeFingerHoldEnabled, forKey: SuperPreferenceKey.appWheelThreeFingerHold)
         }
     }
 
@@ -281,7 +282,7 @@ final class SuperSettings: ObservableObject {
             SuperPreferenceKey.lowerFanSpeedShortcut: Self.encodedShortcut(.defaultLowerFanSpeed),
             SuperPreferenceKey.agentQuotaUsageShortcut: Self.encodedShortcut(.defaultAgentQuotaUsage),
             SuperPreferenceKey.addToDictationDictionaryShortcut: Self.encodedShortcut(.defaultAddToDictationDictionary),
-            SuperPreferenceKey.appWheelFourFingerHold: true,
+            SuperPreferenceKey.appWheelThreeFingerHold: true,
         ])
 
         brightScreenReminderDelay = ReminderDelay(
@@ -321,7 +322,7 @@ final class SuperSettings: ObservableObject {
         } else {
             appWheelShortcut = .defaultShortcut
         }
-        appWheelFourFingerHoldEnabled = defaults.bool(forKey: SuperPreferenceKey.appWheelFourFingerHold)
+        appWheelThreeFingerHoldEnabled = defaults.bool(forKey: SuperPreferenceKey.appWheelThreeFingerHold)
         appWheelPlacementMemory = defaults.data(forKey: SuperPreferenceKey.appWheelPlacementMemory)
             .flatMap { try? JSONDecoder().decode(AppWheelPlacementMemory.self, from: $0) } ?? AppWheelPlacementMemory()
 

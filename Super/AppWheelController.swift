@@ -1,8 +1,11 @@
 import AppKit
 import Combine
 
-/// A radial app switcher. Holding the shortcut, or four fingers on the trackpad, opens a wheel of
+/// A radial app switcher. Holding the shortcut, or three fingers on the trackpad, opens a wheel of
 /// the running apps around the cursor. Letting go over an app switches to it.
+///
+/// On the trackpad, tapping a fourth finger down over an app swaps the wheel for Minimize and Quit
+/// for that app; letting go over one does it, and another tap goes back to the apps.
 final class AppWheelController: NSObject {
     private let panel = AppWheelPanel()
     private let wheelView = AppWheelView()
@@ -11,10 +14,20 @@ final class AppWheelController: NSObject {
 
     private var isEnabled = false
     private var isObservingTrackpad = false
-    private var fourFingerHold = AppWheelFourFingerHold()
+    private var threeFingerHold = AppWheelThreeFingerHold()
+    private var isTrackpadPresentation = false
+
+    var isTrackpadGestureEnabled: Bool { isEnabled && isObservingTrackpad }
 
     private var apps: [NSRunningApplication] = []
+    /// The wedges on screen, which are the apps' or the actions' depending on `mode`.
     private var geometry: AppWheelGeometry?
+    private var appGeometry: AppWheelGeometry?
+    private var mode = Mode.apps
+    private var screenScale: CGFloat = 2
+    /// The pointer is moved when the wheel swaps its wedges, and `NSEvent.mouseLocation` takes a
+    /// moment to catch up. Until then the old position would highlight, and buzz, a wedge.
+    private var highlightPausedUntil: CFTimeInterval = 0
     private var center: CGPoint = .zero
     private var highlightedIndex: Int?
     private var pointerTracker: CADisplayLink?
@@ -23,6 +36,15 @@ final class AppWheelController: NSObject {
     private var movedPointerPosition: CGPoint?
     /// Identifies the latest show or hide, so a stale fade-out can't order out a reopened wheel.
     private var transitionID = 0
+
+    private enum Mode {
+        case apps
+        /// `returnPointer` is where the pointer was, in global display coordinates with y pointing
+        /// down, so that going back to the apps leaves the same app highlighted.
+        case actions(appIndex: Int, returnPointer: CGPoint?)
+    }
+
+    private static let actions: [AppWheelAction] = [.minimize, .quit]
 
     private enum Metrics {
         /// Room around the wheel for the bounce to overshoot into.
@@ -33,6 +55,7 @@ final class AppWheelController: NSObject {
     private enum Timing {
         static let fadeIn: TimeInterval = 0.08
         static let fadeOut: TimeInterval = 0.13
+        static let pointerSettle: CFTimeInterval = 0.06
     }
 
     /// How far the pointer travels for a full swipe across the trackpad. The two differ because
@@ -62,7 +85,7 @@ final class AppWheelController: NSObject {
             settings.$appWheelShortcut
                 .sink { [hotkey] in hotkey.setShortcut($0) }
                 .store(in: &settingsObservers)
-            settings.$appWheelFourFingerHoldEnabled
+            settings.$appWheelThreeFingerHoldEnabled
                 .sink { [weak self] in self?.setObservingTrackpad($0) }
                 .store(in: &settingsObservers)
         } else {
@@ -82,12 +105,13 @@ final class AppWheelController: NSObject {
         guard observing != isObservingTrackpad else { return }
         isObservingTrackpad = observing
         if observing {
-            fourFingerHold = AppWheelFourFingerHold()
+            threeFingerHold = AppWheelThreeFingerHold()
             if !MultitouchDeviceListener.shared.addObserver(self) {
                 SuperLog.error("App Wheel could not start listening to the trackpad")
             }
         } else {
             MultitouchDeviceListener.shared.removeObserver(self)
+            if isTrackpadPresentation { dismiss() }
         }
     }
 
@@ -119,7 +143,11 @@ final class AppWheelController: NSObject {
 
         self.apps = apps
         self.geometry = geometry
+        appGeometry = geometry
+        mode = .apps
+        screenScale = screen.backingScaleFactor
         highlightedIndex = nil
+        highlightPausedUntil = 0
         transitionID += 1
 
         let extent = radius + Metrics.overshootMargin
@@ -139,24 +167,97 @@ final class AppWheelController: NSObject {
         startTrackingPointer()
     }
 
-    /// Switches to the highlighted app, if any, and fades the wheel away.
+    /// Switches to the highlighted app, or does the highlighted action, and fades the wheel away.
     private func commit() {
         guard panel.isVisible, geometry != nil else { return }
-        var chosenIndex: Int?
-        if let highlightedIndex {
-            chosenIndex = highlightedIndex
-            let app = apps[highlightedIndex]
-            if app.isHidden { app.unhide() }
-            app.activate()
+        switch mode {
+        case .apps:
+            var chosenIndex: Int?
+            if let highlightedIndex {
+                chosenIndex = highlightedIndex
+                let app = apps[highlightedIndex]
+                if app.isHidden { app.unhide() }
+                app.activate()
+            }
+            dismiss(choosing: chosenIndex)
+        case .actions(let appIndex, _):
+            let app = apps[appIndex]
+            let action = highlightedIndex.map { Self.actions[$0] }
+            dismiss()
+            if let action { perform(action, on: app) }
         }
-        dismiss(choosing: chosenIndex)
+    }
+
+    /// Swaps the apps for the actions on the highlighted app, or back again.
+    private func toggleActions() {
+        guard let appGeometry else { return }
+        let current = movedPointerPosition ?? CGEvent(source: nil)?.location
+        switch mode {
+        case .apps:
+            guard let appIndex = highlightedIndex else { return }
+            mode = .actions(appIndex: appIndex, returnPointer: current)
+            let geometry = AppWheelGeometry(count: Self.actions.count, radius: appGeometry.radius, firstWedgeAngle: .pi)
+            self.geometry = geometry
+            wheelView.configureActions(Self.actions, for: apps[appIndex], geometry: geometry)
+            // Starting in the hub means letting go straight away can't quit anything by accident.
+            if let primaryScreen = NSScreen.screens.first {
+                postPointerMove(to: CGPoint(x: center.x, y: primaryScreen.frame.maxY - center.y))
+            }
+        case .actions(_, let returnPointer):
+            mode = .apps
+            geometry = appGeometry
+            wheelView.configure(geometry: appGeometry, apps: apps, scale: screenScale, crossfade: true)
+            if let returnPointer { postPointerMove(to: returnPointer) }
+        }
+        highlightedIndex = nil
+        highlightPausedUntil = CACurrentMediaTime() + Timing.pointerSettle
+        wheelView.playSwitchAnimation()
+        NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+    }
+
+    private func perform(_ action: AppWheelAction, on app: NSRunningApplication) {
+        let name = app.localizedName ?? "app"
+        switch action {
+        case .quit:
+            if !app.terminate() { SuperLog.error("App Wheel could not quit \(name)") }
+        case .minimize:
+            let pid = app.processIdentifier
+            // Accessibility calls wait on the app, which may be busy.
+            DispatchQueue.global(qos: .userInitiated).async {
+                let minimized = Self.minimizeWindows(of: pid)
+                DispatchQueue.main.async {
+                    if minimized == 0 { SuperLog.info("App Wheel found no windows of \(name) to minimize") }
+                }
+            }
+        }
+    }
+
+    /// Minimizes the app's standard windows, leaving panels and the like alone. Returns how many.
+    private nonisolated static func minimizeWindows(of pid: pid_t) -> Int {
+        let application = AXUIElementCreateApplication(pid)
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(application, kAXWindowsAttribute as CFString, &value) == .success,
+              let windows = value as? [AXUIElement] else { return 0 }
+        var minimized = 0
+        for window in windows {
+            var subrole: CFTypeRef?
+            AXUIElementCopyAttributeValue(window, kAXSubroleAttribute as CFString, &subrole)
+            guard subrole as? String == kAXStandardWindowSubrole as String else { continue }
+            if AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue) == .success {
+                minimized += 1
+            }
+        }
+        return minimized
     }
 
     private func dismiss(choosing chosenIndex: Int? = nil) {
+        isTrackpadPresentation = false
         stopTrackingPointer()
         movedPointerPosition = nil
         rememberPlacement(choosing: chosenIndex)
         geometry = nil
+        appGeometry = nil
+        mode = .apps
         apps = []
 
         transitionID += 1
@@ -188,7 +289,7 @@ final class AppWheelController: NSObject {
         app.bundleIdentifier ?? app.bundleURL?.path ?? app.localizedName ?? "unknown"
     }
 
-    /// Moves the pointer on the trackpad gesture's behalf, since macOS doesn't move it for four
+    /// Moves the pointer on the trackpad gesture's behalf, since macOS doesn't move it for three
     /// fingers. It stays on the wheel's display. `delta` is in points, with y pointing down.
     private func movePointer(by delta: CGVector) {
         guard geometry != nil, let current = movedPointerPosition ?? CGEvent(source: nil)?.location else { return }
@@ -228,7 +329,7 @@ final class AppWheelController: NSObject {
     }
 
     private func updateHighlight() {
-        guard let geometry else { return }
+        guard let geometry, CACurrentMediaTime() >= highlightPausedUntil else { return }
         let mouse = NSEvent.mouseLocation
         let index = geometry.wedgeIndex(atOffset: CGPoint(x: mouse.x - center.x, y: mouse.y - center.y))
         guard index != highlightedIndex else { return }
@@ -244,16 +345,25 @@ final class AppWheelController: NSObject {
 extension AppWheelController: MultitouchDeviceListenerDelegate {
     func multitouchDeviceListener(_ listener: MultitouchDeviceListener, didReceive frame: TrackpadTouchFrame) {
         let contacts = frame.touches.filter(\.isContact).map {
-            AppWheelFourFingerHold.Contact(id: $0.id, position: CGPoint(x: CGFloat($0.x), y: CGFloat($0.y)))
+            AppWheelThreeFingerHold.Contact(id: $0.id, position: CGPoint(x: CGFloat($0.x), y: CGFloat($0.y)))
         }
-        switch fourFingerHold.process(contacts, at: frame.timestamp) {
+        switch threeFingerHold.process(contacts, at: frame.timestamp) {
         case .began:
+            guard geometry == nil else { return }
             present()
+            isTrackpadPresentation = geometry != nil
         case .moved(let movement):
+            guard isTrackpadPresentation else { return }
             movePointer(by: CGVector(dx: movement.dx * PointerTravel.acrossWidth,
                                      dy: -movement.dy * PointerTravel.acrossHeight))
+        case .extraFingerLanded:
+            guard isTrackpadPresentation else { return }
+            toggleActions()
         case .ended:
+            guard isTrackpadPresentation else { return }
             commit()
+        case .cancelled:
+            if isTrackpadPresentation { dismiss() }
         case nil:
             break
         }

@@ -6,11 +6,15 @@ import Foundation
 nonisolated struct AppWheelGeometry {
     let count: Int
     let radius: CGFloat
+    /// Where wedge 0 is centred, in radians counter-clockwise from 3 o'clock. The rest follow
+    /// clockwise.
+    let firstWedgeAngle: CGFloat
 
     /// Width of the ring around the wedges, on both the rim and the hub side.
     private let ringWidth: CGFloat = 9
     /// Width of the gaps between neighbouring wedges.
-    private let gap: CGFloat = 7
+    private var gap: CGFloat { Self.wedgeGap }
+    private static let wedgeGap: CGFloat = 7
 
     private static let baseRadius: CGFloat = 170
     private static let holeRatio: CGFloat = 0.337
@@ -24,12 +28,18 @@ nonisolated struct AppWheelGeometry {
 
     /// The wheel stays at its base size until wedges get too narrow for a legible icon, then
     /// grows, up to `maxRadius` (which keeps it on screen).
-    init(count: Int, maxRadius: CGFloat) {
-        self.count = count
+    init(count: Int, maxRadius: CGFloat, firstWedgeAngle: CGFloat = .pi / 2) {
         let halfAngleSine = count > 1 ? sin(.pi / CGFloat(count)) : 1
         let midRatio = (Self.holeRatio + 1) / 2
-        let radiusForMinIcon = (Self.minIconSize / Self.iconFill + gap) / (2 * midRatio * halfAngleSine)
-        radius = min(max(Self.baseRadius, radiusForMinIcon), maxRadius)
+        let radiusForMinIcon = (Self.minIconSize / Self.iconFill + Self.wedgeGap) / (2 * midRatio * halfAngleSine)
+        self.init(count: count, radius: min(max(Self.baseRadius, radiusForMinIcon), maxRadius), firstWedgeAngle: firstWedgeAngle)
+    }
+
+    /// A wheel of exactly `radius`, so that a second set of wedges can replace the first in place.
+    init(count: Int, radius: CGFloat, firstWedgeAngle: CGFloat = .pi / 2) {
+        self.count = count
+        self.radius = radius
+        self.firstWedgeAngle = firstWedgeAngle
     }
 
     var holeRadius: CGFloat { radius * Self.holeRatio }
@@ -44,9 +54,9 @@ nonisolated struct AppWheelGeometry {
         return min(chord * Self.iconFill, Self.maxIconSize)
     }
 
-    /// Wedge 0 is centred at 12 o'clock and the rest follow clockwise.
+    /// Wedge 0 is centred at `firstWedgeAngle`, 12 o'clock by default, and the rest follow clockwise.
     private func centerAngle(ofWedge index: Int) -> CGFloat {
-        .pi / 2 - CGFloat(index) * 2 * .pi / CGFloat(count)
+        firstWedgeAngle - CGFloat(index) * 2 * .pi / CGFloat(count)
     }
 
     func iconCenter(ofWedge index: Int) -> CGPoint {
@@ -60,8 +70,8 @@ nonisolated struct AppWheelGeometry {
         guard hypot(offset.x, offset.y) >= wedgeInnerRadius else { return nil }
         guard count > 1 else { return 0 }
         let sweep = 2 * .pi / CGFloat(count)
-        let clockwiseFromTop = atan2(offset.x, offset.y)
-        let index = Int(((clockwiseFromTop + sweep / 2) / sweep).rounded(.down))
+        let clockwiseFromFirst = atan2(offset.x, offset.y) - (.pi / 2 - firstWedgeAngle)
+        let index = Int(((clockwiseFromFirst + sweep / 2) / sweep).rounded(.down))
         return (index % count + count) % count
     }
 

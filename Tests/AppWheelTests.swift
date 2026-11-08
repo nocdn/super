@@ -5,10 +5,12 @@ import Foundation
 @main
 private enum AppWheelTests {
     static func main() {
-        fourFingerHoldOpensOnlyForAStillHold()
-        fourFingerHoldReportsMovement()
-        fourFingerHoldEndsWhenFingersLift()
-        fourFingerHoldNeedsAFullLiftToReopen()
+        threeFingerHoldOpensOnlyForAStillHold()
+        threeFingerHoldReportsMovement()
+        threeFingerHoldEndsWhenFingersLift()
+        threeFingerHoldNeedsAFullLiftToReopen()
+        fourthFingerCancelsForMissionControl()
+        fourthFingerTapIsReportedOncePerLanding()
         geometryHitsTheRightWedge()
         placementStartsInLaunchOrder()
         placementLearnsFromChoices()
@@ -27,51 +29,73 @@ private enum AppWheelTests {
         print("App Wheel tests passed")
     }
 
-    // MARK: - Four-finger hold
+    // MARK: - Three-finger hold
 
-    private typealias Contact = AppWheelFourFingerHold.Contact
-    private typealias HoldEvent = AppWheelFourFingerHold.Event
+    private typealias Contact = AppWheelThreeFingerHold.Contact
+    private typealias HoldEvent = AppWheelThreeFingerHold.Event
 
     private static func fingers(_ count: Int, at point: CGPoint = CGPoint(x: 0.5, y: 0.5)) -> [Contact] {
         (0..<count).map { Contact(id: Int32($0 + 1), position: CGPoint(x: point.x + CGFloat($0) * 0.05, y: point.y)) }
     }
 
     private static func events(_ frames: [([Contact], TimeInterval)]) -> [HoldEvent] {
-        var hold = AppWheelFourFingerHold()
+        var hold = AppWheelThreeFingerHold()
         return frames.compactMap { hold.process($0.0, at: $0.1) }
     }
 
-    private static let heldFrames: [([Contact], TimeInterval)] = [(fingers(4), 0)]
+    private static let heldFrames: [([Contact], TimeInterval)] = [(fingers(3), 0)]
 
-    private static func fourFingerHoldOpensOnlyForAStillHold() {
-        check(events(heldFrames) == [.began], "four fingers open on the very first frame")
-        check(events([(fingers(1), 0), (fingers(2), 0.01), (fingers(3), 0.02)]).isEmpty, "up to three fingers don't open")
-        check(events([(fingers(3), 0), (fingers(4), 0.02)]) == [.began], "the fourth finger landing opens")
-        check(events([(fingers(5), 0), (fingers(5), 0.5), ([], 0.6)]).isEmpty, "five fingers landing together don't open")
-        check(events([(fingers(5), 0), (fingers(4), 0.1), (fingers(4), 0.4)]).isEmpty, "five then four doesn't open")
-        check(events([(fingers(4), 0), ([], 0.03)]) == [.began, .ended], "a quick tap opens and closes")
+    private static func threeFingerHoldOpensOnlyForAStillHold() {
+        check(events(heldFrames) == [.began], "three fingers open on the very first frame")
+        check(events([(fingers(1), 0), (fingers(2), 0.01)]).isEmpty, "one or two fingers don't open")
+        check(events([(fingers(2), 0), (fingers(3), 0.02)]) == [.began], "the third finger landing opens")
+        for count in [4, 5] {
+            check(events([(fingers(count), 0), (fingers(count), 0.5), ([], 0.6)]).isEmpty, "four or more fingers landing together don't open")
+            check(events([(fingers(count), 0), (fingers(3), 0.1), (fingers(3), 0.4)]).isEmpty, "lifting down to three doesn't open")
+        }
+        check(events([(fingers(3), 0), ([], 0.03)]) == [.began, .ended], "a quick tap opens and closes")
     }
 
-    private static func fourFingerHoldReportsMovement() {
-        let result = events(heldFrames + [(fingers(4, at: CGPoint(x: 0.6, y: 0.4)), 0.15)])
+    private static func threeFingerHoldReportsMovement() {
+        let result = events(heldFrames + [(fingers(3, at: CGPoint(x: 0.6, y: 0.4)), 0.15)])
         guard result.count == 2, case .moved(let movement) = result[1] else {
             fail("movement should be reported, got \(result)")
         }
         check(abs(movement.dx - 0.1) < 0.00001 && abs(movement.dy + 0.1) < 0.00001, "movement is the fingers' average")
-        check(events(heldFrames + [(fingers(3), 0.2), (fingers(4), 0.22)]) == [.began], "a returning finger doesn't jump the pointer")
-        check(events(heldFrames + [(fingers(5), 0.2)]) == [.began], "a fifth finger doesn't jump the pointer")
+        check(events(heldFrames + [(fingers(2), 0.2), (fingers(3), 0.22)]) == [.began], "a returning finger doesn't jump the pointer")
     }
 
-    private static func fourFingerHoldEndsWhenFingersLift() {
+    private static func threeFingerHoldEndsWhenFingersLift() {
         check(events(heldFrames + [([], 0.2)]) == [.began, .ended], "lifting every finger ends")
-        check(events(heldFrames + [(fingers(3), 0.2), (fingers(3), 0.26)]) == [.began, .ended], "a lasting lift ends")
-        check(events(heldFrames + [(fingers(3), 0.2), (fingers(3), 0.22), (fingers(4), 0.23)]) == [.began], "a brief lift doesn't end")
+        check(events(heldFrames + [(fingers(2), 0.2), (fingers(2), 0.26)]) == [.began, .ended], "a lasting lift ends")
+        check(events(heldFrames + [(fingers(2), 0.2), (fingers(2), 0.22), (fingers(3), 0.23)]) == [.began], "a brief lift doesn't end")
     }
 
-    private static func fourFingerHoldNeedsAFullLiftToReopen() {
-        let afterEnding = heldFrames + [(fingers(3), 0.2), (fingers(3), 0.26), (fingers(4), 0.3), (fingers(4), 0.6)]
+    private static func threeFingerHoldNeedsAFullLiftToReopen() {
+        let afterEnding = heldFrames + [(fingers(2), 0.2), (fingers(2), 0.26), (fingers(3), 0.3), (fingers(3), 0.6)]
         check(events(afterEnding) == [.began, .ended], "no reopening without a full lift")
-        check(events(afterEnding + [([], 0.7), (fingers(4), 0.8), (fingers(4), 0.95)]) == [.began, .ended, .began], "reopens after a full lift")
+        check(events(afterEnding + [([], 0.7), (fingers(3), 0.8), (fingers(3), 0.95)]) == [.began, .ended, .began], "reopens after a full lift")
+    }
+
+    private static func fourthFingerCancelsForMissionControl() {
+        let swipe = heldFrames + [(fingers(4, at: CGPoint(x: 0.5, y: 0.7)), 0.02),
+                                  (fingers(3), 0.1), ([], 0.2)]
+        check(events(swipe) == [.began, .cancelled], "adding a fourth finger cancels instead of moving or committing")
+        check(events(swipe + [(fingers(3), 0.3)]) == [.began, .cancelled, .began], "a new three-finger gesture works after the swipe lifts")
+    }
+
+    private static func fourthFingerTapIsReportedOncePerLanding() {
+        let tap = heldFrames + [(fingers(3), 0.3), (fingers(4), 0.4), (fingers(4), 0.45), (fingers(3), 0.5)]
+        check(events(tap) == [.began, .extraFingerLanded], "a settled fourth finger reports one landing")
+        check(events(tap + [(fingers(4), 0.7), (fingers(3), 0.75)]) == [.began, .extraFingerLanded, .extraFingerLanded],
+              "each fourth-finger tap reports again")
+        check(events(tap + [([], 0.8)]) == [.began, .extraFingerLanded, .ended], "lifting after a tap still ends")
+        let moved = events(heldFrames + [(fingers(4), 0.4), (fingers(4, at: CGPoint(x: 0.6, y: 0.5)), 0.45)])
+        guard moved.count == 3, case .moved = moved[2] else {
+            fail("movement continues while the fourth finger is down, got \(moved)")
+        }
+        check(events(heldFrames + [(fingers(4), 0.4), (fingers(5), 0.45)]) == [.began, .extraFingerLanded, .cancelled],
+              "a fifth finger cancels")
     }
 
     // MARK: - Geometry
@@ -89,6 +113,13 @@ private enum AppWheelTests {
             }
         }
         check(AppWheelGeometry(count: 5, maxRadius: 475).wedgeIndex(atOffset: CGPoint(x: 0, y: 100)) == 0, "the first wedge is at the top")
+        let sideBySide = AppWheelGeometry(count: 2, radius: 220, firstWedgeAngle: .pi)
+        check(sideBySide.radius == 220, "a fixed radius is kept")
+        check(sideBySide.wedgeIndex(atOffset: CGPoint(x: -150, y: 10)) == 0, "the first wedge can sit on the left")
+        check(sideBySide.wedgeIndex(atOffset: CGPoint(x: 150, y: -10)) == 1, "the second wedge then sits on the right")
+        for wedge in 0..<2 {
+            check(sideBySide.wedgeIndex(atOffset: sideBySide.iconCenter(ofWedge: wedge)) == wedge, "a turned wheel's icons select their wedges")
+        }
         check(AppWheelGeometry(count: 4, maxRadius: 475).wedgeIndex(atOffset: CGPoint(x: 100, y: 0)) == 1, "wedges go clockwise")
     }
 

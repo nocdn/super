@@ -209,6 +209,9 @@ final class SuperAppState: ObservableObject {
         }
 
         self.globalHotKeyController.delegate = self
+        self.middleClickController.shouldSuppressTap = { [weak appWheelController] in
+            appWheelController?.isTrackpadGestureEnabled ?? false
+        }
         self.globalHotKeyController.onShortcutRecordingChanged = { [weak self] isRecording in
             self?.windowManagementController.setShortcutRecordingActive(isRecording)
             self?.dictateController.setShortcutRecordingActive(isRecording)

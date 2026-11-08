@@ -3,6 +3,8 @@ import ApplicationServices
 import Darwin
 
 final class MiddleClickController {
+    /// App Wheel owns three-finger touches while its trackpad gesture is enabled.
+    var shouldSuppressTap: () -> Bool = { false }
     private var authorizationRetryTimer: Timer?
     private var authorizationRetryCount = 0
     private var isEnabled = false
@@ -121,6 +123,10 @@ final class MiddleClickController {
             )
         }
         let contactCount = contacts.count
+
+        if shouldSuppressTap() {
+            cancelTap(reason: "App Wheel owns the gesture", suppressUntilAllTouchesEnd: true)
+        }
 
         if contactCount == 0 {
             if let activeTap {

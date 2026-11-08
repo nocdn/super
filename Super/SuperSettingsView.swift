@@ -1572,9 +1572,9 @@ private struct AppWheelSettingsView: View {
             AppWheelShortcutRow()
 
             SwitchSettingRow(
-                isOn: $settings.appWheelFourFingerHoldEnabled,
-                title: "Hold four fingers on the trackpad",
-                subtitle: "Slide the fingers to move the pointer and lift them to switch. Works best with four-finger swipes turned off in Trackpad settings."
+                isOn: $settings.appWheelThreeFingerHoldEnabled,
+                title: "Touch three fingers to the trackpad",
+                subtitle: "Slide to choose an app and lift to switch. Set Mission Control to four-finger swipe up in Trackpad settings. Takes priority over three-finger middle click."
             )
 
             HStack(spacing: 12) {
@@ -1604,7 +1604,7 @@ private struct MiddleClickSettingsView: View {
                     set: { appState.setMiddleClickEnabled($0) }
                 ),
                 title: "Enable middle click",
-                subtitle: "Converts a quick three-finger trackpad tap into a middle click."
+                subtitle: "Converts a quick three-finger trackpad tap into a middle click. Paused while App Wheel’s three-finger gesture is enabled."
             )
             .disabled(!appState.featurePermissionsGranted)
         }
