@@ -1,11 +1,11 @@
 import AppKit
 import Combine
 
-/// A radial app switcher. Holding the shortcut, or three fingers on the trackpad, opens a wheel of
+/// A radial app switcher. Holding the shortcut, or four fingers on the trackpad, opens a wheel of
 /// the running apps around the cursor. Letting go over an app switches to it.
 ///
-/// On the trackpad, tapping a fourth finger down over an app swaps the wheel for Minimize and Quit
-/// for that app; letting go over one does it, and another tap goes back to the apps.
+/// On the trackpad, tapping a fifth finger down over an app swaps the wheel for Minimize, Quit and
+/// Force Quit for that app; letting go over one does it, and another tap goes back to the apps.
 final class AppWheelController: NSObject {
     private let panel = AppWheelPanel()
     private let wheelView = AppWheelView()
@@ -14,10 +14,8 @@ final class AppWheelController: NSObject {
 
     private var isEnabled = false
     private var isObservingTrackpad = false
-    private var threeFingerHold = AppWheelThreeFingerHold()
+    private var fourFingerHold = AppWheelFourFingerHold()
     private var isTrackpadPresentation = false
-
-    var isTrackpadGestureEnabled: Bool { isEnabled && isObservingTrackpad }
 
     private var apps: [NSRunningApplication] = []
     /// The wedges on screen, which are the apps' or the actions' depending on `mode`.
@@ -44,7 +42,9 @@ final class AppWheelController: NSObject {
         case actions(appIndex: Int, returnPointer: CGPoint?)
     }
 
-    private static let actions: [AppWheelAction] = [.minimize, .quit]
+    /// Minimize upper left, Quit upper right, and Force Quit at the bottom, furthest from the others.
+    private static let actions: [AppWheelAction] = [.minimize, .quit, .forceQuit]
+    private static let firstActionAngle: CGFloat = .pi * 5 / 6
 
     private enum Metrics {
         /// Room around the wheel for the bounce to overshoot into.
@@ -85,7 +85,7 @@ final class AppWheelController: NSObject {
             settings.$appWheelShortcut
                 .sink { [hotkey] in hotkey.setShortcut($0) }
                 .store(in: &settingsObservers)
-            settings.$appWheelThreeFingerHoldEnabled
+            settings.$appWheelFourFingerHoldEnabled
                 .sink { [weak self] in self?.setObservingTrackpad($0) }
                 .store(in: &settingsObservers)
         } else {
@@ -105,7 +105,7 @@ final class AppWheelController: NSObject {
         guard observing != isObservingTrackpad else { return }
         isObservingTrackpad = observing
         if observing {
-            threeFingerHold = AppWheelThreeFingerHold()
+            fourFingerHold = AppWheelFourFingerHold()
             if !MultitouchDeviceListener.shared.addObserver(self) {
                 SuperLog.error("App Wheel could not start listening to the trackpad")
             }
@@ -196,7 +196,8 @@ final class AppWheelController: NSObject {
         case .apps:
             guard let appIndex = highlightedIndex else { return }
             mode = .actions(appIndex: appIndex, returnPointer: current)
-            let geometry = AppWheelGeometry(count: Self.actions.count, radius: appGeometry.radius, firstWedgeAngle: .pi)
+            let geometry = AppWheelGeometry(count: Self.actions.count, radius: appGeometry.radius,
+                                         firstWedgeAngle: Self.firstActionAngle)
             self.geometry = geometry
             wheelView.configureActions(Self.actions, for: apps[appIndex], geometry: geometry)
             // Starting in the hub means letting go straight away can't quit anything by accident.
@@ -220,6 +221,8 @@ final class AppWheelController: NSObject {
         switch action {
         case .quit:
             if !app.terminate() { SuperLog.error("App Wheel could not quit \(name)") }
+        case .forceQuit:
+            if !app.forceTerminate() { SuperLog.error("App Wheel could not force quit \(name)") }
         case .minimize:
             let pid = app.processIdentifier
             // Accessibility calls wait on the app, which may be busy.
@@ -289,7 +292,7 @@ final class AppWheelController: NSObject {
         app.bundleIdentifier ?? app.bundleURL?.path ?? app.localizedName ?? "unknown"
     }
 
-    /// Moves the pointer on the trackpad gesture's behalf, since macOS doesn't move it for three
+    /// Moves the pointer on the trackpad gesture's behalf, since macOS doesn't move it for four
     /// fingers. It stays on the wheel's display. `delta` is in points, with y pointing down.
     private func movePointer(by delta: CGVector) {
         guard geometry != nil, let current = movedPointerPosition ?? CGEvent(source: nil)?.location else { return }
@@ -345,9 +348,9 @@ final class AppWheelController: NSObject {
 extension AppWheelController: MultitouchDeviceListenerDelegate {
     func multitouchDeviceListener(_ listener: MultitouchDeviceListener, didReceive frame: TrackpadTouchFrame) {
         let contacts = frame.touches.filter(\.isContact).map {
-            AppWheelThreeFingerHold.Contact(id: $0.id, position: CGPoint(x: CGFloat($0.x), y: CGFloat($0.y)))
+            AppWheelFourFingerHold.Contact(id: $0.id, position: CGPoint(x: CGFloat($0.x), y: CGFloat($0.y)))
         }
-        switch threeFingerHold.process(contacts, at: frame.timestamp) {
+        switch fourFingerHold.process(contacts, at: frame.timestamp) {
         case .began:
             guard geometry == nil else { return }
             present()

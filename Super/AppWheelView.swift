@@ -239,7 +239,7 @@ final class AppWheelView: NSView {
     }
 
     private func actionLayer(for action: AppWheelAction, index: Int, center: CGPoint, geometry: AppWheelGeometry) -> CALayer {
-        let offset = geometry.iconCenter(ofWedge: index)
+        let offset = geometry.labelCenter(ofWedge: index)
         let font = NSFont.systemFont(ofSize: 13, weight: .semibold)
         let width: CGFloat = 120
         let height = ceil(font.ascender - font.descender + font.leading)
@@ -296,15 +296,17 @@ final class AppWheelView: NSView {
     }
 }
 
-/// What the wheel offers for an app once a fourth finger taps down over it.
+/// What the wheel offers for an app once a fifth finger taps down over it.
 enum AppWheelAction: CaseIterable {
     case minimize
     case quit
+    case forceQuit
 
     var title: String {
         switch self {
         case .minimize: "Minimize"
         case .quit: "Quit"
+        case .forceQuit: "Force Quit"
         }
     }
 }

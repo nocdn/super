@@ -64,6 +64,13 @@ nonisolated struct AppWheelGeometry {
         return CGPoint(x: iconRadius * cos(angle), y: iconRadius * sin(angle))
     }
 
+    /// Halfway between the wedge's inner and outer edges, so a label has equal room either side.
+    func labelCenter(ofWedge index: Int) -> CGPoint {
+        let angle = centerAngle(ofWedge: index)
+        let middle = (wedgeInnerRadius + wedgeOuterRadius) / 2
+        return CGPoint(x: middle * cos(angle), y: middle * sin(angle))
+    }
+
     /// The wedge selected by a pointer at `offset` from the centre, or nil inside the hub.
     /// Anything past the rim still counts, so a quick flick outward can't overshoot its target.
     func wedgeIndex(atOffset offset: CGPoint) -> Int? {

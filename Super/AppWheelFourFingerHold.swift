@@ -1,15 +1,15 @@
 import CoreGraphics
 import Foundation
 
-/// Recognizes three fingers on the trackpad, then reports how they move and when they lift.
+/// Recognizes four fingers on the trackpad, then reports how they move and when they lift.
 /// Positions are normalized to the trackpad, from 0 to 1, with y pointing up.
 ///
-/// It begins as soon as the third finger lands, so the wheel opens without delay. A quick tap just
+/// It begins as soon as the fourth finger lands, so the wheel opens without delay. A quick tap just
 /// flashes the wheel, because lifting straight away leaves the pointer in the hub, which cancels.
-/// A fourth finger landing straight after the third cancels without switching apps, leaving
-/// four-finger swipes to macOS. Once the hold has settled, a fourth finger tapping down is
-/// reported instead, once per landing. A fifth finger always cancels.
-nonisolated struct AppWheelThreeFingerHold {
+/// A fifth finger landing straight after the fourth cancels without switching apps, leaving
+/// five-finger pinches to macOS. Once the hold has settled, a fifth finger tapping down is
+/// reported instead, once per landing. A sixth finger always cancels.
+nonisolated struct AppWheelFourFingerHold {
     struct Contact: Sendable {
         let id: Int32
         let position: CGPoint
@@ -25,8 +25,8 @@ nonisolated struct AppWheelThreeFingerHold {
 
     /// A finger can briefly lose contact mid-slide, so one lift only ends the gesture if it lasts.
     private static let liftGrace: TimeInterval = 0.05
-    private static let fingerCount = 3
-    /// A fourth finger sooner than this after the third means four fingers were put down together.
+    private static let fingerCount = 4
+    /// A fifth finger sooner than this after the fourth means five fingers were put down together.
     private static let settleTime: TimeInterval = 0.15
 
     private enum State {

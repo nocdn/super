@@ -10,7 +10,7 @@ trap 'rm -f "${OUTPUT}"' EXIT
 xcrun swiftc \
   "${ROOT}/Super/DictateShortcut.swift" \
   "${ROOT}/Super/AppWheelShortcut.swift" \
-  "${ROOT}/Super/AppWheelThreeFingerHold.swift" \
+  "${ROOT}/Super/AppWheelFourFingerHold.swift" \
   "${ROOT}/Super/AppWheelGeometry.swift" \
   "${ROOT}/Super/AppWheelPlacementMemory.swift" \
   "${ROOT}/Tests/AppWheelTests.swift" \

@@ -14,36 +14,10 @@ private enum MiddleClickContactFilterTests {
         restingEdgeContactDoesNotBlockRepeatedTaps()
         genuineFourthFingerIsNeverDropped()
         edgeContactBecomesAFingerWhenItMovesInward()
-        appWheelSuppressesMiddleClickUntilEveryFingerLifts()
-        appWheelCanClaimAnExistingTapBeforeRelease()
         print("Middle click contact filter tests passed")
     }
 
     private static let fingers = [touch(1, x: 0.3), touch(2, x: 0.5), touch(3, x: 0.7)]
-
-    private static func appWheelSuppressesMiddleClickUntilEveryFingerLifts() {
-        var clicks = 0
-        var wheelEnabled = true
-        let controller = MiddleClickController(postClick: { clicks += 1 })
-        controller.shouldSuppressTap = { wheelEnabled }
-        controller.processTouches(fingers, at: 0, frame: 1)
-        wheelEnabled = false
-        controller.processTouches(fingers, at: 0.02, frame: 2)
-        controller.processTouches([], at: 0.08, frame: 3)
-        precondition(clicks == 0, "releasing the wheel must not also middle click")
-        controller.processTouches(fingers, at: 1, frame: 4)
-        controller.processTouches([], at: 1.08, frame: 5)
-        precondition(clicks == 1, "middle click resumes for new taps with the wheel gesture disabled")
-    }
-
-    private static func appWheelCanClaimAnExistingTapBeforeRelease() {
-        var clicks = 0
-        let controller = MiddleClickController(postClick: { clicks += 1 })
-        controller.processTouches(fingers, at: 0, frame: 1)
-        controller.shouldSuppressTap = { true }
-        controller.processTouches([], at: 0.08, frame: 2)
-        precondition(clicks == 0, "enabling the wheel before release cancels a pending middle click")
-    }
 
     private static func restingEdgeContactDoesNotBlockRepeatedTaps() {
         var clicks = 0
