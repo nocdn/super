@@ -64,27 +64,24 @@ enum CaptureViewerMedia {
         }
     }
 
-    /// A photo, video or sound file on disk, or `nil` if it can't be shown.
-    init?(file url: URL) async {
+    /// A photo, video or sound file on disk, with an error if it cannot be read.
+    init(file url: URL) async throws {
         let type = UTType(filenameExtension: url.pathExtension)
         if type?.conforms(to: .audio) == true {
-            guard let audio = await Self.audio(at: url) else { return nil }
+            guard let audio = await Self.audio(at: url) else { throw MediaOpenError.unreadable }
             self = audio
             return
         }
         if type?.conforms(to: .movie) == true || type?.conforms(to: .audiovisualContent) == true {
             let asset = AVURLAsset(url: url)
-            let generator = AVAssetImageGenerator(asset: asset)
-            generator.appliesPreferredTrackTransform = true
-            generator.requestedTimeToleranceBefore = .zero
-            generator.requestedTimeToleranceAfter = .zero
-            guard let firstFrame = try? await generator.image(at: .zero).image else {
-                // A movie file with no frames at all may still be sound.
-                guard (try? await asset.loadTracks(withMediaType: .video).isEmpty) == true,
-                      let audio = await Self.audio(at: url) else { return nil }
+            // Some movie containers carry sound alone. Check tracks before
+            // asking for a frame, so decoder failures retain their real error.
+            if try await asset.loadTracks(withMediaType: .video).isEmpty {
+                guard let audio = await Self.audio(at: url) else { throw MediaOpenError.unreadable }
                 self = audio
                 return
             }
+            let firstFrame = try await VideoFrameService.image(from: asset)
             self = .video(url, firstFrame: firstFrame)
             return
         }
@@ -97,13 +94,21 @@ enum CaptureViewerMedia {
                   kCGImageSourceCreateThumbnailFromImageAlways: true,
                   kCGImageSourceCreateThumbnailWithTransform: true,
                   kCGImageSourceThumbnailMaxPixelSize: max(width, height),
-              ] as CFDictionary) else { return nil }
+              ] as CFDictionary) else { throw MediaOpenError.unreadable }
         // A GIF of more than one frame plays, as one from a corner preview does.
         if type?.conforms(to: .gif) == true, CGImageSourceGetCount(source) > 1 {
             self = .animatedImage(url, firstFrame: image)
             return
         }
         self = .image(image, title: url.deletingPathExtension().lastPathComponent, fileURL: url)
+    }
+
+    private enum MediaOpenError: LocalizedError {
+        case unreadable
+
+        var errorDescription: String? {
+            "Snap couldn't read this file. It may be damaged or use an unsupported format."
+        }
     }
 
     /// Sound on disk, or `nil` without a sound track AVFoundation can play.
@@ -294,17 +299,12 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
                 controller.tabs.first { $0.fileURL?.standardizedFileURL == url }.map { (controller, $0) }
             }).first {
                 alreadyOpen = found
-            } else if let item = await CaptureViewerMedia(file: url) {
+            } else if let item = await loadMedia(file: url) {
                 media.append(item)
-            } else {
-                SnapLog.error(.capture, "markup: couldn't open \(url.lastPathComponent)")
             }
         }
         guard let newest = media.last else {
-            guard let (controller, tab) = alreadyOpen else {
-                NSSound.beep()
-                return
-            }
+            guard let (controller, tab) = alreadyOpen else { return }
             controller.select(tab, animated: true)
             controller.window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -323,6 +323,28 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
         controller.insertTabsBeforeFirst(Array(media.dropLast()))
         controller.tabs.forEach { $0.viewerView.markNeverCopied() }
         controller.presentPlainly()
+    }
+
+    /// All file-opening routes report the underlying error instead of only
+    /// beeping (Finder Markup, the shortcut, Open, and media replacement).
+    private static func loadMedia(file url: URL) async -> CaptureViewerMedia? {
+        do {
+            let media = try await CaptureViewerMedia(file: url)
+            SnapLog.info(.capture, "editor opened \(url.lastPathComponent)")
+            return media
+        } catch {
+            SnapLog.error(.capture, "editor open failed; source=\(url.lastPathComponent); error=\((error as NSError).description)")
+            let alert = NSAlert()
+            alert.messageText = "Couldn't Open \(url.lastPathComponent)"
+            alert.informativeText = error.localizedDescription
+            NSApp.activate(ignoringOtherApps: true)
+            if let window = NSApp.keyWindow {
+                alert.beginSheetModal(for: window) { _ in }
+            } else {
+                alert.runModal()
+            }
+            return nil
+        }
     }
 
     /// The viewer most recently in front, which new captures join as tabs.
@@ -755,7 +777,7 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
         }
         view.onSavedAsAnimation = { [weak self, weak tab] url, replacesTab in
             Task { @MainActor [weak self, weak tab] in
-                guard let self, let media = await CaptureViewerMedia(file: url) else { return }
+                guard let self, let media = await Self.loadMedia(file: url) else { return }
                 self.addTab(media, flyingFrom: nil, isFile: true)
                 if replacesTab, let tab { self.close(tab) }
             }
@@ -1014,10 +1036,8 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
                     guard let self else { return }
                     if let open = self.tabs.first(where: { $0.fileURL?.standardizedFileURL == url.standardizedFileURL }) {
                         self.select(open, animated: true)
-                    } else if let media = await CaptureViewerMedia(file: url) {
+                    } else if let media = await Self.loadMedia(file: url) {
                         self.addTab(media, flyingFrom: nil, isFile: true)
-                    } else {
-                        NSSound.beep()
                     }
                 }
             }
@@ -1893,11 +1913,10 @@ private final class CaptureViewerContentView: NSView {
 
     /// The video's frame at `time`, at full size, turned upright.
     private nonisolated static func frame(of url: URL, at time: Double) async -> CGImage? {
-        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
-        generator.appliesPreferredTrackTransform = true
-        generator.requestedTimeToleranceBefore = .zero
-        generator.requestedTimeToleranceAfter = .zero
-        return try? await generator.image(at: CMTime(seconds: time, preferredTimescale: 600)).image
+        try? await VideoFrameService.image(
+            from: AVURLAsset(url: url),
+            at: CMTime(seconds: time, preferredTimescale: 600)
+        )
     }
 
     /// `markup` drawn over `image` at its full size, by the same renderer

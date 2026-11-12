@@ -449,22 +449,15 @@ final class CaptureViewerVideoEditor {
     /// Evenly spaced frames for the timeline's strips.
     private nonisolated static func thumbnails(of asset: AVURLAsset, duration: Double) async -> [CGImage] {
         guard duration > 0 else { return [] }
-        let generator = AVAssetImageGenerator(asset: asset)
-        generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: 240, height: 240)
         let count = 40
         let tolerance = CMTime(seconds: min(0.25, duration / Double(count * 2)), preferredTimescale: 600)
-        generator.requestedTimeToleranceBefore = tolerance
-        generator.requestedTimeToleranceAfter = tolerance
         let times = (0..<count).map { index in
             CMTime(seconds: duration * (Double(index) + 0.5) / Double(count), preferredTimescale: 600)
         }
-        var images = [CGImage?](repeating: nil, count: count)
-        for await result in generator.images(for: times) {
-            guard let index = times.firstIndex(of: result.requestedTime) else { continue }
-            images[index] = try? result.image
-        }
-        return images.compactMap { $0 }
+        return await VideoFrameService.thumbnails(
+            from: asset, at: times, tolerance: tolerance,
+            maximumSize: CGSize(width: 240, height: 240)
+        )
     }
 
     // MARK: Saving

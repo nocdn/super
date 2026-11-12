@@ -29,12 +29,8 @@ enum RecordedVideoPreviewService {
             throw PreviewError.invalidDuration
         }
 
-        let generator = AVAssetImageGenerator(asset: asset)
-        generator.appliesPreferredTrackTransform = true
-        let result = try await generator.image(
-            at: .zero
-        )
-        return RecordedVideoPreview(image: result.image, duration: duration)
+        let image = try await VideoFrameService.image(from: asset)
+        return RecordedVideoPreview(image: image, duration: duration)
     }
 
     private static func loadGIF(from url: URL) throws -> RecordedVideoPreview {
