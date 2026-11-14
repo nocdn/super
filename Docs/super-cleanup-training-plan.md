@@ -2,12 +2,13 @@
 
 Super Cleanup is Super's on-device dictation cleanup model: a full fine-tune of Qwen3.5-2B, run with MLX in `DictateSuperCleanup`. This document records where it stands, where every piece of the training pipeline lives, what Super now saves about each dictation, and the step-by-step plan for the next version (v7) built on that data. It is written so the work can resume from this file alone.
 
-## Where things stand (2026-10-22)
+## Where things stand (2026-11-14)
 
-The installed model is **v7** (`q2b-v7b-dpo-e1`). It is public on Hugging Face as [`Kayetic/super-cleanup-qwen3.5-2b`](https://huggingface.co/Kayetic/super-cleanup-qwen3.5-2b), commit `5d5f45f3d5769ecffee8c6781079fee228f3fbe7`. Super downloads that exact commit from **Dictate → Cleanup model → Super Cleanup → Download** when the model folder is missing (`DictateSuperCleanupDownload`).
+The installed model is **v9** (`q2b-soup-77ae`: a uniform weight average of v7 `q2b-v7b-dpo-e1` twice, `q2b-v9a` and `q2b-v10a` epoch 1; v10a adds AMI meeting speech). Its pipeline, data and results are in `~/dictation-dataset/super-cleanup/v9-2026-11-12/` (`STATUS.md`). It is public on Hugging Face as [`Kayetic/super-cleanup-qwen3.5-2b`](https://huggingface.co/Kayetic/super-cleanup-qwen3.5-2b), commit `0a697badbc24deff2e3189364a438a12327a55bf`; v7 was commit `5d5f45f3d5769ecffee8c6781079fee228f3fbe7`. Super downloads that exact commit from **Dictate → Cleanup model → Super Cleanup → Download** when the model folder is missing (`DictateSuperCleanupDownload`).
 
 | Version | Base | Data | Result on the blind eval |
 | --- | --- | --- | --- |
+| v3 | Qwen3.5-0.8B | data3: Muse labels of Wispr dictations, Parakeet inputs, cut-offs | the earlier installed model |
 | v4 (2B) | Qwen3.5-2B | data4: audited targets, unseen-word filter, hard cases | beat the old 2B 150–64 |
 | v5 | Qwen3.5-2B | data5: + text already in the field, rules v2, targeted synthetic data | vs v4: 75–72, meaning errors 32 vs 53 |
 | v6 | Qwen3.5-2B | data6: + window title, recent dictations; 2 epochs, lr 2e-5 | vs v5: 102–77, meaning errors 35 vs 45 |
@@ -60,9 +61,10 @@ A folder without the file is treated as v5 (`app, dictionary, screen, field`). T
 | --- | --- |
 | App code | `Super/DictateSuperCleanup*.swift` (actor, prompt and decoding, download), `Super/DictateDictationRecord.swift` (context and training log), `Super/DictateController.swift` (wiring) |
 | Decoding checks | `Scripts/test-dictate-super-cleanup.sh [MODEL_DIR] [TRANSCRIPTS_JSON]` (greedy vs speculative, staged prefill, prompt layout, field clipping) |
-| Installed model | `~/Library/Application Support/bartoszbak.org.Super/super-cleanup-qwen3.5-2b` (`-2b-v4`, `-2b-v5` and `-0.8b` are older copies) |
+| Installed model | `~/Library/Application Support/bartoszbak.org.Super/super-cleanup-qwen3.5-2b` (`-2b-v7`, `-2b-v6`, `-2b-v5`, `-2b-v4` and `-0.8b` are older copies) |
 | Collected real data | `~/Library/Application Support/bartoszbak.org.Super/super-cleanup-data/` (`dictations.jsonl`, `audio/`) |
 | Training pipeline | `~/dictation-dataset/super-cleanup/` (`ft/`: data prep, eval, training launcher; `rewrite/`: Muse labeling, audits, synthetic data; `requirements.txt`) |
+| Wispr Flow source data | `~/dictation-dataset/wispr-flow/` (`metadata.jsonl`, `transcripts/*.jsonl` for MAI-Transcribe-2, Phonon and Parakeet) |
 | Checkpoints | Modal volume `super-cleanup-ft` (Hugging Face-format checkpoints: `q2b-v5`, `q2b-v6-lr2`, `q2b-v6-e3`, `q2b-v6-e3lr2`, `run5e3`, …) |
 | Public model | `Kayetic/super-cleanup-qwen3.5-2b` on Hugging Face |
 
@@ -153,6 +155,7 @@ Super's log (`~/Library/Logs/Super/Super.log`) has the same information per dict
 
 ## The v7 plan
 
+The goal is to move from mostly Wispr-era and synthetic training data to the user's real Super dictations, with their own corrections as the strongest signal, then fix the remaining meaning errors with preference training. Each step lists its inputs, its output and how to check it.
 
 ### 1. Inventory the collected data
 
@@ -162,6 +165,7 @@ Write `ft/real_inventory.py`. It reads `dictations.jsonl` and joins `edit` lines
 - how many have a screen, a field, recent dictations and audio;
 - the edit rate (`changed` true) per cleanup model, and the median edit size as a word-level diff of the pasted span.
 
+A week or two of daily use should give hundreds of real examples; the Wispr set behind v1–v6 has 2,821. Look at a sample of 20 records by hand before anything else, to confirm every field is filled as described above.
 
 ### 2. Classify the edits
 
@@ -177,6 +181,8 @@ Keep the classified edits in `rewrite/real_edits.jsonl`. Corrections are also th
 
 For every record with audio:
 
+1. Transcribe the `.m4a` with MAI-Transcribe-2, the reference recognizer for the Wispr data. `~/dictation-dataset/scripts/transcribe_cloud.py mai` made `wispr-flow/transcripts/mai-mai-transcribe-2.jsonl` through OpenRouter; point it at the new audio folder. The reference tells the labeler what was actually said, so it can fix garbled words.
+2. Run both local recognizers, Phonon 2 and Parakeet v3, on the same audio. That gives two realistic inputs per dictation, as in data3 onwards. The runners in `~/dictation-dataset/phonon-benchmark` (Core ML Phonon, MLX Parakeet) produced the Wispr ones; Docs/phonon-dictation.md describes that benchmark.
 
 The output is `real_transcripts.jsonl` with `{id, mai, phonon, parakeet}`.
 
@@ -279,6 +285,7 @@ Keep only pairs whose recognizer output differs from the clean text in a realist
 - Held-out dictations must never appear as `recent` context in training prompts.
 - Cut-off dictations (released mid-sentence) and long self-repeating rambles caused loops until they were in the data. Super still guards against loops and runaway output and pastes the raw text instead.
 - Qwen3.5's own multi-token-prediction head reached 94% draft acceptance but was slower than plain decoding. Prompt lookup from the transcript is the speculation to use.
+- `transformers` drops Qwen3.5's `mtp.*` weights on save, and the Wispr Parakeet transcripts use the key `hyp`, not `text`.
 - Modal: launch long runs with `nohup … --detach` and never kill the client. Download every file of a run individually with `modal volume get`.
 - Muse prompts say "they" for the speaker.
 

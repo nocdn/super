@@ -13,7 +13,7 @@ final class DictateSuperCleanupDownload: ObservableObject {
     /// pinned, so a newer upload with other prompt sections never reaches
     /// an app that can't build them.
     nonisolated static let repository = "Kayetic/super-cleanup-qwen3.5-2b"
-    nonisolated static let revision = "5d5f45f3d5769ecffee8c6781079fee228f3fbe7"
+    nonisolated static let revision = "0a697badbc24deff2e3189364a438a12327a55bf"
 
     enum State: Equatable {
         case idle
