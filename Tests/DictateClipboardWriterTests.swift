@@ -56,6 +56,8 @@ private enum DictateTextInserterTests {
         try await oversizedClipboardRetainsTranscriptWhenPasteFails()
         try await oversizedClipboardFallbackHonorsCancellationAndExternalCopies()
         try await failedWriteWithoutSnapshotReleasesClipboardTransaction()
+        try await settlingClipboardIsRecapturedAndRestored()
+        try await unsettledClipboardStillPastesAndRetainsTranscript()
         try await externalCopyDuringTargetPreparationIsNotOverwritten()
         try await unavailablePasteTargetLeavesTranscriptOnClipboard()
         try await pasteDispatchNotificationPrecedesVerification()
@@ -1344,6 +1346,86 @@ private enum DictateTextInserterTests {
         }
     }
 
+    /// Universal Clipboard content is fetched when first read and rewrites
+    /// the clipboard as it arrives. The dictation must not fail: the next
+    /// read captures the settled content, which is then restored.
+    @MainActor
+    private static func settlingClipboardIsRecapturedAndRestored() async throws {
+        for error in [DictateTextInserterError.clipboardChangedDuringCapture, .clipboardReadFailed] {
+            let pasteboard = makePasteboard()
+            defer { pasteboard.releaseGlobally() }
+            writeString("promised", to: pasteboard)
+            let clipboard = SettlingClipboard(pasteboard: pasteboard, failures: 1, settledValue: "fetched from iPhone")
+            let worker = SettlingCaptureWorker(clipboard: clipboard, error: error)
+            let coordinator = DictateClipboardMutationCoordinator()
+            var pastedText: String?
+            let inserter = makeInserter(
+                pasteboard: pasteboard,
+                snapshotWorker: worker,
+                postPaste: { pastedText = pasteboard.string(forType: .string) },
+                mutationCoordinator: coordinator
+            )
+            let outcome = try await inserter.insert("dictation", keepInClipboard: false)
+            precondition(outcome == .inserted)
+            precondition(pastedText == "dictation")
+            precondition(clipboard.captureCalls == 2)
+            let flushed = await inserter.prepareForTermination()
+            precondition(flushed)
+            precondition(pasteboard.string(forType: .string) == "fetched from iPhone")
+            precondition(!coordinator.isActive(for: pasteboard.name))
+            precondition(!coordinator.hasPendingRestoration(for: pasteboard.name))
+        }
+    }
+
+    /// A clipboard that never stops changing cannot be preserved. The
+    /// dictation is still delivered and left on the clipboard, while an
+    /// unreadable clipboard stays untouched.
+    @MainActor
+    private static func unsettledClipboardStillPastesAndRetainsTranscript() async throws {
+        for error in [DictateTextInserterError.clipboardChangedDuringCapture, .clipboardReadFailed] {
+            let pasteboard = makePasteboard()
+            defer { pasteboard.releaseGlobally() }
+            writeString("promised", to: pasteboard)
+            let clipboard = SettlingClipboard(pasteboard: pasteboard, failures: .max, settledValue: "never settles")
+            let worker = SettlingCaptureWorker(clipboard: clipboard, error: error)
+            let coordinator = DictateClipboardMutationCoordinator()
+            var pastedText: String?
+            let inserter = makeInserter(
+                pasteboard: pasteboard,
+                snapshotWorker: worker,
+                postPaste: { pastedText = pasteboard.string(forType: .string) },
+                mutationCoordinator: coordinator
+            )
+            do {
+                let outcome = try await inserter.insert("dictation", keepInClipboard: false)
+                precondition(error == .clipboardChangedDuringCapture, "An unreadable clipboard must not be overwritten")
+                precondition(outcome == .inserted)
+                precondition(pastedText == "dictation")
+                precondition(clipboard.captureCalls == 3)
+                let flushed = await inserter.prepareForTermination()
+                precondition(flushed)
+                precondition(pasteboard.string(forType: .string) == "dictation")
+                precondition(coordinator.contains(pasteboard.changeCount, for: pasteboard.name))
+
+                // The fallback must not poison restoration for the next dictation.
+                clipboard.settle()
+                writeString("copied later", to: pasteboard)
+                _ = try await inserter.insert("next dictation", keepInClipboard: false)
+                precondition(pastedText == "next dictation")
+                let nextFlushed = await inserter.prepareForTermination()
+                precondition(nextFlushed)
+                precondition(pasteboard.string(forType: .string) == "copied later")
+            } catch let thrown as DictateTextInserterError {
+                precondition(error == .clipboardReadFailed && thrown == .clipboardReadFailed)
+                precondition(clipboard.captureCalls == 3)
+                precondition(pastedText == nil)
+                precondition(pasteboard.string(forType: .string) != "dictation")
+            }
+            precondition(!coordinator.isActive(for: pasteboard.name))
+            precondition(!coordinator.hasPendingRestoration(for: pasteboard.name))
+        }
+    }
+
     @MainActor
     private static func failedWriteWithoutSnapshotReleasesClipboardTransaction() async throws {
         let pasteboard = makePasteboard()
@@ -2274,7 +2356,8 @@ private enum DictateTextInserterTests {
         pasteTargetChecker: (any DictatePasteTargetChecking)? = nil,
         restorationFailureHandler: @escaping DictateTextInserter.RestorationFailureHandler = { _ in },
         mutationCoordinator: DictateClipboardMutationCoordinator = .shared,
-        transactionAcquisitionAttemptLimit: Int = 100
+        transactionAcquisitionAttemptLimit: Int = 100,
+        captureAttemptLimit: Int = 3
     ) -> DictateTextInserter {
         let snapshotWorker = snapshotWorker ?? DictateInProcessPasteboardSnapshotWorker(
             pasteboardName: pasteboard.name.rawValue
@@ -2293,6 +2376,8 @@ private enum DictateTextInserterTests {
             suspendedRestorationRetryDelay: suspendedRestorationRetryDelay,
             transactionAcquisitionAttemptLimit: transactionAcquisitionAttemptLimit,
             transactionAcquisitionRetryDelay: .milliseconds(1),
+            captureAttemptLimit: captureAttemptLimit,
+            captureRetryDelay: .milliseconds(1),
             transcriptWriter: transcriptWriter,
             pasteTargetChecker: pasteTargetChecker ?? StubPasteTargetChecker(),
             restorationFailureHandler: restorationFailureHandler,
@@ -2461,6 +2546,62 @@ private actor FailingCaptureWorker: DictateClipboardSnapshotWorking {
         ifCurrentChangeCount expectedChangeCount: Int
     ) -> DictateClipboardRestoreResult {
         preconditionFailure("A failed capture must never restore a fabricated snapshot")
+    }
+}
+
+/// Mimics lazily provided clipboard content (Universal Clipboard): the first
+/// reads find it still arriving, and the system rewrites the clipboard.
+@MainActor
+private final class SettlingClipboard {
+    let pasteboard: NSPasteboard
+    private var remainingFailures: Int
+    private let settledValue: String
+    private(set) var captureCalls = 0
+
+    init(pasteboard: NSPasteboard, failures: Int, settledValue: String) {
+        self.pasteboard = pasteboard
+        remainingFailures = failures
+        self.settledValue = settledValue
+    }
+
+    func settle() {
+        remainingFailures = 0
+    }
+
+    /// Whether this read fails; a failed read rewrites the clipboard as the
+    /// content arrives.
+    func readFails() -> Bool {
+        captureCalls += 1
+        guard remainingFailures > 0 else { return false }
+        remainingFailures -= 1
+        pasteboard.clearContents()
+        _ = pasteboard.setString(settledValue, forType: .string)
+        return true
+    }
+}
+
+nonisolated private final class SettlingCaptureWorker: DictateClipboardSnapshotWorking {
+    private let clipboard: SettlingClipboard
+    private let inner: DictateInProcessPasteboardSnapshotWorker
+    private let error: DictateTextInserterError
+
+    @MainActor
+    init(clipboard: SettlingClipboard, error: DictateTextInserterError) {
+        self.clipboard = clipboard
+        inner = DictateInProcessPasteboardSnapshotWorker(pasteboardName: clipboard.pasteboard.name.rawValue)
+        self.error = error
+    }
+
+    func capture(expectedChangeCount: Int) async throws -> DictateClipboardSnapshot {
+        if await clipboard.readFails() { throw error }
+        return try await inner.capture(expectedChangeCount: expectedChangeCount)
+    }
+
+    func restore(
+        _ snapshot: DictateClipboardSnapshot,
+        ifCurrentChangeCount expectedChangeCount: Int
+    ) async throws -> DictateClipboardRestoreResult {
+        try await inner.restore(snapshot, ifCurrentChangeCount: expectedChangeCount)
     }
 }
 

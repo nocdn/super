@@ -181,6 +181,8 @@ final class DictateTextInserter {
     private let suspendedRestorationRetryDelay: Duration
     private let transactionAcquisitionAttemptLimit: Int
     private let transactionAcquisitionRetryDelay: Duration
+    private let captureAttemptLimit: Int
+    private let captureRetryDelay: Duration
     private let transcriptWriter: TranscriptWriter
     private let pasteTargetChecker: any DictatePasteTargetChecking
     private let restorationFailureHandler: RestorationFailureHandler
@@ -212,6 +214,8 @@ final class DictateTextInserter {
         suspendedRestorationRetryDelay: Duration = .seconds(2),
         transactionAcquisitionAttemptLimit: Int = 100,
         transactionAcquisitionRetryDelay: Duration = .milliseconds(10),
+        captureAttemptLimit: Int = 3,
+        captureRetryDelay: Duration = .milliseconds(150),
         transcriptWriter: @escaping TranscriptWriter = writeTranscript,
         pasteTargetChecker: (any DictatePasteTargetChecking)? = nil,
         restorationFailureHandler: @escaping RestorationFailureHandler = { error in
@@ -237,6 +241,8 @@ final class DictateTextInserter {
             transactionAcquisitionAttemptLimit
         )
         self.transactionAcquisitionRetryDelay = transactionAcquisitionRetryDelay
+        self.captureAttemptLimit = max(1, captureAttemptLimit)
+        self.captureRetryDelay = captureRetryDelay
         self.transcriptWriter = transcriptWriter
         self.pasteTargetChecker = pasteTargetChecker
             ?? DictateAccessibilityPasteTargetChecker()
@@ -335,20 +341,48 @@ final class DictateTextInserter {
             throw DictateTextInserterError.clipboardTransactionUnavailable
         }
         holdsClipboardTransaction = true
-        let currentChangeCount = pasteboard.changeCount
-        let snapshot: DictateClipboardSnapshot?
-        do {
-            snapshot = try await captureSnapshot(
-                expectedChangeCount: currentChangeCount
-            )
-        } catch let error as DictateTextInserterError
-            where error == .clipboardTooLarge || error == .clipboardHelperMessageTooLarge
-        {
-            // Large images can exceed the bounded preservation helper. Prefer
-            // delivering the dictation and retaining it for manual paste to
-            // aborting before the transcript ever reaches the clipboard.
-            snapshot = nil
-            log("Dictate clipboard preservation skipped; reason=size-limit; transcriptWillRemainInClipboard=true; error=\(error.localizedDescription)")
+        var currentChangeCount = pasteboard.changeCount
+        var snapshot: DictateClipboardSnapshot?
+        for attempt in 1...captureAttemptLimit {
+            do {
+                snapshot = try await captureSnapshot(
+                    expectedChangeCount: currentChangeCount
+                )
+                break
+            } catch let error as DictateTextInserterError
+                where error == .clipboardTooLarge || error == .clipboardHelperMessageTooLarge
+            {
+                // Large images can exceed the bounded preservation helper. Prefer
+                // delivering the dictation and retaining it for manual paste to
+                // aborting before the transcript ever reaches the clipboard.
+                snapshot = nil
+                log("Dictate clipboard preservation skipped; reason=size-limit; transcriptWillRemainInClipboard=true; error=\(error.localizedDescription)")
+                break
+            } catch let error as DictateTextInserterError
+                where error == .clipboardChangedDuringCapture || error == .clipboardReadFailed
+            {
+                // Universal Clipboard and other lazily provided content is
+                // fetched when first read, and the system rewrites the
+                // clipboard as it arrives, so a capture can see it change
+                // underneath it or find its data not there yet. Read it
+                // again once it has had time to settle.
+                guard attempt == captureAttemptLimit else {
+                    log("Dictate clipboard capture retrying; attempt=\(attempt); error=\(error.localizedDescription)")
+                    try await sleep(captureRetryDelay * attempt)
+                    try Task.checkCancellation()
+                    currentChangeCount = pasteboard.changeCount
+                    continue
+                }
+                // A clipboard that stays unreadable (such as a copied file
+                // whose source is gone) is left untouched, not overwritten.
+                guard error == .clipboardChangedDuringCapture else { throw error }
+                // One that never stops changing cannot be preserved. Deliver
+                // the dictation and leave it on the clipboard rather than
+                // losing it, as for oversized content.
+                snapshot = nil
+                currentChangeCount = pasteboard.changeCount
+                log("Dictate clipboard preservation skipped; reason=kept-changing; attempts=\(attempt); transcriptWillRemainInClipboard=true; error=\(error.localizedDescription)")
+            }
         }
         discardPreparedSnapshot()
 
