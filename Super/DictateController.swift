@@ -272,6 +272,7 @@ final class DictateController {
         Self.ensureS1MiniIfNeeded()
         Self.prefillSuperCleanupIfNeeded(screenContext: screenContextTask, dictation: dictationContext)
         Self.startModalGemmaIfNeeded(screenContext: screenContextTask, dictation: dictationContext)
+        Self.warmCloudCleanupPromptIfNeeded(screenContext: screenContextTask, dictation: dictationContext, app: targetAppName)
         ensureLocalTranscriptionIfNeeded(holdID: holdID)
         startTask?.cancel()
         startTask = Task { @MainActor [weak self] in
@@ -722,6 +723,61 @@ final class DictateController {
             let screen = await screenContext?.value?.text
             await DictateSuperCleanup.shared.prefill(dictation.promptContext(screen: screen))
         }
+    }
+
+    /// Sends Cerebras this dictation's exact system prompt once the screen is
+    /// read, so its prompt cache holds it by key-up and the cleanup only
+    /// processes the transcript. Uses the same dictionary, prompt, screen and
+    /// app the cleanup will send; a mismatch only costs the cache hit.
+    private static func warmCloudCleanupPromptIfNeeded(
+        screenContext: Task<DictateScreenContext.Snapshot?, Never>?,
+        dictation: DictateDictationContext?,
+        app: String?
+    ) {
+        let preferences = DictatePreferences.shared
+        guard preferences.cleanupActive,
+              let service = preferences.cleanupModel.service,
+              service.warmsPrompt,
+              preferences.isCleanupEnabled(for: preferences.provider) else { return }
+        let apiKey = preferences.cleanupAPIKey(for: service).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !apiKey.isEmpty else { return }
+        let dictionary = preferences.cleanupDictionaryTerms
+        let prompt = preferences.cloudCleanupPrompt
+        Task.detached(priority: .userInitiated) {
+            // The OCR takes about half a second, well within most dictations.
+            let screen = await screenContext?.value?.text
+            let context = await cloudCleanupContext(dictionary: dictionary, screen: screen, app: app, dictation: dictation)
+            let startedAt = CACurrentMediaTime()
+            let warmed = await DictateCloudCleanup.warmPrompt(
+                service: service,
+                prompt: prompt,
+                context: context,
+                apiKey: apiKey
+            )
+            let milliseconds = Int((CACurrentMediaTime() - startedAt) * 1_000)
+                "Dictate cleanup prompt warmup; service=\(service.id); succeeded=\(warmed != nil); milliseconds=\(milliseconds); promptTokens=\(warmed?.promptTokens.map(String.init) ?? "unavailable"); cachedTokens=\(warmed?.cachedTokens.map(String.init) ?? "unavailable"); serverMilliseconds=\(warmed?.serverMilliseconds.map(String.init) ?? "unavailable")"
+            )
+        }
+    }
+
+    /// The cloud cleanup's context: everything Super Cleanup sees, trimmed
+    /// the same way. The prompt warm-up and the cleanup both build it here so
+    /// their system prompts match exactly.
+    nonisolated private static func cloudCleanupContext(
+        dictionary: [String],
+        screen: String?,
+        app: String?,
+        dictation: DictateDictationContext?
+    ) async -> DictateCloudCleanup.PromptContext {
+        let local = await dictation?.promptContext(screen: screen)
+        return DictateCloudCleanup.PromptContext(
+            dictionary: dictionary,
+            screen: screen,
+            app: app,
+            window: DictateSuperCleanupModel.windowContext(local?.windowTitle),
+            recent: DictateSuperCleanupModel.recentContext(local?.recent ?? []),
+            field: DictateSuperCleanupModel.fieldContext(local?.field)
+        )
     }
 
     /// Opens the Modal Gemma socket at key-down so the GPU restores while the
@@ -1521,10 +1577,11 @@ final class DictateController {
                 }
                 let dictionary = preferences.cleanupDictionaryTerms
                 let prompt = preferences.cloudCleanupPrompt
-                let context = DictateCloudCleanup.PromptContext(
+                let context = await cloudCleanupContext(
                     dictionary: dictionary,
                     screen: screenText,
-                    app: targetApp
+                    app: targetApp,
+                    dictation: dictation
                 )
                 // The exact prompt and message sent, logged once the reply is
                 // in; resolving the prompt again takes well under a millisecond.
@@ -1540,7 +1597,7 @@ final class DictateController {
                     context: context,
                     apiKey: apiKey
                 )
-                result = (rewrite.text, "\(screenDetails); dictionaryTerms=\(dictionary.count); completionTokens=\(rewrite.completionTokens.map(String.init) ?? "unavailable"); serverMilliseconds=\(rewrite.serverMilliseconds.map(String.init) ?? "unavailable")")
+                result = (rewrite.text, "\(screenDetails); dictionaryTerms=\(dictionary.count); promptTokens=\(rewrite.promptTokens.map(String.init) ?? "unavailable"); cachedTokens=\(rewrite.cachedTokens.map(String.init) ?? "unavailable"); completionTokens=\(rewrite.completionTokens.map(String.init) ?? "unavailable"); serverMilliseconds=\(rewrite.serverMilliseconds.map(String.init) ?? "unavailable")")
             } else if model == .modalGemma {
                 guard let session = DictateModalGemmaSession.current,
                       let rewrite = await session.clean(trimmed) else {
