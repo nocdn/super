@@ -799,6 +799,15 @@ private struct DictateSettingsView: View {
         if let error = preferences.cleanupAPIKeyStorageErrors[service.id] {
             inlineError(error)
         }
+        SwitchSettingRow(
+            isOn: $preferences.shortCleanupOnDevice,
+            title: "Clean up short dictations on this Mac",
+            subtitle: superCleanupDownload.isInstalled
+                ? "Dictations under \(DictateCloudCleanup.onDeviceCharacterLimit) characters go to Super Cleanup instead of \(service.displayName): free, faster, and they never leave this Mac. Keeps Super Cleanup loaded."
+                : "Needs Super Cleanup: pick it as the cleanup model once to download it, then switch back."
+        )
+        .disabled(!superCleanupDownload.isInstalled)
+        .task { superCleanupDownload.refresh() }
         screenTextSettings(
             subtitle: "Reads your screen with on-device OCR when you start dictating and sends the text with the cleanup, so names and terms on screen are spelled right. Screen text is sent to \(service.displayName)."
         )

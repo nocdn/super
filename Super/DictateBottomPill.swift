@@ -9,10 +9,16 @@ protocol DictatePillContentView: NSView {
     func measureFirstVisibleFrame(_ handler: @escaping (CFTimeInterval) -> Void)
     func latchRecording(onResize: @escaping (CGSize) -> Void)
     func beginProcessing(onResize: @escaping (CGSize) -> Void)
+    /// Morphs the pill to say the transcript was copied instead of pasted.
+    /// Returns how long the morph takes, or nil when this pill has no copied
+    /// state (the presenter then just dismisses it).
+    func showCopied() -> CFTimeInterval?
     func stop()
 }
 
 extension DictatePillContentView {
+    func showCopied() -> CFTimeInterval? { nil }
+
     /// A quick, subtle swell of the whole pill (to 107% and back) about its
     /// center, e.g. when the Modal cleanup worker becomes ready.
     func bump() {
@@ -91,6 +97,17 @@ final class DictateBottomPillView: NSView, DictatePillContentView {
     private static let scanDuration: CFTimeInterval = 1.15
     private static let scanHighlightRadius = 4.0
 
+    /// The copied morph: the waveform blurs out while the pill resizes and
+    /// "Copied text" blurs in, overlapping so it reads as one motion.
+    private static let copiedOutDuration: CFTimeInterval = 0.14
+    private static let copiedInDelay: CFTimeInterval = 0.06
+    private static let copiedInDuration: CFTimeInterval = 0.18
+    static let copiedMorphDuration = max(widthTransitionDuration, copiedInDelay + copiedInDuration)
+    private static let copiedBlurRadius: CGFloat = 1
+    private static let copiedFont = NSFont.systemFont(ofSize: 13, weight: .medium)
+    private static let copiedText = "Copied text"
+    private static let copiedSidePadding: CGFloat = 16
+
     private static let lightFill = NSColor(srgbRed: 0xF7 / 255, green: 0xF7 / 255, blue: 0xF6 / 255, alpha: 1)
     private static let lightBorder = NSColor(srgbRed: 0xB2 / 255, green: 0xB3 / 255, blue: 0xB2 / 255, alpha: 1)
     private static let lightBar = NSColor(srgbRed: 0x01 / 255, green: 0x01 / 255, blue: 0x00 / 255, alpha: 1)
@@ -100,7 +117,11 @@ final class DictateBottomPillView: NSView, DictatePillContentView {
 
     private let ambientShadowLayer = CALayer()
     private let pillLayer = CAShapeLayer()
+    /// Holds the bars so the copied morph can fade and blur them as one.
+    private let waveformLayer = CALayer()
     private var barLayers: [CALayer] = []
+    private let copiedLayer = CALayer()
+    private let copiedTextLayer = CATextLayer()
     private let cancelControl = ControlLayers()
     private let confirmControl = ControlLayers()
 
@@ -143,6 +164,9 @@ final class DictateBottomPillView: NSView, DictatePillContentView {
     private var processingInitialControlProgress: Double = 0
     private var processingInitialPillWidth = DictateBottomPillView.recordingPillWidth
 
+    private var copiedStart: CFTimeInterval?
+    private var copiedInitialPillWidth = DictateBottomPillView.recordingPillWidth
+
     init() {
         let restingHeights = Array(
             repeating: DictateBottomWaveformShaper.minimumHeight,
@@ -156,6 +180,8 @@ final class DictateBottomPillView: NSView, DictatePillContentView {
         displayedOpacities = restingOpacities
         super.init(frame: CGRect(origin: .zero, size: Self.preferredSize))
         wantsLayer = true
+        // The copied morph blurs layers with a Core Image filter.
+        layerUsesCoreImageFilters = true
         layer?.backgroundColor = NSColor.clear.cgColor
         layer?.masksToBounds = false
         configureLayers()
@@ -180,12 +206,14 @@ final class DictateBottomPillView: NSView, DictatePillContentView {
         super.viewDidChangeBackingProperties()
         layoutChrome()
         layoutBars()
+        layoutCopied()
     }
 
     override func layout() {
         super.layout()
         layoutChrome()
         layoutBars()
+        layoutCopied()
     }
 
     func start(levelSource: DictateAudioLevelSource) {
@@ -225,6 +253,26 @@ final class DictateBottomPillView: NSView, DictatePillContentView {
         setAccessibilityLabel("Processing dictation")
     }
 
+    func showCopied() -> CFTimeInterval? {
+        guard copiedStart == nil else { return nil }
+        hoveredControl = nil
+        levelSource = nil
+        latchStart = nil
+        copiedInitialPillWidth = pillWidth
+        copiedStart = CACurrentMediaTime()
+        // Filters only live for the morph, so recording never pays for them.
+        waveformLayer.filters = [Self.blurFilter()]
+        copiedLayer.filters = [Self.blurFilter()]
+        ensureDisplayLink()
+        setAccessibilityLabel("Copied to clipboard")
+        NSAccessibility.post(
+            element: self,
+            notification: .announcementRequested,
+            userInfo: [.announcement: "Copied text", .priority: NSAccessibilityPriorityLevel.high.rawValue]
+        )
+        return Self.copiedMorphDuration
+    }
+
     func stop() {
         displayLink?.invalidate()
         displayLink = nil
@@ -232,6 +280,7 @@ final class DictateBottomPillView: NSView, DictatePillContentView {
         firstVisibleFrameHandler = nil
         latchStart = nil
         processingStart = nil
+        copiedStart = nil
         shaperState = nil
     }
 
@@ -316,6 +365,20 @@ final class DictateBottomPillView: NSView, DictatePillContentView {
         }
 
         let now = link.timestamp
+        if let copiedStart {
+            let elapsed = max(0, now - copiedStart)
+            updateCopied(elapsed: elapsed)
+            layoutBars()
+            layoutControls()
+            if elapsed >= Self.copiedMorphDuration {
+                // Settled: nothing moves until the presenter dismisses it.
+                waveformLayer.filters = nil
+                copiedLayer.filters = nil
+                link.invalidate()
+                displayLink = nil
+            }
+            return
+        }
         if let processingStart {
             updateProcessing(elapsed: max(0, now - processingStart))
         } else if levelSource != nil || latchStart != nil {
@@ -433,6 +496,55 @@ final class DictateBottomPillView: NSView, DictatePillContentView {
         setPillWidth(
             processingInitialPillWidth
                 + (Self.recordingPillWidth - processingInitialPillWidth) * widthProgress
+        )
+    }
+
+    /// The waveform (frozen where processing left it) fades and blurs out,
+    /// the capsule resizes to the label, and "Copied text" fades, unblurs, and
+    /// scales up into place, the way the latched circles pop in.
+    private func updateCopied(elapsed: CFTimeInterval) {
+        let out = Self.easeOut(min(1, elapsed / Self.copiedOutDuration))
+        let into = Self.easeOut(
+            min(1, max(0, (elapsed - Self.copiedInDelay) / Self.copiedInDuration))
+        )
+        let widthProgress = Self.swiftEase(min(1, elapsed / Self.widthTransitionDuration))
+        controlProgress = 0
+        setPillWidth(
+            copiedInitialPillWidth
+                + (copiedPillWidth - copiedInitialPillWidth) * widthProgress
+        )
+        let scale = 0.97 + 0.03 * into
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        waveformLayer.opacity = Float(1 - out)
+        waveformLayer.setValue(Self.copiedBlurRadius * out, forKeyPath: "filters.blur.inputRadius")
+        copiedLayer.opacity = Float(into)
+        copiedLayer.setValue(Self.copiedBlurRadius * (1 - into), forKeyPath: "filters.blur.inputRadius")
+        copiedLayer.transform = CATransform3DMakeScale(scale, scale, 1)
+        CATransaction.commit()
+    }
+
+    private static func blurFilter() -> CIFilter {
+        let filter = CIFilter(name: "CIGaussianBlur")!
+        filter.name = "blur"
+        filter.setValue(0, forKey: kCIInputRadiusKey)
+        return filter
+    }
+
+    private static var copiedTextSize: CGSize {
+        let size = (copiedText as NSString).size(withAttributes: [.font: copiedFont])
+        return CGSize(width: ceil(size.width), height: ceil(size.height))
+    }
+
+    private static var copiedContentWidth: CGFloat {
+        copiedTextSize.width
+    }
+
+    /// Fits the label, never wider than the panel the pill was sized for.
+    private var copiedPillWidth: CGFloat {
+        min(
+            Self.copiedContentWidth + Self.copiedSidePadding * 2,
+            bounds.width - Self.shadowMargin * 2
         )
     }
 
@@ -557,12 +669,30 @@ final class DictateBottomPillView: NSView, DictatePillContentView {
         pillLayer.shadowOffset = CGSize(width: 0, height: -0.5)
         root.addSublayer(pillLayer)
 
+        let containerActions: [String: CAAction] = [
+            "bounds": NSNull(), "position": NSNull(), "opacity": NSNull(),
+            "transform": NSNull(), "filters": NSNull(),
+        ]
+        waveformLayer.actions = containerActions
+        waveformLayer.masksToBounds = false
+        root.addSublayer(waveformLayer)
         for _ in 0..<Self.barCount {
             let bar = CALayer()
             bar.actions = ["bounds": NSNull(), "position": NSNull(), "opacity": NSNull()]
-            root.addSublayer(bar)
+            waveformLayer.addSublayer(bar)
             barLayers.append(bar)
         }
+
+        copiedLayer.actions = containerActions
+        copiedLayer.masksToBounds = false
+        copiedLayer.opacity = 0
+        copiedTextLayer.actions = ["bounds": NSNull(), "position": NSNull(), "contentsScale": NSNull(), "foregroundColor": NSNull()]
+        copiedTextLayer.string = Self.copiedText
+        copiedTextLayer.font = Self.copiedFont
+        copiedTextLayer.fontSize = Self.copiedFont.pointSize
+        copiedTextLayer.alignmentMode = .center
+        copiedLayer.addSublayer(copiedTextLayer)
+        root.addSublayer(copiedLayer)
         root.addSublayer(cancelControl.container)
         root.addSublayer(confirmControl.container)
         configureControlGlyphs()
@@ -570,6 +700,7 @@ final class DictateBottomPillView: NSView, DictatePillContentView {
         layoutChrome()
         layoutBars()
         layoutControls()
+        layoutCopied()
     }
 
     private func configureControlGlyphs() {
@@ -609,6 +740,7 @@ final class DictateBottomPillView: NSView, DictatePillContentView {
         let capsule = CursorPillChrome.capsuleCGPath(in: rect)
         ambientShadowLayer.frame = bounds
         ambientShadowLayer.shadowPath = capsule
+        waveformLayer.frame = bounds
         pillLayer.frame = bounds
         pillLayer.shadowPath = capsule
         pillLayer.lineWidth = borderWidth
@@ -642,6 +774,36 @@ final class DictateBottomPillView: NSView, DictatePillContentView {
         CATransaction.commit()
     }
 
+    /// Centers the label in the pill; the scale transform runs
+    /// about the layer's center, which is the pill's center.
+    private func layoutCopied() {
+        let scale = backingScale
+        let textSize = Self.copiedTextSize
+        let contentWidth = Self.copiedContentWidth
+        let originX = ((bounds.midX - contentWidth / 2) * scale).rounded() / scale
+        let midY = bounds.midY
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let transform = copiedLayer.transform
+        copiedLayer.transform = CATransform3DIdentity
+        copiedLayer.frame = bounds
+        copiedLayer.transform = transform
+        // The text layer puts the baseline one ascender below its top. Put
+        // the baseline half a cap height below center so the label sits
+        // optically mid-pill.
+        let font = Self.copiedFont
+        let baseline = midY - font.capHeight / 2
+        let textTop = baseline + font.ascender
+        copiedTextLayer.contentsScale = scale
+        copiedTextLayer.frame = CGRect(
+            x: originX,
+            y: (((textTop - textSize.height) * scale).rounded()) / scale,
+            width: textSize.width,
+            height: textSize.height
+        )
+        CATransaction.commit()
+    }
+
     private func layoutControls() {
         let rect = pillRect
         let offset = Self.controlInset + Self.controlDiameter / 2
@@ -670,6 +832,7 @@ final class DictateBottomPillView: NSView, DictatePillContentView {
         for layer in barLayers {
             layer.backgroundColor = bar.cgColor
         }
+        copiedTextLayer.foregroundColor = bar.cgColor
         // Cancel is a quiet tinted circle; confirm is the solid primary.
         // Hover darkens cancel a little and lightens confirm a little.
         let cancelAlpha: CGFloat = isDark

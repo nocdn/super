@@ -12,7 +12,9 @@ import Foundation
 //
 // Because it doesn't take the AirPods, their microphone would record silence
 // while they're on the iPhone, so a Bluetooth default input is replaced by
-// the Mac's built-in microphone.
+// the Mac's built-in microphone. A built-in default input is pinned too, so
+// AirPods connecting mid-recording (and becoming the default input) cannot
+// move the recording off the built-in microphone.
 //
 // Protocol: commands on stdin, one per line: `start`, `stop`. Replies and
 // audio on stdout, each frame [kind: UInt8][length: UInt32 LE][payload]:
@@ -85,7 +87,7 @@ final class Recorder {
     private func startRecording() {
         stopRecording(reply: false)
         let deviceName = AudioDevices.defaultInput.flatMap(AudioDevices.name) ?? "default"
-        if let builtIn = AudioDevices.builtInReplacementForBluetoothDefaultInput() {
+        if let builtIn = AudioDevices.builtInInputToPin() {
             guard let uid = AudioDevices.uid(of: builtIn) else {
                 fail(FailureCode.noInputDevice, "built-in microphone has no device UID")
                 return
@@ -232,9 +234,16 @@ enum AudioDevices {
         return device == kAudioObjectUnknown ? nil : device
     }
 
-    static func builtInReplacementForBluetoothDefaultInput() -> AudioDeviceID? {
+    /// The built-in microphone to record from explicitly, when it is the
+    /// default input or stands in for a Bluetooth default input. Pinning it
+    /// keeps the recording on it if the default input changes mid-dictation,
+    /// which AVAudioEngine's default-input path would follow and invalidate.
+    static func builtInInputToPin() -> AudioDeviceID? {
         guard let defaultInput else { return nil }
         let transport: UInt32? = value(defaultInput, kAudioDevicePropertyTransportType)
+        if transport == kAudioDeviceTransportTypeBuiltIn, inputStreamCount(of: defaultInput) > 0 {
+            return defaultInput
+        }
         guard transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE else {
             return nil
         }

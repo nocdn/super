@@ -880,6 +880,25 @@ final class DictatePreferences: ObservableObject {
             prepareCleanup()
         }
     }
+    /// Cleans up short dictations (`DictateCloudCleanup.onDeviceCharacterLimit`)
+    /// with Super Cleanup on this Mac instead of the cloud service, when it
+    /// is installed: they cost a full cloud prompt for a few words, and
+    /// Super Cleanup takes about 70 ms for them against about 280 ms.
+    @Published var shortCleanupOnDevice: Bool {
+        didSet {
+            defaults.set(shortCleanupOnDevice, forKey: PreferenceKey.shortCleanupOnDevice)
+            prepareCleanup()
+        }
+    }
+
+    /// Whether this dictation's cloud cleanup hands short transcripts to
+    /// Super Cleanup on this Mac.
+    var routesShortCleanupOnDevice: Bool {
+        cleanupActive
+            && cleanupModel.service != nil
+            && shortCleanupOnDevice
+            && DictateSuperCleanupDownload.modelIsInstalled()
+    }
     /// Sends on-screen text (OCR at key-down) with cloud cleanups so they
     /// can fix misheard names and terms that are visible on screen.
     @Published var screenContextEnabled: Bool {
@@ -984,6 +1003,9 @@ final class DictatePreferences: ObservableObject {
                 Task { await DictateS1MiniServer.shared.ensureReady() }
             }
             return
+        }
+        if routesShortCleanupOnDevice {
+            Task { try? await DictateSuperCleanup.shared.ensureReady() }
         }
         let apiKey = cleanupAPIKey(for: service).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !apiKey.isEmpty else { return }
@@ -1248,6 +1270,9 @@ final class DictatePreferences: ObservableObject {
             ?? DictateCloudCleanup.defaultPromptTemplate
         screenContextEnabled = defaults.object(
             forKey: PreferenceKey.screenContextEnabled
+        ) as? Bool ?? true
+        shortCleanupOnDevice = defaults.object(
+            forKey: PreferenceKey.shortCleanupOnDevice
         ) as? Bool ?? true
         saveDictationsForTraining = defaults.object(
             forKey: PreferenceKey.saveDictationsForTraining
@@ -1995,6 +2020,7 @@ final class DictatePreferences: ObservableObject {
         static let saveDictationsForTraining = "super.dictate.save-dictations-for-training"
         static let saveDictationAudio = "super.dictate.save-dictation-audio"
         static let cloudCleanupPrompt = "super.dictate.groq.cleanup-prompt"
+        static let shortCleanupOnDevice = "super.dictate.cloud-cleanup.short-on-device"
         static let dictionaryEnabled = "super.dictate.dictionary.enabled"
         static let lastOnlineProvider = "super.dictate.last-online-provider"
         static let parakeetModel = "super.dictate.parakeet.model"

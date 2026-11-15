@@ -115,6 +115,11 @@ nonisolated enum DictateCloudCleanup {
 
         static let all: [Service] = [.groq, .cerebras]
     }
+    /// Transcripts up to this long go to Super Cleanup on this Mac instead,
+    /// when it is installed (`DictatePreferences.shortCleanupOnDevice`).
+    /// Under 100 characters was 16 of 38 Cerebras cleanups on 2026-11-14,
+    /// each paying for a ~1,850-token prompt.
+    static let onDeviceCharacterLimit = 100
     /// Past this the raw transcript is pasted instead of waiting longer.
     static let requestTimeout: TimeInterval = 4
     private static let maximumResponseBytes = 256 * 1_024

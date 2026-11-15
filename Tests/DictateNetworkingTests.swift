@@ -2742,3 +2742,7 @@ actor DictateSuperCleanup {
     static let shared = DictateSuperCleanup()
     func ensureReady() async throws {}
 }
+
+enum DictateSuperCleanupDownload {
+    nonisolated static func modelIsInstalled() -> Bool { false }
+}

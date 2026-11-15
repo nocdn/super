@@ -128,9 +128,11 @@ nonisolated struct RightOptionHoldState {
         return actions
     }
 
-    /// A full recording completes normally, even while the shortcut is still
-    /// held. Consume that release so it cannot finish or restart it again.
-    mutating func finishAtRecordingLimit(rightOptionIsDown: Bool) -> [Action] {
+    /// Ends the recording normally before the user does (recording limit
+    /// reached, or the microphone changed), even while the shortcut is
+    /// still held. Consume that release so it cannot finish or restart it
+    /// again.
+    mutating func finishEarly(rightOptionIsDown: Bool) -> [Action] {
         guard isEnabled else { return [] }
         let actions = cancellationActions(reason: .released)
         isRightOptionDown = rightOptionIsDown

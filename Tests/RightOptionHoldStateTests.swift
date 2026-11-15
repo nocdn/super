@@ -36,10 +36,10 @@ private enum RightOptionHoldStateTests {
                 let expected: [RightOptionHoldState.Action] = phase == "releaseGrace"
                     ? [.cancelScheduledEnd, .end(.released)]
                     : [.end(.released)]
-                expect(state.finishAtRecordingLimit(rightOptionIsDown: physicallyDown), equals: expected)
+                expect(state.finishEarly(rightOptionIsDown: physicallyDown), equals: expected)
                 expect(state.isActive, equals: false)
                 expect(state.completionDelayElapsed(), equals: [])
-                expect(state.finishAtRecordingLimit(rightOptionIsDown: physicallyDown), equals: [])
+                expect(state.finishEarly(rightOptionIsDown: physicallyDown), equals: [])
                 // Neither auto-repeat nor the final physical release may
                 // restart or cancel the completed dictation.
                 if physicallyDown {

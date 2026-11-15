@@ -93,15 +93,17 @@ final class DictateController {
             self?.cancelCurrentHold(immediate: true)
         }
         audioCapture.onCaptureInvalidated = { [weak self] in
-            SuperLog.warning("Dictate microphone capture was invalidated")
-            self?.holdMonitor.cancelUntilRelease()
+            // The input changed under the recording. Keep what was said so
+            // far instead of discarding it: finish and transcribe it.
+            SuperLog.warning("Dictate microphone capture was invalidated; finishing and transcribing captured audio")
+            self?.holdMonitor.finishEarly()
         }
         audioCapture.onCaptureTerminated = { [weak self] error in
             guard let self else { return }
             switch error {
             case .durationLimitReached:
                 SuperLog.info("Dictate recording limit reached; finishing and transcribing captured audio")
-                holdMonitor.finishAtRecordingLimit()
+                holdMonitor.finishEarly()
             default:
                 reportCaptureFailure(error)
                 holdMonitor.cancelUntilRelease()
@@ -272,7 +274,12 @@ final class DictateController {
         Self.ensureS1MiniIfNeeded()
         Self.prefillSuperCleanupIfNeeded(screenContext: screenContextTask, dictation: dictationContext)
         Self.startModalGemmaIfNeeded(screenContext: screenContextTask, dictation: dictationContext)
-        Self.warmCloudCleanupPromptIfNeeded(screenContext: screenContextTask, dictation: dictationContext, app: targetAppName)
+        Self.warmCloudCleanupPromptIfNeeded(
+            screenContext: screenContextTask,
+            dictation: dictationContext,
+            app: targetAppName,
+            stillRecording: { [weak self] in self?.activeHoldID == holdID }
+        )
         ensureLocalTranscriptionIfNeeded(holdID: holdID)
         startTask?.cancel()
         startTask = Task { @MainActor [weak self] in
@@ -708,14 +715,15 @@ final class DictateController {
     /// Runs Super Cleanup's prompt up to the transcript while the user
     /// speaks: the app, window, dictionary, screen, recent and field text are
     /// known within a moment of key-down, so key-up only pays for the transcript. Skipped
-    /// unless this dictation will use it.
+    /// unless this dictation may use it, which with a cloud cleanup means a
+    /// short transcript.
     private static func prefillSuperCleanupIfNeeded(
         screenContext: Task<DictateScreenContext.Snapshot?, Never>?,
         dictation: DictateDictationContext?
     ) {
         let preferences = DictatePreferences.shared
         guard preferences.cleanupActive,
-              preferences.cleanupModel == .superCleanup,
+              preferences.cleanupModel == .superCleanup || preferences.routesShortCleanupOnDevice,
               preferences.isCleanupEnabled(for: preferences.provider),
               let dictation else { return }
         Task.detached(priority: .userInitiated) {
@@ -729,10 +737,20 @@ final class DictateController {
     /// read, so its prompt cache holds it by key-up and the cleanup only
     /// processes the transcript. Uses the same dictionary, prompt, screen and
     /// app the cleanup will send; a mismatch only costs the cache hit.
+    ///
+    /// The warm-up costs as much as the cleanup itself. When short
+    /// dictations go to Super Cleanup on this Mac, it waits until the
+    /// recording passes `shortDictationWarmUpDelay`, so most of them never
+    /// pay for one. Over 1,052 saved dictations a 6 s wait skipped it for
+    /// 334 of 397 up to 100 characters and missed 4 of 655 longer ones
+    /// (5 s: 295 skipped, 1 missed; 7 s: 360, 18; 10 s: 387, 67).
+    /// Without the warm-up the cleanup still works, slower in the tail:
+    /// 2026-11-15, 76 vs 60 requests, median 301 vs 275 ms, p90 701 vs 407 ms.
     private static func warmCloudCleanupPromptIfNeeded(
         screenContext: Task<DictateScreenContext.Snapshot?, Never>?,
         dictation: DictateDictationContext?,
-        app: String?
+        app: String?,
+        stillRecording: @escaping @MainActor @Sendable () -> Bool
     ) {
         let preferences = DictatePreferences.shared
         guard preferences.cleanupActive,
@@ -743,9 +761,21 @@ final class DictateController {
         guard !apiKey.isEmpty else { return }
         let dictionary = preferences.cleanupDictionaryTerms
         let prompt = preferences.cloudCleanupPrompt
+        let warmUpAt = preferences.routesShortCleanupOnDevice
+            ? CACurrentMediaTime() + shortDictationWarmUpDelay
+            : nil
         Task.detached(priority: .userInitiated) {
             // The OCR takes about half a second, well within most dictations.
             let screen = await screenContext?.value?.text
+            if let warmUpAt {
+                let wait = warmUpAt - CACurrentMediaTime()
+                if wait > 0 {
+                    try? await Task.sleep(for: .seconds(wait))
+                }
+                guard await stillRecording() else {
+                    return
+                }
+            }
             let context = await cloudCleanupContext(dictionary: dictionary, screen: screen, app: app, dictation: dictation)
             let startedAt = CACurrentMediaTime()
             let warmed = await DictateCloudCleanup.warmPrompt(
@@ -759,6 +789,10 @@ final class DictateController {
             )
         }
     }
+
+    /// How long a recording runs before the cloud prompt warm-up goes out,
+    /// when short dictations go to Super Cleanup instead.
+    nonisolated private static let shortDictationWarmUpDelay: CFTimeInterval = 6
 
     /// The cloud cleanup's context: everything Super Cleanup sees, trimmed
     /// the same way. The prompt warm-up and the cleanup both build it here so
@@ -1559,45 +1593,58 @@ final class DictateController {
         let trimmed = verbatim.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return verbatim }
         let model = preferences.cleanupModel
+        // Super Cleanup when a cloud cleanup hands it a short transcript.
+        var usedModel = model
         let rewriteStartedAt = CACurrentMediaTime()
         let result: (text: String, details: String)
         do {
             if let service = model.service {
-                let apiKey = preferences.cleanupAPIKey(for: service).trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !apiKey.isEmpty else {
-                    SuperLog.warning("Dictate cleanup unavailable; provider=\(provider.rawValue); no \(service.displayName) API key; using raw text")
-                    return verbatim
-                }
-                var screenText: String?
-                var screenDetails = "screenContext=off"
-                if let screenContext {
-                    let (snapshot, waited) = await DictateScreenContext.awaitSnapshot(screenContext)
-                    screenText = snapshot?.text
-                    screenDetails = "screenContextChars=\(snapshot?.text.count ?? 0); screenContextWaitMilliseconds=\(waited); screenContextReady=\(snapshot != nil)"
-                }
-                let dictionary = preferences.cleanupDictionaryTerms
-                let prompt = preferences.cloudCleanupPrompt
-                let context = await cloudCleanupContext(
-                    dictionary: dictionary,
-                    screen: screenText,
-                    app: targetApp,
-                    dictation: dictation
-                )
-                // The exact prompt and message sent, logged once the reply is
-                // in; resolving the prompt again takes well under a millisecond.
-                defer {
-                    SuperLog.info(
-                        "Dictate cleanup request; provider=\(provider.rawValue); service=\(service.id); model=\(service.model); app=\(String(reflecting: targetApp ?? "")); system=\(String(reflecting: DictateCloudCleanup.resolvePrompt(prompt, context: context))); user=\(String(reflecting: DictateCloudCleanup.userMessage(trimmed)))"
-                    )
-                }
-                let rewrite = try await DictateCloudCleanup.cleanup(
+                if let local = await shortCleanupOnDevice(
                     trimmed,
-                    service: service,
-                    prompt: prompt,
-                    context: context,
-                    apiKey: apiKey
-                )
-                result = (rewrite.text, "\(screenDetails); dictionaryTerms=\(dictionary.count); promptTokens=\(rewrite.promptTokens.map(String.init) ?? "unavailable"); cachedTokens=\(rewrite.cachedTokens.map(String.init) ?? "unavailable"); completionTokens=\(rewrite.completionTokens.map(String.init) ?? "unavailable"); serverMilliseconds=\(rewrite.serverMilliseconds.map(String.init) ?? "unavailable")")
+                    provider: provider,
+                    screenContext: screenContext,
+                    dictation: dictation,
+                    targetApp: targetApp
+                ) {
+                    result = local
+                    usedModel = .superCleanup
+                } else {
+                    let apiKey = preferences.cleanupAPIKey(for: service).trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !apiKey.isEmpty else {
+                        SuperLog.warning("Dictate cleanup unavailable; provider=\(provider.rawValue); no \(service.displayName) API key; using raw text")
+                        return verbatim
+                    }
+                    var screenText: String?
+                    var screenDetails = "screenContext=off"
+                    if let screenContext {
+                        let (snapshot, waited) = await DictateScreenContext.awaitSnapshot(screenContext)
+                        screenText = snapshot?.text
+                        screenDetails = "screenContextChars=\(snapshot?.text.count ?? 0); screenContextWaitMilliseconds=\(waited); screenContextReady=\(snapshot != nil)"
+                    }
+                    let dictionary = preferences.cleanupDictionaryTerms
+                    let prompt = preferences.cloudCleanupPrompt
+                    let context = await cloudCleanupContext(
+                        dictionary: dictionary,
+                        screen: screenText,
+                        app: targetApp,
+                        dictation: dictation
+                    )
+                    // The exact prompt and message sent, logged once the reply is
+                    // in; resolving the prompt again takes well under a millisecond.
+                    defer {
+                        SuperLog.info(
+                            "Dictate cleanup request; provider=\(provider.rawValue); service=\(service.id); model=\(service.model); app=\(String(reflecting: targetApp ?? "")); system=\(String(reflecting: DictateCloudCleanup.resolvePrompt(prompt, context: context))); user=\(String(reflecting: DictateCloudCleanup.userMessage(trimmed)))"
+                        )
+                    }
+                    let rewrite = try await DictateCloudCleanup.cleanup(
+                        trimmed,
+                        service: service,
+                        prompt: prompt,
+                        context: context,
+                        apiKey: apiKey
+                    )
+                    result = (rewrite.text, "\(screenDetails); dictionaryTerms=\(dictionary.count); promptTokens=\(rewrite.promptTokens.map(String.init) ?? "unavailable"); cachedTokens=\(rewrite.cachedTokens.map(String.init) ?? "unavailable"); completionTokens=\(rewrite.completionTokens.map(String.init) ?? "unavailable"); serverMilliseconds=\(rewrite.serverMilliseconds.map(String.init) ?? "unavailable")")
+                }
             } else if model == .modalGemma {
                 guard let session = DictateModalGemmaSession.current,
                       let rewrite = await session.clean(trimmed) else {
@@ -1612,18 +1659,7 @@ final class DictateController {
                 }
                 result = (rewrite.text, "serverMilliseconds=\(rewrite.serverMilliseconds.map(String.init) ?? "unavailable"); promptTokens=\(rewrite.promptTokens.map(String.init) ?? "unavailable"); cachedTokens=\(rewrite.cachedTokens.map(String.init) ?? "unavailable"); completionTokens=\(rewrite.completionTokens.map(String.init) ?? "unavailable")")
             } else if model == .superCleanup {
-                var screenText: String?
-                var screenDetails = "screenContext=off"
-                if let screenContext {
-                    let (snapshot, waited) = await DictateScreenContext.awaitSnapshot(screenContext)
-                    screenText = snapshot?.text
-                    screenDetails = "screenContextChars=\(snapshot?.text.count ?? 0); screenContextWaitMilliseconds=\(waited); screenContextReady=\(snapshot != nil)"
-                }
-                let dictionary = preferences.cleanupDictionaryTerms
-                let promptContext = await dictation?.promptContext(screen: screenText)
-                    ?? DictateSuperCleanupModel.PromptContext(app: targetApp, dictionary: dictionary, screen: screenText)
-                let rewrite = try await DictateSuperCleanup.shared.rewrite(trimmed, context: promptContext)
-                result = (rewrite.text, "app=\(String(reflecting: targetApp ?? "")); windowTitle=\(String(reflecting: promptContext.windowTitle ?? "")); \(screenDetails); fieldChars=\(promptContext.field?.count ?? 0); recentDictations=\(promptContext.recent.count); dictionaryTerms=\(promptContext.dictionary.count); promptTokens=\(rewrite.promptTokens); prefilledTokens=\(rewrite.prefilledTokens); completionTokens=\(rewrite.completionTokens); modelPasses=\(rewrite.modelPasses); draftTokens=\(rewrite.draftedTokens); acceptedDraftTokens=\(rewrite.acceptedDraftTokens); decodeMilliseconds=\(Int(rewrite.decodeMilliseconds))")
+                result = try await superCleanupRewrite(trimmed, screenContext: screenContext, dictation: dictation, targetApp: targetApp)
             } else {
                 guard let s1BaseURL = DictateS1MiniServer.shared.baseURL else {
                     SuperLog.warning("Dictate cleanup unavailable; provider=\(provider.rawValue); S1-mini is not ready; using raw text")
@@ -1639,14 +1675,62 @@ final class DictateController {
             return verbatim
         }
         SuperLog.info(
-            "Dictate cleanup finished; provider=\(provider.rawValue); model=\(model.rawValue); milliseconds=\(millisecondsDescription(max(0, CACurrentMediaTime() - rewriteStartedAt))); inputChars=\(trimmed.count); outputChars=\(result.text.count); \(result.details)"
+            "Dictate cleanup finished; provider=\(provider.rawValue); model=\(usedModel.rawValue); milliseconds=\(millisecondsDescription(max(0, CACurrentMediaTime() - rewriteStartedAt))); inputChars=\(trimmed.count); outputChars=\(result.text.count); \(result.details)"
         )
         let cleaned = result.text.isEmpty ? verbatim : result.text
-        recorded = (cleaned, result.text.isEmpty ? "none" : model.rawValue)
+        recorded = (cleaned, result.text.isEmpty ? "none" : usedModel.rawValue)
         SuperLog.info(
-            "Dictate cleaned transcript; provider=\(provider.rawValue); model=\(model.rawValue); chars=\(cleaned.count); keptRaw=\(result.text.isEmpty); text=\(String(reflecting: cleaned))"
+            "Dictate cleaned transcript; provider=\(provider.rawValue); model=\(usedModel.rawValue); chars=\(cleaned.count); keptRaw=\(result.text.isEmpty); text=\(String(reflecting: cleaned))"
         )
         return cleaned
+    }
+
+    /// Super Cleanup's rewrite with the dictation's context, as prefilled at
+    /// key-down, and the details for the log.
+    private static func superCleanupRewrite(
+        _ trimmed: String,
+        screenContext: Task<DictateScreenContext.Snapshot?, Never>?,
+        dictation: DictateDictationContext?,
+        targetApp: String?
+    ) async throws -> (text: String, details: String) {
+        let preferences = DictatePreferences.shared
+        var screenText: String?
+        var screenDetails = "screenContext=off"
+        if let screenContext {
+            let (snapshot, waited) = await DictateScreenContext.awaitSnapshot(screenContext)
+            screenText = snapshot?.text
+            screenDetails = "screenContextChars=\(snapshot?.text.count ?? 0); screenContextWaitMilliseconds=\(waited); screenContextReady=\(snapshot != nil)"
+        }
+        let dictionary = preferences.cleanupDictionaryTerms
+        let promptContext = await dictation?.promptContext(screen: screenText)
+            ?? DictateSuperCleanupModel.PromptContext(app: targetApp, dictionary: dictionary, screen: screenText)
+        let rewrite = try await DictateSuperCleanup.shared.rewrite(trimmed, context: promptContext)
+        return (rewrite.text, "app=\(String(reflecting: targetApp ?? "")); windowTitle=\(String(reflecting: promptContext.windowTitle ?? "")); \(screenDetails); fieldChars=\(promptContext.field?.count ?? 0); recentDictations=\(promptContext.recent.count); dictionaryTerms=\(promptContext.dictionary.count); promptTokens=\(rewrite.promptTokens); prefilledTokens=\(rewrite.prefilledTokens); completionTokens=\(rewrite.completionTokens); modelPasses=\(rewrite.modelPasses); draftTokens=\(rewrite.draftedTokens); acceptedDraftTokens=\(rewrite.acceptedDraftTokens); decodeMilliseconds=\(Int(rewrite.decodeMilliseconds))")
+    }
+
+    /// A short transcript would pay the cloud cleanup's whole prompt for a
+    /// few words; Super Cleanup on this Mac cleans it up for free, and
+    /// faster. Nil sends it to the cloud: too long, switched off, Super
+    /// Cleanup not loaded yet, or its rewrite failed.
+    private static func shortCleanupOnDevice(
+        _ trimmed: String,
+        provider: DictateProvider,
+        screenContext: Task<DictateScreenContext.Snapshot?, Never>?,
+        dictation: DictateDictationContext?,
+        targetApp: String?
+    ) async -> (text: String, details: String)? {
+        guard DictatePreferences.shared.routesShortCleanupOnDevice,
+              trimmed.count <= DictateCloudCleanup.onDeviceCharacterLimit else { return nil }
+        guard await DictateSuperCleanup.shared.isLoaded else {
+            SuperLog.info("Dictate short cleanup sent to the cloud; provider=\(provider.rawValue); Super Cleanup is not loaded yet")
+            return nil
+        }
+        do {
+            return try await superCleanupRewrite(trimmed, screenContext: screenContext, dictation: dictation, targetApp: targetApp)
+        } catch {
+            SuperLog.warning("Dictate short cleanup on this Mac failed; provider=\(provider.rawValue); using the cloud cleanup; error=\(DictateOperationFailure(error).message)")
+            return nil
+        }
     }
 
     /// Finalizes a live AssemblyAI upload when one is in flight, falling back
@@ -1947,7 +2031,8 @@ final class DictateController {
                     metrics.notePasteDispatched(
                         at: CACurrentMediaTime(), insertionStartedAt: insertionStartedAt
                     )
-                    pillPresenter.dismiss()
+                    // The pill stays until the paste is verified, so a
+                    // rejected paste can morph it to "Copied" in place.
                 }
             )
         } catch is CancellationError {
@@ -2003,7 +2088,12 @@ final class DictateController {
             )
             NSSound.beep()
         }
-        pillPresenter.dismiss()
+        switch insertionOutcome {
+        case .inserted:
+            pillPresenter.dismiss()
+        case .copiedToClipboard:
+            pillPresenter.showCopied()
+        }
     }
 
     private func transcriptionFailed(
@@ -2397,7 +2487,16 @@ private final class TemporaryMicrophoneCaptureController {
     private var hardwareStartup: Task<DictateMicrophoneHardwareCapture, Error>?
     private var startupID: UUID?
 
-    var isCapturing: Bool { engine?.isRunning == true || helperSession != nil }
+    /// Set when the input changed under a running capture. The engine has
+    /// stopped by then, but the audio captured so far is still valid and
+    /// must count as an active capture so the hold can finish with it.
+    private var captureWasInvalidated = false
+
+    var isCapturing: Bool {
+        engine?.isRunning == true
+            || helperSession != nil
+            || (captureWasInvalidated && accumulator != nil)
+    }
 
     /// The tap hook runs on the realtime audio thread and must only touch
     /// the hook itself, never actor state; pass a closure that captures a
@@ -2473,6 +2572,7 @@ private final class TemporaryMicrophoneCaptureController {
             MainActor.assumeIsolated {
                 guard let self, self.engine.map(ObjectIdentifier.init) == engineID else { return }
                 SuperLog.warning("Dictate microphone capture was invalidated; previousFormat=\(format)")
+                self.captureWasInvalidated = true
                 self.onCaptureInvalidated?()
             }
         }
@@ -2631,6 +2731,7 @@ private final class TemporaryMicrophoneCaptureController {
 
     private func clearCaptureReferences() {
         startupID = nil
+        captureWasInvalidated = false
         configurationObserver = nil
         helperSession = nil
         inputNode = nil
@@ -2881,6 +2982,30 @@ private final class DictatePillPresenter {
                 contentSize: contentSize,
                 preservingLeadingEdge: true
             )
+        }
+    }
+
+    /// How long "Copied" stays readable once the morph has settled.
+    private static let copiedHoldDuration: CFTimeInterval = 0.8
+
+    /// Morphs the pill to "Copied", holds it, then fades it out. Pills
+    /// without a copied state simply dismiss.
+    func showCopied() {
+        guard !isDismissing,
+              panel != nil,
+              let waveformView,
+              let morphDuration = waveformView.showCopied() else {
+            dismiss()
+            return
+        }
+        isProcessing = false
+        generation &+= 1
+        let currentGeneration = generation
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(morphDuration + Self.copiedHoldDuration))
+            // A new dictation or dismissal in the meantime takes over.
+            guard let self, generation == currentGeneration else { return }
+            dismiss()
         }
     }
 

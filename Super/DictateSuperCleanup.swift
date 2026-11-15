@@ -63,6 +63,9 @@ actor DictateSuperCleanup {
             .appendingPathComponent(modelFolderName, isDirectory: true)
     }
 
+    /// Whether the model is in memory, so a rewrite starts right away.
+    var isLoaded: Bool { context != nil }
+
     /// Idempotent: concurrent callers share one load.
     func ensureReady() async throws {
         if context != nil { return }
