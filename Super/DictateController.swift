@@ -78,6 +78,15 @@ final class DictateController {
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.pillPresenter.bump() }
         }
+        // The cloud cleanup's prompt is cached: a longer dictation's
+        // release gets the fast cleanup.
+        NotificationCenter.default.addObserver(
+            forName: Self.cleanupPrimedNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.pillPresenter.bump() }
+        }
         holdMonitor.onHoldEnded = { [weak self] reason in
             self?.endHold(reason: reason)
         }
@@ -733,6 +742,16 @@ final class DictateController {
         }
     }
 
+    /// Bumps the pill (`cleanupPrimedNotification`) once the cloud cleanup's
+    /// prompt warm-up lands. Super Cleanup being ready for a short dictation
+    /// doesn't bump: it is ready within half a second of almost every one.
+    nonisolated static let cleanupPrimedNotification = Notification.Name("DictateController.cleanupPrimed")
+
+    @MainActor
+    private static func postCleanupPrimed() {
+        NotificationCenter.default.post(name: cleanupPrimedNotification, object: nil)
+    }
+
     /// Sends Cerebras this dictation's exact system prompt once the screen is
     /// read, so its prompt cache holds it by key-up and the cleanup only
     /// processes the transcript. Uses the same dictionary, prompt, screen and
@@ -744,6 +763,7 @@ final class DictateController {
     /// pay for one. Over 1,052 saved dictations a 6 s wait skipped it for
     /// 334 of 397 up to 100 characters and missed 4 of 655 longer ones
     /// (5 s: 295 skipped, 1 missed; 7 s: 360, 18; 10 s: 387, 67).
+    /// The pill bumps once it is cached, while still recording.
     /// Without the warm-up the cleanup still works, slower in the tail:
     /// 2026-11-15, 76 vs 60 requests, median 301 vs 275 ms, p90 701 vs 407 ms.
     private static func warmCloudCleanupPromptIfNeeded(
@@ -785,6 +805,9 @@ final class DictateController {
                 apiKey: apiKey
             )
             let milliseconds = Int((CACurrentMediaTime() - startedAt) * 1_000)
+            if warmed != nil, await stillRecording() {
+                await postCleanupPrimed()
+            }
                 "Dictate cleanup prompt warmup; service=\(service.id); succeeded=\(warmed != nil); milliseconds=\(milliseconds); promptTokens=\(warmed?.promptTokens.map(String.init) ?? "unavailable"); cachedTokens=\(warmed?.cachedTokens.map(String.init) ?? "unavailable"); serverMilliseconds=\(warmed?.serverMilliseconds.map(String.init) ?? "unavailable")"
             )
         }

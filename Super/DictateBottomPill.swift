@@ -19,8 +19,9 @@ protocol DictatePillContentView: NSView {
 extension DictatePillContentView {
     func showCopied() -> CFTimeInterval? { nil }
 
-    /// A quick, subtle swell of the whole pill (to 107% and back) about its
-    /// center, e.g. when the Modal cleanup worker becomes ready.
+    /// A quick, subtle swell of the whole pill (to 103% and back) about its
+    /// center, when the cleanup this release will use is ready (the Modal
+    /// worker, or the Cerebras prompt warm-up).
     func bump() {
         guard let layer else { return }
         // The transform applies about the layer's anchor point, which is the
@@ -36,7 +37,7 @@ extension DictatePillContentView {
             return NSValue(caTransform3D: transform)
         }
         let animation = CAKeyframeAnimation(keyPath: "sublayerTransform")
-        animation.values = [scaled(1), scaled(1.07), scaled(1)]
+        animation.values = [scaled(1), scaled(1.03), scaled(1)]
         animation.keyTimes = [0, 0.35, 1]
         animation.timingFunctions = [
             CAMediaTimingFunction(name: .easeOut),

@@ -82,11 +82,13 @@ actor DictateSuperCleanup {
     /// Runs the prompt up to the transcript through the model, so the
     /// rewrite at key-up starts from a warm cache. Safe to skip or race:
     /// the rewrite reuses it only when its prompt starts with these tokens.
-    func prefill(_ promptContext: DictateSuperCleanupModel.PromptContext) async {
+    /// True once the prompt is prefilled.
+    @discardableResult
+    func prefill(_ promptContext: DictateSuperCleanupModel.PromptContext) async -> Bool {
         prepared = nil
         do {
             try await ensureReady()
-            guard let context else { return }
+            guard let context else { return false }
             let started = CACurrentMediaTime()
             let prompt = try DictateSuperCleanupModel.PrefilledPrompt(
                 model: context.model, tokenizer: context.tokenizer, context: promptContext, sections: sections
@@ -94,8 +96,10 @@ actor DictateSuperCleanup {
             prepared = prompt
             let tokens = prompt.tokens
             await SuperLog.info("Dictate Super Cleanup prefilled; tokens=\(tokens.count); milliseconds=\(Int((CACurrentMediaTime() - started) * 1000))")
+            return true
         } catch {
             await SuperLog.warning("Dictate Super Cleanup prefill failed; error=\(error.localizedDescription)")
+            return false
         }
     }
 
