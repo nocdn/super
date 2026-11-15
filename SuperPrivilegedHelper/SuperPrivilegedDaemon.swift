@@ -495,13 +495,16 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
         }
     }
 
-    /// Starts `caffeinate -dims` unless it is already running. `-w` ties it to
-    /// this helper, so it exits with the helper even after a SIGKILL.
+    /// Starts `caffeinate -dimsu` unless it is already running. `-w` ties it to
+    /// this helper, so it exits with the helper even after a SIGKILL. `-u`
+    /// keeps the user marked active so the screensaver and screen lock don't
+    /// start. Without `-t`, `-u` expires after 5 seconds, so `-t` sets a
+    /// one-year limit; turning No Sleep off still stops it right away.
     private func startCaffeinate() {
         if let caffeinate, caffeinate.isRunning { return }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: Self.caffeinatePath)
-        process.arguments = ["-d", "-i", "-m", "-s", "-w", String(getpid())]
+        process.arguments = ["-d", "-i", "-m", "-s", "-u", "-t", "31536000", "-w", String(getpid())]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
