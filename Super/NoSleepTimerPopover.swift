@@ -1,18 +1,23 @@
 import AppKit
-import Combine
-import SwiftUI
 
-/// Native popover under Super's menu-bar icon for starting a timed No Sleep
-/// session. The duration is typed ("2h 40m", "1.5 hours", "until 5pm") or
-/// picked from a row of common ones; quiet rounded tiles tint for the
-/// current choice, in the style of Snap's tool popovers.
+/// Popover under Super's menu-bar icon for a timed No Sleep session (⌃⌥⌘S).
+/// It reads like the ⌥⌘S confirmation, "No sleep on lid close enabled for
+/// [      ]", with a light gray field at the end that takes "2h 40m",
+/// "1.5 hours", "until 5pm", "forever" and the like. Enter replaces the field
+/// with what it understood, starts the timer and closes a moment later, as
+/// the confirmation does. An empty field uses the last duration, shown as
+/// its placeholder; "off" turns No Sleep off; Escape cancels.
 @MainActor
 final class NoSleepTimerPopover: NSObject, NSPopoverDelegate {
     static let shared = NoSleepTimerPopover()
 
+    static let feature = "No sleep on lid close"
+
     private var popover: NSPopover?
+    private var line: NoSleepTimerLineView?
     private var previousApplication: NSRunningApplication?
     private var outsideClickMonitor: Any?
+    private var dismissItem: DispatchWorkItem?
     private let defaults = UserDefaults.standard
 
     private override init() {
@@ -30,6 +35,9 @@ final class NoSleepTimerPopover: NSObject, NSPopoverDelegate {
     func popoverDidClose(_ notification: Notification) {
         guard popover === notification.object as? NSPopover else { return }
         popover = nil
+        line = nil
+        dismissItem?.cancel()
+        dismissItem = nil
         if let outsideClickMonitor {
             NSEvent.removeMonitor(outsideClickMonitor)
             self.outsideClickMonitor = nil
@@ -51,25 +59,23 @@ final class NoSleepTimerPopover: NSObject, NSPopoverDelegate {
         }
         MenuBarConfirmationPopover.shared.dismiss()
 
-        let model = NoSleepTimerPickerModel(text: lastDuration().fieldText)
-        let content = NoSleepTimerPickerView(
-            model: model,
-            noSleepEnabled: SuperAppState.shared.noSleepLidCloseEnabled,
-            onCancel: { [weak self] in
-                self?.popover?.performClose(nil)
-            },
-            onConfirm: { [weak self] duration in
-                self?.confirm(duration)
-            }
-        )
-        let host = NSHostingController(rootView: content)
-        host.sizingOptions = .preferredContentSize
+        let line = NoSleepTimerLineView(placeholder: lastDuration().fieldText)
+        line.onSubmit = { [weak self] text in self?.submit(text) }
+        line.onCancel = { [weak self] in self?.popover?.performClose(nil) }
+        line.onResize = { [weak self] size in self?.popover?.contentSize = size }
+        self.line = line
+
+        let container = NSView(frame: line.frame)
+        container.addSubview(line)
+        let controller = NSViewController()
+        controller.view = container
 
         let popover = NSPopover()
         popover.behavior = .transient
         popover.animates = true
         popover.delegate = self
-        popover.contentViewController = host
+        popover.contentViewController = controller
+        popover.contentSize = line.frame.size
         self.popover = popover
 
         let frontmost = NSWorkspace.shared.frontmostApplication
@@ -89,8 +95,9 @@ final class NoSleepTimerPopover: NSObject, NSPopoverDelegate {
     private func present(_ popover: NSPopover, from button: NSStatusBarButton) {
         guard self.popover === popover else { return }
         MenuBarPopoverPresenter.show(popover, from: button)
+        line?.focusField()
         // While Super stays inactive, clicks in other apps need an explicit
-        // monitor to dismiss the picker.
+        // monitor to dismiss the popover.
         outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         ) { [weak self] _ in
@@ -99,18 +106,68 @@ final class NoSleepTimerPopover: NSObject, NSPopoverDelegate {
         SuperLog.info("no sleep timer popover shown")
     }
 
-    private func confirm(_ duration: NoSleepTimerDuration) {
+    private func submit(_ text: String) {
+        guard dismissItem == nil else { return }
+        let typed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let duration = typed.isEmpty ? lastDuration() : NoSleepTimerDurationParser.parse(typed) else {
+            SuperLog.info("no sleep timer input not understood; text=\(String(reflecting: typed))")
+            NSSound.beep()
+            line?.selectField()
+            return
+        }
+
         let appState = SuperAppState.shared
         if duration == .minutes(0) {
-            popover?.performClose(nil)
-            if appState.noSleepLidCloseEnabled {
-                appState.setNoSleepLidCloseEnabled(false)
+            guard appState.noSleepLidCloseEnabled else {
+                NSSound.beep()
+                line?.selectField()
+                return
             }
+            // The usual "disabled" confirmation takes over from here.
+            popover?.performClose(nil)
+            appState.setNoSleepLidCloseEnabled(false)
+            return
+        }
+
+        guard appState.startNoSleepLidCloseTimer(duration, showsConfirmation: false) else {
+            line?.selectField()
             return
         }
         defaults.set(duration.storedValue, forKey: SuperPreferenceKey.noSleepTimerLastDuration)
-        popover?.performClose(nil)
-        appState.startNoSleepLidCloseTimer(duration)
+        showResolved(duration)
+    }
+
+    /// Fades the field's line into the plain confirmation, with the field
+    /// replaced by what was understood, then closes as the confirmation does.
+    private func showResolved(_ duration: NoSleepTimerDuration) {
+        guard let popover, let line, let container = line.superview else { return }
+        let detail = duration == .indefinite
+            ? "until turned off"
+            : "for \(duration.spokenLabel)"
+        let resolved = MenuBarConfirmationPopover.makeContent(
+            feature: Self.feature,
+            isEnabled: true,
+            detail: detail
+        )
+        resolved.alphaValue = 0
+        container.addSubview(resolved)
+        container.window?.makeFirstResponder(nil)
+
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = reduceMotion ? 0 : 0.18
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            line.animator().alphaValue = 0
+            resolved.animator().alphaValue = 1
+        }
+        popover.contentSize = resolved.frame.size
+
+        let work = DispatchWorkItem { [weak self, weak popover] in
+            guard let self, let popover, self.popover === popover else { return }
+            popover.performClose(nil)
+        }
+        dismissItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + MenuBarConfirmationPopover.visibleDuration, execute: work)
     }
 
     private func lastDuration() -> NoSleepTimerDuration {
@@ -127,255 +184,152 @@ private extension NoSleepTimerDuration {
     }
 }
 
+// MARK: - Line
+
+/// "No sleep on lid close enabled for" and the duration field, laid out on
+/// one line with the confirmation popover's font and padding. The field
+/// grows with what is typed.
 @MainActor
-private final class NoSleepTimerPickerModel: ObservableObject {
-    @Published var text: String
-    /// Bumped to put the caret back in the field, with its text selected.
-    @Published var focusRequest = 0
+private final class NoSleepTimerLineView: NSView, NSTextFieldDelegate {
+    private static let fieldInset: CGFloat = 3
+    private static let fieldMinimumWidth: CGFloat = 24
+    private static let fieldMaximumWidth: CGFloat = 220
+    private static let fieldGap: CGFloat = 4
 
-    init(text: String) {
-        self.text = text
-    }
+    var onSubmit: ((String) -> Void)?
+    var onCancel: (() -> Void)?
+    var onResize: ((NSSize) -> Void)?
 
-    var duration: NoSleepTimerDuration? {
-        NoSleepTimerDurationParser.parse(text)
-    }
-}
+    private let label: NSTextField
+    private let fieldBox = NoSleepTimerFieldBox()
+    private let field: NSTextField
 
-// MARK: - Tile style
+    init(placeholder: String) {
+        let font = NSFont.menuBarFont(ofSize: 0)
+        let text = NSMutableAttributedString(
+            string: "\(NoSleepTimerPopover.feature) ",
+            attributes: [.font: font, .foregroundColor: NSColor.labelColor]
+        )
+        text.append(NSAttributedString(
+            string: "enabled",
+            attributes: [.font: font, .foregroundColor: NSColor.systemGreen]
+        ))
+        text.append(NSAttributedString(
+            string: " for",
+            attributes: [.font: font, .foregroundColor: NSColor.labelColor]
+        ))
+        label = NSTextField(labelWithAttributedString: text)
 
-/// The fills behind Snap's option tiles: a faint neutral at rest, a light
-/// tint for the current choice (or a coloured action), a touch deeper on
-/// hover and while held.
-private struct NoSleepTilePalette {
-    let isDark: Bool
-
-    var restAlpha: Double { isDark ? 0.07 : 0.045 }
-    var tintAlpha: Double { isDark ? 0.28 : 0.15 }
-    var neutral: Color { isDark ? .white : .black }
-    var glyph: Color {
-        isDark ? Color.white.opacity(0.75) : Color(.sRGB, red: 0.24, green: 0.24, blue: 0.26, opacity: 0.82)
-    }
-
-    func lift(hovered: Bool, held: Bool) -> Double {
-        held ? 0.07 : (hovered ? 0.035 : 0)
-    }
-}
-
-/// A rounded tile that presses in a little while held. `tint` colours it
-/// (the accent for the chosen option, red for Cancel); `nil` is neutral.
-private struct NoSleepTileButtonStyle: ButtonStyle {
-    let tint: Color?
-
-    func makeBody(configuration: Configuration) -> some View {
-        NoSleepTile(configuration: configuration, tint: tint)
-    }
-}
-
-private struct NoSleepTile: View {
-    let configuration: ButtonStyle.Configuration
-    let tint: Color?
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isHovered = false
-
-    var body: some View {
-        let palette = NoSleepTilePalette(isDark: colorScheme == .dark)
-        let held = configuration.isPressed && isEnabled
-        let lift = palette.lift(hovered: isHovered && isEnabled, held: held)
-        let fill = tint.map { $0.opacity(palette.tintAlpha + lift) } ?? palette.neutral.opacity(palette.restAlpha + lift)
-        configuration.label
-            .font(.system(size: NSFont.systemFontSize))
-            .monospacedDigit()
-            .foregroundStyle(tint ?? palette.glyph)
-            .frame(maxWidth: .infinity, minHeight: NoSleepTimerPickerView.tileHeight)
-            .background(fill, in: RoundedRectangle(cornerRadius: NoSleepTimerPickerView.tileRadius, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: NoSleepTimerPickerView.tileRadius, style: .continuous))
-            .scaleEffect(held && !reduceMotion ? 0.94 : 1)
-            .opacity(isEnabled ? 1 : 0.3)
-            .animation(.easeOut(duration: held ? 0.06 : 0.18), value: held)
-            .animation(.easeOut(duration: 0.12), value: isHovered)
-            .animation(.easeOut(duration: 0.2), value: isEnabled)
-            .onHover { isHovered = $0 }
-    }
-}
-
-// MARK: - Content
-
-private struct NoSleepTimerPickerView: View {
-    static let padding: CGFloat = 12
-    static let rowGap: CGFloat = 10
-    static let tileGap: CGFloat = 6
-    static let tileHeight: CGFloat = 32
-    static let tileRadius: CGFloat = 8
-    static let width: CGFloat = 248
-
-    private static let presets: [NoSleepTimerDuration] = [.minutes(30), .minutes(60), .minutes(120), .minutes(240), .indefinite]
-
-    @ObservedObject var model: NoSleepTimerPickerModel
-    let noSleepEnabled: Bool
-    let onCancel: () -> Void
-    let onConfirm: (NoSleepTimerDuration) -> Void
-    @Environment(\.colorScheme) private var colorScheme
-
-    private var duration: NoSleepTimerDuration? { model.duration }
-    private var turnsOff: Bool { duration == .minutes(0) }
-    private var canConfirm: Bool { duration != nil && (!turnsOff || noSleepEnabled) }
-
-    /// What the typing was understood as, or how to type it.
-    private var understanding: (text: String, isProblem: Bool) {
-        let typed = model.text.trimmingCharacters(in: .whitespaces)
-        guard let duration else {
-            return typed.isEmpty
-                ? ("Try “2h 40m”, “30 mins” or “until 5pm”", false)
-                : ("Didn’t catch that. Try “1.5 hours”", true)
-        }
-        switch duration {
-        case .indefinite:
-            return ("Until you turn it off", false)
-        case .minutes(0):
-            return noSleepEnabled ? ("Turns No Sleep off now", false) : ("No Sleep is already off", true)
-        case .minutes(let minutes):
-            let end = Date().addingTimeInterval(TimeInterval(minutes * 60))
-            let time = Calendar.current.isDateInToday(end)
-                ? end.formatted(date: .omitted, time: .shortened)
-                : end.formatted(.dateTime.weekday(.abbreviated).hour().minute())
-            return ("\(duration.spokenLabel), until \(time)", false)
-        }
-    }
-
-    var body: some View {
-        let palette = NoSleepTilePalette(isDark: colorScheme == .dark)
-        VStack(alignment: .leading, spacing: Self.rowGap) {
-            Text("Keep awake with the lid closed for")
-                .font(.system(size: NSFont.smallSystemFontSize))
-                .foregroundStyle(.secondary)
-                .padding(.leading, 2)
-
-            NoSleepDurationField(model: model, onSubmit: confirm, onCancel: onCancel)
-                .padding(.horizontal, 10)
-                .frame(height: Self.tileHeight)
-                .background(
-                    palette.neutral.opacity(palette.restAlpha),
-                    in: RoundedRectangle(cornerRadius: Self.tileRadius, style: .continuous)
-                )
-
-            HStack(spacing: Self.tileGap) {
-                ForEach(Self.presets, id: \.storedValue) { preset in
-                    Button(preset.shortLabel) {
-                        model.text = preset.fieldText
-                        model.focusRequest += 1
-                    }
-                    .buttonStyle(NoSleepTileButtonStyle(tint: duration == preset ? .accentColor : nil))
-                    .help(preset == .indefinite ? "Until turned off" : preset.spokenLabel)
-                }
-            }
-
-            Text(understanding.text)
-                .font(.system(size: NSFont.smallSystemFontSize))
-                .foregroundStyle(understanding.isProblem ? Color(nsColor: .systemRed) : .secondary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .padding(.leading, 2)
-                .contentTransition(.numericText())
-                .animation(.snappy(duration: 0.15), value: understanding.text)
-
-            HStack(spacing: Self.tileGap) {
-                Button("Cancel", action: onCancel)
-                    .buttonStyle(NoSleepTileButtonStyle(tint: Color(nsColor: .systemRed)))
-                    .keyboardShortcut(.cancelAction)
-                Button(action: confirm) {
-                    Text(turnsOff ? "Turn Off" : "Start")
-                }
-                .buttonStyle(NoSleepTileButtonStyle(tint: turnsOff ? Color(nsColor: .systemRed) : .accentColor))
-                .disabled(!canConfirm)
-            }
-        }
-        .padding(Self.padding)
-        .frame(width: Self.width)
-    }
-
-    private func confirm() {
-        guard canConfirm, let duration else {
-            NSSound.beep()
-            return
-        }
-        onConfirm(duration)
-    }
-}
-
-/// A borderless field in the tile's own look, focused on opening with its
-/// text selected, so typing replaces the last duration.
-private struct NoSleepDurationField: NSViewRepresentable {
-    @ObservedObject var model: NoSleepTimerPickerModel
-    let onSubmit: () -> Void
-    let onCancel: () -> Void
-
-    func makeCoordinator() -> Coordinator { Coordinator(self) }
-
-    func makeNSView(context: Context) -> NSTextField {
-        let field = NSTextField(string: model.text)
+        field = NSTextField(string: "")
         field.isBordered = false
         field.drawsBackground = false
         field.focusRingType = .none
-        field.font = .systemFont(ofSize: NSFont.systemFontSize)
-        field.placeholderString = "2h 40m"
+        field.font = font
+        field.placeholderString = placeholder
         field.lineBreakMode = .byClipping
         field.cell?.isScrollable = true
         field.cell?.wraps = false
-        field.delegate = context.coordinator
-        context.coordinator.focus(field)
-        return field
+        field.setAccessibilityLabel("No Sleep duration")
+
+        super.init(frame: .zero)
+        field.delegate = self
+        addSubview(label)
+        addSubview(fieldBox)
+        fieldBox.addSubview(field)
+        layoutLine()
     }
 
-    func updateNSView(_ field: NSTextField, context: Context) {
-        context.coordinator.parent = self
-        if field.stringValue != model.text {
-            field.stringValue = model.text
-        }
-        if context.coordinator.focusRequest != model.focusRequest {
-            context.coordinator.focusRequest = model.focusRequest
-            context.coordinator.focus(field)
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func focusField() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let window = self.window else { return }
+            window.makeFirstResponder(self.field)
+            self.field.currentEditor()?.selectAll(nil)
         }
     }
 
-    @MainActor
-    final class Coordinator: NSObject, NSTextFieldDelegate {
-        var parent: NoSleepDurationField
-        var focusRequest: Int
+    func selectField() {
+        guard let window else { return }
+        window.makeFirstResponder(field)
+        field.currentEditor()?.selectAll(nil)
+    }
 
-        init(_ parent: NoSleepDurationField) {
-            self.parent = parent
-            focusRequest = parent.model.focusRequest
+    /// Sizes the field to its text (or placeholder) and the view around it.
+    private func layoutLine() {
+        let horizontal = MenuBarConfirmationPopover.horizontalPadding
+        let vertical = MenuBarConfirmationPopover.verticalPadding
+        let labelSize = label.fittingSize
+        let shown = field.stringValue.isEmpty ? (field.placeholderString ?? "") : field.stringValue
+        let textWidth = ceil((shown as NSString).size(withAttributes: [.font: field.font ?? NSFont.menuBarFont(ofSize: 0)]).width)
+        // Just enough room past the text for the caret. The text cell adds
+        // about 2 pt of its own on each side, inside `fieldInset`.
+        let fieldWidth = min(max(textWidth + 2, Self.fieldMinimumWidth), Self.fieldMaximumWidth)
+        let fieldHeight = field.fittingSize.height
+        let boxSize = NSSize(width: fieldWidth + Self.fieldInset * 2, height: fieldHeight + 2)
+        let lineHeight = max(labelSize.height, boxSize.height)
+
+        label.frame = NSRect(
+            x: horizontal,
+            y: vertical + (lineHeight - labelSize.height) / 2,
+            width: labelSize.width,
+            height: labelSize.height
+        )
+        fieldBox.frame = NSRect(
+            x: label.frame.maxX + Self.fieldGap,
+            y: vertical + (lineHeight - boxSize.height) / 2,
+            width: boxSize.width,
+            height: boxSize.height
+        )
+        field.frame = NSRect(x: Self.fieldInset, y: 1, width: fieldWidth, height: fieldHeight)
+        let size = NSSize(width: fieldBox.frame.maxX + horizontal, height: lineHeight + vertical * 2)
+        if frame.size != size {
+            setFrameSize(size)
+            onResize?(size)
         }
+    }
 
-        /// Once the popover's window exists, the field takes the keyboard
-        /// with everything selected.
-        func focus(_ field: NSTextField) {
-            DispatchQueue.main.async { [weak field] in
-                guard let field, let window = field.window else { return }
-                window.makeFirstResponder(field)
-                field.currentEditor()?.selectAll(nil)
-            }
+    func controlTextDidChange(_ notification: Notification) {
+        layoutLine()
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        switch selector {
+        case #selector(NSResponder.insertNewline(_:)):
+            onSubmit?(field.stringValue)
+            return true
+        case #selector(NSResponder.cancelOperation(_:)):
+            onCancel?()
+            return true
+        default:
+            return false
         }
+    }
+}
 
-        func controlTextDidChange(_ notification: Notification) {
-            guard let field = notification.object as? NSTextField else { return }
-            parent.model.text = field.stringValue
-        }
+/// The field's light gray rounded backing, resolved for the popover's
+/// light or dark appearance.
+private final class NoSleepTimerFieldBox: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 5
+        layer?.cornerCurve = .continuous
+    }
 
-        func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
-            switch selector {
-            case #selector(NSResponder.insertNewline(_:)):
-                parent.onSubmit()
-                return true
-            case #selector(NSResponder.cancelOperation(_:)):
-                parent.onCancel()
-                return true
-            default:
-                return false
-            }
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.1).cgColor
         }
     }
 }

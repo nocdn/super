@@ -7,9 +7,9 @@ final class MenuBarConfirmationPopover: NSObject, NSPopoverDelegate {
 
     private var popover: NSPopover?
     private var dismissItem: DispatchWorkItem?
-    private static let visibleDuration: TimeInterval = 1
-    private static let horizontalPadding: CGFloat = 12
-    private static let verticalPadding: CGFloat = 8
+    static let visibleDuration: TimeInterval = 1
+    static let horizontalPadding: CGFloat = 12
+    static let verticalPadding: CGFloat = 8
 
     private override init() {
         super.init()
@@ -86,7 +86,9 @@ final class MenuBarConfirmationPopover: NSObject, NSPopoverDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.visibleDuration, execute: work)
     }
 
-    private static func makeContent(feature: String, isEnabled: Bool, detail: String?) -> NSView {
+    /// "Feature enabled detail" in the menu-bar font, padded for a popover.
+    /// The No Sleep timer popover ends on the same line.
+    static func makeContent(feature: String, isEnabled: Bool, detail: String?) -> NSView {
         let text = NSMutableAttributedString(
             string: "\(feature) ",
             attributes: [

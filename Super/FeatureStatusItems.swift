@@ -49,6 +49,12 @@ final class FeatureStatusItems {
                 self?.setNoSleepItemVisible(enabled)
             }
             .store(in: &cancellables)
+        state.$noSleepLidCloseDeadline
+            .removeDuplicates()
+            .sink { [weak self] deadline in
+                self?.updateNoSleepToolTip(deadline: deadline)
+            }
+            .store(in: &cancellables)
 
         setExtraBrightnessItemVisible(state.brightScreenEnabled)
         setNoSleepItemVisible(state.noSleepLidCloseEnabled)
@@ -135,7 +141,7 @@ final class FeatureStatusItems {
             guard noSleepStatusItem == nil else { return }
             noSleepStatusItem = makeStatusItem(
                 image: MoonStatusIcon.image(pointSize: 15),
-                toolTip: "No sleep on lid close is enabled — click to disable",
+                toolTip: Self.noSleepToolTip(deadline: SuperAppState.shared.noSleepLidCloseDeadline),
                 action: #selector(noSleepItemClicked(_:))
             )
             if noSleepStatusItem != nil {
@@ -146,6 +152,25 @@ final class FeatureStatusItems {
             self.noSleepStatusItem = nil
             SuperLog.info("no-sleep status item removed")
         }
+    }
+
+    /// Names the timer's end, when there is one, as an absolute time so the
+    /// tooltip never goes stale.
+    private static func noSleepToolTip(deadline: Date?) -> String {
+        guard let deadline else {
+            return "No sleep on lid close is enabled — click to disable"
+        }
+        let time = Calendar.current.isDateInToday(deadline)
+            ? deadline.formatted(date: .omitted, time: .shortened)
+            : deadline.formatted(.dateTime.weekday(.abbreviated).hour().minute())
+        return "No sleep on lid close is enabled until \(time) — click to disable"
+    }
+
+    private func updateNoSleepToolTip(deadline: Date?) {
+        guard let button = noSleepStatusItem?.button else { return }
+        let toolTip = Self.noSleepToolTip(deadline: deadline)
+        button.toolTip = toolTip
+        button.setAccessibilityLabel(toolTip)
     }
 
     private func makeStatusItem(

@@ -76,13 +76,15 @@ final class SuperAppState: ObservableObject {
     private var fanSpeedTask: Task<Void, Never>?
     private var settingsCancellables = Set<AnyCancellable>()
     private var noSleepLidCloseEnabledBySuper = false
-    private var noSleepLidCloseLaunchRestorePending = true
-    private var noSleepLidCloseLaunchRestoreInProgress = false
+    private var noSleepLidCloseLaunchCheckPending = true
+    private var noSleepLidCloseLaunchCheckInProgress = false
     private var hasRequestedAccessibilityPermission = false
     private var hasRequestedInputMonitoringPermission = false
     private var hasRequestedPrivilegedHelperInstall = false
     private var privilegedHelperApprovalTimer: Timer?
     private var isRelaunchingForPermissionTransition = false
+    /// A timed No Sleep session's end, kept so it survives a restart.
+    private let noSleepLidCloseDeadlineDefaultsKey = "noSleepLidCloseDeadline"
     private let miniBrowserDefaultsKey = "miniBrowserEnabled"
     private let quickChatDefaultsKey = "quickChatEnabled"
     private let dictateDefaultsKey = "dictateEnabled"
@@ -188,8 +190,8 @@ final class SuperAppState: ObservableObject {
             self.purePasteEnabled = UserDefaults.standard.bool(forKey: purePasteDefaultsKey)
         }
 
-        // No Sleep is session-only. Every launch starts with the safe state and
-        // keeps the control locked until normal lid-close sleep is confirmed.
+        // Starts off and locked until the launch check reads the kernel flag,
+        // which may still be on from before a restart (`adoptLidSleepStateOnLaunch`).
         self.noSleepLidCloseEnabled = false
         self.noSleepLidCloseIsBusy = true
         self.fanSpeedProfile = nil
@@ -334,7 +336,7 @@ final class SuperAppState: ObservableObject {
         // Carbon hotkeys registered during SuperAppState.init (before NSApplication is ready)
         // can appear registered but never fire.
         DispatchQueue.main.async { [weak self] in
-            self?.restoreNormalLidSleepOnLaunch()
+            self?.adoptLidSleepStateOnLaunch()
             self?.requestRequiredPermissionsIfNeeded()
             self?.applyFeatureActivation(reason: "launch")
             self?.globalHotKeyController.start()
@@ -700,12 +702,15 @@ final class SuperAppState: ObservableObject {
     }
 
     /// Turns No Sleep on for a picked duration, or indefinitely for `∞`.
-    /// Picking again while it is on replaces the current timer.
-    func startNoSleepLidCloseTimer(_ duration: NoSleepTimerDuration) {
+    /// Picking again while it is on replaces the current timer. The timer
+    /// popover shows its own confirmation, so it passes `showsConfirmation:
+    /// false`. False when a change is already in progress.
+    @discardableResult
+    func startNoSleepLidCloseTimer(_ duration: NoSleepTimerDuration, showsConfirmation: Bool = true) -> Bool {
         guard !noSleepLidCloseIsBusy else {
             SuperLog.info("no sleep lid close timer ignored because a change is already in progress")
             NSSound.beep()
-            return
+            return false
         }
 
         SuperLog.info("no sleep lid close timer requested; duration=\(duration.shortLabel)")
@@ -717,13 +722,20 @@ final class SuperAppState: ObservableObject {
             noSleepLidCloseDeadline = nil
             detail = nil
         }
-        setNoSleepLidCloseEnabled(true, confirmationDetail: detail, confirmWhenUnchanged: true)
+        setNoSleepLidCloseEnabled(
+            true,
+            confirmationDetail: detail,
+            confirmWhenUnchanged: true,
+            showsConfirmation: showsConfirmation
+        )
+        return true
     }
 
     func setNoSleepLidCloseEnabled(
         _ isEnabled: Bool,
         confirmationDetail: String? = nil,
-        confirmWhenUnchanged: Bool = false
+        confirmWhenUnchanged: Bool = false,
+        showsConfirmation: Bool = true
     ) {
         guard !noSleepLidCloseIsBusy else {
             SuperLog.info("no sleep lid close toggle ignored because a change is already in progress")
@@ -735,7 +747,7 @@ final class SuperAppState: ObservableObject {
         noSleepLidCloseIsBusy = true
         noSleepLidCloseStateRevision = UUID()
         noSleepLidCloseEnabled = isEnabled
-        if previousEnabled != isEnabled || confirmWhenUnchanged {
+        if showsConfirmation, previousEnabled != isEnabled || confirmWhenUnchanged {
             MenuBarConfirmationPopover.shared.show(
                 feature: "No sleep on lid close",
                 isEnabled: isEnabled,
@@ -1191,6 +1203,11 @@ final class SuperAppState: ObservableObject {
         // A picked end time replaces the "still enabled" reminder.
         noSleepLidCloseReminderController.setTimerActive(noSleepLidCloseDeadline != nil)
 
+        if let noSleepLidCloseDeadline {
+            UserDefaults.standard.set(noSleepLidCloseDeadline, forKey: noSleepLidCloseDeadlineDefaultsKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: noSleepLidCloseDeadlineDefaultsKey)
+        }
         guard let deadline = noSleepLidCloseDeadline else {
             if oldValue != nil {
                 SuperLog.info("no sleep lid close timer cleared")
@@ -1229,8 +1246,8 @@ final class SuperAppState: ObservableObject {
     /// variant stays for rare user-initiated paths (snooze) that need
     /// the fresh value before deciding.
     private func refreshNoSleepLidCloseFromSystemInBackground(reason: String) {
-        if noSleepLidCloseLaunchRestorePending {
-            restoreNormalLidSleepOnLaunch()
+        if noSleepLidCloseLaunchCheckPending {
+            adoptLidSleepStateOnLaunch()
             return
         }
         guard !noSleepLidCloseIsBusy, !noSleepLidCloseRefreshInFlight else {
@@ -1275,63 +1292,70 @@ final class SuperAppState: ObservableObject {
         }
     }
 
-    /// No Sleep is deliberately session-only. A crash can leave the kernel flag
-    /// set, so keep retrying the already-installed helper until a successful
-    /// `pmset` read confirms that normal lid-close sleep has been restored.
-    private func restoreNormalLidSleepOnLaunch() {
-        guard noSleepLidCloseLaunchRestorePending,
-              !noSleepLidCloseLaunchRestoreInProgress else {
+    /// Picks up No Sleep where the last Super left it. The kernel flag
+    /// outlives Super (a crash, `pkill` during development, a restart), so
+    /// on launch Super reads it and, when lid-close sleep is still off, shows
+    /// the moon again and resumes the reminder and any timed session that
+    /// has not run out. A timed session that ended while Super was gone
+    /// turns No Sleep off now. Retries from the periodic refresh until a
+    /// `pmset` read succeeds; the control stays locked until then.
+    private func adoptLidSleepStateOnLaunch() {
+        guard noSleepLidCloseLaunchCheckPending,
+              !noSleepLidCloseLaunchCheckInProgress else {
             return
         }
 
-        noSleepLidCloseLaunchRestoreInProgress = true
+        noSleepLidCloseLaunchCheckInProgress = true
         noSleepLidCloseIsBusy = true
-        noSleepLidCloseEnabled = false
-        noSleepLidCloseEnabledBySuper = false
-        noSleepLidCloseReminderController.setNoSleepEnabled(false)
-        SuperLog.info("restoring normal lid-close sleep on launch")
 
         let controller = noSleepLidCloseController
         Task.detached(priority: .utility) { [weak self] in
-            let restoreRequestSucceeded = controller.tryRestoreSleepWithoutPrompt()
             let actual: Bool?
-            let verificationError: String?
+            let readError: Error?
             do {
                 actual = try controller.sleepDisabledState()
-                verificationError = nil
+                readError = nil
             } catch {
                 actual = nil
-                verificationError = error.localizedDescription
+                readError = error
             }
 
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                if let verificationError {
-                    SuperLog.error("could not confirm normal lid-close sleep after launch restore: \(verificationError)")
+                self.noSleepLidCloseLaunchCheckInProgress = false
+                guard let actual else {
+                    if let readError {
+                        SuperLog.error("could not read lid-close sleep on launch; will retry", error: readError)
+                    }
+                    return
                 }
-                self.noSleepLidCloseLaunchRestoreInProgress = false
-                self.noSleepLidCloseEnabled = false
-                self.noSleepLidCloseEnabledBySuper = false
-                self.noSleepLidCloseReminderController.setNoSleepEnabled(false)
-
-                if actual == false {
-                    self.noSleepLidCloseLaunchRestorePending = false
-                    self.noSleepLidCloseIsBusy = false
-                    SuperLog.info("normal lid-close sleep confirmed after launch restore")
-                } else {
-                    self.noSleepLidCloseIsBusy = true
-                    SuperLog.warning(
-                        "normal lid-close sleep is not confirmed; launch restore will retry; requestSucceeded=\(restoreRequestSucceeded); actual=\(actual.map { String($0) } ?? "unknown")"
-                    )
+                self.noSleepLidCloseLaunchCheckPending = false
+                self.noSleepLidCloseIsBusy = false
+                let storedDeadline = UserDefaults.standard.object(forKey: self.noSleepLidCloseDeadlineDefaultsKey) as? Date
+                guard actual else {
+                    UserDefaults.standard.removeObject(forKey: self.noSleepLidCloseDeadlineDefaultsKey)
+                    self.noSleepLidCloseReminderController.setNoSleepEnabled(false)
+                    SuperLog.info("lid-close sleep is on at launch")
+                    return
                 }
+                // Super's own session, so quitting Super restores sleep as
+                // it would have before the restart.
+                self.noSleepLidCloseEnabledBySuper = true
+                self.noSleepLidCloseEnabled = true
+                self.noSleepLidCloseReminderController.setNoSleepEnabled(true)
+                if let storedDeadline {
+                    self.noSleepLidCloseDeadline = storedDeadline
+                }
+                SuperLog.info("no sleep lid close still on at launch; showing it again; deadline=\(storedDeadline.map { "\($0)" } ?? "none")")
+                self.disableNoSleepLidCloseIfTimerExpired()
                 self.refreshPrivilegedHelperStatus()
             }
         }
     }
 
     private func refreshNoSleepLidCloseFromSystem(reason: String) {
-        if noSleepLidCloseLaunchRestorePending {
-            restoreNormalLidSleepOnLaunch()
+        if noSleepLidCloseLaunchCheckPending {
+            adoptLidSleepStateOnLaunch()
             return
         }
         guard !noSleepLidCloseIsBusy else {

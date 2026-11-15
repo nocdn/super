@@ -299,7 +299,11 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
             let requestedFanProfile = SMCFanProfile(rawValue: rawFanProfile)
             self.setFanProfileLocked(requestedFanProfile)
             self.fanLease.heartbeat(requested: requestedFanProfile != nil, at: uptime)
-            self.sleepLease.heartbeat(requested: holdSleepDisabled, at: uptime)
+            // No Sleep outlives Super on purpose: a killed or restarting Super
+            // picks it up again on launch, so neither a missing heartbeat nor
+            // a fresh Super's first ping releases it. Only an explicit
+            // `setSleepDisabled(false)` (or the helper itself stopping) does.
+            _ = holdSleepDisabled
             let fanLeaseIsHeld = self.fanLease.isHeld
             let shouldReapplyFans = fanLeaseIsHeld && !self.isSleeping
             let fanProfile = self.fanProfile
@@ -589,7 +593,6 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
             fanLease.requestRestore()
         }
         fanLease.expire(at: uptime, timeout: Self.heartbeatTimeout)
-        sleepLease.expire(at: uptime, timeout: Self.heartbeatTimeout)
         let restoreFans = fanLease.needsRestore
         if restoreFans { setFanProfileLocked(nil) }
         let restoreSleep = sleepLease.needsRestore
