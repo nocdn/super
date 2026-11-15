@@ -298,12 +298,16 @@ final class AppWheelView: NSView {
 
 /// What the wheel offers for an app once a fifth finger taps down over it.
 enum AppWheelAction: CaseIterable {
+    case pinOnTop
+    case unpinWindow
     case minimize
     case quit
     case forceQuit
 
     var title: String {
         switch self {
+        case .pinOnTop: "Pin on Top"
+        case .unpinWindow: "Unpin Window"
         case .minimize: "Minimize"
         case .quit: "Quit"
         case .forceQuit: "Force Quit"

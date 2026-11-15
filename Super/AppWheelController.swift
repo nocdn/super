@@ -4,8 +4,9 @@ import Combine
 /// A radial app switcher. Holding the shortcut, or four fingers on the trackpad, opens a wheel of
 /// the running apps around the cursor. Letting go over an app switches to it.
 ///
-/// On the trackpad, tapping a fifth finger down over an app swaps the wheel for Minimize, Quit and
-/// Force Quit for that app; letting go over one does it, and another tap goes back to the apps.
+/// On the trackpad, tapping a fifth finger down over an app swaps the wheel for Pin on Top (or Unpin
+/// Window), Quit, Force Quit and Minimize for that app; letting go over one does it, and another
+/// tap goes back to the apps.
 final class AppWheelController: NSObject {
     private let panel = AppWheelPanel()
     private let wheelView = AppWheelView()
@@ -34,6 +35,8 @@ final class AppWheelController: NSObject {
     private var movedPointerPosition: CGPoint?
     /// Identifies the latest show or hide, so a stale fade-out can't order out a reopened wheel.
     private var transitionID = 0
+    /// Identifies the latest switch, so a late check can't act on an older one.
+    private var switchID = 0
 
     private enum Mode {
         case apps
@@ -42,9 +45,15 @@ final class AppWheelController: NSObject {
         case actions(appIndex: Int, returnPointer: CGPoint?)
     }
 
-    /// Minimize upper left, Quit upper right, and Force Quit at the bottom, furthest from the others.
-    private static let actions: [AppWheelAction] = [.minimize, .quit, .forceQuit]
-    private static let firstActionAngle: CGFloat = .pi * 5 / 6
+    /// The actions on screen while `mode` is `.actions`.
+    private var actions: [AppWheelAction] = []
+    /// Pinning at the top, Quit on the right, Force Quit at the bottom, furthest from the pin, and
+    /// Minimize on the left.
+    private static func actions(for app: NSRunningApplication) -> [AppWheelAction] {
+        let pin: AppWheelAction = WindowPinController.shared.hasPinnedWindow(of: app) ? .unpinWindow : .pinOnTop
+        return [pin, .quit, .forceQuit, .minimize]
+    }
+    private static let firstActionAngle: CGFloat = .pi / 2
 
     private enum Metrics {
         /// Room around the wheel for the bounce to overshoot into.
@@ -175,16 +184,54 @@ final class AppWheelController: NSObject {
             var chosenIndex: Int?
             if let highlightedIndex {
                 chosenIndex = highlightedIndex
-                let app = apps[highlightedIndex]
-                if app.isHidden { app.unhide() }
-                app.activate()
+                switchTo(apps[highlightedIndex])
             }
             dismiss(choosing: chosenIndex)
         case .actions(let appIndex, _):
             let app = apps[appIndex]
-            let action = highlightedIndex.map { Self.actions[$0] }
+            let action = highlightedIndex.map { actions[$0] }
             dismiss()
             if let action { perform(action, on: app) }
+        }
+    }
+
+    /// How long a switch gets to take effect before the wheel opens the app the way the Dock does.
+    private static let switchCheckDelay: TimeInterval = 0.35
+
+    /// `activate()` is only a request, which macOS can quietly turn down, so the wheel checks it
+    /// went through and otherwise reopens the app through Launch Services, as a Dock click does.
+    private func switchTo(_ app: NSRunningApplication) {
+        let name = app.localizedName ?? app.bundleIdentifier ?? "app"
+        let previous = NSWorkspace.shared.frontmostApplication
+        if app.isHidden { app.unhide() }
+        let accepted = app.activate()
+        switchID += 1
+        let switchID = switchID
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.switchCheckDelay) { [weak self] in
+            guard let self, self.switchID == switchID, !app.isTerminated else { return }
+            let front = NSWorkspace.shared.frontmostApplication
+            guard front?.processIdentifier != app.processIdentifier else {
+                SuperLog.info("App Wheel switched to \(name); from=\(previous?.localizedName ?? "none")")
+                return
+            }
+            // Leave it if the user has since moved on to some other app themselves.
+            guard front?.processIdentifier == previous?.processIdentifier else { return }
+            SuperLog.warning(
+                "App Wheel switch to \(name) did not take; accepted=\(accepted); hidden=\(app.isHidden); front=\(front?.localizedName ?? "none"); reopening"
+            )
+            guard let url = app.bundleURL else { return }
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.activates = true
+            NSWorkspace.shared.openApplication(at: url, configuration: configuration) { _, error in
+                DispatchQueue.main.async {
+                    let now = NSWorkspace.shared.frontmostApplication
+                    if let error {
+                        SuperLog.error("App Wheel could not reopen \(name); \(error.localizedDescription)")
+                    } else {
+                        SuperLog.info("App Wheel reopened \(name); front=\(now?.localizedName ?? "none")")
+                    }
+                }
+            }
         }
     }
 
@@ -196,10 +243,11 @@ final class AppWheelController: NSObject {
         case .apps:
             guard let appIndex = highlightedIndex else { return }
             mode = .actions(appIndex: appIndex, returnPointer: current)
-            let geometry = AppWheelGeometry(count: Self.actions.count, radius: appGeometry.radius,
+            actions = Self.actions(for: apps[appIndex])
+            let geometry = AppWheelGeometry(count: actions.count, radius: appGeometry.radius,
                                          firstWedgeAngle: Self.firstActionAngle)
             self.geometry = geometry
-            wheelView.configureActions(Self.actions, for: apps[appIndex], geometry: geometry)
+            wheelView.configureActions(actions, for: apps[appIndex], geometry: geometry)
             // Starting in the hub means letting go straight away can't quit anything by accident.
             if let primaryScreen = NSScreen.screens.first {
                 postPointerMove(to: CGPoint(x: center.x, y: primaryScreen.frame.maxY - center.y))
@@ -219,6 +267,10 @@ final class AppWheelController: NSObject {
     private func perform(_ action: AppWheelAction, on app: NSRunningApplication) {
         let name = app.localizedName ?? "app"
         switch action {
+        case .pinOnTop:
+            WindowPinController.shared.pinFrontWindow(of: app)
+        case .unpinWindow:
+            WindowPinController.shared.unpinWindows(of: app)
         case .quit:
             if !app.terminate() { SuperLog.error("App Wheel could not quit \(name)") }
         case .forceQuit:
