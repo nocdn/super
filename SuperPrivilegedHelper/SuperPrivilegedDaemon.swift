@@ -8,6 +8,7 @@ import SuperPrivilegedShared
 final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivilegedHelping {
     private static let heartbeatTimeout: TimeInterval = 15
     private static let pmsetPath = "/usr/bin/pmset"
+    private static let caffeinatePath = "/usr/bin/caffeinate"
     private static let trustedAppRequirementEnvironment = "SUPER_TRUSTED_APP_REQUIREMENT_BASE64"
 
     private let workQueue = DispatchQueue(label: "bartoszbak.org.Super.PrivilegedHelper.work")
@@ -18,6 +19,9 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
     private var fanProfile: SMCFanProfile?
     private var fanProfileGeneration: UInt64 = 0
     private var sleepLease = PrivilegedHoldLease()
+    /// `caffeinate` kept running alongside `disablesleep` while the sleep
+    /// lease is held. Only touched on `workQueue`.
+    private var caffeinate: Process?
     private var isSleeping = false
     private var powerGeneration: UInt64 = 0
     private var rootPort: io_connect_t = 0
@@ -167,6 +171,11 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
                     self.sleepLease.didRestore()
                 }
                 self.stateLock.unlock()
+                if disabled {
+                    self.startCaffeinate()
+                } else {
+                    self.stopCaffeinate()
+                }
                 NSLog("SuperPrivilegedHelper setSleepDisabled=%d ok", disabled ? 1 : 0)
                 reply(nil)
             } catch {
@@ -304,6 +313,7 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
             // a fresh Super's first ping releases it. Only an explicit
             // `setSleepDisabled(false)` (or the helper itself stopping) does.
             _ = holdSleepDisabled
+            let sleepLeaseIsHeld = self.sleepLease.isHeld
             let fanLeaseIsHeld = self.fanLease.isHeld
             let shouldReapplyFans = fanLeaseIsHeld && !self.isSleeping
             let fanProfile = self.fanProfile
@@ -324,6 +334,10 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
                 return
             }
             self.restoreIfClientGone(reason: "client released a hold")
+            if sleepLeaseIsHeld {
+                // Brings caffeinate back if it exited on its own.
+                self.startCaffeinate()
+            }
             if requestedFanProfile != nil, !fanLeaseIsHeld {
                 self.stateLock.lock()
                 self.setFanProfileLocked(nil)
@@ -447,6 +461,7 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
     }
 
     private func restoreSleepToDefault() throws {
+        stopCaffeinate()
         try runPmset(sleepDisabled: false)
         stateLock.lock()
         sleepLease.didRestore()
@@ -477,6 +492,44 @@ final class SuperPrivilegedDaemon: NSObject, NSXPCListenerDelegate, SuperPrivile
             throw SuperPrivilegedXPCError.make(
                 detail.isEmpty ? "pmset failed (exit \(process.terminationStatus)): \(stdout)" : detail
             )
+        }
+    }
+
+    /// Starts `caffeinate -dims` unless it is already running. `-w` ties it to
+    /// this helper, so it exits with the helper even after a SIGKILL.
+    private func startCaffeinate() {
+        if let caffeinate, caffeinate.isRunning { return }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: Self.caffeinatePath)
+        process.arguments = ["-d", "-i", "-m", "-s", "-w", String(getpid())]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        process.terminationHandler = { [weak self] process in
+            NSLog(
+                "SuperPrivilegedHelper caffeinate exited; pid=%d status=%d",
+                process.processIdentifier,
+                process.terminationStatus
+            )
+            self?.workQueue.async {
+                if self?.caffeinate === process { self?.caffeinate = nil }
+            }
+        }
+        do {
+            try process.run()
+            caffeinate = process
+            NSLog("SuperPrivilegedHelper started caffeinate; pid=%d", process.processIdentifier)
+        } catch {
+            NSLog("SuperPrivilegedHelper could not start caffeinate: %@", error.localizedDescription)
+        }
+    }
+
+    private func stopCaffeinate() {
+        guard let process = caffeinate else { return }
+        caffeinate = nil
+        if process.isRunning {
+            process.terminate()
+            NSLog("SuperPrivilegedHelper stopped caffeinate; pid=%d", process.processIdentifier)
         }
     }
 
