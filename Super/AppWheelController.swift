@@ -203,6 +203,14 @@ final class AppWheelController: NSObject {
     private func switchTo(_ app: NSRunningApplication) {
         let name = app.localizedName ?? app.bundleIdentifier ?? "app"
         let previous = NSWorkspace.shared.frontmostApplication
+        // With nothing on screen, such as Finder with every window closed or an app whose windows
+        // are all minimized, switching would only change the menu bar. The Dock opens or restores
+        // a window then, so the wheel does the same.
+        if !app.isHidden, !Self.hasWindowOnScreen(app.processIdentifier) {
+            SuperLog.info("App Wheel switching to \(name) with no window on screen; reopening")
+            reopen(app, name: name)
+            return
+        }
         if app.isHidden { app.unhide() }
         let accepted = app.activate()
         switchID += 1
@@ -219,19 +227,42 @@ final class AppWheelController: NSObject {
             SuperLog.warning(
                 "App Wheel switch to \(name) did not take; accepted=\(accepted); hidden=\(app.isHidden); front=\(front?.localizedName ?? "none"); reopening"
             )
-            guard let url = app.bundleURL else { return }
-            let configuration = NSWorkspace.OpenConfiguration()
-            configuration.activates = true
-            NSWorkspace.shared.openApplication(at: url, configuration: configuration) { _, error in
-                DispatchQueue.main.async {
-                    let now = NSWorkspace.shared.frontmostApplication
-                    if let error {
-                        SuperLog.error("App Wheel could not reopen \(name); \(error.localizedDescription)")
-                    } else {
-                        SuperLog.info("App Wheel reopened \(name); front=\(now?.localizedName ?? "none")")
-                    }
+            self.reopen(app, name: name)
+        }
+    }
+
+    /// Opens the running app through Launch Services, as a Dock click does: it comes forward, and
+    /// it opens or restores a window if none is showing.
+    private func reopen(_ app: NSRunningApplication, name: String) {
+        guard let url = app.bundleURL else {
+            app.activate()
+            return
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        NSWorkspace.shared.openApplication(at: url, configuration: configuration) { _, error in
+            DispatchQueue.main.async {
+                let now = NSWorkspace.shared.frontmostApplication
+                if let error {
+                    SuperLog.error("App Wheel could not reopen \(name); \(error.localizedDescription)")
+                } else {
+                    SuperLog.info("App Wheel reopened \(name); front=\(now?.localizedName ?? "none")")
                 }
             }
+        }
+    }
+
+    /// Whether the app has an ordinary window on screen in the current Space.
+    private static func hasWindowOnScreen(_ pid: pid_t) -> Bool {
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]] ?? []
+        return list.contains { info in
+            guard (info[kCGWindowOwnerPID as String] as? pid_t) == pid,
+                  (info[kCGWindowLayer as String] as? Int) == 0,
+                  (info[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+                  let boundsDictionary = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDictionary) else { return false }
+            return bounds.width >= 60 && bounds.height >= 40
         }
     }
 
