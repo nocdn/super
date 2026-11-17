@@ -25,6 +25,7 @@ xcrun swiftc \
   "${ROOT}/Super/DictateAssemblyAILiveUpload.swift" \
   "${ROOT}/Super/DictateRealtimeStream.swift" \
   "${ROOT}/Super/DictateFishAudio.swift" \
+  "${ROOT}/Super/DictateElevenLabs.swift" \
   "${ROOT}/Super/DictateCloudCleanup.swift" \
   "${ROOT}/Super/DictateS1Mini.swift" \
   "${ROOT}/Super/DictateParakeet.swift" \

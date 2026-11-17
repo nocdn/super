@@ -18,6 +18,7 @@ private enum DictateNetworkingTests {
         messagePackRoundTripsFishAudioMessages()
         fishAudioRealtimeSpeaksTheMessagePackProtocol()
         try await FishAudioRealtimeMock.runTests()
+        elevenLabsRealtimeSpeaksTheScribeProtocol()
         groqCleanupRequestsQwenWithoutReasoning()
         assemblyAICatalogContainsOnlyDictation()
         assemblyAIResponsesPreferTheRewrite()
@@ -414,6 +415,93 @@ private enum DictateNetworkingTests {
         )
     }
 
+    private static func elevenLabsRealtimeSpeaksTheScribeProtocol() {
+        expect(DictateProvider.pickerProviders.contains(.elevenLabs), "ElevenLabs is an online provider")
+        expect(DictateProvider.elevenLabs.requiresAPIKey, "ElevenLabs needs an API key")
+        expect(
+            DictateProviderCatalog.models(for: .elevenLabs).map(\.id) == ["scribe_v3_live"],
+            "ElevenLabs offers Scribe v3 Live"
+        )
+        expect(DictateElevenLabsRealtimeAdapter.stream(apiKey: "") == nil, "no key, no socket")
+        expect(
+            DictateDictionary.limits(for: .elevenLabs) == nil,
+            "no dictionary for ElevenLabs: keyterms cost extra and the cleanup gets the words"
+        )
+
+        let adapter = DictateElevenLabsRealtimeAdapter(apiKey: "key")
+        let url = adapter.request.url?.absoluteString ?? ""
+        expect(
+            url == "wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id=scribe_v3_live&audio_format=pcm_16000&commit_strategy=manual",
+            "Scribe v3 Live, 16 kHz PCM, manual commits, no keyterms; got \(url)"
+        )
+        expect(adapter.request.value(forHTTPHeaderField: "xi-api-key") == "key", "ElevenLabs uses xi-api-key")
+        expect(adapter.openingMessages.isEmpty, "nothing is sent before audio")
+        expect(adapter.waitsForReady && adapter.requiresCompletion, "audio after session_started; only the commit's answer completes")
+        expect(adapter.minimumChunkBytes == 3_200 && adapter.maximumChunkBytes == 32_000, "100 ms chunks, up to 1 s when catching up")
+
+        func json(_ message: DictateRealtimeMessage) -> [String: Any]? {
+            guard case .text(let text) = message else { return nil }
+            return try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
+        }
+        let audio = json(adapter.audioMessage(Data([1, 2, 3, 4])))
+        expect(audio?["message_type"] as? String == "input_audio_chunk", "audio is an input_audio_chunk")
+        expect(audio?["audio_base_64"] as? String == "AQIDBA==", "audio is base64 PCM16")
+        expect(audio?["commit"] as? Bool == false && audio?["sample_rate"] as? Int == 16_000, "audio does not commit")
+        let finish = json(adapter.finishMessage)
+        expect(finish?["audio_base_64"] as? String == "" && finish?["commit"] as? Bool == true, "key-up commits with an empty chunk")
+
+        func event(_ text: String) -> DictateRealtimeEvent { adapter.parse(Data(text.utf8)).event }
+        expect(event(#"{"message_type":"session_started","session_id":"s","config":{}}"#) == .ready, "session_started unlocks audio")
+        expect(adapter.parse(Data(#"{"message_type":"session_started","session_id":"s"}"#.utf8)).requestID == "s", "the session ID is logged")
+        expect(event(#"{"message_type":"partial_transcript","text":"Hello th"}"#) == .text("Hello th", isFinal: false), "partials are interim")
+        expect(event(#"{"message_type":"committed_transcript","text":" Hello there. "}"#) == .text(" Hello there.", isFinal: true), "commits are final, space-joined")
+        expect(event(#"{"message_type":"committed_transcript","text":""}"#) == .text("", isFinal: true), "an empty commit still answers key-up")
+        expect(event(#"{"message_type":"committed_transcript_with_timestamps","text":"x","words":[]}"#) == .ignored, "timestamps are not used")
+        expect(
+            event(#"{"message_type":"auth_error","error":"Double check your API key."}"#)
+                == .failed(statusCode: 401, message: "auth_error: Double check your API key."),
+            "a rejected key is surfaced"
+        )
+        expect(event(#"{"message_type":"rate_limited","error":"slow down"}"#) == .failed(statusCode: 429, message: "rate_limited: slow down"), "rate limits map to 429")
+        expect(event(#"{"message_type":"quota_exceeded","error":"none left"}"#) == .failed(statusCode: 402, message: "quota_exceeded: none left"), "quota maps to 402")
+        expect(event(#"{"message_type":"invalid_request","error":"bad"}"#) == .failed(statusCode: nil, message: "invalid_request: bad"), "other errors fail the stream")
+        expect(event("not json") == .ignored, "garbage is ignored")
+
+        // Long dictations commit at a pause after 20 s, or at 33 s regardless;
+        // key-up's commit is answered only after those.
+        let segmenting = DictateElevenLabsRealtimeAdapter(apiKey: "key")
+        let loud = Data((0..<1_600).flatMap { _ in withUnsafeBytes(of: Int16(8_000).littleEndian, Array.init) })
+        let quiet = Data(count: 3_200)
+        func commits(_ chunk: Data) -> Bool { json(segmenting.audioMessage(chunk))?["commit"] as? Bool == true }
+        expect(!commits(quiet), "no commit before 20 s, even at a pause")
+        for _ in 0..<198 { _ = commits(loud) }
+        expect(!commits(loud), "no commit at 20 s while speaking")
+        expect(commits(quiet), "a pause after 20 s commits")
+        var forced = false
+        for _ in 0..<330 where !forced { forced = commits(loud) }
+        expect(forced, "33 s without a pause commits anyway")
+        func completes(_ text: String) -> Bool {
+            _ = segmenting.parse(Data(text.utf8))
+            return segmenting.finalCompletesAfterFinish()
+        }
+        let committed = #"{"message_type":"committed_transcript","text":"x"}"#
+        expect(!completes(committed) && !completes(committed), "answers to mid-dictation commits do not complete")
+        expect(completes(committed), "the next answer is key-up's")
+
+        let batch = DictateElevenLabs.batchRequest(audioData: Data([1]), mimeType: "audio/wav", apiKey: "key", boundary: "B")
+        let body = String(decoding: batch.httpBody ?? Data(), as: UTF8.self)
+        expect(batch.url?.absoluteString == "https://api.elevenlabs.io/v1/speech-to-text" && batch.httpMethod == "POST", "the batch fallback posts a file")
+        expect(batch.value(forHTTPHeaderField: "xi-api-key") == "key", "the batch fallback uses xi-api-key")
+        expect(body.contains("name=\"model_id\"\r\n\r\nscribe_v3\r\n"), "the batch fallback is Scribe v3")
+        expect(!body.contains("keyterms"), "the batch fallback sends no keyterms")
+        expect(body.contains("name=\"tag_audio_events\"\r\n\r\nfalse\r\n"), "no audio-event tags")
+        expect(body.contains("name=\"file\"; filename=\"audio.wav\""), "the WAV is the file field")
+        expect(
+            (try? DictateElevenLabs.batchTranscript(from: Data(#"{"language_code":"en","language_probability":0.98,"text":" Hello world! ","words":[]}"#.utf8))) == "Hello world!",
+            "the batch fallback reads text"
+        )
+    }
+
     private static func groqCleanupRequestsQwenWithoutReasoning() {
         let request = DictateCloudCleanup.request(service: .groq, transcript: "um hi", apiKey: "gsk_test")
         expect(request.url?.absoluteString == "https://api.groq.com/openai/v1/chat/completions", "Groq cleanup uses chat completions")
@@ -746,6 +834,7 @@ private enum DictateNetworkingTests {
             (.openRouter, "https://openrouter.ai/api/v1/models?limit=1"),
             (.mistral, "https://api.mistral.ai/"),
             (.fishAudio, "https://api.fish.audio/"),
+            (.elevenLabs, "https://api.elevenlabs.io/"),
         ]
         for (provider, endpoint) in endpoints {
             let request = DictateTranscriptionClient.warmupRequest(

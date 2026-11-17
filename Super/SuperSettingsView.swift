@@ -742,6 +742,8 @@ private struct DictateSettingsView: View {
             return "Voxtral Mini Transcribe Realtime 3 streams while you speak, so only the last moment is left when you let go. If the stream fails, the recording goes to Voxtral Small Transcribe 3."
         case .fishAudio:
             return "Transcribe Stream 1 (preview) streams while you speak and commits each finished turn, so little is left when you let go. If the stream fails, the recording goes to Transcribe 1 Pro."
+        case .elevenLabs:
+            return "Scribe v3 Live streams while you speak, so only the last moment is left when you let go. If the stream fails, the recording goes to Scribe v3."
         case .assemblyAI:
             return "Dictation API on Universal-3.5 Pro. Returns cleaned dictation ready to send."
         case .assemblyAISync:
@@ -776,7 +778,7 @@ private struct DictateSettingsView: View {
                 return base + " Deepgram only uses it with Nova-3."
             }
             return base + " Deepgram uses the first 100 terms, up to about 500 tokens."
-        case .openRouter, .smallestAI, .localParakeet, .microsoftMAI, .apple:
+        case .openRouter, .smallestAI, .localParakeet, .microsoftMAI, .apple, .elevenLabs:
             return base + (preferences.cleanupModel == .superCleanup
                 ? " Here it goes to Super Cleanup, which spells these words as written."
                 : " Here it goes to the cloud cleanup, which spells these words as written.")
@@ -1462,13 +1464,13 @@ private struct DictateSettingsView: View {
             )
 
             SettingsMenuRow(
-                title: "Pill position",
-                subtitle: "Where the dictation pill appears while recording and processing.",
-                selection: $preferences.pillPosition,
+                title: "Dictation indicator",
+                subtitle: "Choose a pill or a voice-reactive glow along the focused window.",
+                selection: $preferences.indicatorStyle,
                 menuWidth: 160
             ) {
-                ForEach(DictatePillPosition.allCases) { position in
-                    Text(position.displayName).tag(position)
+                ForEach(DictateIndicatorStyle.allCases) { style in
+                    Text(style.displayName).tag(style)
                 }
             }
 

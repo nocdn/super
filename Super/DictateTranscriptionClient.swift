@@ -498,6 +498,8 @@ nonisolated enum DictateTranscriptionClient {
             url = DictateMistral.warmEndpoint
         case .fishAudio:
             url = DictateFishAudio.warmEndpoint
+        case .elevenLabs:
+            url = DictateElevenLabs.warmEndpoint
         case .deepgram:
             // Public single-model metadata avoids downloading the full catalog.
             url = URL(string: "https://api.deepgram.com/v1/models/bf05427e-a1f1-4ced-a976-38b2f3533d8d")!
@@ -561,7 +563,7 @@ nonisolated enum DictateTranscriptionClient {
                     defer { if !completed { bytes.task.cancel() } }
                     guard let http = response as? HTTPURLResponse,
                           (200...299).contains(http.statusCode)
-                            || [.microsoftMAI, .mistral, .fishAudio].contains(provider) else { return false }
+                            || [.microsoftMAI, .mistral, .fishAudio, .elevenLabs].contains(provider) else { return false }
                     _ = try await boundedData(from: bytes, maximumBytes: 16 * 1_024, provider: provider)
                     completed = true
                     return true
@@ -722,6 +724,19 @@ nonisolated enum DictateTranscriptionClient {
                 )
                 let data = try await perform(request, provider: .fishAudio)
                 transcript = try DictateFishAudio.batchTranscript(from: data)
+            case .elevenLabs:
+                guard format.caseInsensitiveCompare("wav") == .orderedSame,
+                      ["audio/wav", "audio/x-wav"].contains(mimeType) else {
+                    throw DictateTranscriptionError.unsupportedAudioFormat(.elevenLabs)
+                }
+                let request = DictateElevenLabs.batchRequest(
+                    audioData: audioData,
+                    mimeType: mimeType,
+                    apiKey: apiKey,
+                    boundary: "Super-Dictate-\(UUID().uuidString)"
+                )
+                let data = try await perform(request, provider: .elevenLabs)
+                transcript = try DictateElevenLabs.batchTranscript(from: data)
             case .assemblyAI:
                 guard modelID == DictateProviderCatalog.assemblyDictation.id else {
                     throw DictateTranscriptionError.invalidModel(.assemblyAI)

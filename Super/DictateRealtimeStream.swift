@@ -59,6 +59,10 @@ nonisolated protocol DictateRealtimeAdapter: Sendable {
     /// A transcript may only succeed after an explicit completion event.
     /// A timeout or socket close then fails so the full recording is retried.
     var requiresCompletion: Bool { get }
+    /// For providers with no done event: whether the final text just parsed
+    /// answers the finish command, which then completes the transcript.
+    /// Only asked once the finish command has gone out.
+    func finalCompletesAfterFinish() -> Bool
     /// Audio is sent once this much PCM16 is buffered (or at the tail)…
     var minimumChunkBytes: Int { get }
     /// …and never more than this per message.
@@ -72,6 +76,7 @@ nonisolated protocol DictateRealtimeAdapter: Sendable {
 nonisolated extension DictateRealtimeAdapter {
     var waitsForOpened: Bool { false }
     var requiresCompletion: Bool { false }
+    func finalCompletesAfterFinish() -> Bool { false }
 }
 
 /// One realtime dictation session over a WebSocket, shared by every
@@ -385,7 +390,10 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
         case .text(let text, let isFinal):
             lock.lock()
             transcript.apply(text: text, isFinal: isFinal)
+            let finished = finishSent
             lock.unlock()
+            let completes = isFinal && finished && adapter.finalCompletesAfterFinish()
+            if completes { resolve(via: "commit") }
         case .completed(let full):
             lock.lock()
             let finished = finishSent

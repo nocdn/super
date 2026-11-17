@@ -11,7 +11,7 @@ final class DictateController {
 
     private let holdMonitor = RightOptionHoldMonitor()
     private let audioCapture = TemporaryMicrophoneCaptureController()
-    private let pillPresenter = DictatePillPresenter()
+    private let indicatorPresenter = DictateIndicatorPresenter()
     private let textInserter: DictateTextInserter
     private var isEnabled = false
     private var isShortcutRecording = false
@@ -61,13 +61,13 @@ final class DictateController {
             self?.beginHold(triggerTimestamp: triggerTimestamp)
         }
         holdMonitor.onHoldLatched = { [weak self] in
-            self?.pillPresenter.latchRecording()
+            self?.indicatorPresenter.latchRecording()
         }
-        pillPresenter.onCancel = { [weak self] in
+        indicatorPresenter.onCancel = { [weak self] in
             SuperLog.info("Dictate discarded; reason=pill cancel button")
             self?.holdMonitor.cancelUntilRelease()
         }
-        pillPresenter.onConfirm = { [weak self] in
+        indicatorPresenter.onConfirm = { [weak self] in
             self?.holdMonitor.finishLatchedHold()
         }
         // The Modal cleanup is ready: the release will go to the GPU.
@@ -76,7 +76,7 @@ final class DictateController {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.pillPresenter.bump() }
+            MainActor.assumeIsolated { self?.indicatorPresenter.bump() }
         }
         // The cloud cleanup's prompt is cached: a longer dictation's
         // release gets the fast cleanup.
@@ -85,7 +85,7 @@ final class DictateController {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.pillPresenter.bump() }
+            MainActor.assumeIsolated { self?.indicatorPresenter.bump() }
         }
         holdMonitor.onHoldEnded = { [weak self] reason in
             self?.endHold(reason: reason)
@@ -269,7 +269,7 @@ final class DictateController {
         activeHoldID = holdID
         capturingHoldID = nil
         releaseGraceStartedAt = nil
-        guard pillPresenter.showWaiting(triggerTimestamp: triggerTimestamp) else {
+        guard indicatorPresenter.showWaiting(triggerTimestamp: triggerTimestamp) else {
             activeHoldID = nil
             holdMonitor.cancelUntilRelease()
             return
@@ -362,7 +362,7 @@ final class DictateController {
                     return
                 }
                 capturingHoldID = holdID
-                pillPresenter.connect(levelSource: capture.levelSource)
+                indicatorPresenter.connect(levelSource: capture.levelSource)
                 DictateRecordingCue.playReady()
                 assemblyAILiveUpload = liveUpload
                 realtimeStream = realtime
@@ -496,6 +496,8 @@ final class DictateController {
                 turnMode: preferences.fishAudioTurnMode,
                 terms: preferences.dictionaryTerms(for: .fishAudio)
             )
+        case .elevenLabs:
+            return DictateElevenLabsRealtimeAdapter.stream(apiKey: apiKey)
         default:
             return nil
         }
@@ -984,7 +986,7 @@ final class DictateController {
                 || capturingHoldID != nil
                 || startTask != nil
                 || audioCapture.isCapturing
-                || pillPresenter.isPresented else { return }
+                || indicatorPresenter.isPresented else { return }
         let shouldProcess = DictateCompletionPolicy.shouldProcess(
             activeHoldID: activeHoldID,
             capturingHoldID: capturingHoldID,
@@ -1024,7 +1026,7 @@ final class DictateController {
             localChunks?.cancel()
             releaseSpeculation?.cancel()
             audioCapture.stopAndDiscard()
-            pillPresenter.dismiss()
+            indicatorPresenter.dismiss()
             SuperLog.info("Dictate ended without a valid recording")
             return
         }
@@ -1036,7 +1038,7 @@ final class DictateController {
             appleSpeech?.cancel()
             localChunks?.cancel()
             releaseSpeculation?.cancel()
-            pillPresenter.dismiss()
+            indicatorPresenter.dismiss()
             SuperLog.info("Dictate ended without recorded samples")
             return
         }
@@ -1058,7 +1060,7 @@ final class DictateController {
             releaseSpeculation?.cancel()
             Self.discard(recording)
             reportCaptureFailure(DictateAudioCaptureError.captureStorageFailed)
-            pillPresenter.dismiss()
+            indicatorPresenter.dismiss()
             return
         }
         let keepInClipboard = DictatePreferences.shared.copyTranscriptToClipboard
@@ -1072,7 +1074,7 @@ final class DictateController {
                 SuperLog.warning("Dictate original audio could not be retained; error=\(error.localizedDescription)")
             }
         }
-        pillPresenter.beginProcessing()
+        indicatorPresenter.beginProcessing()
         DictateRecordingCue.playSuccess()
         // Sync streams live only within the server deadline budget; longer
         // recordings finalize a stream the server would 504 on arrival, so
@@ -1131,7 +1133,7 @@ final class DictateController {
                 || transcriptionTask != nil
                 || transcriptionID != nil
                 || audioCapture.isCapturing
-                || pillPresenter.isPresented else { return }
+                || indicatorPresenter.isPresented else { return }
         activeHoldID = nil
         capturingHoldID = nil
         startTask?.cancel()
@@ -1155,9 +1157,9 @@ final class DictateController {
         accessibilityWarmupTask = nil
         audioCapture.stopAndDiscard()
         if immediate {
-            pillPresenter.dismissImmediately()
+            indicatorPresenter.dismissImmediately()
         } else {
-            pillPresenter.dismiss()
+            indicatorPresenter.dismiss()
         }
         SuperLog.info("Dictate microphone capture discarded")
     }
@@ -1184,7 +1186,7 @@ final class DictateController {
         switch configuration.provider {
         case .assemblyAI, .assemblyAISync:
             uploadMode = liveUpload != nil ? "live" : "single"
-        case .cartesia, .microsoftMAI, .mistral, .fishAudio:
+        case .cartesia, .microsoftMAI, .mistral, .fishAudio, .elevenLabs:
             uploadMode = realtimeStream != nil ? "websocket" : "single"
         case .apple:
             uploadMode = appleSpeechStream != nil ? "on-device-stream" : "on-device-file"
@@ -1288,7 +1290,7 @@ final class DictateController {
                             configuration: configuration,
                             liveStream: appleSpeechStream
                         )
-                    } else if [.microsoftMAI, .mistral, .fishAudio].contains(configuration.provider) {
+                    } else if [.microsoftMAI, .mistral, .fishAudio, .elevenLabs].contains(configuration.provider) {
                         transcript = try await Self.transcribeRealtimeWithBatchFallback(
                             preparedAudio: preparedAudio,
                             configuration: configuration,
@@ -2071,7 +2073,7 @@ final class DictateController {
                 "Dictate transcription cancelled during insertion; \(Self.logDescription(configuration: configuration, metrics: metrics))"
             )
             if wasCurrent {
-                pillPresenter.dismiss()
+                indicatorPresenter.dismiss()
             }
             return
         } catch {
@@ -2113,9 +2115,9 @@ final class DictateController {
         }
         switch insertionOutcome {
         case .inserted:
-            pillPresenter.dismiss()
+            indicatorPresenter.dismiss()
         case .copiedToClipboard:
-            pillPresenter.showCopied()
+            indicatorPresenter.showCopied()
         }
     }
 
@@ -2151,7 +2153,7 @@ final class DictateController {
             "Dictate transcription cancelled; \(Self.logDescription(configuration: configuration, metrics: metrics))"
         )
         if wasCurrent {
-            pillPresenter.dismiss()
+            indicatorPresenter.dismiss()
         }
     }
 
@@ -2165,7 +2167,7 @@ final class DictateController {
             "Dictate transcription failed; \(Self.logDescription(configuration: configuration, metrics: metrics)); error=\(failure.message)"
         )
         NSSound.beep()
-        pillPresenter.dismiss()
+        indicatorPresenter.dismiss()
     }
 
     private func finishTranscription(operationID: UUID) {
@@ -2874,18 +2876,20 @@ private nonisolated enum DictateAudioCaptureError: LocalizedError {
 }
 
 @MainActor
-private final class DictatePillPresenter {
+private final class DictateIndicatorPresenter {
     /// The bottom pill's cancel and confirm circles.
     var onCancel: (() -> Void)?
     var onConfirm: (() -> Void)?
 
     private var panel: CursorFollowingPanel?
     private var waveformView: (any DictatePillContentView)?
+    private let windowGlow = DictateWindowGlow()
+    private var activeStyle: DictateIndicatorStyle?
     private var isProcessing = false
     private var isDismissing = false
     private var generation = 0
 
-    var isPresented: Bool { panel != nil }
+    var isPresented: Bool { activeStyle != nil || panel != nil }
 
     @discardableResult
     func showWaiting(triggerTimestamp: CFTimeInterval) -> Bool {
@@ -2896,11 +2900,20 @@ private final class DictatePillPresenter {
                 ?? NSScreen.main else { return false }
 
         generation &+= 1
+        // Snapshot the choice for this session so a settings change cannot
+        // create a second indicator halfway through a dictation.
+        let style = DictatePreferences.shared.indicatorStyle
+        activeStyle = style
         let waveformView: any DictatePillContentView
         let contentSize: CGSize
         let placement: CursorFollowingPanelPlacement
         let contentMargin: CGFloat
-        switch DictatePreferences.shared.pillPosition {
+        switch style {
+        case .windowGlow:
+            // Capture connects the microphone level as soon as it is ready.
+            // No pill window is created for this indicator.
+            windowGlow.start(audioLevel: { 0 })
+            return true
         case .bottom:
             let pill = DictateBottomPillView()
             pill.onCancel = { [weak self] in self?.onCancel?() }
@@ -2966,7 +2979,15 @@ private final class DictatePillPresenter {
     }
 
     func connect(levelSource: DictateAudioLevelSource) {
-        waveformView?.start(levelSource: levelSource)
+        guard isPresented, !isProcessing, !isDismissing else { return }
+        if activeStyle == .windowGlow {
+            windowGlow.connect {
+                let sample = levelSource.sample
+                return sample.hasAudio && sample.isActive ? sample.level : 0
+            }
+        } else {
+            waveformView?.start(levelSource: levelSource)
+        }
     }
 
     func bump() {
@@ -2994,11 +3015,14 @@ private final class DictatePillPresenter {
     }
 
     func beginProcessing() {
-        guard !isProcessing,
-              let panel,
-              let waveformView else { return }
+        guard !isProcessing, isPresented else { return }
         isProcessing = true
         generation &+= 1
+        if activeStyle == .windowGlow {
+            windowGlow.beginProcessing()
+            return
+        }
+        guard let panel, let waveformView else { return }
         panel.ignoresMouseEvents = true
         waveformView.beginProcessing { [weak panel] contentSize in
             panel?.relayout(
@@ -3033,6 +3057,8 @@ private final class DictatePillPresenter {
     }
 
     func dismiss() {
+        windowGlow.stop()
+        activeStyle = nil
         isProcessing = false
         guard !isDismissing else { return }
         guard let panel, let waveformView else { return }
@@ -3055,6 +3081,8 @@ private final class DictatePillPresenter {
     }
 
     func dismissImmediately() {
+        windowGlow.stop(immediately: true)
+        activeStyle = nil
         isProcessing = false
         isDismissing = false
         generation &+= 1

@@ -43,9 +43,10 @@ nonisolated enum DictateDictionary {
             // IBM supports 2,000 keywords. Keep the live prompt short; the
             // worker also enforces an exact 256-token budget with its tokenizer.
             return Limits(maximumTerms: 2_000, maximumTotalCharacters: nil, maximumEstimatedTokens: 256)
-        case .openRouter, .smallestAI, .microsoftMAI, .apple:
+        case .openRouter, .smallestAI, .microsoftMAI, .apple, .elevenLabs:
             // MAI's realtime socket has no phrase-list input, and Apple's
-            // SpeechTranscriber ignores contextual strings.
+            // SpeechTranscriber ignores contextual strings. ElevenLabs'
+            // keyterms cost extra and the cleanup already gets the words.
             return nil
         }
     }
@@ -215,6 +216,7 @@ nonisolated enum DictateProvider: String, CaseIterable, Identifiable, Sendable {
     case microsoftMAI = "microsoft-mai"
     case mistral
     case fishAudio = "fish-audio"
+    case elevenLabs = "elevenlabs"
     case assemblyAI = "assemblyai"
     case assemblyAISync = "assemblyai-sync"
     case apple
@@ -231,6 +233,7 @@ nonisolated enum DictateProvider: String, CaseIterable, Identifiable, Sendable {
         case .microsoftMAI: return "Microsoft AI"
         case .mistral: return "Mistral"
         case .fishAudio: return "Fish Audio"
+        case .elevenLabs: return "ElevenLabs"
         case .assemblyAI: return "AssemblyAI"
         case .assemblyAISync: return "AssemblyAI Sync"
         case .apple: return "Apple (on-device)"
@@ -501,19 +504,21 @@ nonisolated enum DictateAssemblyAIMode: String, CaseIterable, Identifiable, Send
     }
 }
 
-/// Where the dictation pill appears while recording and processing.
-nonisolated enum DictatePillPosition: String, CaseIterable, Identifiable, Sendable {
+/// Mutually exclusive visual feedback while recording and processing dictation.
+nonisolated enum DictateIndicatorStyle: String, CaseIterable, Identifiable, Sendable {
     case bottom
     case followCursor = "follow-cursor"
+    case windowGlow = "window-glow"
 
-    static let defaultPosition: Self = .bottom
+    static let defaultStyle: Self = .bottom
 
     var id: String { rawValue }
 
     var displayName: String {
         switch self {
-        case .bottom: return "Bottom"
-        case .followCursor: return "Follow cursor"
+        case .bottom: return "Bottom pill"
+        case .followCursor: return "Cursor pill"
+        case .windowGlow: return "Window glow"
         }
     }
 }
@@ -607,6 +612,11 @@ nonisolated enum DictateProviderCatalog {
         displayName: "Transcribe Stream 1 (Preview)",
         cleanup: .optional
     )
+    static let scribeV3Live = DictateModel(
+        id: DictateElevenLabs.realtimeModelID,
+        displayName: "Scribe v3 Live",
+        cleanup: .optional
+    )
     static let appleSpeechTranscriber = DictateModel(
         id: "apple-speech-transcriber",
         displayName: "SpeechTranscriber",
@@ -644,6 +654,7 @@ nonisolated enum DictateProviderCatalog {
         case .microsoftMAI: return [maiTranscribe2Streaming]
         case .mistral: return [voxtralRealtime3]
         case .fishAudio: return [fishTranscribeStream1]
+        case .elevenLabs: return [scribeV3Live]
         case .deepgram: return [nova3, nova2]
         case .cartesia: return [cartesiaInk2, cartesiaInkPreview]
         case .assemblyAI: return [assemblyDictation]
@@ -838,9 +849,9 @@ final class DictatePreferences: ObservableObject {
             )
         }
     }
-    @Published var pillPosition: DictatePillPosition {
+    @Published var indicatorStyle: DictateIndicatorStyle {
         didSet {
-            defaults.set(pillPosition.rawValue, forKey: PreferenceKey.pillPosition)
+            defaults.set(indicatorStyle.rawValue, forKey: PreferenceKey.indicatorStyle)
         }
     }
     /// Providers whose verbatim models get the LLM cleanup before pasting.
@@ -1125,6 +1136,7 @@ final class DictatePreferences: ObservableObject {
     @Published private(set) var cartesiaAPIKey: String
     @Published private(set) var mistralAPIKey: String
     @Published private(set) var fishAudioAPIKey: String
+    @Published private(set) var elevenLabsAPIKey: String
     @Published private(set) var assemblyAIAPIKey: String
     @Published private(set) var s1MiniStatusText: String
     @Published private(set) var superCleanupStatusText: String
@@ -1214,6 +1226,12 @@ final class DictatePreferences: ObservableObject {
         } catch {
             keyStoreErrors[.fishAudio] = error.localizedDescription
         }
+        var loadedElevenLabsAPIKey = ""
+        do {
+            loadedElevenLabsAPIKey = try keyStore.apiKey(for: .elevenLabs)
+        } catch {
+            keyStoreErrors[.elevenLabs] = error.localizedDescription
+        }
         do {
             loadedAssemblyAIAPIKey = try keyStore.apiKey(for: .assemblyAI)
         } catch {
@@ -1239,9 +1257,9 @@ final class DictatePreferences: ObservableObject {
         copyTranscriptToClipboard = defaults.bool(
             forKey: PreferenceKey.copyTranscriptToClipboard
         )
-        pillPosition = DictatePillPosition(
-            rawValue: defaults.string(forKey: PreferenceKey.pillPosition) ?? ""
-        ) ?? .defaultPosition
+        indicatorStyle = DictateIndicatorStyle(
+            rawValue: defaults.string(forKey: PreferenceKey.indicatorStyle) ?? ""
+        ) ?? .defaultStyle
         dictionaryEnabled = defaults.object(
             forKey: PreferenceKey.dictionaryEnabled
         ) as? Bool ?? true
@@ -1337,6 +1355,7 @@ final class DictatePreferences: ObservableObject {
         cartesiaAPIKey = loadedCartesiaAPIKey
         mistralAPIKey = loadedMistralAPIKey
         fishAudioAPIKey = loadedFishAudioAPIKey
+        elevenLabsAPIKey = loadedElevenLabsAPIKey
         assemblyAIAPIKey = loadedAssemblyAIAPIKey
         apiKeyStorageErrors = keyStoreErrors
         s1MiniStatusText = "Local rewrite is not running."
@@ -1459,6 +1478,7 @@ final class DictatePreferences: ObservableObject {
         case .microsoftMAI: return [DictateProviderCatalog.maiTranscribe2Streaming]
         case .mistral: return [DictateProviderCatalog.voxtralRealtime3]
         case .fishAudio: return [DictateProviderCatalog.fishTranscribeStream1]
+        case .elevenLabs: return [DictateProviderCatalog.scribeV3Live]
         case .deepgram: return DictateProviderCatalog.models(for: .deepgram)
         case .cartesia: return DictateProviderCatalog.models(for: .cartesia)
         case .assemblyAI: return [DictateProviderCatalog.assemblyDictation]
@@ -1475,6 +1495,7 @@ final class DictatePreferences: ObservableObject {
         case .microsoftMAI: return DictateProviderCatalog.maiTranscribe2Streaming.id
         case .mistral: return DictateProviderCatalog.voxtralRealtime3.id
         case .fishAudio: return DictateProviderCatalog.fishTranscribeStream1.id
+        case .elevenLabs: return DictateProviderCatalog.scribeV3Live.id
         case .deepgram: return deepgramModelID
         case .cartesia: return cartesiaModelID
         case .assemblyAI: return assemblyAIModelID
@@ -1501,7 +1522,7 @@ final class DictatePreferences: ObservableObject {
             defaults.set(modelID, forKey: PreferenceKey.smallestAIModel)
         case .microsoftMAI:
             break // One model; the deployment name is set separately.
-        case .mistral, .fishAudio:
+        case .mistral, .fishAudio, .elevenLabs:
             break // One model.
         case .deepgram:
             guard deepgramModelID != modelID else { return }
@@ -1552,6 +1573,7 @@ final class DictatePreferences: ObservableObject {
         case .microsoftMAI: return microsoftMAIAPIKey
         case .mistral: return mistralAPIKey
         case .fishAudio: return fishAudioAPIKey
+        case .elevenLabs: return elevenLabsAPIKey
         case .deepgram: return deepgramAPIKey
         case .cartesia: return cartesiaAPIKey
         case .assemblyAI, .assemblyAISync: return assemblyAIAPIKey
@@ -1579,6 +1601,8 @@ final class DictatePreferences: ObservableObject {
                 mistralAPIKey = apiKey
             case .fishAudio:
                 fishAudioAPIKey = apiKey
+            case .elevenLabs:
+                elevenLabsAPIKey = apiKey
             case .deepgram:
                 deepgramAPIKey = apiKey
             case .cartesia:
@@ -1713,6 +1737,8 @@ final class DictatePreferences: ObservableObject {
             return "Voxtral Mini Transcribe Realtime 3 streams while you speak, so the text is ready when you let go."
         case .fishAudio:
             return "Transcribe Stream 1 streams while you speak and commits each finished turn, so the text is ready when you let go."
+        case .elevenLabs:
+            return "Scribe v3 Live streams while you speak and commits the rest when you let go."
         case .deepgram:
             return "Nova-3 and Nova-2 batch transcription models are available."
         case .cartesia:
@@ -2031,7 +2057,8 @@ final class DictatePreferences: ObservableObject {
         static let recordingSoundVolumePercent = "super.dictate.recording-sounds.volume-percent"
         static let keepsAirPodsOnOtherDevices = "super.dictate.microphone.keep-airpods-on-other-devices"
         static let copyTranscriptToClipboard = "super.dictate.copy-to-clipboard"
-        static let pillPosition = "super.dictate.pill-position"
+        // Preserve existing pill choices as indicator styles.
+        static let indicatorStyle = "super.dictate.pill-position"
     }
 }
 
