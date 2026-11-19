@@ -1063,6 +1063,19 @@ private struct DictateSettingsView: View {
                 modelPicker
             }
 
+            if preferences.provider == .assemblyAIRealtime {
+                SettingsMenuRow(
+                    title: "Realtime model",
+                    subtitle: "Realtime-Agent delivers text sooner after release ($0.45/hour). Realtime costs $0.30/hour.",
+                    selection: preferences.currentModelBinding(),
+                    menuWidth: 240
+                ) {
+                    ForEach(preferences.models(for: .assemblyAIRealtime)) { model in
+                        Text(model.displayName).tag(model.id)
+                    }
+                }
+            }
+
             if preferences.provider == .microsoftMAI {
                 SettingsTextFieldRow(
                     title: "Foundry resource",

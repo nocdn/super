@@ -761,8 +761,8 @@ nonisolated enum DictateTranscriptionClient {
                 // Verbatim Sync also backs up a failed Realtime stream.
                 // Transcript cleanup is applied by the caller, so this stays
                 // a pure STT primitive for the pipeline.
-                guard modelID == (configuration.provider == .assemblyAIRealtime
-                    ? DictateProviderCatalog.assemblyRealtime.id : DictateProviderCatalog.assemblySyncLocal.id) else {
+                let supportedModels = DictateProviderCatalog.models(for: configuration.provider)
+                guard supportedModels.contains(where: { $0.id == modelID }) else {
                     throw DictateTranscriptionError.invalidModel(configuration.provider)
                 }
                 guard format.caseInsensitiveCompare("wav") == .orderedSame,

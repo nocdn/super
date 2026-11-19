@@ -21,6 +21,7 @@ private enum DictateNetworkingTests {
         elevenLabsRealtimeSpeaksTheScribeProtocol()
         assemblyAIRealtimeUsesFinalTurnsAndTermination()
         try await AssemblyAIRealtimeMock.runTests()
+        try await AssemblyAIRealtimeManualMock.runTests()
         groqCleanupRequestsQwenWithoutReasoning()
         assemblyAICatalogContainsOnlyDictation()
         assemblyAIResponsesPreferTheRewrite()

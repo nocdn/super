@@ -68,6 +68,12 @@ nonisolated protocol DictateRealtimeAdapter: Sendable {
     /// …and never more than this per message.
     var maximumChunkBytes: Int { get }
     func audioMessage(_ pcm16: Data) -> DictateRealtimeMessage
+    /// Audio first, optionally followed by an in-session checkpoint.
+    func audioMessages(_ pcm16: Data) -> [DictateRealtimeMessage]
+    /// Called once after all audio/checkpoints, before preparing key-up commands.
+    func willFinish()
+    /// Gracefully close after returning the transcript, outside the paste path.
+    var cleanupMessage: DictateRealtimeMessage? { get }
     /// Sent after the last audio chunk at key-up.
     var finishMessage: DictateRealtimeMessage { get }
     /// Some providers need a finalization command followed by a session
@@ -81,6 +87,9 @@ nonisolated extension DictateRealtimeAdapter {
     var requiresCompletion: Bool { false }
     func finalCompletesAfterFinish() -> Bool { false }
     var finishMessages: [DictateRealtimeMessage] { [finishMessage] }
+    func audioMessages(_ pcm16: Data) -> [DictateRealtimeMessage] { [audioMessage(pcm16)] }
+    func willFinish() {}
+    var cleanupMessage: DictateRealtimeMessage? { nil }
 }
 
 /// One realtime dictation session over a WebSocket, shared by every
@@ -119,6 +128,7 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
     private var releasedAt: TimeInterval?
     private var charactersAtRelease = 0
     private var timeline = Timeline()
+    private var sessionTransferred = false
 
     // Worker queue only.
     private var converter: AVAudioConverter?
@@ -129,6 +139,7 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
     private var finishIndex = 0
     private var sendInFlight = false
     private var tailDrained = false
+    private var audioControlMessages: [DictateRealtimeMessage] = []
 
     var provider: DictateProvider { adapter.provider }
 
@@ -159,8 +170,10 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
     }
 
     deinit {
-        task.cancel(with: .goingAway, reason: nil)
-        session.invalidateAndCancel()
+        if !sessionTransferred {
+            task.cancel(with: .goingAway, reason: nil)
+            session.invalidateAndCancel()
+        }
     }
 
     // MARK: - Audio thread
@@ -305,6 +318,7 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
     }
 
     private func resolve(via reason: String, transcript provided: String? = nil) {
+        let cleanup = adapter.cleanupMessage
         lock.lock()
         guard outcome == nil else {
             lock.unlock()
@@ -316,6 +330,7 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
         // Falling back to an old intermediate here can invent words.
         let text = provided ?? accumulated
         outcome = .success(text)
+        sessionTransferred = cleanup != nil
         let waiter = waiter
         self.waiter = nil
         let releaseToText = releasedAt.map { Self.now - $0 }
@@ -323,10 +338,12 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
         let streamedSeconds = Double(sentSampleCount) / Double(Self.sampleRate)
         lock.unlock()
         waiter?.resume(returning: text)
-        // The finish answer means every buffered sample is transcribed;
-        // nothing else is coming, so skip any close round trip.
-        task.cancel(with: .normalClosure, reason: nil)
-        session.finishTasksAndInvalidate()
+        if let cleanup {
+            DictateRealtimeSessionCleanup(task: task, session: session).start(with: cleanup)
+        } else {
+            task.cancel(with: .normalClosure, reason: nil)
+            session.finishTasksAndInvalidate()
+        }
             "Dictate \(adapter.logName) stream finished; model=\(adapter.modelDescription); streamedSeconds=\(String(format: "%.2f", streamedSeconds)); releaseToTextMilliseconds=\(releaseToText.map { String(Int($0 * 1_000)) } ?? "unknown"); charsAtRelease=\(charactersAtRelease); finalChars=\(text.count); accumulatedChars=\(accumulated.count); resolvedBy=\(reason); \(timing)"
         )
     }
@@ -482,12 +499,23 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
         lock.unlock()
         guard mayStream else { return }
 
+        if !audioControlMessages.isEmpty {
+            send(audioControlMessages.removeFirst(), samples: 0, isFinish: false)
+            return
+        }
         if outgoing.count >= adapter.minimumChunkBytes || (tailDrained && !outgoing.isEmpty) {
             let count = min(adapter.maximumChunkBytes, outgoing.count)
             let chunk = Data(outgoing.prefix(count))
             outgoing.removeSubrange(outgoing.startIndex..<(outgoing.startIndex + count))
-            send(adapter.audioMessage(chunk), samples: count / 2, isFinish: false)
+            let messages = adapter.audioMessages(chunk)
+            guard let audio = messages.first else {
+                fail(DictateTranscriptionError.networkFailure(provider))
+                return
+            }
+            audioControlMessages = Array(messages.dropFirst())
+            send(audio, samples: count / 2, isFinish: false)
         } else if tailDrained, outgoing.isEmpty {
+            if finishIndex == 0 { adapter.willFinish() }
             let messages = adapter.finishMessages
             guard finishIndex < messages.count else { return }
             lock.lock()
@@ -739,6 +767,77 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
         static func ms(_ start: TimeInterval, _ end: TimeInterval) -> Int {
             Int(((end - start) * 1_000).rounded())
         }
+    }
+}
+
+/// Owns a completed stream only while its termination handshake drains.
+/// This lifetime is independent of the dictation controller and capped at 3 s.
+private nonisolated final class DictateRealtimeSessionCleanup: @unchecked Sendable {
+    private let task: URLSessionWebSocketTask
+    private let session: URLSession
+    private let lock = NSLock()
+    private var retained: DictateRealtimeSessionCleanup?
+    private var deadline: DispatchWorkItem?
+    private var closed = false
+
+    init(task: URLSessionWebSocketTask, session: URLSession) {
+        self.task = task
+        self.session = session
+    }
+
+    func start(with message: DictateRealtimeMessage) {
+        let timeout = DispatchWorkItem { [weak self] in self?.close() }
+        lock.lock()
+        retained = self
+        deadline = timeout
+        lock.unlock()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3, execute: timeout)
+        let wire: URLSessionWebSocketTask.Message
+        switch message {
+        case .text(let text): wire = .string(text)
+        case .data(let data): wire = .data(data)
+        }
+        task.send(wire) { [weak self] error in
+            if error != nil { self?.close() } else { self?.receive() }
+        }
+    }
+
+    private func receive() {
+        lock.lock()
+        let active = !closed
+        lock.unlock()
+        guard active else { return }
+        task.receive { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure: close()
+            case .success(let message):
+                let data: Data
+                switch message {
+                case .string(let text): data = Data(text.utf8)
+                case .data(let value): data = value
+                @unknown default: close(); return
+                }
+                let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                if ["Termination", "Error", "error"].contains(json?["type"] as? String ?? "") {
+                    close()
+                } else {
+                    receive()
+                }
+            }
+        }
+    }
+
+    private func close() {
+        lock.lock()
+        guard !closed else { lock.unlock(); return }
+        closed = true
+        deadline?.cancel()
+        deadline = nil
+        retained = nil
+        lock.unlock()
+        task.cancel(with: .normalClosure, reason: nil)
+        session.invalidateAndCancel()
     }
 }
 

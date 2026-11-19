@@ -622,6 +622,11 @@ nonisolated enum DictateProviderCatalog {
         displayName: "STT 3.7 Realtime",
         cleanup: .optional
     )
+    static let assemblyRealtimeAgent = DictateModel(
+        id: DictateAssemblyAIRealtime.agentModelID,
+        displayName: "STT 3.7 Realtime-Agent",
+        cleanup: .optional
+    )
     static let scribeV3Live = DictateModel(
         id: DictateElevenLabs.realtimeModelID,
         displayName: "Scribe v3 Live",
@@ -669,7 +674,7 @@ nonisolated enum DictateProviderCatalog {
         case .cartesia: return [cartesiaInk2, cartesiaInkPreview]
         case .assemblyAI: return [assemblyDictation]
         case .assemblyAISync: return [assemblySyncLocal]
-        case .assemblyAIRealtime: return [assemblyRealtime]
+        case .assemblyAIRealtime: return [assemblyRealtime, assemblyRealtimeAgent]
         case .apple: return [appleSpeechTranscriber]
         case .localParakeet: return [parakeetLocal, phononLocal, barkProLocal, graniteLocal]
         }
@@ -1105,6 +1110,7 @@ final class DictatePreferences: ObservableObject {
     @Published private(set) var deepgramModelID: String
     @Published private(set) var cartesiaModelID: String
     @Published private(set) var assemblyAIModelID: String
+    @Published private(set) var assemblyAIRealtimeModelID: String
     @Published private(set) var assemblyAISyncModelID: String
     @Published private(set) var appleModelID: String
     /// Apple speech locale; empty follows the system language.
@@ -1347,6 +1353,9 @@ final class DictatePreferences: ObservableObject {
         fishAudioTurnMode = DictateFishAudioTurnMode(
             rawValue: defaults.string(forKey: PreferenceKey.fishAudioTurnMode) ?? ""
         ) ?? .smart
+        let realtimeModel = defaults.string(forKey: PreferenceKey.assemblyAIRealtimeModel) ?? ""
+        assemblyAIRealtimeModelID = DictateProviderCatalog.models(for: .assemblyAIRealtime)
+            .first(where: { $0.id == realtimeModel })?.id ?? DictateAssemblyAIRealtime.modelID
         assemblyAIModelID = storedAssemblyAIModelID
         assemblyAISyncModelID = storedAssemblyAISyncModelID
         appleModelID = Self.storedAppleModelID(defaults.string(forKey: PreferenceKey.appleModel))
@@ -1494,7 +1503,7 @@ final class DictatePreferences: ObservableObject {
         case .cartesia: return DictateProviderCatalog.models(for: .cartesia)
         case .assemblyAI: return [DictateProviderCatalog.assemblyDictation]
         case .assemblyAISync: return [DictateProviderCatalog.assemblySyncLocal]
-        case .assemblyAIRealtime: return [DictateProviderCatalog.assemblyRealtime]
+        case .assemblyAIRealtime: return DictateProviderCatalog.models(for: .assemblyAIRealtime)
         case .apple: return DictateProviderCatalog.models(for: .apple)
         case .localParakeet: return DictateProviderCatalog.models(for: .localParakeet)
         }
@@ -1512,7 +1521,7 @@ final class DictatePreferences: ObservableObject {
         case .cartesia: return cartesiaModelID
         case .assemblyAI: return assemblyAIModelID
         case .assemblyAISync: return assemblyAISyncModelID
-        case .assemblyAIRealtime: return DictateProviderCatalog.assemblyRealtime.id
+        case .assemblyAIRealtime: return assemblyAIRealtimeModelID
         case .apple: return appleModelID
         case .localParakeet: return parakeetModelID
         }
@@ -1535,7 +1544,7 @@ final class DictatePreferences: ObservableObject {
             defaults.set(modelID, forKey: PreferenceKey.smallestAIModel)
         case .microsoftMAI:
             break // One model; the deployment name is set separately.
-        case .mistral, .fishAudio, .elevenLabs, .assemblyAIRealtime:
+        case .mistral, .fishAudio, .elevenLabs:
             break // One model.
         case .deepgram:
             guard deepgramModelID != modelID else { return }
@@ -1549,6 +1558,11 @@ final class DictatePreferences: ObservableObject {
             guard assemblyAIModelID != modelID else { return }
             assemblyAIModelID = modelID
             defaults.set(modelID, forKey: PreferenceKey.assemblyAIModel)
+        case .assemblyAIRealtime:
+            guard DictateProviderCatalog.models(for: .assemblyAIRealtime).contains(where: { $0.id == modelID }),
+                  assemblyAIRealtimeModelID != modelID else { return }
+            assemblyAIRealtimeModelID = modelID
+            defaults.set(modelID, forKey: PreferenceKey.assemblyAIRealtimeModel)
         case .assemblyAISync:
             guard assemblyAISyncModelID != modelID else { return }
             assemblyAISyncModelID = modelID
@@ -2043,6 +2057,7 @@ final class DictatePreferences: ObservableObject {
         static let mistralDelay = "super.dictate.mistral.delay"
         static let fishAudioTurnMode = "super.dictate.fish-audio.turn-mode"
         static let assemblyAIModel = "super.dictate.assemblyai.model"
+        static let assemblyAIRealtimeModel = "super.dictate.assemblyai-realtime.model"
         static let assemblyAISyncModel = "super.dictate.assemblyai-sync.model"
         static let appleModel = "super.dictate.apple.model"
         static let appleLocale = "super.dictate.apple.locale"

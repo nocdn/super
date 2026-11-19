@@ -498,7 +498,8 @@ final class DictateController {
             )
         case .assemblyAIRealtime:
             return DictateAssemblyAIRealtimeAdapter.stream(
-                apiKey: apiKey, dictionary: preferences.dictionaryTerms(for: .assemblyAIRealtime)
+                apiKey: apiKey, dictionary: preferences.dictionaryTerms(for: .assemblyAIRealtime),
+                modelID: preferences.modelID(for: .assemblyAIRealtime)
             )
         case .elevenLabs:
             return DictateElevenLabsRealtimeAdapter.stream(apiKey: apiKey)
