@@ -748,6 +748,8 @@ private struct DictateSettingsView: View {
             return "Dictation API on Universal-3.5 Pro. Returns cleaned dictation ready to send."
         case .assemblyAISync:
             return "Sync transcription plus an on-device rewrite. Fast, private, English only."
+        case .assemblyAIRealtime:
+            return "STT 3.7 Realtime streams while you speak and finishes when you release. Uses Sync if the stream fails."
         case .apple:
             return "SpeechTranscriber is Apple's newer long-form model. It runs on this Mac and doesn't use your Dictionary."
         case .localParakeet:
@@ -767,7 +769,7 @@ private struct DictateSettingsView: View {
         switch preferences.provider {
         case .cartesia:
             return base + " Cartesia uses the first 100 terms, up to 1,200 characters."
-        case .assemblyAI, .assemblyAISync:
+        case .assemblyAI, .assemblyAISync, .assemblyAIRealtime:
             return base + " AssemblyAI uses the first 100 terms."
         case .mistral:
             return base + " Mistral uses the first 100 terms as context."
@@ -955,7 +957,10 @@ private struct DictateSettingsView: View {
                 SettingsMenuRow(
                     title: "Provider",
                     subtitle: "The transcription provider used by Dictate.",
-                    selection: $preferences.provider,
+                    selection: Binding(
+                        get: { preferences.provider.keychainAccount },
+                        set: { if $0 != preferences.provider.keychainAccount { preferences.provider = $0 } }
+                    ),
                     menuWidth: 160
                 ) {
                     ForEach(DictateProvider.pickerProviders) { provider in
@@ -964,10 +969,11 @@ private struct DictateSettingsView: View {
                 }
 
             if preferences.provider == .assemblyAI
-                || preferences.provider == .assemblyAISync {
+                || preferences.provider == .assemblyAISync
+                || preferences.provider == .assemblyAIRealtime {
                 SettingsMenuRow(
                     title: "AssemblyAI mode",
-                    subtitle: "Dictation API cleans up in the cloud. Sync is fastest verbatim; Sync + cleanup adds the transcript cleanup below.",
+                    subtitle: "Realtime 3.7 transcribes while you speak and finishes on release. Dictation cleans up in the cloud; Sync transcribes the finished recording.",
                     selection: Binding(
                         get: {
                             DictateAssemblyAIMode.current(
@@ -1039,7 +1045,8 @@ private struct DictateSettingsView: View {
             }
 
             if preferences.provider != .assemblyAI
-                && preferences.provider != .assemblyAISync {
+                && preferences.provider != .assemblyAISync
+                && preferences.provider != .assemblyAIRealtime {
                 // The availability row earns its keep for OpenRouter's live
                 // themselves in the picker below.
                     SettingsModelAvailabilityRow(

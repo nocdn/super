@@ -70,6 +70,9 @@ nonisolated protocol DictateRealtimeAdapter: Sendable {
     func audioMessage(_ pcm16: Data) -> DictateRealtimeMessage
     /// Sent after the last audio chunk at key-up.
     var finishMessage: DictateRealtimeMessage { get }
+    /// Some providers need a finalization command followed by a session
+    /// termination fence. Sent in order, after all audio has been flushed.
+    var finishMessages: [DictateRealtimeMessage] { get }
     func parse(_ payload: Data) -> (event: DictateRealtimeEvent, requestID: String?)
 }
 
@@ -77,6 +80,7 @@ nonisolated extension DictateRealtimeAdapter {
     var waitsForOpened: Bool { false }
     var requiresCompletion: Bool { false }
     func finalCompletesAfterFinish() -> Bool { false }
+    var finishMessages: [DictateRealtimeMessage] { [finishMessage] }
 }
 
 /// One realtime dictation session over a WebSocket, shared by every
@@ -122,6 +126,7 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
     private var converterOutput: AVAudioPCMBuffer?
     private var outgoing = Data()
     private var openingIndex = 0
+    private var finishIndex = 0
     private var sendInFlight = false
     private var tailDrained = false
 
@@ -483,13 +488,15 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
             outgoing.removeSubrange(outgoing.startIndex..<(outgoing.startIndex + count))
             send(adapter.audioMessage(chunk), samples: count / 2, isFinish: false)
         } else if tailDrained, outgoing.isEmpty {
+            let messages = adapter.finishMessages
+            guard finishIndex < messages.count else { return }
             lock.lock()
-            let alreadySent = finishSent
             finishSent = true
-            if !alreadySent { timeline.finishQueuedAt = Self.now }
+            if finishIndex == 0 { timeline.finishQueuedAt = Self.now }
             lock.unlock()
-            guard !alreadySent else { return }
-            send(adapter.finishMessage, samples: 0, isFinish: true)
+            let message = messages[finishIndex]
+            finishIndex += 1
+            send(message, samples: 0, isFinish: true)
         }
     }
 

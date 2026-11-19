@@ -23,6 +23,7 @@ xcrun swiftc \
   "${ROOT}/Super/DictateTranscriptionClient.swift" \
   "${ROOT}/Super/DictateAudioProcessor.swift" \
   "${ROOT}/Super/DictateAssemblyAILiveUpload.swift" \
+  "${ROOT}/Super/DictateAssemblyAIRealtime.swift" \
   "${ROOT}/Super/DictateRealtimeStream.swift" \
   "${ROOT}/Super/DictateFishAudio.swift" \
   "${ROOT}/Super/DictateElevenLabs.swift" \
@@ -42,6 +43,7 @@ xcrun swiftc \
   "${ROOT}/Tests/DictateNetworkingTests.swift" \
   "${ROOT}/Tests/MicrosoftMAIRealtimeMock.swift" \
   "${ROOT}/Tests/FishAudioRealtimeMock.swift" \
+  "${ROOT}/Tests/AssemblyAIRealtimeMock.swift" \
   -o "${OUTPUT}"
 
 "${OUTPUT}"

@@ -26,7 +26,7 @@ nonisolated enum DictateDictionary {
             return Limits(maximumTerms: maximumPhraseCount, maximumTotalCharacters: nil, maximumEstimatedTokens: nil)
         case .cartesia:
             return Limits(maximumTerms: 100, maximumTotalCharacters: 1_200, maximumEstimatedTokens: nil)
-        case .assemblyAI, .assemblyAISync:
+        case .assemblyAI, .assemblyAISync, .assemblyAIRealtime:
             return Limits(maximumTerms: 100, maximumTotalCharacters: 8_000, maximumEstimatedTokens: nil)
         case .deepgram:
             return Limits(maximumTerms: 100, maximumTotalCharacters: nil, maximumEstimatedTokens: 500)
@@ -219,6 +219,7 @@ nonisolated enum DictateProvider: String, CaseIterable, Identifiable, Sendable {
     case elevenLabs = "elevenlabs"
     case assemblyAI = "assemblyai"
     case assemblyAISync = "assemblyai-sync"
+    case assemblyAIRealtime = "assemblyai-realtime"
     case apple
     case localParakeet = "local-parakeet"
 
@@ -236,6 +237,7 @@ nonisolated enum DictateProvider: String, CaseIterable, Identifiable, Sendable {
         case .elevenLabs: return "ElevenLabs"
         case .assemblyAI: return "AssemblyAI"
         case .assemblyAISync: return "AssemblyAI Sync"
+        case .assemblyAIRealtime: return "AssemblyAI Realtime"
         case .apple: return "Apple (on-device)"
         case .localParakeet: return "Local (on-device)"
         }
@@ -243,8 +245,8 @@ nonisolated enum DictateProvider: String, CaseIterable, Identifiable, Sendable {
 
     var apiKeyLabel: String {
         switch self {
-        case .assemblyAISync:
-            // Shares the AssemblyAI key: one key, two endpoints.
+        case .assemblyAISync, .assemblyAIRealtime:
+            // All AssemblyAI modes share one stored key.
             return "AssemblyAI API Key"
         default:
             return "\(displayName) API Key"
@@ -255,11 +257,11 @@ nonisolated enum DictateProvider: String, CaseIterable, Identifiable, Sendable {
         apiKeyLabel
     }
 
-    /// Keychain account backing this provider. Sync shares AssemblyAI's
+    /// Keychain account backing this provider. Sync and Realtime share AssemblyAI's
     /// account so the existing key just works.
     var keychainAccount: DictateProvider {
         switch self {
-        case .assemblyAISync: return .assemblyAI
+        case .assemblyAISync, .assemblyAIRealtime: return .assemblyAI
         default: return self
         }
     }
@@ -280,11 +282,11 @@ nonisolated enum DictateProvider: String, CaseIterable, Identifiable, Sendable {
     }
 
     /// Providers shown in the picker. Parakeet has its own Online-models
-    /// switch, and AssemblyAI Sync lives behind the AssemblyAI mode
-    /// dropdown — neither appears here, but both stay real providers
+    /// switch, and AssemblyAI Sync and Realtime live behind its mode
+    /// dropdown — they stay real providers
     /// internally so stored selections keep working.
     nonisolated static var pickerProviders: [DictateProvider] {
-        allCases.filter { !$0.isLocal && $0 != .assemblyAISync }
+        allCases.filter { !$0.isLocal && $0 != .assemblyAISync && $0 != .assemblyAIRealtime }
     }
 }
 
@@ -308,11 +310,6 @@ nonisolated enum DictateOnlineMode {
     }
 }
 
-/// The AssemblyAI mode dropdown: three options derived from the provider
-/// plus the shared cleanup flag, so the dropdown and the standalone
-/// toggle can never contradict each other. Dictation cleans up in the
-/// cloud (flag untouched); Sync is verbatim; Sync + Local applies the
-/// on-device rewrite.
 /// Languages documented for MAI-Transcribe-2-Streaming. Automatic keeps
 /// multilingual dictation available; a language can be pinned when needed.
 nonisolated enum DictateMicrosoftMAILanguage: String, CaseIterable, Identifiable, Sendable {
@@ -461,10 +458,13 @@ nonisolated enum DictateCartesiaLanguage: String, CaseIterable, Identifiable, Se
     }
 }
 
+/// AssemblyAI endpoint selection. Sync variants also set the cleanup flag;
+/// Dictation and Realtime preserve their existing cleanup settings.
 nonisolated enum DictateAssemblyAIMode: String, CaseIterable, Identifiable, Sendable {
     case dictation
     case sync
     case syncLocal
+    case realtime
 
     var id: String { rawValue }
 
@@ -473,6 +473,7 @@ nonisolated enum DictateAssemblyAIMode: String, CaseIterable, Identifiable, Send
         case .dictation: return "Dictation API"
         case .sync: return "Sync"
         case .syncLocal: return "Sync + cleanup"
+        case .realtime: return "Realtime 3.7"
         }
     }
 
@@ -481,6 +482,8 @@ nonisolated enum DictateAssemblyAIMode: String, CaseIterable, Identifiable, Send
         cleanupEnabled: Bool
     ) -> Self? {
         switch provider {
+        case .assemblyAIRealtime:
+            return .realtime
         case .assemblyAI:
             return .dictation
         case .assemblyAISync:
@@ -494,6 +497,8 @@ nonisolated enum DictateAssemblyAIMode: String, CaseIterable, Identifiable, Send
     /// alone (nil) since cloud cleanup is inherent to it.
     func applied() -> (provider: DictateProvider, cleanupEnabled: Bool?) {
         switch self {
+        case .realtime:
+            return (.assemblyAIRealtime, nil)
         case .dictation:
             return (.assemblyAI, nil)
         case .sync:
@@ -612,6 +617,11 @@ nonisolated enum DictateProviderCatalog {
         displayName: "Transcribe Stream 1 (Preview)",
         cleanup: .optional
     )
+    static let assemblyRealtime = DictateModel(
+        id: DictateAssemblyAIRealtime.modelID,
+        displayName: "STT 3.7 Realtime",
+        cleanup: .optional
+    )
     static let scribeV3Live = DictateModel(
         id: DictateElevenLabs.realtimeModelID,
         displayName: "Scribe v3 Live",
@@ -659,6 +669,7 @@ nonisolated enum DictateProviderCatalog {
         case .cartesia: return [cartesiaInk2, cartesiaInkPreview]
         case .assemblyAI: return [assemblyDictation]
         case .assemblyAISync: return [assemblySyncLocal]
+        case .assemblyAIRealtime: return [assemblyRealtime]
         case .apple: return [appleSpeechTranscriber]
         case .localParakeet: return [parakeetLocal, phononLocal, barkProLocal, graniteLocal]
         }
@@ -1452,7 +1463,7 @@ final class DictatePreferences: ObservableObject {
     }
 
     var apiKeyStorageError: String? {
-        apiKeyStorageErrors[provider]
+        apiKeyStorageErrors[provider.keychainAccount]
     }
 
     var isLoadingModels: Bool {
@@ -1483,6 +1494,7 @@ final class DictatePreferences: ObservableObject {
         case .cartesia: return DictateProviderCatalog.models(for: .cartesia)
         case .assemblyAI: return [DictateProviderCatalog.assemblyDictation]
         case .assemblyAISync: return [DictateProviderCatalog.assemblySyncLocal]
+        case .assemblyAIRealtime: return [DictateProviderCatalog.assemblyRealtime]
         case .apple: return DictateProviderCatalog.models(for: .apple)
         case .localParakeet: return DictateProviderCatalog.models(for: .localParakeet)
         }
@@ -1500,6 +1512,7 @@ final class DictatePreferences: ObservableObject {
         case .cartesia: return cartesiaModelID
         case .assemblyAI: return assemblyAIModelID
         case .assemblyAISync: return assemblyAISyncModelID
+        case .assemblyAIRealtime: return DictateProviderCatalog.assemblyRealtime.id
         case .apple: return appleModelID
         case .localParakeet: return parakeetModelID
         }
@@ -1522,7 +1535,7 @@ final class DictatePreferences: ObservableObject {
             defaults.set(modelID, forKey: PreferenceKey.smallestAIModel)
         case .microsoftMAI:
             break // One model; the deployment name is set separately.
-        case .mistral, .fishAudio, .elevenLabs:
+        case .mistral, .fishAudio, .elevenLabs, .assemblyAIRealtime:
             break // One model.
         case .deepgram:
             guard deepgramModelID != modelID else { return }
@@ -1563,7 +1576,7 @@ final class DictatePreferences: ObservableObject {
         )
     }
 
-    /// The AssemblyAI key is shared: Sync reads and writes the same stored
+    /// The AssemblyAI key is shared: all modes read and write the same stored
     /// key as Dictation so the existing key just works. Local providers
     /// hold no key at all.
     func apiKey(for provider: DictateProvider) -> String {
@@ -1576,17 +1589,17 @@ final class DictatePreferences: ObservableObject {
         case .elevenLabs: return elevenLabsAPIKey
         case .deepgram: return deepgramAPIKey
         case .cartesia: return cartesiaAPIKey
-        case .assemblyAI, .assemblyAISync: return assemblyAIAPIKey
+        case .assemblyAI, .assemblyAISync, .assemblyAIRealtime: return assemblyAIAPIKey
         }
     }
 
     func setAPIKey(_ apiKey: String, for provider: DictateProvider) {
         guard provider.requiresAPIKey else {
-            apiKeyStorageErrors.removeValue(forKey: provider)
+            apiKeyStorageErrors.removeValue(forKey: provider.keychainAccount)
             return
         }
         let valueChanged = self.apiKey(for: provider) != apiKey
-        guard valueChanged || apiKeyStorageErrors[provider] != nil else { return }
+        guard valueChanged || apiKeyStorageErrors[provider.keychainAccount] != nil else { return }
 
         if valueChanged {
             switch provider {
@@ -1607,7 +1620,7 @@ final class DictatePreferences: ObservableObject {
                 deepgramAPIKey = apiKey
             case .cartesia:
                 cartesiaAPIKey = apiKey
-            case .assemblyAI, .assemblyAISync:
+            case .assemblyAI, .assemblyAISync, .assemblyAIRealtime:
                 assemblyAIAPIKey = apiKey
                 break // Unreachable: guarded above, kept for exhaustiveness.
             }
@@ -1623,9 +1636,9 @@ final class DictatePreferences: ObservableObject {
     private func persistAPIKey(_ apiKey: String, for provider: DictateProvider) {
         do {
             try keyStore.setAPIKey(apiKey, for: provider)
-            apiKeyStorageErrors.removeValue(forKey: provider)
+            apiKeyStorageErrors.removeValue(forKey: provider.keychainAccount)
         } catch {
-            apiKeyStorageErrors[provider] = error.localizedDescription
+            apiKeyStorageErrors[provider.keychainAccount] = error.localizedDescription
         }
     }
 
@@ -1747,6 +1760,8 @@ final class DictatePreferences: ObservableObject {
             return "Dictation API on Universal-3.5 Pro. Returns cleaned dictation ready to send."
         case .assemblyAISync:
             return "Sync transcription with on-device rewrite (S1-mini by Superwhisper). Fast and private."
+        case .assemblyAIRealtime:
+            return "STT 3.7 Realtime streams while you speak and finishes when you release. Uses Sync if the stream fails."
         case .apple:
             return "Apple's on-device speech models. Transcribes while you speak; no internet or API key needed."
         case .localParakeet:

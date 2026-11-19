@@ -19,6 +19,8 @@ private enum DictateNetworkingTests {
         fishAudioRealtimeSpeaksTheMessagePackProtocol()
         try await FishAudioRealtimeMock.runTests()
         elevenLabsRealtimeSpeaksTheScribeProtocol()
+        assemblyAIRealtimeUsesFinalTurnsAndTermination()
+        try await AssemblyAIRealtimeMock.runTests()
         groqCleanupRequestsQwenWithoutReasoning()
         assemblyAICatalogContainsOnlyDictation()
         assemblyAIResponsesPreferTheRewrite()
@@ -502,6 +504,38 @@ private enum DictateNetworkingTests {
         )
     }
 
+    private static func assemblyAIRealtimeUsesFinalTurnsAndTermination() {
+        expect(DictateProvider.assemblyAIRealtime.keychainAccount == .assemblyAI, "Realtime reuses the saved AssemblyAI key")
+        expect(!DictateProvider.pickerProviders.contains(.assemblyAIRealtime), "Realtime lives in AssemblyAI's mode picker")
+        expect(DictateAssemblyAIMode.current(provider: .assemblyAIRealtime, cleanupEnabled: false) == .realtime, "Realtime selection persists")
+        expect(DictateAssemblyAIMode.realtime.applied().provider == .assemblyAIRealtime, "Realtime selects the socket path")
+        let terms = ["Super", "a quoted \"term\"", "SwiftUI"]
+        let adapter = DictateAssemblyAIRealtimeAdapter(apiKey: "test-only", dictionary: terms)
+        let request = adapter.request
+        let items = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!.queryItems!
+        let query = Dictionary(uniqueKeysWithValues: items.map { ($0.name, $0.value ?? "") })
+        expect(request.url?.host == "streaming.assemblyai.com", "nearest-region streaming endpoint")
+        expect(query["speech_model"] == "assemblyai-stt-3-7-realtime" && query["mode"] == "balanced", "the tested model and mode")
+        expect(query["encoding"] == "pcm_s16le" && query["sample_rate"] == "16000", "16 kHz PCM16")
+        expect((try? JSONDecoder().decode([String].self, from: Data(query["keyterms_prompt"]!.utf8))) == terms, "dictionary terms survive URL/JSON escaping")
+        expect(request.value(forHTTPHeaderField: "Authorization") == "test-only", "raw key header, no Bearer prefix")
+        expect(!request.url!.absoluteString.contains("test-only"), "keys never go into the URL")
+        expect(adapter.waitsForReady && adapter.requiresCompletion, "wait for Begin and require Termination")
+        expect(adapter.audioMessage(Data([1, 2])) == .data(Data([1, 2])), "raw binary audio")
+        expect(adapter.finishMessages == [.text(#"{"type":"ForceEndpoint"}"#), .text(#"{"type":"Terminate"}"#)], "endpoint the tail, then terminate even if there is no open turn")
+        expect(DictateAssemblyAIRealtimeAdapter.stream(apiKey: "", dictionary: []) == nil, "no key, no socket")
+
+        func event(_ json: String) -> DictateRealtimeEvent { adapter.parse(Data(json.utf8)).event }
+        expect(event(#"{"type":"Begin","id":"test"}"#) == .ready, "Begin unlocks buffered audio")
+        expect(event(#"{"type":"Turn","turn_order":0,"transcript":"Hello th","end_of_turn":false,"turn_is_formatted":true}"#) == .text(" Hello th", isFinal: false), "partials replace the current tail")
+        _ = event(#"{"type":"Turn","turn_order":0,"transcript":"Hello there","end_of_turn":true,"turn_is_formatted":false}"#)
+        expect(event(#"{"type":"Turn","turn_order":0,"transcript":"Hello there.","end_of_turn":true,"turn_is_formatted":true}"#) == .text(" Hello there.", isFinal: true), "only formatted finals commit")
+        expect(event(#"{"type":"Turn","turn_order":0,"transcript":"Hello there!","end_of_turn":true,"turn_is_formatted":true}"#) == .ignored, "a revised final must not append a duplicate")
+        _ = event(#"{"type":"Turn","turn_order":1,"transcript":"More.","end_of_turn":true,"turn_is_formatted":true}"#)
+        expect(event(#"{"type":"Termination"}"#) == .completed("Hello there! More."), "the termination fence supplies authoritative, ordered finals")
+        expect(event(#"{"type":"Error","error_code":1008,"error":"Unauthorized: Too many concurrent sessions"}"#) == .failed(statusCode: 429, message: "Streaming error 1008"), "concurrency limits are not bad credentials")
+    }
+
     private static func groqCleanupRequestsQwenWithoutReasoning() {
         let request = DictateCloudCleanup.request(service: .groq, transcript: "um hi", apiKey: "gsk_test")
         expect(request.url?.absoluteString == "https://api.groq.com/openai/v1/chat/completions", "Groq cleanup uses chat completions")
@@ -835,6 +869,7 @@ private enum DictateNetworkingTests {
             (.mistral, "https://api.mistral.ai/"),
             (.fishAudio, "https://api.fish.audio/"),
             (.elevenLabs, "https://api.elevenlabs.io/"),
+            (.assemblyAIRealtime, "https://streaming.assemblyai.com/"),
         ]
         for (provider, endpoint) in endpoints {
             let request = DictateTranscriptionClient.warmupRequest(
@@ -1353,7 +1388,7 @@ private enum DictateNetworkingTests {
             "AssemblyAI Sync must not appear in the provider picker"
         )
         expect(
-            DictateProvider.pickerProviders.count == DictateProvider.allCases.count - 2,
+            DictateProvider.pickerProviders.count == DictateProvider.allCases.count - 3,
             "only the switch- and mode-owned providers are excluded"
         )
         expect(

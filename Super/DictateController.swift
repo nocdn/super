@@ -496,6 +496,10 @@ final class DictateController {
                 turnMode: preferences.fishAudioTurnMode,
                 terms: preferences.dictionaryTerms(for: .fishAudio)
             )
+        case .assemblyAIRealtime:
+            return DictateAssemblyAIRealtimeAdapter.stream(
+                apiKey: apiKey, dictionary: preferences.dictionaryTerms(for: .assemblyAIRealtime)
+            )
         case .elevenLabs:
             return DictateElevenLabsRealtimeAdapter.stream(apiKey: apiKey)
         default:
@@ -1186,7 +1190,7 @@ final class DictateController {
         switch configuration.provider {
         case .assemblyAI, .assemblyAISync:
             uploadMode = liveUpload != nil ? "live" : "single"
-        case .cartesia, .microsoftMAI, .mistral, .fishAudio, .elevenLabs:
+        case .cartesia, .microsoftMAI, .mistral, .fishAudio, .elevenLabs, .assemblyAIRealtime:
             uploadMode = realtimeStream != nil ? "websocket" : "single"
         case .apple:
             uploadMode = appleSpeechStream != nil ? "on-device-stream" : "on-device-file"
@@ -1290,7 +1294,7 @@ final class DictateController {
                             configuration: configuration,
                             liveStream: appleSpeechStream
                         )
-                    } else if [.microsoftMAI, .mistral, .fishAudio, .elevenLabs].contains(configuration.provider) {
+                    } else if [.microsoftMAI, .mistral, .fishAudio, .elevenLabs, .assemblyAIRealtime].contains(configuration.provider) {
                         transcript = try await Self.transcribeRealtimeWithBatchFallback(
                             preparedAudio: preparedAudio,
                             configuration: configuration,

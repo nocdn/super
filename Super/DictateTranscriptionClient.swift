@@ -506,6 +506,8 @@ nonisolated enum DictateTranscriptionClient {
         case .assemblyAI:
             // Unauthenticated no-op that leaves a pooled connection behind.
             url = URL(string: "https://dictation.assemblyai.com/warm")!
+        case .assemblyAIRealtime:
+            url = DictateAssemblyAIRealtime.warmEndpoint
         case .assemblyAISync:
             // Same no-op on the Sync host. Pre-warming is per host, so the
             // dictation warmup is no use to Sync requests.
@@ -563,7 +565,7 @@ nonisolated enum DictateTranscriptionClient {
                     defer { if !completed { bytes.task.cancel() } }
                     guard let http = response as? HTTPURLResponse,
                           (200...299).contains(http.statusCode)
-                            || [.microsoftMAI, .mistral, .fishAudio, .elevenLabs].contains(provider) else { return false }
+                            || [.microsoftMAI, .mistral, .fishAudio, .elevenLabs, .assemblyAIRealtime].contains(provider) else { return false }
                     _ = try await boundedData(from: bytes, maximumBytes: 16 * 1_024, provider: provider)
                     completed = true
                     return true
@@ -755,12 +757,13 @@ nonisolated enum DictateTranscriptionClient {
                     keyterms: configuration.dictionary,
                     apiKey: apiKey
                 )
-            case .assemblyAISync:
-                // Verbatim Sync transcript. The local S1-mini rewrite (or
-                // its absence) is applied by the caller, not here, so this
-                // stays a pure STT primitive for the pipeline.
-                guard modelID == DictateProviderCatalog.assemblySyncLocal.id else {
-                    throw DictateTranscriptionError.invalidModel(.assemblyAISync)
+            case .assemblyAISync, .assemblyAIRealtime:
+                // Verbatim Sync also backs up a failed Realtime stream.
+                // Transcript cleanup is applied by the caller, so this stays
+                // a pure STT primitive for the pipeline.
+                guard modelID == (configuration.provider == .assemblyAIRealtime
+                    ? DictateProviderCatalog.assemblyRealtime.id : DictateProviderCatalog.assemblySyncLocal.id) else {
+                    throw DictateTranscriptionError.invalidModel(configuration.provider)
                 }
                 guard format.caseInsensitiveCompare("wav") == .orderedSame,
                       ["audio/wav", "audio/x-wav"].contains(mimeType) else {
