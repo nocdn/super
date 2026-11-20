@@ -522,7 +522,13 @@ private enum DictateNetworkingTests {
         expect(request.value(forHTTPHeaderField: "Authorization") == "test-only", "raw key header, no Bearer prefix")
         expect(!request.url!.absoluteString.contains("test-only"), "keys never go into the URL")
         expect(adapter.waitsForReady && adapter.requiresCompletion, "wait for Begin and require Termination")
-        expect(adapter.audioMessage(Data([1, 2])) == .data(Data([1, 2])), "raw binary audio")
+        let captured = Data([1, 2])
+        guard case .data(let padded) = adapter.audioMessage(captured) else {
+            preconditionFailure("Audio must use binary frames")
+        }
+        expect(padded.count == 1_600 && padded.prefix(2) == captured && padded.dropFirst(2).allSatisfy { $0 == 0 }, "short tails preserve every sample and pad to 50 ms")
+        let complete = Data(repeating: 42, count: 3_200)
+        expect(adapter.audioMessage(complete) == .data(complete), "full packets remain unchanged")
         expect(adapter.finishMessages == [.text(#"{"type":"ForceEndpoint"}"#), .text(#"{"type":"Terminate"}"#)], "endpoint the tail, then terminate even if there is no open turn")
         expect(DictateAssemblyAIRealtimeAdapter.stream(apiKey: "", dictionary: []) == nil, "no key, no socket")
 

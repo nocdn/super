@@ -7,6 +7,7 @@ nonisolated enum DictateAssemblyAIRealtime {
     static let agentModelID = "assemblyai-stt-3-7-realtime-agent"
     /// Checkpoint before the 60 s turn limit and the configured 60 s silence limit.
     static let checkpointSamples = 30 * DictateRealtimeStream.sampleRate
+    static let minimumAudioBytes = DictateRealtimeStream.sampleRate / 20 * 2
     static let endpoint = URL(string: "wss://streaming.assemblyai.com/v3/ws")!
     static let warmEndpoint = URL(string: "https://streaming.assemblyai.com/")!
     static let forceEndpoint: DictateRealtimeMessage = .text(#"{"type":"ForceEndpoint"}"#)
@@ -70,12 +71,25 @@ nonisolated struct DictateAssemblyAIRealtimeAdapter: DictateRealtimeAdapter {
         turns.needsTerminationFence ? nil : DictateAssemblyAIRealtime.terminate
     }
     func willFinish() { turns.willFinish() }
+    var supportsReleaseCheckpoint: Bool { modelID == DictateAssemblyAIRealtime.agentModelID }
+    func releaseCheckpointMessage() -> DictateRealtimeMessage? {
+        turns.releaseCheckpoint() ? DictateAssemblyAIRealtime.forceEndpoint : nil
+    }
     func audioMessages(_ pcm16: Data) -> [DictateRealtimeMessage] {
         turns.checkpoint(after: pcm16.count / 2)
-            ? [.data(pcm16), DictateAssemblyAIRealtime.forceEndpoint] : [.data(pcm16)]
+            ? [audioMessage(pcm16), DictateAssemblyAIRealtime.forceEndpoint] : [audioMessage(pcm16)]
     }
 
-    func audioMessage(_ pcm16: Data) -> DictateRealtimeMessage { .data(pcm16) }
+    func audioMessage(_ pcm16: Data) -> DictateRealtimeMessage {
+        // A release/checkpoint can flush less than a normal packet. Keep
+        // every captured sample and pad only its end with digital silence
+        // so even these fragments meet the recommended 50 ms wire size.
+        var audio = pcm16
+        if audio.count < DictateAssemblyAIRealtime.minimumAudioBytes {
+            audio.append(Data(count: DictateAssemblyAIRealtime.minimumAudioBytes - audio.count))
+        }
+        return .data(audio)
+    }
 
     func parse(_ payload: Data) -> (event: DictateRealtimeEvent, requestID: String?) {
         guard let message = try? JSONDecoder().decode(Message.self, from: payload) else {
@@ -160,6 +174,15 @@ nonisolated struct DictateAssemblyAIRealtimeAdapter: DictateRealtimeAdapter {
             guard !finishing else { return }
             finishing = true
             if manual { recordEndpoint() }
+        }
+
+        func releaseCheckpoint() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard manual, !finishing, !ambiguous else { return false }
+            samplesSinceEndpoint = 0
+            recordEndpoint()
+            return true
         }
 
         private func recordEndpoint() {

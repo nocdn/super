@@ -70,6 +70,10 @@ nonisolated protocol DictateRealtimeAdapter: Sendable {
     func audioMessage(_ pcm16: Data) -> DictateRealtimeMessage
     /// Audio first, optionally followed by an in-session checkpoint.
     func audioMessages(_ pcm16: Data) -> [DictateRealtimeMessage]
+    /// A nonterminal endpoint may run while the shortcut's release grace
+    /// is pending. Capture continues until the gesture is resolved.
+    var supportsReleaseCheckpoint: Bool { get }
+    func releaseCheckpointMessage() -> DictateRealtimeMessage?
     /// Called once after all audio/checkpoints, before preparing key-up commands.
     func willFinish()
     /// Gracefully close after returning the transcript, outside the paste path.
@@ -88,6 +92,8 @@ nonisolated extension DictateRealtimeAdapter {
     func finalCompletesAfterFinish() -> Bool { false }
     var finishMessages: [DictateRealtimeMessage] { [finishMessage] }
     func audioMessages(_ pcm16: Data) -> [DictateRealtimeMessage] { [audioMessage(pcm16)] }
+    var supportsReleaseCheckpoint: Bool { false }
+    func releaseCheckpointMessage() -> DictateRealtimeMessage? { nil }
     func willFinish() {}
     var cleanupMessage: DictateRealtimeMessage? { nil }
 }
@@ -129,6 +135,8 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
     private var charactersAtRelease = 0
     private var timeline = Timeline()
     private var sessionTransferred = false
+    private var releaseGraceStartedAt: TimeInterval?
+    private var releaseCheckpointsSent = 0
 
     // Worker queue only.
     private var converter: AVAudioConverter?
@@ -140,6 +148,9 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
     private var sendInFlight = false
     private var tailDrained = false
     private var audioControlMessages: [DictateRealtimeMessage] = []
+    /// A byte boundary in `outgoing`, so later microphone buffers cannot
+    /// push the release checkpoint back behind the rest of the recording.
+    private var releaseCheckpointBytesRemaining: Int?
 
     var provider: DictateProvider { adapter.provider }
 
@@ -239,6 +250,38 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
 
     // MARK: - Finishing
 
+    /// Begin transcribing the existing tail during the gesture's grace.
+    /// This does not end capture, resolve the stream, or close the socket.
+    func beginReleaseGrace() {
+        guard adapter.supportsReleaseCheckpoint else { return }
+        lock.lock()
+        let active = outcome == nil && !audioEnded
+        if active { releaseGraceStartedAt = Self.now }
+        lock.unlock()
+        guard active else { return }
+        worker.async { [weak self] in
+            guard let self, !self.isFinished else { return }
+            self.lock.lock()
+            let ended = self.audioEnded
+            self.lock.unlock()
+            guard !ended else { return }
+            // Convert everything already captured, then pin the checkpoint
+            // ahead of future buffers. An in-flight send stays ahead too.
+            self.drainPending()
+            self.releaseCheckpointBytesRemaining = self.outgoing.count
+            self.pump()
+        }
+    }
+
+    /// A quick re-press or roll onto hands-free withdrew the release.
+    /// An endpoint already sent remains an ordinary intermediate turn.
+    func cancelReleaseGrace() {
+        lock.lock()
+        releaseGraceStartedAt = nil
+        lock.unlock()
+        worker.async { [weak self] in self?.releaseCheckpointBytesRemaining = nil }
+    }
+
     /// Call once capture has stopped: flushes the remaining audio and sends
     /// the finish command right away, so the provider works while the WAV
     /// prepares.
@@ -334,6 +377,8 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
         let waiter = waiter
         self.waiter = nil
         let releaseToText = releasedAt.map { Self.now - $0 }
+        let releaseGraceToText = releaseGraceStartedAt.map { Self.now - $0 }
+        let releaseCheckpoints = releaseCheckpointsSent
         let charactersAtRelease = charactersAtRelease
         let streamedSeconds = Double(sentSampleCount) / Double(Self.sampleRate)
         lock.unlock()
@@ -344,7 +389,7 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
             task.cancel(with: .normalClosure, reason: nil)
             session.finishTasksAndInvalidate()
         }
-            "Dictate \(adapter.logName) stream finished; model=\(adapter.modelDescription); streamedSeconds=\(String(format: "%.2f", streamedSeconds)); releaseToTextMilliseconds=\(releaseToText.map { String(Int($0 * 1_000)) } ?? "unknown"); charsAtRelease=\(charactersAtRelease); finalChars=\(text.count); accumulatedChars=\(accumulated.count); resolvedBy=\(reason); \(timing)"
+            "Dictate \(adapter.logName) stream finished; model=\(adapter.modelDescription); streamedSeconds=\(String(format: "%.2f", streamedSeconds)); releaseToTextMilliseconds=\(releaseToText.map { String(Int($0 * 1_000)) } ?? "unknown"); releaseGraceToTextMilliseconds=\(releaseGraceToText.map { String(Int($0 * 1_000)) } ?? "unknown"); releaseCheckpoints=\(releaseCheckpoints); charsAtRelease=\(charactersAtRelease); finalChars=\(text.count); accumulatedChars=\(accumulated.count); resolvedBy=\(reason); \(timing)"
         )
     }
 
@@ -496,17 +541,35 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
         }
         lock.lock()
         let mayStream = ready
+        let ended = audioEnded
         lock.unlock()
         guard mayStream else { return }
+        // If connection/backpressure outlasted the grace, an unsent
+        // speculative checkpoint no longer has a head start to offer.
+        if ended { releaseCheckpointBytesRemaining = nil }
 
         if !audioControlMessages.isEmpty {
             send(audioControlMessages.removeFirst(), samples: 0, isFinish: false)
             return
         }
-        if outgoing.count >= adapter.minimumChunkBytes || (tailDrained && !outgoing.isEmpty) {
-            let count = min(adapter.maximumChunkBytes, outgoing.count)
+        if releaseCheckpointBytesRemaining == 0 {
+            releaseCheckpointBytesRemaining = nil
+            if let message = adapter.releaseCheckpointMessage() {
+                lock.lock()
+                releaseCheckpointsSent += 1
+                lock.unlock()
+                send(message, samples: 0, isFinish: false)
+                return
+            }
+        }
+        let flushing = tailDrained || releaseCheckpointBytesRemaining != nil
+        if outgoing.count >= adapter.minimumChunkBytes || (flushing && !outgoing.isEmpty) {
+            let count = min(adapter.maximumChunkBytes, outgoing.count, releaseCheckpointBytesRemaining ?? outgoing.count)
             let chunk = Data(outgoing.prefix(count))
             outgoing.removeSubrange(outgoing.startIndex..<(outgoing.startIndex + count))
+            if let remaining = releaseCheckpointBytesRemaining {
+                releaseCheckpointBytesRemaining = remaining - count
+            }
             let messages = adapter.audioMessages(chunk)
             guard let audio = messages.first else {
                 fail(DictateTranscriptionError.networkFailure(provider))

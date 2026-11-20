@@ -5,7 +5,10 @@ import Network
 /// Exercises manual endpoint matching and the lifetime of detached cleanup.
 /// Uses only loopback audio; never opens preferences or Keychain.
 final class AssemblyAIRealtimeManualMock: @unchecked Sendable {
-    private enum Scenario: CaseIterable { case final, silence, checkpoint, cleanupTimeout }
+    private enum Scenario: CaseIterable {
+        case final, silence, checkpoint, cleanupTimeout
+        case releaseOverlap, emptyReleaseTail, resumedAfterRelease, cancelledDuringRelease
+    }
     private let scenario: Scenario
     private let listener: NWListener
     private let queue = DispatchQueue(label: "Super.Tests.AssemblyAIRealtimeManualMock")
@@ -15,6 +18,7 @@ final class AssemblyAIRealtimeManualMock: @unchecked Sendable {
     private var terminations = 0
     private var acknowledged = false
     private var closed = false
+    private var endpointWaiter: (count: Int, continuation: CheckedContinuation<Void, Never>)?
 
     private init(_ scenario: Scenario) throws {
         self.scenario = scenario
@@ -32,12 +36,44 @@ final class AssemblyAIRealtimeManualMock: @unchecked Sendable {
             let server = try Self(scenario)
             let port = try await server.start()
             var stream: DictateRealtimeStream? = DictateRealtimeStream(adapter: LocalAdapter(port: port))
-            let frames = scenario == .checkpoint ? DictateAssemblyAIRealtime.checkpointSamples + 4_800 : 4_800
+            var frames = scenario == .checkpoint ? DictateAssemblyAIRealtime.checkpointSamples + 4_800 : 4_800
             let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
             let audio = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames))!
             audio.frameLength = AVAudioFrameCount(frames)
             audio.floatChannelData![0].initialize(repeating: 0.25, count: frames)
             stream!.appendTapBuffer(audio)
+            switch scenario {
+            case .releaseOverlap, .emptyReleaseTail, .resumedAfterRelease, .cancelledDuringRelease:
+                stream!.beginReleaseGrace()
+                await server.waitForEndpoint(1)
+                if scenario == .cancelledDuringRelease {
+                    stream!.cancel()
+                    do {
+                        _ = try await stream!.finish()
+                        preconditionFailure("A cancelled release must never paste")
+                    } catch is CancellationError {}
+                    stream = nil
+                    try await Task.sleep(for: .milliseconds(100))
+                    await server.verifyAndStop(expectedBytes: frames * 2)
+                    continue
+                }
+                if scenario == .resumedAfterRelease { stream!.cancelReleaseGrace() }
+                if scenario != .emptyReleaseTail {
+                    // Include a sub-chunk tail after the early endpoint.
+                    // A hands-free continuation carries more speech too.
+                    let count: AVAudioFrameCount = scenario == .resumedAfterRelease ? 4_000 : 800
+                    let tail = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: count)!
+                    tail.frameLength = count
+                    tail.floatChannelData![0].initialize(repeating: 0.25, count: Int(count))
+                    stream!.appendTapBuffer(tail)
+                    frames += Int(count)
+                }
+            case .final:
+                // If the socket isn't ready until after grace ends, skip
+                // the unsent checkpoint and finish with a single endpoint.
+                stream!.beginReleaseGrace()
+            default: break
+            }
             // Flush before Begin; the final must still follow every sample.
             let result = try await stream!.finish()
             precondition(result == (scenario == .silence ? "" : "Hello there. And more."))
@@ -47,7 +83,7 @@ final class AssemblyAIRealtimeManualMock: @unchecked Sendable {
             try await Task.sleep(for: .milliseconds(scenario == .cleanupTimeout ? 3_400 : 1_200))
             await server.verifyAndStop(expectedBytes: frames * 2)
         }
-        print("AssemblyAI manual loopback tests passed (release final, empty final, delayed checkpoint, detached cleanup, cleanup timeout)")
+        print("AssemblyAI manual loopback tests passed (release overlap, grace tail, hands-free continuation, cancellation, delayed checkpoints, detached cleanup)")
     }
 
     private static func testEndpointMatching() {
@@ -60,6 +96,9 @@ final class AssemblyAIRealtimeManualMock: @unchecked Sendable {
             return adapter.parse(data).event
         }
         let manual = adapter()
+        precondition(manual.supportsReleaseCheckpoint)
+        let balanced = DictateAssemblyAIRealtimeAdapter(apiKey: "test-only", dictionary: [])
+        precondition(!balanced.supportsReleaseCheckpoint && balanced.releaseCheckpointMessage() == nil)
         let query = URLComponents(url: manual.request.url!, resolvingAgainstBaseURL: false)!.queryItems!
         precondition(query.contains(URLQueryItem(name: "mode", value: "manual")))
         precondition(query.contains(URLQueryItem(name: "max_turn_silence", value: "60000")))
@@ -76,6 +115,7 @@ final class AssemblyAIRealtimeManualMock: @unchecked Sendable {
 
         let unsolicited = adapter()
         _ = turn(0, "Automatic final.", adapter: unsolicited)
+        precondition(unsolicited.releaseCheckpointMessage() == nil, "Ambiguous sessions keep the safe termination fence")
         unsolicited.willFinish()
         precondition(unsolicited.finishMessages == [DictateAssemblyAIRealtime.forceEndpoint, DictateAssemblyAIRealtime.terminate])
         precondition(turn(1, "Tail.", adapter: unsolicited) == .text(" Tail.", isFinal: true))
@@ -121,7 +161,12 @@ final class AssemblyAIRealtimeManualMock: @unchecked Sendable {
             if metadata?.opcode == .close || error != nil { self.closed = true; return }
             if let data, metadata?.opcode == .binary {
                 precondition(self.terminations == 0)
-                self.audioBytes += data.count
+                precondition(data.count >= DictateAssemblyAIRealtime.minimumAudioBytes)
+                // Fixtures contain only nonzero PCM samples. Ignore the
+                // legal-size silence padding when checking captured bytes.
+                for index in stride(from: 0, to: data.count, by: 2) {
+                    if data[index] != 0 || data[index + 1] != 0 { self.audioBytes += 2 }
+                }
             } else if let data, metadata?.opcode == .text {
                 let message = try! JSONSerialization.jsonObject(with: data) as! [String: Any]
                 self.handle(message["type"] as! String)
@@ -134,6 +179,35 @@ final class AssemblyAIRealtimeManualMock: @unchecked Sendable {
         switch command {
         case "ForceEndpoint":
             endpoints += 1
+            if let waiter = endpointWaiter, endpoints >= waiter.count {
+                endpointWaiter = nil
+                waiter.continuation.resume()
+            }
+            switch scenario {
+            case .releaseOverlap, .emptyReleaseTail, .resumedAfterRelease, .cancelledDuringRelease:
+                if endpoints == 1 {
+                    // The converter may retain a small tail until capture
+                    // ends. That tail must travel before the real finish.
+                    precondition(audioBytes > 0 && audioBytes <= 9_600)
+                    if scenario != .releaseOverlap {
+                        turn(0, scenario == .emptyReleaseTail ? "Hello there. And more." : "Hello there.")
+                    }
+                    return
+                }
+                precondition(endpoints == 2)
+                let extraFrames = scenario == .emptyReleaseTail ? 0 : (scenario == .resumedAfterRelease ? 4_000 : 800)
+                precondition(audioBytes == (4_800 + extraFrames) * 2, "Every buffer after release must precede the final endpoint")
+                if scenario == .releaseOverlap {
+                    // The earlier final arrives after the real finish was
+                    // sent. It cannot resolve the stream by itself.
+                    turn(0, "Hello there.")
+                    queue.asyncAfter(deadline: .now() + 0.08) { self.turn(1, "And more.") }
+                } else {
+                    turn(1, scenario == .emptyReleaseTail ? "" : "And more.")
+                }
+                return
+            default: break
+            }
             if scenario == .checkpoint, endpoints == 1 {
                 precondition(audioBytes == DictateAssemblyAIRealtime.checkpointSamples * 2)
                 // Hold this reply until after the release endpoint arrives.
@@ -179,12 +253,27 @@ final class AssemblyAIRealtimeManualMock: @unchecked Sendable {
         }
     }
 
+    private func waitForEndpoint(_ count: Int) async {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                if self.endpoints >= count { continuation.resume(); return }
+                precondition(self.endpointWaiter == nil)
+                self.endpointWaiter = (count, continuation)
+                self.queue.asyncAfter(deadline: .now() + 3) {
+                    precondition(self.endpoints >= count, "Release checkpoint must arrive before capture ends")
+                }
+            }
+        }
+    }
+
     private func verifyAndStop(expectedBytes: Int) async {
         await withCheckedContinuation { continuation in
             queue.async {
-                precondition(self.audioBytes == expectedBytes && self.terminations == 1)
+                let cancelled = self.scenario == .cancelledDuringRelease
+                precondition(cancelled ? (0 < self.audioBytes && self.audioBytes <= expectedBytes) : self.audioBytes == expectedBytes)
+                precondition(self.terminations == (cancelled ? 0 : 1))
                 precondition(self.closed, "Detached cleanup must close even when the server never acknowledges")
-                precondition(self.acknowledged == (self.scenario != .cleanupTimeout))
+                precondition(self.acknowledged == (self.scenario != .cleanupTimeout && !cancelled))
                 self.connection?.cancel()
                 self.listener.cancel()
                 continuation.resume()
@@ -211,6 +300,8 @@ final class AssemblyAIRealtimeManualMock: @unchecked Sendable {
         var finishMessage: DictateRealtimeMessage { production.finishMessage }
         var finishMessages: [DictateRealtimeMessage] { production.finishMessages }
         var cleanupMessage: DictateRealtimeMessage? { production.cleanupMessage }
+        var supportsReleaseCheckpoint: Bool { production.supportsReleaseCheckpoint }
+        func releaseCheckpointMessage() -> DictateRealtimeMessage? { production.releaseCheckpointMessage() }
         func willFinish() { production.willFinish() }
         func audioMessage(_ pcm16: Data) -> DictateRealtimeMessage { production.audioMessage(pcm16) }
         func audioMessages(_ pcm16: Data) -> [DictateRealtimeMessage] { production.audioMessages(pcm16) }

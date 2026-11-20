@@ -92,10 +92,12 @@ final class DictateController {
         }
         holdMonitor.onReleaseGraceBegan = { [weak self] in
             self?.releaseGraceStartedAt = CACurrentMediaTime()
+            self?.realtimeStream?.beginReleaseGrace()
             self?.startReleaseSpeculation()
         }
         holdMonitor.onReleaseGraceCancelled = { [weak self] in
             self?.releaseGraceStartedAt = nil
+            self?.realtimeStream?.cancelReleaseGrace()
             self?.cancelReleaseSpeculation(reason: "pressed again or cancelled")
         }
         holdMonitor.onCancellationRequested = { [weak self] in
@@ -2061,8 +2063,9 @@ final class DictateController {
                     metrics.notePasteDispatched(
                         at: CACurrentMediaTime(), insertionStartedAt: insertionStartedAt
                     )
-                    // The pill stays until the paste is verified, so a
-                    // rejected paste can morph it to "Copied" in place.
+                    // Verification still owns the operation and clipboard;
+                    // the indicator can settle once the paste is on its way.
+                    indicatorPresenter.pasteDispatched()
                 }
             )
         } catch is CancellationError {
@@ -2892,6 +2895,7 @@ private final class DictateIndicatorPresenter {
     private var activeStyle: DictateIndicatorStyle?
     private var isProcessing = false
     private var isDismissing = false
+    private var awaitingPasteVerification = false
     private var generation = 0
 
     var isPresented: Bool { activeStyle != nil || panel != nil }
@@ -3040,15 +3044,29 @@ private final class DictateIndicatorPresenter {
     /// How long "Copied" stays readable once the morph has settled.
     private static let copiedHoldDuration: CFTimeInterval = 0.8
 
+    func pasteDispatched() {
+        dismiss(keepingPasteFeedback: true)
+    }
+
     /// Morphs the pill to "Copied", holds it, then fades it out. Pills
     /// without a copied state simply dismiss.
     func showCopied() {
-        guard !isDismissing,
-              panel != nil,
+        let restoreFeedback = awaitingPasteVerification
+        awaitingPasteVerification = false
+        guard (restoreFeedback || !isDismissing),
+              let panel,
               let waveformView,
               let morphDuration = waveformView.showCopied() else {
             dismiss()
             return
+        }
+        if restoreFeedback {
+            // A rejected paste may arrive during or after the early fade.
+            // Reuse the same pill and placement for its Copied feedback.
+            generation &+= 1
+            isDismissing = false
+            panel.dismissImmediately()
+            panel.present()
         }
         isProcessing = false
         generation &+= 1
@@ -3061,7 +3079,8 @@ private final class DictateIndicatorPresenter {
         }
     }
 
-    func dismiss() {
+    func dismiss(keepingPasteFeedback: Bool = false) {
+        awaitingPasteVerification = keepingPasteFeedback
         windowGlow.stop()
         activeStyle = nil
         isProcessing = false
@@ -3080,12 +3099,15 @@ private final class DictateIndicatorPresenter {
             waveformView.stop()
             panel.orderOut(nil)
             self.isDismissing = false
-            self.panel = nil
-            self.waveformView = nil
+            if !self.awaitingPasteVerification {
+                self.panel = nil
+                self.waveformView = nil
+            }
         }
     }
 
     func dismissImmediately() {
+        awaitingPasteVerification = false
         windowGlow.stop(immediately: true)
         activeStyle = nil
         isProcessing = false
