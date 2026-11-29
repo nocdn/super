@@ -200,16 +200,22 @@ nonisolated final class DictateMicrophoneHelper: @unchecked Sendable {
     }
 
     private func readFrames(from reader: FileHandle, of child: Process) {
-        while let header = read(5, from: reader) {
+        // This thread lives as long as SuperMicrophone and has no run loop, so
+        // nothing drains its autorelease pool. `FileHandle.read(upToCount:)`
+        // returns autoreleased NSData; without a pool per frame every audio
+        // buffer ever received stayed alive (3+ GB after a week).
+        while autoreleasepool(invoking: { () -> Bool in
+            guard let header = read(5, from: reader) else { return false }
             let kind = header[header.startIndex]
             let length = header.dropFirst().withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self)) }
-            guard let payload = length == 0 ? Data() : read(Int(length), from: reader) else { break }
+            guard let payload = length == 0 ? Data() : read(Int(length), from: reader) else { return false }
             lock.lock()
             let isCurrentProcess = process === child
             lock.unlock()
-            guard isCurrentProcess else { break }
+            guard isCurrentProcess else { return false }
             handleFrame(kind: kind, payload: payload)
-        }
+            return true
+        }) {}
         lock.lock()
         let exited = process === child
         if exited {
