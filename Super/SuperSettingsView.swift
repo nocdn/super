@@ -1605,7 +1605,7 @@ private struct AppWheelSettingsView: View {
             SwitchSettingRow(
                 isOn: $settings.appWheelFourFingerHoldEnabled,
                 title: "Hold four fingers on the trackpad",
-                subtitle: "Slide the fingers to move the pointer and lift them to switch. Tap a fifth finger for Minimize, Quit and Force Quit. Works best with four-finger swipes turned off in Trackpad settings."
+                subtitle: "Slide the fingers to move the pointer and lift them to switch. Tap a fifth finger for Pin on Top, Quit, Force Quit, Minimize and Primary Screen. Works best with four-finger swipes turned off in Trackpad settings."
             )
 
             HStack(spacing: 12) {

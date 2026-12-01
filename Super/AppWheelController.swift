@@ -5,8 +5,8 @@ import Combine
 /// the running apps around the cursor. Letting go over an app switches to it.
 ///
 /// On the trackpad, tapping a fifth finger down over an app swaps the wheel for Pin on Top (or Unpin
-/// Window), Quit, Force Quit and Minimize for that app; letting go over one does it, and another
-/// tap goes back to the apps.
+/// Window), Quit, Force Quit, Minimize and Primary Screen for that app; letting go over one does it,
+/// and another tap goes back to the apps.
 final class AppWheelController: NSObject {
     private let panel = AppWheelPanel()
     private let wheelView = AppWheelView()
@@ -47,11 +47,11 @@ final class AppWheelController: NSObject {
 
     /// The actions on screen while `mode` is `.actions`.
     private var actions: [AppWheelAction] = []
-    /// Pinning at the top, Quit on the right, Force Quit at the bottom, furthest from the pin, and
-    /// Minimize on the left.
+    /// Pinning at the top, then clockwise Quit, Force Quit, Minimize, and Primary Screen between
+    /// Minimize and the pin.
     private static func actions(for app: NSRunningApplication) -> [AppWheelAction] {
         let pin: AppWheelAction = WindowPinController.shared.hasPinnedWindow(of: app) ? .unpinWindow : .pinOnTop
-        return [pin, .quit, .forceQuit, .minimize]
+        return [pin, .quit, .forceQuit, .minimize, .primaryScreen]
     }
     private static let firstActionAngle: CGFloat = .pi / 2
 
@@ -314,6 +314,56 @@ final class AppWheelController: NSObject {
                 DispatchQueue.main.async {
                     if minimized == 0 { SuperLog.info("App Wheel found no windows of \(name) to minimize") }
                 }
+            }
+        case .primaryScreen:
+            moveToPrimaryScreen(app)
+        }
+    }
+
+    /// How long Primary Screen waits for its app to come forward before moving the windows anyway.
+    private static let primaryScreenActivationWait: CFTimeInterval = 0.3
+
+    /// Moves the app's windows onto the built-in display and switches to the app there. The app
+    /// comes forward first: moving a window doesn't change its stacking, so otherwise it would land
+    /// behind the frontmost app's windows and then jump in front of them.
+    private func moveToPrimaryScreen(_ app: NSRunningApplication) {
+        guard let screens = PrimaryScreenMover.screens() else { return }
+        if app.isHidden { app.unhide() }
+        app.activate(options: .activateAllWindows)
+        whenFrontmost(app, until: CACurrentMediaTime() + Self.primaryScreenActivationWait) { [weak self] in
+            self?.moveWindows(of: app, to: screens)
+        }
+    }
+
+    /// Runs `action` once `app` is frontmost, or at `deadline` if macOS hasn't brought it forward.
+    private func whenFrontmost(_ app: NSRunningApplication, until deadline: CFTimeInterval, _ action: @escaping () -> Void) {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier,
+              CACurrentMediaTime() < deadline else { return action() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) { [weak self] in
+            self?.whenFrontmost(app, until: deadline, action)
+        }
+    }
+
+    private func moveWindows(of app: NSRunningApplication, to screens: PrimaryScreenMover.Screens) {
+        let name = app.localizedName ?? "app"
+        let pid = app.processIdentifier
+        let display = screens.targetIsBuiltIn ? "built-in display" : "main display"
+        let start = CACurrentMediaTime()
+        // Accessibility calls wait on the app, which may be busy.
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let outcome = PrimaryScreenMover.moveWindows(of: pid, to: screens)
+            DispatchQueue.main.async {
+                guard outcome.windows > 0 else {
+                    SuperLog.info("App Wheel found no windows of \(name) to move to the \(display)")
+                    NSSound.beep()
+                    return
+                }
+                let milliseconds = Int((CACurrentMediaTime() - start) * 1000)
+                SuperLog.info(
+                    "App Wheel moved \(outcome.moved) of \(outcome.windows) windows of \(name) to the \(display) in \(milliseconds) ms; failed=\(outcome.failed)"
+                )
+                // Opens the app the way the Dock does if it didn't come forward.
+                if let app = NSRunningApplication(processIdentifier: pid) { self?.switchTo(app) }
             }
         }
     }

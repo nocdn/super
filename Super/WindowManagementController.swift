@@ -799,8 +799,14 @@ final class WindowManagementController {
         SuperLog.warning("window management could not restore AXEnhancedUserInterface; app=\(application.target.appName); generation=\(application.generation); error=\(error.rawValue)")
     }
 
+    /// Where Option-Space puts a window on `screen`, in Accessibility coordinates.
+    static func maximizedFrame(on screen: NSScreen) -> CGRect? {
+        guard let index = NSScreen.screens.firstIndex(of: screen) else { return nil }
+        return WindowManagementAction.maximize.frame(in: screenLayouts()[index].frameIgnoringDock, appName: "")
+    }
+
     private func screenFrameIgnoringDock(containing frame: CGRect) -> CGRect {
-        let screens = screenLayouts()
+        let screens = Self.screenLayouts()
         let center = CGPoint(x: frame.midX, y: frame.midY)
 
         if let containingScreen = screens.first(where: { $0.frame.contains(center) }) {
@@ -812,7 +818,7 @@ final class WindowManagementController {
         }?.frameIgnoringDock ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
     }
 
-    private func screenLayouts() -> [ScreenLayout] {
+    private static func screenLayouts() -> [ScreenLayout] {
         let screens = NSScreen.screens
         let referenceMaxY = screens.first(where: { $0.frame.origin == .zero })?.frame.maxY
             ?? screens.first?.frame.maxY

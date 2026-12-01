@@ -242,19 +242,48 @@ final class AppWheelView: NSView {
         let offset = geometry.labelCenter(ofWedge: index)
         let font = NSFont.systemFont(ofSize: 13, weight: .semibold)
         let width: CGFloat = 120
-        let height = ceil(font.ascender - font.descender + font.leading)
+        let lineHeight = ceil(font.ascender - font.descender + font.leading)
+        let title = Self.title(action.title, fitting: geometry.wedgePath(index: index), at: offset,
+                               font: font, lineHeight: lineHeight)
+        let height = lineHeight * CGFloat(title.split(separator: "\n").count)
 
         let label = CATextLayer()
         label.frame = CGRect(x: (center.x + offset.x - width / 2).rounded(),
                              y: (center.y + offset.y - height / 2).rounded(),
                              width: width, height: height)
         label.contentsScale = scale
-        label.string = action.title
+        label.string = title
         label.font = font
         label.fontSize = font.pointSize
         label.foregroundColor = Palette.label
         label.alignmentMode = .center
         return label
+    }
+
+    /// Room kept between an action's label and the edges of its wedge.
+    private static let labelMargin: CGFloat = 6
+
+    /// Breaks a title onto two lines when on one it would run into the edges of its wedge, as a
+    /// long one does in a wedge that points sideways.
+    private static func title(_ title: String, fitting wedge: CGPath, at center: CGPoint, font: NSFont,
+                              lineHeight: CGFloat) -> String {
+        let width = ceil((title as NSString).size(withAttributes: [.font: font]).width)
+        let box = CGRect(x: center.x - width / 2, y: center.y - lineHeight / 2, width: width, height: lineHeight)
+            .insetBy(dx: -labelMargin, dy: -labelMargin)
+        // The hub side of a wedge curves in, so the edges are checked along their length.
+        var outline: [CGPoint] = []
+        for step in stride(from: CGFloat(0), through: 1, by: 0.25) {
+            let x = box.minX + box.width * step
+            let y = box.minY + box.height * step
+            outline += [CGPoint(x: x, y: box.minY), CGPoint(x: x, y: box.maxY),
+                        CGPoint(x: box.minX, y: y), CGPoint(x: box.maxX, y: y)]
+        }
+        guard outline.contains(where: { !wedge.contains($0, using: .evenOdd) }) else { return title }
+        let spaces = title.enumerated().filter { $0.element == " " }.map(\.offset)
+        guard let middle = spaces.min(by: { abs($0 - title.count / 2) < abs($1 - title.count / 2) }) else { return title }
+        var characters = Array(title)
+        characters[middle] = "\n"
+        return String(characters)
     }
 
     /// Icons are cached because drawing them is most of the work of opening the wheel.
@@ -301,6 +330,7 @@ enum AppWheelAction: CaseIterable {
     case pinOnTop
     case unpinWindow
     case minimize
+    case primaryScreen
     case quit
     case forceQuit
 
@@ -309,6 +339,7 @@ enum AppWheelAction: CaseIterable {
         case .pinOnTop: "Pin on Top"
         case .unpinWindow: "Unpin Window"
         case .minimize: "Minimize"
+        case .primaryScreen: "Primary Screen"
         case .quit: "Quit"
         case .forceQuit: "Force Quit"
         }
