@@ -137,6 +137,15 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
     private var sessionTransferred = false
     private var releaseGraceStartedAt: TimeInterval?
     private var releaseCheckpointsSent = 0
+    private var failureHandler: (@Sendable (any Error) -> Void)?
+
+    /// Called once if the stream fails (dropped socket, timeout, rejected
+    /// key), never on cancel. Lets Dictate warm its offline fallback while
+    /// the user may still be speaking.
+    var onFailure: (@Sendable (any Error) -> Void)? {
+        get { lock.withLock { failureHandler } }
+        set { lock.withLock { failureHandler = newValue } }
+    }
 
     // Worker queue only.
     private var converter: AVAudioConverter?
@@ -403,7 +412,10 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
         let waiter = waiter
         self.waiter = nil
         pendingFloat = Data()
+        let failureHandler = error is CancellationError ? nil : failureHandler
+        self.failureHandler = nil
         lock.unlock()
+        failureHandler?(error)
         waiter?.resume(throwing: error)
         task.cancel(with: .goingAway, reason: nil)
         session.invalidateAndCancel()

@@ -1053,7 +1053,18 @@ final class DictatePreferences: ObservableObject {
                 parakeetOfflineFallback,
                 forKey: PreferenceKey.parakeetOfflineFallback
             )
-            if parakeetOfflineFallback != oldValue { updateLocalModelSelection() }
+        }
+    }
+    /// The on-device model the offline fallback transcribes with; any of the
+    /// models offline mode offers.
+    @Published var offlineFallbackModelID: String {
+        didSet {
+            let valid = Self.storedParakeetModelID(offlineFallbackModelID)
+            guard valid == offlineFallbackModelID else {
+                offlineFallbackModelID = valid
+                return
+            }
+            defaults.set(offlineFallbackModelID, forKey: PreferenceKey.offlineFallbackModel)
         }
     }
     /// Local models transcribe the audio in blocks while recording, so
@@ -1322,6 +1333,9 @@ final class DictatePreferences: ObservableObject {
         parakeetOfflineFallback = defaults.object(
             forKey: PreferenceKey.parakeetOfflineFallback
         ) as? Bool ?? true
+        offlineFallbackModelID = Self.storedParakeetModelID(
+            defaults.string(forKey: PreferenceKey.offlineFallbackModel)
+        )
         localChunkedTranscriptionEnabled = defaults.object(
             forKey: PreferenceKey.localChunkedTranscriptionEnabled
         ) as? Bool ?? true
@@ -1579,15 +1593,29 @@ final class DictatePreferences: ObservableObject {
         }
     }
 
+    /// Offline mode's configuration with the fallback's model, or nil when
+    /// the fallback is off. Snapshotted at key-up like the provider's own.
+    func offlineFallbackConfiguration() -> DictateProviderConfiguration? {
+        guard provider != .localParakeet, offlineFallbackActive else { return nil }
+        let local = configuration(for: .localParakeet)
+        var configuration = DictateProviderConfiguration(
+            provider: .localParakeet,
+            modelID: offlineFallbackModelID,
+            apiKey: ""
+        )
+        configuration.dictionary = local.dictionary
+        return configuration
+    }
+
+    /// Only offline mode's model stays resident. The offline fallback's model
+    /// is never selected: it loads when the cloud looks unlikely to answer and
+    /// is released as soon as that dictation is done.
     private func updateLocalModelSelection() {
         let selected = provider == .localParakeet ? parakeetModelID : nil
         DictateBark.shared.setSelected(selected == DictateProviderCatalog.barkProLocal.id)
         DictatePhonon.shared.setSelected(selected == DictateProviderCatalog.phononLocal.id)
         DictateGranite.shared.setSelected(selected == DictateProviderCatalog.graniteLocal.id)
-        DictateParakeetServer.shared.setSelected(
-            selected == DictateProviderCatalog.parakeetLocal.id
-                || (provider != .localParakeet && offlineFallbackActive)
-        )
+        DictateParakeetServer.shared.setSelected(selected == DictateProviderCatalog.parakeetLocal.id)
     }
 
     /// The AssemblyAI key is shared: all modes read and write the same stored
@@ -1701,7 +1729,7 @@ final class DictatePreferences: ObservableObject {
         defaults.removeObject(forKey: PreferenceKey.legacyLocalRewriteEnabled)
     }
 
-    /// The Parakeet fallback covers unreachable clouds; Apple's on-device
+    /// The offline fallback covers unreachable clouds; Apple's on-device
     /// provider never needs it.
     var offlineFallbackActive: Bool {
         parakeetOfflineFallback && provider != .apple
@@ -2081,6 +2109,7 @@ final class DictatePreferences: ObservableObject {
         static let lastOnlineProvider = "super.dictate.last-online-provider"
         static let parakeetModel = "super.dictate.parakeet.model"
         static let parakeetOfflineFallback = "super.dictate.parakeet.offline-fallback"
+        static let offlineFallbackModel = "super.dictate.offline-fallback.model"
         static let localChunkedTranscriptionEnabled = "super.dictate.local.chunked-transcription.enabled"
         // Keep the original key so saved start-sound choices apply to both cues.
         static let recordingSoundsEnabled = "super.dictate.recording-start-sound.enabled"

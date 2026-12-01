@@ -712,16 +712,129 @@ private struct DictateSettingsView: View {
     }
 
     private var modelPicker: some View {
-        SettingsMenuRow(
+        modelMenuRow(
             title: "Model",
             subtitle: preferences.provider.isLocal
                 ? "Choose the on-device speech model."
                 : "The model used by this provider.",
             selection: modelBinding,
+            models: preferences.modelsForCurrentProvider
+        )
+    }
+
+    private func modelMenuRow(
+        title: String,
+        subtitle: String,
+        selection: Binding<String>,
+        models: [DictateModel]
+    ) -> some View {
+        SettingsMenuRow(
+            title: title,
+            subtitle: subtitle,
+            selection: selection,
             menuWidth: 220
         ) {
-            ForEach(preferences.modelsForCurrentProvider) { model in
+            ForEach(models) { model in
                 Text(model.displayName).tag(model.id)
+            }
+        }
+    }
+
+    /// Status and download rows for an on-device model, shared by offline
+    /// mode and the offline fallback.
+    @ViewBuilder
+    private func localModelStatus(modelID: String) -> some View {
+        if modelID == DictateProviderCatalog.graniteLocal.id {
+            HStack {
+                SettingLabel(
+                    title: "Granite Speech 5.0 status",
+                    subtitle: granite.isInstalled
+                        ? "Full 2B model · GPU · about 5 GB memory. Stays warm between dictations and unloads after two idle minutes."
+                        : "Downloads the full 2B model (5 GB) and prepares it for this Mac once. Speech stays on this Mac."
+                )
+                Spacer()
+                Text(granite.statusText)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
+                if !granite.isInstalled {
+                    Button("Set up model") { granite.install() }
+                        .disabled(granite.isInstalling)
+                }
+            }
+            .task(id: modelID) {
+                granite.refresh()
+                if granite.isInstalled { try? await granite.ensureReady() }
+            }
+        }
+
+        if modelID == DictateProviderCatalog.phononLocal.id {
+            HStack {
+                SettingLabel(
+                    title: "Phonon 2.5 status",
+                    subtitle: "English · Apple Neural Engine. First setup prepares this Mac once. Fermion Research, based on NVIDIA Parakeet v3 (CC-BY-4.0)."
+                )
+                Spacer()
+                Text(phonon.statusText).foregroundStyle(.secondary)
+                if !DictatePhononModel.isInstalled {
+                    Button("Download model") {
+                        phonon.install()
+                    }
+                    .disabled(phonon.isPreparing)
+                }
+            }
+            .task(id: modelID) {
+                if DictatePhononModel.isInstalled { try? await phonon.ensureReady() }
+            }
+        }
+
+        if modelID == DictateProviderCatalog.barkProLocal.id {
+            HStack {
+                SettingLabel(
+                    title: "Bark 3.0 Pro status",
+                    subtitle: bark.isInstalled
+                        ? "English · GPU. Underdog Bark 3.0 Pro by Conway Research, based on NVIDIA Parakeet v3 (CC-BY-4.0)."
+                        : "Downloads Bark 3.0 Pro (\(DictateBarkFiles.downloadDescription)) from Hugging Face once; it then runs on this Mac. Conway Research, based on NVIDIA Parakeet v3 (CC-BY-4.0)."
+                )
+                Spacer()
+                if bark.isInstalled {
+                    Text(bark.statusText).foregroundStyle(.secondary)
+                } else {
+                    Button {
+                        bark.install()
+                    } label: {
+                        // Wide enough for both labels, so it doesn't resize mid-download.
+                        Text(barkDownloadTitle)
+                            .monospacedDigit()
+                            .frame(width: 130)
+                    }
+                    .disabled(bark.isDownloading)
+                }
+            }
+            .task(id: modelID) {
+                bark.refresh()
+                if bark.isInstalled { try? await bark.ensureReady() }
+            }
+            // A dictation tried before the download left this error behind.
+            .onChange(of: bark.isInstalled) { _, installed in
+                if installed, preferences.runtimeError == DictateBarkError.needsDownload.errorDescription {
+                    preferences.clearRuntimeError()
+                }
+            }
+            if case let .failed(message) = bark.download {
+                inlineError("Download failed: \(message)")
+            }
+        }
+
+        if modelID == DictateProviderCatalog.parakeetLocal.id {
+            HStack {
+                SettingLabel(
+                    title: "On-device transcription status",
+                    subtitle: "Parakeet TDT 0.6B v3 runs on this Mac; audio never leaves it."
+                )
+                Spacer()
+                Text(preferences.parakeetStatusText)
+                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -1235,102 +1348,10 @@ private struct DictateSettingsView: View {
             } else {
                 modelPicker
                 // Right under the model, so a missing download is seen first.
-                if preferences.provider == .localParakeet,
-                   preferences.currentModelID == DictateProviderCatalog.graniteLocal.id {
-                    HStack {
-                        SettingLabel(
-                            title: "Granite Speech 5.0 status",
-                            subtitle: granite.isInstalled
-                                ? "Full 2B model · GPU · about 5 GB memory. Stays warm between dictations and unloads after two idle minutes."
-                                : "Downloads the full 2B model (5 GB) and prepares it for this Mac once. Speech stays on this Mac."
-                        )
-                        Spacer()
-                        Text(granite.statusText)
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                            .lineLimit(3)
-                        if !granite.isInstalled {
-                            Button("Set up model") { granite.install() }
-                                .disabled(granite.isInstalling)
-                        }
-                    }
-                    .task(id: preferences.currentModelID) {
-                        granite.refresh()
-                        if granite.isInstalled { try? await granite.ensureReady() }
-                    }
-                    dictionaryEditor
-                }
-
-                if preferences.provider == .localParakeet,
-                   preferences.currentModelID == DictateProviderCatalog.phononLocal.id {
-                    HStack {
-                        SettingLabel(
-                            title: "Phonon 2.5 status",
-                            subtitle: "English · Apple Neural Engine. First setup prepares this Mac once. Fermion Research, based on NVIDIA Parakeet v3 (CC-BY-4.0)."
-                        )
-                        Spacer()
-                        Text(phonon.statusText).foregroundStyle(.secondary)
-                        if !DictatePhononModel.isInstalled {
-                            Button("Download model") {
-                                phonon.install()
-                            }
-                            .disabled(phonon.isPreparing)
-                        }
-                    }
-                    .task(id: preferences.currentModelID) {
-                        if DictatePhononModel.isInstalled { try? await phonon.ensureReady() }
-                    }
-                }
-
-                if preferences.provider == .localParakeet,
-                   preferences.currentModelID == DictateProviderCatalog.barkProLocal.id {
-                    HStack {
-                        SettingLabel(
-                            title: "Bark 3.0 Pro status",
-                            subtitle: bark.isInstalled
-                                ? "English · GPU. Underdog Bark 3.0 Pro by Conway Research, based on NVIDIA Parakeet v3 (CC-BY-4.0)."
-                                : "Downloads Bark 3.0 Pro (\(DictateBarkFiles.downloadDescription)) from Hugging Face once; it then runs on this Mac. Conway Research, based on NVIDIA Parakeet v3 (CC-BY-4.0)."
-                        )
-                        Spacer()
-                        if bark.isInstalled {
-                            Text(bark.statusText).foregroundStyle(.secondary)
-                        } else {
-                            Button {
-                                bark.install()
-                            } label: {
-                                // Wide enough for both labels, so it doesn't resize mid-download.
-                                Text(barkDownloadTitle)
-                                    .monospacedDigit()
-                                    .frame(width: 130)
-                            }
-                            .disabled(bark.isDownloading)
-                        }
-                    }
-                    .task(id: preferences.currentModelID) {
-                        bark.refresh()
-                        if bark.isInstalled { try? await bark.ensureReady() }
-                    }
-                    // A dictation tried before the download left this error behind.
-                    .onChange(of: bark.isInstalled) { _, installed in
-                        if installed, preferences.runtimeError == DictateBarkError.needsDownload.errorDescription {
-                            preferences.clearRuntimeError()
-                        }
-                    }
-                    if case let .failed(message) = bark.download {
-                        inlineError("Download failed: \(message)")
-                    }
-                }
-
-                if preferences.provider == .localParakeet,
-                   preferences.currentModelID == DictateProviderCatalog.parakeetLocal.id {
-                    HStack {
-                        SettingLabel(
-                            title: "On-device transcription status",
-                            subtitle: "Parakeet TDT 0.6B v3 runs on this Mac; audio never leaves it."
-                        )
-                        Spacer()
-                        Text(preferences.parakeetStatusText)
-                            .foregroundStyle(.secondary)
+                if preferences.provider == .localParakeet {
+                    localModelStatus(modelID: preferences.currentModelID)
+                    if preferences.currentModelID == DictateProviderCatalog.graniteLocal.id {
+                        dictionaryEditor
                     }
                 }
             }
@@ -1338,6 +1359,8 @@ private struct DictateSettingsView: View {
             if let error = preferences.runtimeError {
                 inlineError(error)
             }
+
+            DictateSavedRecordingsSettings()
 
             if preferences.cleanupAvailable {
                 SwitchSettingRow(
@@ -1436,8 +1459,17 @@ private struct DictateSettingsView: View {
                 SwitchSettingRow(
                     isOn: $preferences.parakeetOfflineFallback,
                     title: "Offline fallback",
-                    subtitle: "When the cloud can't be reached, transcribe on-device with Parakeet instead of failing."
+                    subtitle: "When the cloud can't be reached, transcribe on this Mac with the fallback model instead of failing."
                 )
+                if preferences.offlineFallbackActive {
+                    modelMenuRow(
+                        title: "Fallback model",
+                        subtitle: "The on-device model the offline fallback uses; the same models as offline mode.",
+                        selection: $preferences.offlineFallbackModelID,
+                        models: DictateProviderCatalog.models(for: .localParakeet)
+                    )
+                    localModelStatus(modelID: preferences.offlineFallbackModelID)
+                }
             }
 
             if preferences.provider == .localParakeet {
@@ -1448,18 +1480,6 @@ private struct DictateSettingsView: View {
                         ? "Updates the transcript while you speak, keeping longer audio context, so letting go only finishes the remaining words."
                         : "Works through the recording in blocks of about 6 seconds, cut at pauses, so letting go only finishes the last few seconds."
                 )
-            }
-
-            if preferences.useOnlineModels && preferences.offlineFallbackActive {
-                HStack {
-                    SettingLabel(
-                        title: "On-device transcription status",
-                        subtitle: "Parakeet TDT 0.6B v3 runs on this Mac; audio never leaves it."
-                    )
-                    Spacer()
-                    Text(preferences.parakeetStatusText)
-                        .foregroundStyle(.secondary)
-                }
             }
 
             DictateShortcutRecorderRow(

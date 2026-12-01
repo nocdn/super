@@ -21,6 +21,7 @@ xcrun swiftc \
   "${ROOT}/Super/DictateDictionaryService.swift" \
   "${ROOT}/Super/SuperLog.swift" \
   "${ROOT}/Super/DictateTranscriptionClient.swift" \
+  "${ROOT}/Super/DictateWAVPieces.swift" \
   "${ROOT}/Super/DictateAudioProcessor.swift" \
   "${ROOT}/Super/DictateAssemblyAILiveUpload.swift" \
   "${ROOT}/Super/DictateAssemblyAIRealtime.swift" \

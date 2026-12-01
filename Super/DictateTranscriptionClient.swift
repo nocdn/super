@@ -583,7 +583,59 @@ nonisolated enum DictateTranscriptionClient {
         }
     }
 
+    /// Transcribes a finished recording. When the provider rejects it as too
+    /// long (AssemblyAI's batch endpoints stop at 2 minutes), it is split
+    /// at pauses and the pieces' text is joined, so a long dictation whose
+    /// live stream dropped can still be transcribed.
     static func transcribe(
+        audioData: Data,
+        format: String,
+        mimeType: String,
+        configuration: DictateProviderConfiguration,
+        pieceSeconds: Double = 100
+    ) async throws -> String {
+        do {
+            return try await transcribeWhole(
+                audioData: audioData,
+                format: format,
+                mimeType: mimeType,
+                configuration: configuration
+            )
+        } catch let error as DictateTranscriptionError {
+            guard case .recordingTooLarge = error,
+                  let pieces = DictateWAVPieces.split(audioData, maximumSeconds: pieceSeconds) else {
+                throw error
+            }
+            await SuperLog.info(
+                "Dictate recording too long for one request; provider=\(configuration.provider.rawValue); pieces=\(pieces.count); pieceSeconds=\(Int(pieceSeconds))"
+            )
+            var texts: [String] = []
+            for piece in pieces {
+                // A piece can still be too long for a stricter provider;
+                // it is split again with a shorter maximum.
+                let text: String
+                do {
+                    text = try await transcribe(
+                        audioData: piece,
+                        format: format,
+                        mimeType: mimeType,
+                        configuration: configuration,
+                        pieceSeconds: pieceSeconds / 2
+                    )
+                } catch DictateTranscriptionError.emptyTranscript(_) {
+                    continue // a silent stretch between sentences
+                }
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { texts.append(trimmed) }
+            }
+            guard !texts.isEmpty else {
+                throw DictateTranscriptionError.emptyTranscript(configuration.provider)
+            }
+            return texts.joined(separator: " ")
+        }
+    }
+
+    private static func transcribeWhole(
         audioData: Data,
         format: String,
         mimeType: String,

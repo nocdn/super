@@ -34,10 +34,13 @@ final class DictateController {
     /// When the trigger was physically released. The hold itself ends after
     /// the toggle grace, but latency is measured from the release.
     private var releaseGraceStartedAt: CFTimeInterval?
-    private var phononRecordingID: UUID?
-    private var barkRecordingID: UUID?
-    private var graniteRecordingID: UUID?
-    private var parakeetRecordingID: UUID?
+    /// Offline mode's model, held resident for the current hold.
+    private var localRecording: (id: UUID, modelID: String)?
+    /// The offline fallback's model, held while the current dictation looks
+    /// like it may need it.
+    private var offlineFallbackWarmup: (id: UUID, modelID: String)?
+    /// Warms the offline fallback if no transcript arrives soon after release.
+    private var offlineFallbackTimer: Task<Void, Never>?
     /// OCR of the screen, started at key-down for the cleanup.
     private var screenContextTask: Task<DictateScreenContext.Snapshot?, Never>?
     /// The current dictation's app, window title, field text and recent
@@ -57,6 +60,18 @@ final class DictateController {
             )
             NSSound.beep()
         }, log: { SuperLog.info($0) })
+        let savedRecordings = DictateSavedRecordings.shared
+        savedRecordings.transcriber = { audio in
+            try await DictateController.transcribeSavedRecording(audio)
+        }
+        savedRecordings.isTransient = { DictateController.isTransientTranscriptionFailure($0) }
+        // Background retries wait while a dictation is recording or
+        // processing, so they never compete with it for the cleanup model.
+        savedRecordings.canRetryNow = { [weak self] in
+            guard let self else { return true }
+            return activeHoldID == nil && !isProcessingTranscription
+        }
+        savedRecordings.start()
         holdMonitor.onHoldBegan = { [weak self] triggerTimestamp in
             self?.beginHold(triggerTimestamp: triggerTimestamp)
         }
@@ -277,6 +292,9 @@ final class DictateController {
             return
         }
         warmTranscriptionConnection()
+        if !DictateSavedRecordings.shared.isOnline {
+            warmOfflineFallback(reason: "no network at key-down")
+        }
         warmPasteTargetAccessibility()
         prepareClipboardForRecording(holdID: holdID)
         startScreenContextCaptureIfNeeded()
@@ -368,6 +386,9 @@ final class DictateController {
                 DictateRecordingCue.playReady()
                 assemblyAILiveUpload = liveUpload
                 realtimeStream = realtime
+                realtime?.onFailure = { [weak self] _ in
+                    Task { @MainActor in self?.warmOfflineFallback(reason: "live stream failed") }
+                }
                 appleSpeechStream = appleSpeech
                 self.localChunks = localChunks
                 if localChunks != nil {
@@ -711,14 +732,19 @@ final class DictateController {
     }
 
     /// Loads S1-mini or opens the Groq connection while the user speaks,
-    /// so cleanup at key-up starts on a warm path. The offline fallback
-    /// cleans up as Parakeet does, so S1-mini also loads when it may need
-    /// it. Startup never blocks dictation.
+    /// so cleanup at key-up starts on a warm path. Startup never blocks
+    /// dictation. The offline fallback's cleanup warms with its model, in
+    /// `warmOfflineFallback(reason:)`.
     private static func ensureS1MiniIfNeeded() {
+        DictatePreferences.shared.prepareCleanup()
+    }
+
+    /// Loads the on-device cleanup an offline-mode dictation with this
+    /// configuration would use, if any.
+    private static func warmLocalCleanup(for configuration: DictateProviderConfiguration) {
         let preferences = DictatePreferences.shared
-        preferences.prepareCleanup()
-        guard preferences.offlineFallbackActive,
-              preferences.isCleanupEnabled(for: .localParakeet),
+        guard preferences.isCleanupEnabled(for: configuration.provider),
+              DictateProviderCatalog.cleanup(provider: configuration.provider, modelID: configuration.modelID) == .optional,
               preferences.cleanupModel.service == nil,
               preferences.cleanupModel != .modalGemma else { return }
         Task {
@@ -879,65 +905,74 @@ final class DictateController {
         DictateModalGemmaSession.scheduleStart(context: context, token: token)
     }
 
-    /// Preloads the on-device transcription model while recording runs, so
-    /// a cold first hold still overlaps the load with speech. Only when
-    /// A local model is the provider or the offline fallback is enabled.
+    /// Preloads offline mode's model while recording runs, so a cold first
+    /// hold still overlaps the load with speech. The offline fallback's model
+    /// is not preloaded here; see `warmOfflineFallback(reason:)`.
     private func ensureLocalTranscriptionIfNeeded(holdID: UUID) {
-        let provider = DictatePreferences.shared.provider
-        guard provider == .localParakeet
-            || DictatePreferences.shared.offlineFallbackActive else { return }
-        let modelID = DictatePreferences.shared.parakeetModelID
-        let usesPhonon = provider == .localParakeet
-            && modelID == DictateProviderCatalog.phononLocal.id
-        let usesBark = provider == .localParakeet
-            && modelID == DictateProviderCatalog.barkProLocal.id
-        let usesGranite = provider == .localParakeet
-            && modelID == DictateProviderCatalog.graniteLocal.id
-        if usesGranite {
-            graniteRecordingID = holdID
-            DictateGranite.shared.beginRecording(id: holdID)
-        }
-        if usesPhonon {
-            phononRecordingID = holdID
-            DictatePhonon.shared.beginRecording(id: holdID)
-        }
-        if usesBark {
-            barkRecordingID = holdID
-            DictateBark.shared.beginRecording(id: holdID)
-        }
-        if !usesPhonon && !usesBark && !usesGranite {
-            parakeetRecordingID = holdID
-            DictateParakeetServer.shared.beginRecording(id: holdID)
-        }
-        Task {
-            if usesPhonon {
-                try? await DictatePhonon.shared.ensureReady()
-            } else if usesGranite {
-                try? await DictateGranite.shared.ensureReady()
-            } else if usesBark {
-                try? await DictateBark.shared.ensureReady()
-            } else {
-                await DictateParakeetServer.shared.ensureReady()
-            }
-        }
+        let preferences = DictatePreferences.shared
+        guard preferences.provider == .localParakeet else { return }
+        localRecording = (holdID, preferences.parakeetModelID)
+        Self.beginLocalResidency(modelID: preferences.parakeetModelID, id: holdID)
+        Task { await Self.ensureLocalReady(modelID: preferences.parakeetModelID) }
     }
 
     private func endLocalTranscriptionRecording() {
-        if let id = parakeetRecordingID {
-            parakeetRecordingID = nil
-            DictateParakeetServer.shared.endRecording(id: id)
+        guard let (id, modelID) = localRecording else { return }
+        localRecording = nil
+        Self.endLocalResidency(modelID: modelID, id: id)
+    }
+
+    /// Starts loading the offline fallback's model (and its local cleanup)
+    /// only once the cloud looks unlikely to answer: no network at key-down,
+    /// a failed connection warmup, a dropped live stream, or no transcript
+    /// shortly after release. Held until this dictation is done, then
+    /// released, so ordinary online dictations never load it.
+    private func warmOfflineFallback(reason: String) {
+        guard offlineFallbackWarmup == nil,
+              activeHoldID != nil || isProcessingTranscription,
+              let fallback = DictatePreferences.shared.offlineFallbackConfiguration() else { return }
+        let id = UUID()
+        offlineFallbackWarmup = (id, fallback.modelID)
+        SuperLog.info("Dictate warming offline fallback; model=\(fallback.modelID); reason=\(reason)")
+        Self.beginLocalResidency(modelID: fallback.modelID, id: id)
+        Task { await Self.ensureLocalReady(modelID: fallback.modelID) }
+        Self.warmLocalCleanup(for: fallback)
+    }
+
+    private func releaseOfflineFallbackWarmup() {
+        offlineFallbackTimer?.cancel()
+        offlineFallbackTimer = nil
+        guard let (id, modelID) = offlineFallbackWarmup else { return }
+        offlineFallbackWarmup = nil
+        Self.endLocalResidency(modelID: modelID, id: id)
+    }
+
+    // Shared by offline mode and the offline fallback.
+
+    private static func beginLocalResidency(modelID: String, id: UUID) {
+        switch modelID {
+        case DictateProviderCatalog.graniteLocal.id: DictateGranite.shared.beginRecording(id: id)
+        case DictateProviderCatalog.phononLocal.id: DictatePhonon.shared.beginRecording(id: id)
+        case DictateProviderCatalog.barkProLocal.id: DictateBark.shared.beginRecording(id: id)
+        default: DictateParakeetServer.shared.beginRecording(id: id)
         }
-        if let id = graniteRecordingID {
-            graniteRecordingID = nil
-            DictateGranite.shared.endRecording(id: id)
+    }
+
+    private static func endLocalResidency(modelID: String, id: UUID) {
+        switch modelID {
+        case DictateProviderCatalog.graniteLocal.id: DictateGranite.shared.endRecording(id: id)
+        case DictateProviderCatalog.phononLocal.id: DictatePhonon.shared.endRecording(id: id)
+        case DictateProviderCatalog.barkProLocal.id: DictateBark.shared.endRecording(id: id)
+        default: DictateParakeetServer.shared.endRecording(id: id)
         }
-        if let id = phononRecordingID {
-            phononRecordingID = nil
-            DictatePhonon.shared.endRecording(id: id)
-        }
-        if let id = barkRecordingID {
-            barkRecordingID = nil
-            DictateBark.shared.endRecording(id: id)
+    }
+
+    private static func ensureLocalReady(modelID: String) async {
+        switch modelID {
+        case DictateProviderCatalog.graniteLocal.id: try? await DictateGranite.shared.ensureReady()
+        case DictateProviderCatalog.phononLocal.id: try? await DictatePhonon.shared.ensureReady()
+        case DictateProviderCatalog.barkProLocal.id: try? await DictateBark.shared.ensureReady()
+        default: await DictateParakeetServer.shared.ensureReady()
         }
     }
 
@@ -963,13 +998,16 @@ final class DictateController {
         connectionWarmupTask?.cancel()
         lastConnectionWarmup = (provider, startedAt)
         let microsoftMAITarget = DictatePreferences.shared.microsoftMAITarget
-        connectionWarmupTask = Task {
+        connectionWarmupTask = Task { [weak self] in
             let succeeded = await DictateTranscriptionClient.warmConnection(
                 provider: provider,
                 microsoftMAITarget: microsoftMAITarget
             )
             guard !Task.isCancelled else { return }
             SuperLog.info("Dictate connection warmup; provider=\(provider.rawValue); succeeded=\(succeeded); milliseconds=\(Self.millisecondsDescription(CACurrentMediaTime() - startedAt))")
+            if !succeeded {
+                self?.warmOfflineFallback(reason: "connection warmup failed")
+            }
         }
     }
 
@@ -985,6 +1023,7 @@ final class DictateController {
         defer {
             endLocalTranscriptionRecording()
             if transcriptionID == nil {
+                releaseOfflineFallbackWarmup()
                 discardClipboardPreparation()
                 DictateModalGemmaSession.endCurrent(reason: "hold ended without a transcription")
             }
@@ -1071,7 +1110,7 @@ final class DictateController {
             return
         }
         let keepInClipboard = DictatePreferences.shared.copyTranscriptToClipboard
-        let offlineFallbackEnabled = DictatePreferences.shared.offlineFallbackActive
+        let offlineFallback = DictatePreferences.shared.offlineFallbackConfiguration()
         if let dictation,
            DictatePreferences.shared.saveDictationsForTraining,
            DictatePreferences.shared.saveDictationAudio {
@@ -1113,7 +1152,7 @@ final class DictateController {
             recording: recording,
             configuration: configuration,
             keepInClipboard: keepInClipboard,
-            offlineFallbackEnabled: offlineFallbackEnabled,
+            offlineFallback: offlineFallback,
             liveUpload: streamableUpload,
             realtimeStream: realtime,
             appleSpeechStream: appleSpeech,
@@ -1176,7 +1215,7 @@ final class DictateController {
         recording: DictateAudioAccumulator.SealedCapture,
         configuration: DictateProviderConfiguration,
         keepInClipboard: Bool,
-        offlineFallbackEnabled: Bool,
+        offlineFallback: DictateProviderConfiguration?,
         liveUpload: DictateAssemblyAILiveUpload? = nil,
         realtimeStream: DictateRealtimeStream? = nil,
         appleSpeechStream: DictateAppleSpeechStream? = nil,
@@ -1187,6 +1226,9 @@ final class DictateController {
         targetApp: String? = nil
     ) {
         let operationID = UUID()
+        // Set once the provider's transcript is in, so cleanup time never
+        // counts as "the cloud isn't answering".
+        let transcriptArrived = DictateOnceFlag()
         transcriptionID = operationID
         refreshMonitor()
         let uploadMode: String
@@ -1210,6 +1252,12 @@ final class DictateController {
             var preparedAudio: DictatePreparedAudio?
             var prepareDuration: TimeInterval = 0
             var networkDuration: TimeInterval = 0
+            // Writes this dictation's WAV to Saved recordings at key-up,
+            // alongside the request; yields its id once it is on disk.
+            var savedRecording: Task<UUID?, Never>?
+            // A network-type failure happened, so the saved copy is retried
+            // in the background if this dictation doesn't go through.
+            var hitTransientFailure = false
 
             // Preserve capped audio before preparation can consume it, even
             // if this task was cancelled or provider configuration is invalid.
@@ -1255,61 +1303,36 @@ final class DictateController {
                     throw DictateAudioProcessorError.invalidAudio
                 }
                 dictation?.recordAudio(preparedAudio)
+                // Every dictation is on disk before (and whatever) the
+                // provider answers; the write never delays the request.
+                let savedID = dictation?.id ?? operationID
+                savedRecording = Task.detached(priority: .utility) {
+                    await Self.saveRecording(preparedAudio, id: savedID, configuration: configuration)
+                }
                 try Task.checkCancellation()
                 await self?.prepareClipboardForTranscription(operationID: operationID)
                 let networkStartedAt = CACurrentMediaTime()
                 var transcript: String
                 var alreadyCleanedUp = false
                 do {
-                    if configuration.provider == .assemblyAISync {
-                        transcript = try await Self.transcribeSync(
-                            preparedAudio: preparedAudio,
-                            configuration: configuration,
-                            liveUpload: liveUpload
-                        )
-                            preparedAudio: preparedAudio,
-                            configuration: configuration,
-                        )
-                    } else if configuration.provider == .localParakeet {
-                        if let early = await Self.releaseSpeculationResult(
-                            releaseSpeculation,
-                            blocks: localChunks
-                        ) {
-                            transcript = early
-                            alreadyCleanedUp = true
-                        } else {
-                            transcript = try await Self.transcribeLocal(
-                                preparedAudio: preparedAudio,
-                                modelID: configuration.modelID,
-                                dictionary: configuration.dictionary,
-                                blocks: localChunks
-                            )
-                        }
-                    } else if configuration.provider == .cartesia {
-                        transcript = try await Self.transcribeRealtimeWithBatchFallback(
-                            preparedAudio: preparedAudio,
-                            configuration: configuration,
-                            liveStream: realtimeStream
-                        )
-                    } else if configuration.provider == .apple {
-                        transcript = try await Self.transcribeAppleWithFileFallback(
-                            preparedAudio: preparedAudio,
-                            configuration: configuration,
-                            liveStream: appleSpeechStream
-                        )
-                    } else if [.microsoftMAI, .mistral, .fishAudio, .elevenLabs, .assemblyAIRealtime].contains(configuration.provider) {
-                        transcript = try await Self.transcribeRealtimeWithBatchFallback(
-                            preparedAudio: preparedAudio,
-                            configuration: configuration,
-                            liveStream: realtimeStream
-                        )
+                    if configuration.provider == .localParakeet,
+                       let early = await Self.releaseSpeculationResult(
+                           releaseSpeculation,
+                           blocks: localChunks
+                       ) {
+                        transcript = early
+                        alreadyCleanedUp = true
                     } else {
-                        transcript = try await Self.transcribeWithLiveFallback(
+                        transcript = try await Self.transcribeWithProvider(
                             preparedAudio: preparedAudio,
                             configuration: configuration,
-                            liveUpload: liveUpload
+                            liveUpload: liveUpload,
+                            realtimeStream: realtimeStream,
+                            appleSpeechStream: appleSpeechStream,
+                            localChunks: localChunks
                         )
                     }
+                    transcriptArrived.set()
                     if !alreadyCleanedUp {
                         transcript = await Self.cleanUpIfEnabled(
                             transcript,
@@ -1332,24 +1355,20 @@ final class DictateController {
                     if let transcriptionError = error as? DictateTranscriptionError,
                        transcriptionError.isOfflineFallbackTrigger,
                        configuration.provider != .localParakeet,
-                       offlineFallbackEnabled {
+                       let offlineFallback {
                         SuperLog.warning(
-                            "Dictate cloud unreachable; falling back to on-device transcription"
+                            "Dictate cloud unreachable; falling back to on-device transcription; model=\(offlineFallback.modelID)"
                         )
                         do {
-                            let fallbackModelID = DictateProviderCatalog.parakeetLocal.id
-                            transcript = try await Self.transcribeLocal(
+                            // The same on-device path offline mode uses.
+                            transcript = try await Self.transcribeWithProvider(
                                 preparedAudio: preparedAudio,
-                                modelID: fallbackModelID
+                                configuration: offlineFallback
                             )
-                            // Cleaned up as a Parakeet dictation would be.
+                            // Cleaned up as an offline-mode dictation would be.
                             transcript = await Self.cleanUpIfEnabled(
                                 transcript,
-                                configuration: DictateProviderConfiguration(
-                                    provider: .localParakeet,
-                                    modelID: fallbackModelID,
-                                    apiKey: ""
-                                ),
+                                configuration: offlineFallback,
                                 screenContext: screenContext,
                                 dictation: dictation,
                                 targetApp: targetApp
@@ -1361,6 +1380,23 @@ final class DictateController {
                             // fallback's failure.
                             throw transcriptionError
                         }
+                    } else if Self.isTransientTranscriptionFailure(error) {
+                        // The recording is already saved, so if these retries
+                        // fail, Escape is pressed or Super quits, it is retried.
+                        hitTransientFailure = true
+                        transcript = try await Self.retryTransientFailure(
+                            error,
+                            preparedAudio: preparedAudio,
+                            configuration: configuration
+                        )
+                        transcriptArrived.set()
+                        transcript = await Self.cleanUpIfEnabled(
+                            transcript,
+                            configuration: configuration,
+                            screenContext: screenContext,
+                            dictation: dictation,
+                            targetApp: targetApp
+                        )
                     } else {
                         throw error
                     }
@@ -1395,6 +1431,10 @@ final class DictateController {
                     dictation: dictation,
                     screenContext: screenContext
                 )
+                // After the paste, so the save never delays it.
+                if let id = await savedRecording?.value {
+                    await DictateSavedRecordings.shared.markTranscribed(id, text: trimmedTranscript)
+                }
             } catch is CancellationError {
                 liveUpload?.cancel()
                 realtimeStream?.cancel()
@@ -1410,6 +1450,18 @@ final class DictateController {
                     networkDuration: networkDuration,
                     processingStartedAt: processingStartedAt
                 )
+                if let id = await savedRecording?.value {
+                    if hitTransientFailure {
+                        // Discarded while waiting on the network: the saved
+                        // copy keeps retrying in the background.
+                        await DictateSavedRecordings.shared.markPending(
+                            id, error: "Discarded while waiting for the connection."
+                        )
+                    } else {
+                        // Kept anyway, in case Escape was a slip.
+                        await DictateSavedRecordings.shared.markFailed(id, error: "Discarded with Escape.")
+                    }
+                }
                 await self?.transcriptionCancelled(
                     operationID: operationID,
                     configuration: configuration,
@@ -1421,10 +1473,30 @@ final class DictateController {
                 appleSpeechStream?.cancel()
                 localChunks?.cancel()
                 releaseSpeculation?.cancel()
-                let failure = DictateOperationFailure(
+                var failure = DictateOperationFailure(
                     error,
                     redacting: configuration.apiKey
                 )
+                // The audio is already in Settings → Dictate → Saved
+                // recordings; network-type failures retry by themselves.
+                let transient = hitTransientFailure || Self.isTransientTranscriptionFailure(error)
+                var kept = false
+                if let id = await savedRecording?.value {
+                    if transient {
+                        await DictateSavedRecordings.shared.markPending(id, error: failure.message)
+                        kept = true
+                    } else if let preparedAudio, Self.shouldKeepFailedRecording(error, audio: preparedAudio) {
+                        await DictateSavedRecordings.shared.markFailed(id, error: failure.message)
+                        kept = true
+                    } else {
+                        await DictateSavedRecordings.shared.discard(id)
+                    }
+                }
+                if kept {
+                    failure = DictateOperationFailure(message: failure.message + (transient
+                        ? " The recording is saved and Super will retry it when the connection is back."
+                        : " The recording is saved in Settings → Dictate."))
+                }
                 let metrics = DictateTranscriptionMetrics(
                     originalDuration: recording.duration,
                     trimmedDuration: preparedAudio?.processedDuration,
@@ -1443,6 +1515,172 @@ final class DictateController {
             }
         }
         transcriptionTask = task
+        // "Feels like it's not gonna work": no transcript soon after release.
+        if offlineFallback != nil {
+            offlineFallbackTimer?.cancel()
+            offlineFallbackTimer = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(Self.offlineFallbackWarmupDelay))
+                guard !Task.isCancelled, !transcriptArrived.isSet,
+                      let self, transcriptionID == operationID else { return }
+                warmOfflineFallback(reason: "no transcript \(Self.offlineFallbackWarmupDelay) s after release")
+            }
+        }
+    }
+
+    /// How long after release, with no provider transcript yet (cleanup
+    /// time excluded), the offline fallback
+    /// starts loading in case it is needed.
+    private static let offlineFallbackWarmupDelay = 2.5
+
+    /// The provider dispatch for a finished recording. Live streams are
+    /// optional: a retry (or a saved recording) passes none and gets each
+    /// provider's single-request path.
+    private static func transcribeWithProvider(
+        preparedAudio: DictatePreparedAudio,
+        configuration: DictateProviderConfiguration,
+        liveUpload: DictateAssemblyAILiveUpload? = nil,
+        realtimeStream: DictateRealtimeStream? = nil,
+        appleSpeechStream: DictateAppleSpeechStream? = nil,
+        localChunks: (any DictateLocalAudioSession)? = nil
+    ) async throws -> String {
+        switch configuration.provider {
+        case .assemblyAISync:
+            return try await transcribeSync(
+                preparedAudio: preparedAudio,
+                configuration: configuration,
+                liveUpload: liveUpload
+            )
+                preparedAudio: preparedAudio,
+                configuration: configuration,
+            )
+        case .localParakeet:
+            return try await transcribeLocal(
+                preparedAudio: preparedAudio,
+                modelID: configuration.modelID,
+                dictionary: configuration.dictionary,
+                blocks: localChunks
+            )
+        case .apple:
+            return try await transcribeAppleWithFileFallback(
+                preparedAudio: preparedAudio,
+                configuration: configuration,
+                liveStream: appleSpeechStream
+            )
+        case .cartesia, .microsoftMAI, .mistral, .fishAudio, .elevenLabs, .assemblyAIRealtime:
+            return try await transcribeRealtimeWithBatchFallback(
+                preparedAudio: preparedAudio,
+                configuration: configuration,
+                liveStream: realtimeStream
+            )
+        default:
+            return try await transcribeWithLiveFallback(
+                preparedAudio: preparedAudio,
+                configuration: configuration,
+                liveUpload: liveUpload
+            )
+        }
+    }
+
+    /// Failures a later attempt can fix: no connection, a dropped or slow
+    /// one, or a provider that is briefly overloaded.
+    nonisolated static func isTransientTranscriptionFailure(_ error: Error) -> Bool {
+        if error is CancellationError { return false }
+        if let error = error as? DictateTranscriptionError {
+            switch error {
+            case .networkUnavailable, .networkFailure, .timedOut, .serviceUnavailable, .rateLimited:
+                return true
+            case let .httpFailure(_, statusCode):
+                return statusCode >= 500
+            default:
+                return false
+            }
+        }
+        if let error = error as? URLError {
+            switch error.code {
+            case .notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotFindHost,
+                 .cannotConnectToHost, .dnsLookupFailed, .secureConnectionFailed,
+                 .internationalRoamingOff, .dataNotAllowed, .callIsActive:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
+    }
+
+    /// A blank transcript of a short tap is almost always silence; everything
+    /// else is worth keeping.
+    nonisolated private static func shouldKeepFailedRecording(
+        _ error: Error,
+        audio: DictatePreparedAudio
+    ) -> Bool {
+        guard !audio.data.isEmpty else { return false }
+        if let error = error as? DictateTranscriptionError,
+           case .emptyTranscript = error,
+           audio.processedDuration < 3 {
+            return false
+        }
+        return true
+    }
+
+    /// Writes the prepared WAV to Saved recordings as "transcribing". Never
+    /// throws: a failed save is logged and the dictation goes on as usual.
+    nonisolated private static func saveRecording(
+        _ audio: DictatePreparedAudio,
+        id: UUID,
+        configuration: DictateProviderConfiguration
+    ) async -> UUID? {
+        do {
+            let saved = try DictateSavedRecordings.write(
+                wav: audio.data,
+                id: id,
+                durationSeconds: audio.processedDuration,
+                provider: configuration.provider.displayName
+            )
+            await DictateSavedRecordings.shared.insert(saved)
+            await SuperLog.info(
+                "Dictate recording saved; id=\(id.uuidString); seconds=\(durationDescription(audio.processedDuration)); path=\(DictateSavedRecordings.audioURL(saved).path)"
+            )
+            return saved.id
+        } catch {
+            await SuperLog.error("Dictate recording save failed; error=\(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    /// Short in-place retries while the pill still shows processing; a
+    /// longer outage is left to the saved recording's background retries.
+    private static func retryTransientFailure(
+        _ error: Error,
+        preparedAudio: DictatePreparedAudio,
+        configuration: DictateProviderConfiguration
+    ) async throws -> String {
+        var lastError = error
+        for (attempt, delay) in [1.0, 2.0, 4.0].enumerated() {
+            try await Task.sleep(for: .seconds(delay))
+            SuperLog.info(
+                "Dictate retrying after network failure; provider=\(configuration.provider.rawValue); attempt=\(attempt + 1); lastError=\(DictateOperationFailure(lastError, redacting: configuration.apiKey).message)"
+            )
+            do {
+                return try await transcribeWithProvider(
+                    preparedAudio: preparedAudio,
+                    configuration: configuration
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let retryError where isTransientTranscriptionFailure(retryError) {
+                lastError = retryError
+            }
+        }
+        throw lastError
+    }
+
+    /// Background retry of a saved recording with the current Dictate
+    /// settings, cleaned up as a dictation would be (without screen context).
+    static func transcribeSavedRecording(_ audio: DictatePreparedAudio) async throws -> String {
+        let configuration = DictatePreferences.shared.configuration()
+        let raw = try await transcribeWithProvider(preparedAudio: audio, configuration: configuration)
+        return await cleanUpIfEnabled(raw, configuration: configuration)
     }
 
     /// audio since key-down. Any failure — or a blank stream result —
@@ -2182,6 +2420,7 @@ final class DictateController {
         guard transcriptionID == operationID else { return }
         transcriptionID = nil
         transcriptionTask = nil
+        releaseOfflineFallbackWarmup()
         discardClipboardPreparation()
         DictateModalGemmaSession.endCurrent(reason: "dictation finished")
         refreshMonitor()
@@ -2192,6 +2431,7 @@ final class DictateController {
         let task = transcriptionTask
         transcriptionTask = nil
         task?.cancel()
+        releaseOfflineFallbackWarmup()
         DictateModalGemmaSession.endCurrent(reason: "transcription cancelled")
         connectionWarmupTask?.cancel()
         connectionWarmupTask = nil
@@ -2354,6 +2594,10 @@ private nonisolated struct DictateOperationFailure: LocalizedError, Sendable {
         message = collapsed.isEmpty
             ? "Dictation failed."
             : String(collapsed.prefix(500))
+    }
+
+    init(message: String) {
+        self.message = message
     }
 
     var errorDescription: String? { message }
@@ -3605,4 +3849,14 @@ nonisolated struct DictateReleaseSpeculation: Sendable {
     func cancel() {
         task.cancel()
     }
+}
+
+/// A thread-safe flag that is set once.
+nonisolated final class DictateOnceFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    var isSet: Bool { lock.withLock { value } }
+
+    func set() { lock.withLock { value = true } }
 }
