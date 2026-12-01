@@ -137,6 +137,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 await CaptureViewerWindowController.open(files: request.sourceURLs)
             }
         }
+        // Finder's AirDrop item, for any files.
+        for request in urls.compactMap(FinderAirDropRequest.parse) {
+            SnapLog.info(.capture, "Finder AirDrop requested: \(request.sourceURLs.count) item(s)")
+            AirDropService.shared.share(request.sourceURLs)
+        }
         FinderConversionRequestHandler.shared.handle(urls)
     }
 
