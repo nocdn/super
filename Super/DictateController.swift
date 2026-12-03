@@ -3159,8 +3159,7 @@ private final class DictateIndicatorPresenter {
         activeStyle = style
         let waveformView: any DictatePillContentView
         let contentSize: CGSize
-        let placement: CursorFollowingPanelPlacement
-        let contentMargin: CGFloat
+        let configuration: CursorFollowingPanelConfiguration
         switch style {
         case .windowGlow:
             // Capture connects the microphone level as soon as it is ready.
@@ -3173,32 +3172,23 @@ private final class DictateIndicatorPresenter {
             pill.onConfirm = { [weak self] in self?.onConfirm?() }
             waveformView = pill
             contentSize = DictateBottomPillView.preferredSize
-            placement = .screenBottomCenter(
-                bottomOffset: DictateBottomPillView.screenBottomOffset
-                    - DictateBottomPillView.shadowMargin
-            )
-            // The view already reserves room for its own shadow.
-            contentMargin = 0
+            // Shared with Snap's status pill.
+            configuration = BottomPill.panelConfiguration
         case .followCursor:
             waveformView = DictateWaveformView()
             contentSize = DictateWaveformView.preferredSize
-            placement = .followCursor
-            contentMargin = CursorFollowingPanelConfiguration.standard.contentMargin
+            var followConfiguration = BottomPill.panelConfiguration
+            followConfiguration.placement = .followCursor
+            followConfiguration.cursorOffset = CGVector(dx: 15, dy: -15)
+            followConfiguration.contentMargin = CursorFollowingPanelConfiguration.standard.contentMargin
+            configuration = followConfiguration
         }
         let panel = CursorFollowingPanel(
             hostedView: waveformView,
             contentSize: contentSize,
             cursor: cursor,
             screenFrame: screen.frame,
-            configuration: CursorFollowingPanelConfiguration(
-                placement: placement,
-                cursorOffset: CGVector(dx: 15, dy: -15),
-                contentMargin: contentMargin,
-                fadeInDuration: 0.10,
-                fadeOutDuration: 0.13,
-                fadeInCurve: .easeInOut,
-                fadeOutCurve: .easeInOut
-            )
+            configuration: configuration
         )
         let presentationStartTimestamp = CACurrentMediaTime()
         waveformView.measureFirstVisibleFrame { frameTimestamp in
@@ -3286,7 +3276,7 @@ private final class DictateIndicatorPresenter {
     }
 
     /// How long "Copied" stays readable once the morph has settled.
-    private static let copiedHoldDuration: CFTimeInterval = 0.8
+    private static let copiedHoldDuration = BottomPill.messageHoldDuration
 
     func pasteDispatched() {
         dismiss(keepingPasteFeedback: true)

@@ -37,8 +37,8 @@ nonisolated struct LastAreaCapture: Equatable, Sendable {
 }
 
 extension SharedShortcut {
-    /// The Area Capture shortcut plus Option repeats the most recent area.
-    var areaRecaptureVariant: SharedShortcut? {
+    /// The shortcut plus Option, unless it already uses Option.
+    var optionVariant: SharedShortcut? {
         guard !modifiers.contains(.option) else { return nil }
         return SharedShortcut(
             keyCode: keyCode,
@@ -46,6 +46,13 @@ extension SharedShortcut {
             keyLabel: keyLabel
         )
     }
+
+    /// The Area Capture shortcut plus Option repeats the most recent area.
+    var areaRecaptureVariant: SharedShortcut? { optionVariant }
+
+    /// The Recognize Text shortcut plus Option recognizes with the other
+    /// line-break setting, as holding Option on release does.
+    var lineBreakToggleVariant: SharedShortcut? { optionVariant }
 }
 
 private extension CGRect {

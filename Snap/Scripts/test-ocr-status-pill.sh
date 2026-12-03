@@ -39,7 +39,8 @@ xcrun swiftc \
   -framework AppKit \
   -framework QuartzCore \
   -framework CoreImage \
-  "${ROOT}/../Shared/SharedUI/Sources/SharedUI/CursorFollowingPanel.swift"
+  "${ROOT}/../Shared/SharedUI/Sources/SharedUI/CursorFollowingPanel.swift" \
+  "${ROOT}/../Shared/SharedUI/Sources/SharedUI/BottomPill.swift"
 
 xcrun swiftc \
   "${SNAP_FLAGS[@]}" \
@@ -51,10 +52,7 @@ xcrun swiftc \
   -framework Combine \
   -framework QuartzCore \
   "${ROOT}/Tests/OCRStatusPillTestShims.swift" \
-  "${ROOT}/snap/Services/SnapFonts.swift" \
-  "${ROOT}/snap/Services/Motion.swift" \
-  "${ROOT}/snap/Overlay/PillChrome.swift" \
-  "${ROOT}/snap/Overlay/CursorStatusWindow.swift" \
+  "${ROOT}/snap/Overlay/StatusPillWindow.swift" \
   "${ROOT}/Tests/OCRStatusPillTests.swift" \
   -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "${INFO_PLIST}" \
   -o "${OUTPUT}"

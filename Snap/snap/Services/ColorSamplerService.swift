@@ -53,7 +53,7 @@ final class ColorSamplerService {
             }
             guard !self.isPickerUnavailable else { return }
             let preparationStartedAt = ProcessInfo.processInfo.systemUptime
-            CursorStatusPillPresenter.shared.dismiss()
+            StatusPillPresenter.shared.dismiss()
             let focusRestoration = ApplicationFocusRestoration.capture()
             defer { focusRestoration.restore() }
             let recordingIsActive = RegionRecorder.shared.isRecording
@@ -90,7 +90,7 @@ final class ColorSamplerService {
                 return
             }
             // Feedback remains canonical HEX regardless of the clipboard format.
-            CursorStatusPillPresenter.shared.show(text: color.hexString)
+            StatusPillPresenter.shared.show(text: color.hexString)
             SnapLog.info(.capture, "sampled color copied as \(copyFormat.displayName)")
         }
     }

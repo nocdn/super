@@ -131,7 +131,8 @@ final class AreaScreenshotController: NSObject {
     private var currentPoint: CGPoint?
     private var activeScreen: NSScreen?
     private var activePurpose = SelectionPurpose.screenshot
-    private var statusWindow: CursorStatusWindow?
+    private var activeTogglesLineBreaks = false
+    private var statusWindow: StatusPillWindow?
     private var statusTask: Task<Void, Never>?
     private var frozenDisplays: [CGDirectDisplayID: FrozenDisplay] = [:]
     private var focusRestoration: ApplicationFocusRestoration?
@@ -158,9 +159,12 @@ final class AreaScreenshotController: NSObject {
     }
 
     /// Presents the blue, unsnapped OCR selector and returns its exact dragged
-    /// region on mouse-up.
-    func selectTextRegion() async -> Selection? {
-        await selectRegion(for: .textRecognition, frozenDisplays: [])
+    /// region on mouse-up. `togglesLineBreaks` (the shortcut pressed with
+    /// Option) flips the line-break setting as holding Option on release
+    /// does; holding Option on release as well flips it back.
+    func selectTextRegion(togglesLineBreaks: Bool = false) async -> Selection? {
+        activeTogglesLineBreaks = togglesLineBreaks
+        return await selectRegion(for: .textRecognition, frozenDisplays: [])
     }
 
     /// Presents the purple, unsnapped recording selector. Its committed chrome
@@ -184,6 +188,7 @@ final class AreaScreenshotController: NSObject {
         }
         nextSelectionID += 1
         let selectionID = nextSelectionID
+        if purpose != .textRecognition { activeTogglesLineBreaks = false }
         activePurpose = purpose
         focusRestoration = ApplicationFocusRestoration.capture()
 
@@ -374,7 +379,7 @@ final class AreaScreenshotController: NSObject {
         }
 
         let flags = modifierFlags.intersection(.deviceIndependentFlagsMask)
-        let optionHeld = flags.contains(.option)
+        let optionHeld = flags.contains(.option) != activeTogglesLineBreaks
         let controlHeld = flags.contains(.control)
         let options = AppSettings.shared.captureOptions
         let stripsLineBreaks = options.ocrRecognitionMode == .llm
@@ -490,12 +495,11 @@ final class AreaScreenshotController: NSObject {
         windows.forEach { $0.orderOut(nil) }
         windows.removeAll()
 
-        let decoration: CursorStatusPillDecoration = sumsRecognizedNumbers
+        let decoration: StatusPillDecoration = sumsRecognizedNumbers
             ? .summedNumbers
             : .lineBreaks(preserves: preservesLineBreaks)
-        let statusWindow = CursorStatusWindow(
+        let statusWindow = StatusPillWindow(
             text: "Copied",
-            cursor: cursor,
             screenFrame: screen.frame,
             decoration: decoration,
             isRecognizing: AppSettings.shared.captureOptions.ocrRecognitionMode == .llm
@@ -531,7 +535,7 @@ final class AreaScreenshotController: NSObject {
     }
 
     /// Replaces the optimistic "Copied" pill with red "Recognition failed",
-    /// reusing the same window, cursor follow, and fade animations.
+    /// reusing the same pill, morph and fade animations.
     func showOCRRecognitionFailed() {
         guard let selectionID = activeOCRSelectionID,
               isActiveOCRSelection(selectionID) else {
@@ -553,7 +557,7 @@ final class AreaScreenshotController: NSObject {
     private func scheduleOCRStatusDismiss(selectionID: Int) {
         statusTask?.cancel()
         statusTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 750_000_000)
+            try? await Task.sleep(for: .seconds(BottomPill.messageHoldDuration))
             guard !Task.isCancelled,
                   let self,
                   self.activeOCRSelectionID == selectionID,

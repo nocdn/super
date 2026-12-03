@@ -902,7 +902,7 @@ private final class CaptureToolbarView: NSView {
                     let scale = ScreenGeometry.screen(for: rect)?.backingScaleFactor ?? 2
                     let size = MeasurementPillLayout.dimensionLabel(for: rect, scale: scale)
                     guard ClipboardService.copy(size.replacingOccurrences(of: " × ", with: " x ")) else { return }
-                    CursorStatusPillPresenter.shared.show(text: "Copied \(size)")
+                    StatusPillPresenter.shared.show(text: "Copied \(size)")
                 }),
             ],
             [.expand, .close],

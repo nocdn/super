@@ -214,10 +214,12 @@ enum SystemScreenshotService {
     ///
     /// Local OCR shows optimistic feedback; LLM OCR waits for the network result
     /// before expanding the loading spinner into "Copied".
-    static func recognizeSelectionToClipboard() async {
+    /// `togglesLineBreaks`: the shortcut pressed with Option, for the
+    /// other line-break setting.
+    static func recognizeSelectionToClipboard(togglesLineBreaks: Bool = false) async {
         textRecognitionTask?.cancel()
         let task = Task { @MainActor in
-            await performRecognizeSelectionToClipboard()
+            await performRecognizeSelectionToClipboard(togglesLineBreaks: togglesLineBreaks)
         }
         textRecognitionTask = task
         await task.value
@@ -239,25 +241,27 @@ enum SystemScreenshotService {
                 recognitionMode: options.ocrRecognitionMode
             )
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                CursorStatusPillPresenter.shared.show(text: "No text found")
+                StatusPillPresenter.shared.show(text: "No text found")
                 return false
             }
             guard ClipboardService.copy(text) else { return false }
-            CursorStatusPillPresenter.shared.show(text: "Copied")
+            StatusPillPresenter.shared.show(text: "Copied")
             SnapLog.info(.capture, "selection text copied (\(text.count) characters)")
             return true
         } catch {
             SnapLog.error(.capture, "selection text failed: \(error.localizedDescription)")
-            CursorStatusPillPresenter.shared.show(text: "Couldn't read text")
+            StatusPillPresenter.shared.show(text: "Couldn't read text")
             return false
         }
     }
 
-    private static func performRecognizeSelectionToClipboard() async {
+    private static func performRecognizeSelectionToClipboard(togglesLineBreaks: Bool) async {
         let focusRestoration = prepareMeasurementSession()
         defer { focusRestoration?.restore() }
         guard await ensurePermission() else { return }
-        guard let selection = await AreaScreenshotController.shared.selectTextRegion() else {
+        guard let selection = await AreaScreenshotController.shared.selectTextRegion(
+            togglesLineBreaks: togglesLineBreaks
+        ) else {
             SnapLog.info(.capture, "OCR selection cancelled")
             return
         }

@@ -49,6 +49,21 @@ struct SnapKeyboardShortcutSettingRow: View {
                    shortcut == settings.screenshotSelectionShortcut?.areaRecaptureVariant {
                     return "Reserved for repeating the last captured area."
                 }
+                if let shortcut,
+                   action != .recognizeText,
+                   shortcut == settings.recognizeTextShortcut?.lineBreakToggleVariant {
+                    return "Reserved for recognizing text with the other line breaks."
+                }
+                if action == .recognizeText,
+                   let toggled = shortcut?.lineBreakToggleVariant,
+                   let conflict = settings.actionUsingShortcut(toggled, excluding: .recognizeText) {
+                    return "Its Option variant is already used by \(conflict.title)."
+                }
+                if action == .recognizeText,
+                   let toggled = shortcut?.lineBreakToggleVariant,
+                   toggled == settings.screenshotSelectionShortcut?.areaRecaptureVariant {
+                    return "Its Option variant repeats the last captured area."
+                }
                 if action == .screenshotSelection,
                    let repeated = shortcut?.areaRecaptureVariant,
                    let conflict = settings.actionUsingShortcut(

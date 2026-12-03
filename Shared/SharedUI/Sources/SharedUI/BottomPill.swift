@@ -1,0 +1,726 @@
+import AppKit
+import CoreImage
+import QuartzCore
+
+/// Super's dictation pill, shared with Snap: a light (or dark) capsule
+/// centred near the bottom of the screen, its sizes, colours and shadows,
+/// the curves it moves with, and the panel it fades in and out on.
+public enum BottomPill {
+    public static let height: CGFloat = 36
+    /// Room around the capsule for its drop shadow.
+    public static let shadowMargin: CGFloat = 40
+    /// Distance from the screen bottom to the capsule's bottom edge.
+    public static let screenBottomOffset: CGFloat = 150
+
+    // MARK: Bars
+
+    public static let barCount = 16
+    public static let barSpacing: CGFloat = 2
+    /// Retina bar width; the pill width is derived from it so the side
+    /// padding stays the same whatever the bar count.
+    public static let referenceBarWidth: CGFloat = 1.5
+    public static let waveformSidePadding: CGFloat = 22.5
+    public static let minimumBarHeight = 2.0
+    /// Opacity of the outermost bars on each side, outermost first.
+    public static let edgeOpacitySteps = [0.25, 0.5, 0.75]
+    /// The pill as it records, and as it scans while processing.
+    public static let barsPillWidth = waveformWidth(barCount: barCount, barWidth: referenceBarWidth)
+        + waveformSidePadding * 2
+
+    // MARK: Label
+
+    public static var labelFont: NSFont { .systemFont(ofSize: 13, weight: .medium) }
+    public static let labelSidePadding: CGFloat = 16
+    public static let symbolPointSize: CGFloat = 12
+    public static let symbolSpacing: CGFloat = 4
+
+    // MARK: Motion
+
+    public static let widthTransitionDuration: CFTimeInterval = 0.22
+    /// A change of what the pill says: the old content blurs out while the
+    /// pill resizes and the new content blurs in, overlapping so it reads
+    /// as one motion.
+    public static let contentOutDuration: CFTimeInterval = 0.14
+    public static let contentInDelay: CFTimeInterval = 0.06
+    public static let contentInDuration: CFTimeInterval = 0.18
+    public static let contentMorphDuration = max(widthTransitionDuration, contentInDelay + contentInDuration)
+    public static let contentBlurRadius: CGFloat = 1
+    /// How long a message (such as "Copied text") stays readable once its
+    /// morph has settled, before the pill fades out.
+    public static let messageHoldDuration: CFTimeInterval = 0.8
+    public static let settleDuration: CFTimeInterval = 0.15
+    public static let scanDuration: CFTimeInterval = 1.15
+    public static let scanHighlightRadius = 4.0
+
+    /// The panel's placement and fades, as dictation's.
+    public static var panelConfiguration: CursorFollowingPanelConfiguration {
+        CursorFollowingPanelConfiguration(
+            placement: .screenBottomCenter(bottomOffset: screenBottomOffset - shadowMargin),
+            // The view already reserves room for its own shadow.
+            contentMargin: 0,
+            fadeInDuration: 0.10,
+            fadeOutDuration: 0.13,
+            fadeInCurve: .easeInOut,
+            fadeOutCurve: .easeInOut
+        )
+    }
+
+    public static func waveformWidth(barCount: Int, barWidth: CGFloat) -> CGFloat {
+        CGFloat(barCount) * barWidth + CGFloat(barCount - 1) * barSpacing
+    }
+
+    public static func edgeOpacity(index: Int, count: Int) -> Double {
+        let distance = min(index, count - 1 - index)
+        return distance < edgeOpacitySteps.count ? edgeOpacitySteps[distance] : 1
+    }
+
+    /// Opacities for `barCount` bars with `activeCount` centred ones
+    /// carrying the waveform; the rest are hidden.
+    public static func edgeOpacities(activeCount: Int) -> [Double] {
+        let offset = (barCount - activeCount) / 2
+        return (0..<barCount).map { index in
+            let activeIndex = index - offset
+            guard activeIndex >= 0, activeIndex < activeCount else { return 0 }
+            return edgeOpacity(index: activeIndex, count: activeCount)
+        }
+    }
+
+    /// Raycast's spotlight path (center → right → left → center), scaled
+    /// to the bar count, sped up, and started immediately.
+    public static func scanPosition(elapsed: CFTimeInterval) -> Double {
+        let center = Double(barCount - 1) / 2
+        let amplitude = max(0, center - 2.5)
+        let phase = elapsed.truncatingRemainder(dividingBy: scanDuration) / scanDuration
+        let wave: Double
+        if phase < 0.25 {
+            wave = phase / 0.25
+        } else if phase < 0.75 {
+            wave = 1 - 2 * ((phase - 0.25) / 0.5)
+        } else {
+            wave = -1 + (phase - 0.75) / 0.25
+        }
+        return center + amplitude * wave
+    }
+
+    /// The bars' heights and opacities `elapsed` into the processing scan.
+    public static func scanFrame(elapsed: CFTimeInterval) -> (heights: [Double], opacities: [Double]) {
+        let position = scanPosition(elapsed: elapsed)
+        let edges = edgeOpacities(activeCount: barCount)
+        var heights: [Double] = []
+        var opacities: [Double] = []
+        for index in 0..<barCount {
+            let highlight = min(1, max(0, 1 - abs(Double(index) - position) / scanHighlightRadius))
+            heights.append(2 + highlight * 8)
+            opacities.append((0.35 + highlight * 0.65) * edges[index])
+        }
+        return (heights, opacities)
+    }
+
+    // MARK: Curves
+
+    /// CSS `ease-out`, cubic-bezier(0, 0, 0.58, 1).
+    public static func easeOut(_ progress: Double) -> Double {
+        cubicBezier(progress, x1: 0, y1: 0, x2: 0.58, y2: 1)
+    }
+
+    /// Quick start with a soft landing, cubic-bezier(0.22, 1, 0.36, 1).
+    public static func swiftEase(_ progress: Double) -> Double {
+        cubicBezier(progress, x1: 0.22, y1: 1, x2: 0.36, y2: 1)
+    }
+
+    public static func cubicBezier(
+        _ progress: Double,
+        x1: Double,
+        y1: Double,
+        x2: Double,
+        y2: Double
+    ) -> Double {
+        guard progress > 0 else { return 0 }
+        guard progress < 1 else { return 1 }
+        func component(_ parameter: Double, _ first: Double, _ second: Double) -> Double {
+            let inverse = 1 - parameter
+            return 3 * inverse * inverse * parameter * first
+                + 3 * inverse * parameter * parameter * second
+                + parameter * parameter * parameter
+        }
+        var lower = 0.0
+        var upper = 1.0
+        for _ in 0..<16 {
+            let parameter = (lower + upper) / 2
+            if component(parameter, x1, x2) < progress {
+                lower = parameter
+            } else {
+                upper = parameter
+            }
+        }
+        return component((lower + upper) / 2, y1, y2)
+    }
+
+    /// A Gaussian blur named "blur", for `filters.blur.inputRadius`.
+    public static func blurFilter() -> CIFilter {
+        let filter = CIFilter(name: "CIGaussianBlur")!
+        filter.name = "blur"
+        filter.setValue(0, forKey: kCIInputRadiusKey)
+        return filter
+    }
+}
+
+/// The pill's colours in light or dark appearance.
+public struct BottomPillPalette: Sendable {
+    public let fill: NSColor
+    public let border: NSColor
+    /// Bars, text and the controls' glyphs.
+    public let foreground: NSColor
+    public let ambientShadowOpacity: Float
+    public let isDark: Bool
+
+    private static let lightFill = NSColor(srgbRed: 0xF7 / 255, green: 0xF7 / 255, blue: 0xF6 / 255, alpha: 1)
+    private static let lightBorder = NSColor(srgbRed: 0xB2 / 255, green: 0xB3 / 255, blue: 0xB2 / 255, alpha: 1)
+    private static let lightForeground = NSColor(srgbRed: 0x01 / 255, green: 0x01 / 255, blue: 0x00 / 255, alpha: 1)
+    private static let darkFill = NSColor(srgbRed: 0x1C / 255, green: 0x1C / 255, blue: 0x1B / 255, alpha: 1)
+    private static let darkBorder = NSColor(srgbRed: 0x4A / 255, green: 0x4A / 255, blue: 0x48 / 255, alpha: 1)
+
+    public init(appearance: NSAppearance) {
+        isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        fill = isDark ? Self.darkFill : Self.lightFill
+        border = isDark ? Self.darkBorder : Self.lightBorder
+        foreground = isDark ? Self.lightFill : Self.lightForeground
+        ambientShadowOpacity = isDark ? 0.35 : 0.12
+    }
+}
+
+/// The capsule itself: its fill, hairline border and two shadows.
+@MainActor
+public final class BottomPillChrome {
+    private let ambientShadowLayer = CALayer()
+    private let pillLayer = CAShapeLayer()
+
+    public init() {
+        ambientShadowLayer.shadowColor = NSColor.black.cgColor
+        ambientShadowLayer.shadowOpacity = 0.12
+        ambientShadowLayer.shadowRadius = 14
+        ambientShadowLayer.shadowOffset = CGSize(width: 0, height: -7)
+        pillLayer.shadowColor = NSColor.black.cgColor
+        pillLayer.shadowOpacity = 0.06
+        pillLayer.shadowRadius = 1.5
+        pillLayer.shadowOffset = CGSize(width: 0, height: -0.5)
+    }
+
+    /// Adds the capsule beneath whatever `root` holds next.
+    public func install(in root: CALayer) {
+        root.addSublayer(ambientShadowLayer)
+        root.addSublayer(pillLayer)
+    }
+
+    public func layout(pillRect rect: CGRect, in bounds: CGRect, backingScale: CGFloat) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        // A single device-pixel hairline, as in Raycast's HUD.
+        let borderWidth = 1 / backingScale
+        let capsule = CursorPillChrome.capsuleCGPath(in: rect)
+        ambientShadowLayer.frame = bounds
+        ambientShadowLayer.shadowPath = capsule
+        pillLayer.frame = bounds
+        pillLayer.shadowPath = capsule
+        pillLayer.lineWidth = borderWidth
+        let strokeRect = rect.insetBy(dx: borderWidth / 2, dy: borderWidth / 2)
+        pillLayer.path = CursorPillChrome.capsuleCGPath(in: strokeRect)
+        CATransaction.commit()
+    }
+
+    public func apply(_ palette: BottomPillPalette) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        pillLayer.fillColor = palette.fill.cgColor
+        pillLayer.strokeColor = palette.border.cgColor
+        ambientShadowLayer.shadowOpacity = palette.ambientShadowOpacity
+        CATransaction.commit()
+    }
+}
+
+/// The pill's bars, as dictation draws its waveform and processing scan.
+@MainActor
+public final class BottomPillBars {
+    /// Holds the bars so a morph can fade and blur them as one.
+    public let layer = CALayer()
+    private var barLayers: [CALayer] = []
+
+    public init() {
+        layer.actions = BottomPillLabel.containerActions
+        layer.masksToBounds = false
+        for _ in 0..<BottomPill.barCount {
+            let bar = CALayer()
+            bar.actions = ["bounds": NSNull(), "position": NSNull(), "opacity": NSNull()]
+            layer.addSublayer(bar)
+            barLayers.append(bar)
+        }
+    }
+
+    public func layout(
+        heights: [Double],
+        opacities: [Double],
+        in bounds: CGRect,
+        midY: CGFloat,
+        backingScale scale: CGFloat
+    ) {
+        // Raycast uses 1.5 pt bars on Retina and 2 pt bars on 1x displays.
+        let barWidth: CGFloat = scale >= 2 ? BottomPill.referenceBarWidth : 2
+        let waveformWidth = BottomPill.waveformWidth(barCount: BottomPill.barCount, barWidth: barWidth)
+        var x = ((bounds.midX - waveformWidth / 2) * scale).rounded() / scale
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.frame = bounds
+        for (index, bar) in barLayers.enumerated() {
+            // Even device-pixel heights keep square bars crisp and centered.
+            let pixelPairs = (CGFloat(heights[index]) * scale / 2).rounded()
+            let height = max(2, pixelPairs * 2 / scale)
+            bar.frame = CGRect(x: x, y: midY - height / 2, width: barWidth, height: height)
+            bar.opacity = Float(opacities[index])
+            x += barWidth + BottomPill.barSpacing
+        }
+        CATransaction.commit()
+    }
+
+    public func apply(_ palette: BottomPillPalette) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for bar in barLayers {
+            bar.backgroundColor = palette.foreground.cgColor
+        }
+        CATransaction.commit()
+    }
+}
+
+/// A line of text in the pill, with an optional symbol after it, centred.
+@MainActor
+public final class BottomPillLabel {
+    public struct Symbol: Equatable, Sendable {
+        public var name: String
+        public var color: NSColor
+        public var weight: NSFont.Weight
+        /// An optical nudge up, for symbols that sit low beside the text.
+        public var yOffset: CGFloat
+
+        public init(name: String, color: NSColor, weight: NSFont.Weight = .semibold, yOffset: CGFloat = 0) {
+            self.name = name
+            self.color = color
+            self.weight = weight
+            self.yOffset = yOffset
+        }
+    }
+
+    static let containerActions: [String: CAAction] = [
+        "bounds": NSNull(), "position": NSNull(), "opacity": NSNull(),
+        "transform": NSNull(), "filters": NSNull(),
+    ]
+
+    /// Fills the view, so a scale runs about the pill's centre.
+    public let layer = CALayer()
+    private let textLayer = CATextLayer()
+    private let symbolLayer = CALayer()
+    public let text: String
+    public private(set) var symbol: Symbol?
+    /// In place of the palette's foreground (red for a failure, say).
+    public let textColor: NSColor?
+    private var palette: BottomPillPalette?
+
+    public init(text: String, symbol: Symbol? = nil, textColor: NSColor? = nil) {
+        self.text = text
+        self.symbol = symbol
+        self.textColor = textColor
+        layer.actions = Self.containerActions
+        layer.masksToBounds = false
+        textLayer.actions = ["bounds": NSNull(), "position": NSNull(), "contentsScale": NSNull(), "foregroundColor": NSNull()]
+        textLayer.string = text
+        textLayer.font = BottomPill.labelFont
+        textLayer.fontSize = BottomPill.labelFont.pointSize
+        textLayer.alignmentMode = .center
+        symbolLayer.actions = ["bounds": NSNull(), "position": NSNull(), "contents": NSNull(), "contentsScale": NSNull()]
+        symbolLayer.contentsGravity = .resizeAspect
+        layer.addSublayer(textLayer)
+        layer.addSublayer(symbolLayer)
+    }
+
+    private var textSize: CGSize {
+        let size = (text as NSString).size(withAttributes: [.font: BottomPill.labelFont])
+        return CGSize(width: ceil(size.width), height: ceil(size.height))
+    }
+
+    public var contentWidth: CGFloat {
+        textSize.width + (symbol == nil ? 0 : BottomPill.symbolSpacing + BottomPill.symbolPointSize)
+    }
+
+    /// The pill's width around this label.
+    public var pillWidth: CGFloat { contentWidth + BottomPill.labelSidePadding * 2 }
+
+    public func setSymbol(_ symbol: Symbol?) {
+        guard symbol != self.symbol else { return }
+        let changesWidth = (symbol == nil) != (self.symbol == nil)
+        self.symbol = symbol
+        renderSymbol(scale: symbolLayer.contentsScale)
+        if changesWidth, let bounds = layer.superlayer?.bounds {
+            layout(in: bounds, backingScale: symbolLayer.contentsScale)
+        }
+    }
+
+    public func layout(in bounds: CGRect, backingScale scale: CGFloat) {
+        let size = textSize
+        let originX = ((bounds.midX - contentWidth / 2) * scale).rounded() / scale
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let transform = layer.transform
+        layer.transform = CATransform3DIdentity
+        layer.frame = bounds
+        layer.transform = transform
+        // The text layer puts the baseline one ascender below its top. Put
+        // the baseline half a cap height below center so the label sits
+        // optically mid-pill.
+        let font = BottomPill.labelFont
+        let baseline = bounds.midY - font.capHeight / 2
+        let textTop = baseline + font.ascender
+        textLayer.contentsScale = scale
+        textLayer.frame = CGRect(
+            x: originX,
+            y: (((textTop - size.height) * scale).rounded()) / scale,
+            width: size.width,
+            height: size.height
+        )
+        if let symbol {
+            let side = BottomPill.symbolPointSize
+            symbolLayer.frame = CGRect(
+                x: originX + size.width + BottomPill.symbolSpacing,
+                y: ((bounds.midY - side / 2 + symbol.yOffset) * scale).rounded() / scale,
+                width: side,
+                height: side
+            )
+        } else {
+            symbolLayer.frame = .zero
+        }
+        if symbolLayer.contentsScale != scale || symbolLayer.contents == nil {
+            renderSymbol(scale: scale)
+        }
+        CATransaction.commit()
+    }
+
+    public func apply(_ palette: BottomPillPalette) {
+        self.palette = palette
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        textLayer.foregroundColor = (textColor ?? palette.foreground).cgColor
+        CATransaction.commit()
+    }
+
+    private func renderSymbol(scale: CGFloat) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        symbolLayer.contentsScale = scale
+        guard let symbol,
+              let image = NSImage(systemSymbolName: symbol.name, accessibilityDescription: nil)?
+                .withSymbolConfiguration(
+                    NSImage.SymbolConfiguration(pointSize: BottomPill.symbolPointSize, weight: symbol.weight)
+                        .applying(NSImage.SymbolConfiguration(paletteColors: [symbol.color]))
+                ) else {
+            symbolLayer.contents = nil
+            return
+        }
+        symbolLayer.contents = image.layerContents(forContentsScale: scale)
+    }
+}
+
+/// The dictation pill saying something: a scan while it waits, then a
+/// label (and on to another), morphing between them as dictation's pill
+/// does when it says "Copied text". Host it on a CursorFollowingPanel with
+/// `BottomPill.panelConfiguration`, sized `preferredSize`.
+@MainActor
+public final class BottomPillMessageView: NSView {
+    public enum Content: Equatable {
+        /// The processing scan, at the recording pill's width.
+        case scanning
+        case label(text: String, symbol: BottomPillLabel.Symbol? = nil, textColor: NSColor? = nil)
+    }
+
+    /// Wide enough for most labels; a wider one is clipped to it.
+    public static let maximumPillWidth: CGFloat = 320
+    public static let preferredSize = CGSize(
+        width: maximumPillWidth + BottomPill.shadowMargin * 2,
+        height: BottomPill.height + BottomPill.shadowMargin * 2
+    )
+
+    private let chrome = BottomPillChrome()
+    private var bars: BottomPillBars?
+    private var label: BottomPillLabel?
+    /// What's fading out during a morph.
+    private var outgoingLayer: CALayer?
+    private var pillWidth: CGFloat
+    private var morph: (start: CFTimeInterval, fromWidth: CGFloat, toWidth: CGFloat, completion: (() -> Void)?)?
+    private var scanStart: CFTimeInterval?
+    private var displayLink: CADisplayLink?
+    public private(set) var content: Content
+
+    public init(content: Content) {
+        self.content = content
+        pillWidth = Self.width(for: content)
+        super.init(frame: CGRect(origin: .zero, size: Self.preferredSize))
+        wantsLayer = true
+        // The morph blurs layers with a Core Image filter.
+        layerUsesCoreImageFilters = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+        layer?.masksToBounds = false
+        if let root = layer { chrome.install(in: root) }
+        install(content)
+        applyColors()
+        layoutAll()
+        setAccessibilityElement(true)
+        updateAccessibility()
+    }
+
+    @available(*, unavailable)
+    public required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    public override var isFlipped: Bool { false }
+
+    public override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyColors()
+    }
+
+    public override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        layoutAll()
+    }
+
+    public override func layout() {
+        super.layout()
+        layoutAll()
+    }
+
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil, scanStart != nil { ensureDisplayLink() }
+    }
+
+    /// Morphs to `content` (or just shows it, when `animated` is false or
+    /// Reduce Motion is on), calling `completion` once it has settled.
+    public func show(_ content: Content, animated: Bool = true, completion: (() -> Void)? = nil) {
+        guard content != self.content else {
+            completion?()
+            return
+        }
+        // A symbol changing colour alone needn't morph.
+        if case let .label(text, symbol, textColor) = content,
+           case let .label(oldText, oldSymbol, oldColor) = self.content,
+           text == oldText, textColor == oldColor, (symbol == nil) == (oldSymbol == nil), morph == nil {
+            self.content = content
+            label?.setSymbol(symbol)
+            updateAccessibility()
+            completion?()
+            return
+        }
+        finishMorph()
+        self.content = content
+        let outgoing: CALayer? = label?.layer ?? bars?.layer
+        let wasScanning = bars != nil
+        install(content)
+        applyColors()
+        updateAccessibility()
+        let toWidth = Self.width(for: content)
+        guard animated, window != nil, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            outgoing?.removeFromSuperlayer()
+            outgoingBarsStorage = nil
+            if wasScanning, bars == nil { scanStart = nil }
+            setPillWidth(toWidth)
+            layoutAll()
+            completion?()
+            return
+        }
+        outgoingLayer = outgoing
+        outgoing?.filters = [BottomPill.blurFilter()]
+        let incoming = label?.layer ?? bars?.layer
+        incoming?.filters = [BottomPill.blurFilter()]
+        incoming?.opacity = 0
+        morph = (CACurrentMediaTime(), pillWidth, toWidth, completion)
+        layoutAll()
+        ensureDisplayLink()
+    }
+
+    public func stop() {
+        displayLink?.invalidate()
+        displayLink = nil
+        scanStart = nil
+        morph = nil
+    }
+
+    // MARK: Content
+
+    private static func width(for content: Content) -> CGFloat {
+        switch content {
+        case .scanning:
+            return BottomPill.barsPillWidth
+        case let .label(text, symbol, textColor):
+            let width = BottomPillLabel(text: text, symbol: symbol, textColor: textColor).pillWidth
+            return min(maximumPillWidth, max(BottomPill.height, width))
+        }
+    }
+
+    private func install(_ content: Content) {
+        guard let root = layer else { return }
+        switch content {
+        case .scanning:
+            label = nil
+            let bars = BottomPillBars()
+            root.addSublayer(bars.layer)
+            self.bars = bars
+            if scanStart == nil { scanStart = CACurrentMediaTime() }
+            ensureDisplayLink()
+        case let .label(text, symbol, textColor):
+            // The scan keeps sweeping while it fades out.
+            outgoingBarsStorage = bars
+            bars = nil
+            let label = BottomPillLabel(text: text, symbol: symbol, textColor: textColor)
+            root.addSublayer(label.layer)
+            self.label = label
+        }
+    }
+
+    private func updateAccessibility() {
+        switch content {
+        case .scanning:
+            setAccessibilityRole(.progressIndicator)
+            setAccessibilityLabel("Working")
+        case let .label(text, _, _):
+            setAccessibilityRole(.staticText)
+            setAccessibilityLabel(text)
+        }
+    }
+
+    // MARK: Frame loop
+
+    private func ensureDisplayLink() {
+        guard displayLink == nil, window != nil else { return }
+        let link = displayLink(target: self, selector: #selector(displayLinkDidFire(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+    }
+
+    @objc private func displayLinkDidFire(_ link: CADisplayLink) {
+        if let morph {
+            let elapsed = max(0, link.timestamp - morph.start)
+            let out = BottomPill.easeOut(min(1, elapsed / BottomPill.contentOutDuration))
+            let into = BottomPill.easeOut(
+                min(1, max(0, (elapsed - BottomPill.contentInDelay) / BottomPill.contentInDuration))
+            )
+            let widthProgress = BottomPill.swiftEase(min(1, elapsed / BottomPill.widthTransitionDuration))
+            setPillWidth(morph.fromWidth + (morph.toWidth - morph.fromWidth) * widthProgress)
+            let scale = 0.97 + 0.03 * into
+            let incoming = label?.layer ?? bars?.layer
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            outgoingLayer?.opacity = Float(1 - out)
+            outgoingLayer?.setValue(BottomPill.contentBlurRadius * out, forKeyPath: "filters.blur.inputRadius")
+            incoming?.opacity = Float(into)
+            incoming?.setValue(BottomPill.contentBlurRadius * (1 - into), forKeyPath: "filters.blur.inputRadius")
+            if incoming === label?.layer {
+                incoming?.transform = CATransform3DMakeScale(scale, scale, 1)
+            }
+            CATransaction.commit()
+            if elapsed >= BottomPill.contentMorphDuration {
+                finishMorph()
+            }
+        }
+        layoutScan(at: link.timestamp)
+        if morph == nil, bars == nil {
+            link.invalidate()
+            displayLink = nil
+        }
+    }
+
+    private func finishMorph() {
+        guard let morph else { return }
+        self.morph = nil
+        outgoingLayer?.removeFromSuperlayer()
+        outgoingLayer = nil
+        outgoingBarsStorage = nil
+        let incoming = label?.layer ?? bars?.layer
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        incoming?.filters = nil
+        incoming?.opacity = 1
+        incoming?.transform = CATransform3DIdentity
+        CATransaction.commit()
+        if bars == nil { scanStart = nil }
+        setPillWidth(morph.toWidth)
+        layoutAll()
+        morph.completion?()
+    }
+
+    // MARK: Layout
+
+    private var pillRect: CGRect {
+        CGRect(
+            x: (bounds.width - pillWidth) / 2,
+            y: (bounds.height - BottomPill.height) / 2,
+            width: pillWidth,
+            height: BottomPill.height
+        )
+    }
+
+    private var backingScale: CGFloat {
+        max(1, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2)
+    }
+
+    private func setPillWidth(_ width: CGFloat) {
+        guard abs(width - pillWidth) > 0.001 else { return }
+        pillWidth = width
+        chrome.layout(pillRect: pillRect, in: bounds, backingScale: backingScale)
+    }
+
+    private func layoutAll() {
+        chrome.layout(pillRect: pillRect, in: bounds, backingScale: backingScale)
+        label?.layout(in: bounds, backingScale: backingScale)
+        layoutScan(at: CACurrentMediaTime())
+    }
+
+    /// The scan sweeps (and keeps sweeping as it fades out); a scan that
+    /// takes over from a label settles in from resting bars.
+    private func layoutScan(at now: CFTimeInterval) {
+        guard let scanStart else { return }
+        let scanning = bars ?? outgoingBars
+        guard let scanning else { return }
+        let elapsed = max(0, now - scanStart)
+        var frame = BottomPill.scanFrame(elapsed: elapsed)
+        let blend = 1 - BottomPill.easeOut(min(1, elapsed / BottomPill.settleDuration))
+        if blend > 0 {
+            let resting = BottomPill.edgeOpacities(activeCount: BottomPill.barCount)
+            for index in frame.heights.indices {
+                frame.heights[index] = BottomPill.minimumBarHeight * blend + frame.heights[index] * (1 - blend)
+                frame.opacities[index] = resting[index] * blend + frame.opacities[index] * (1 - blend)
+            }
+        }
+        scanning.layout(
+            heights: frame.heights,
+            opacities: frame.opacities,
+            in: bounds,
+            midY: pillRect.midY,
+            backingScale: backingScale
+        )
+    }
+
+    /// The bars that were scanning, while they fade out.
+    private var outgoingBarsStorage: BottomPillBars?
+    private var outgoingBars: BottomPillBars? {
+        guard let outgoingLayer, outgoingBarsStorage?.layer === outgoingLayer else { return nil }
+        return outgoingBarsStorage
+    }
+
+    private func applyColors() {
+        let palette = BottomPillPalette(appearance: effectiveAppearance)
+        chrome.apply(palette)
+        bars?.apply(palette)
+        outgoingBars?.apply(palette)
+        label?.apply(palette)
+    }
+}

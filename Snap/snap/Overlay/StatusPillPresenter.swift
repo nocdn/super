@@ -1,15 +1,15 @@
 //
-//  CursorStatusPillPresenter.swift
+//  StatusPillPresenter.swift
 //  snap
 //
 
 import AppKit
 
 @MainActor
-final class CursorStatusPillPresenter {
-    static let shared = CursorStatusPillPresenter()
+final class StatusPillPresenter {
+    static let shared = StatusPillPresenter()
 
-    private var window: CursorStatusWindow?
+    private var window: StatusPillWindow?
     private var dismissTask: Task<Void, Never>?
     private var generation = 0
 
@@ -22,6 +22,7 @@ final class CursorStatusPillPresenter {
 
     func show(text: String) {
         guard !text.isEmpty else { return }
+        // On the screen the pointer is on, as dictation's pill is.
         let cursor = NSEvent.mouseLocation
         guard let screen = ScreenGeometry.screen(containing: cursor) else { return }
 
@@ -29,9 +30,8 @@ final class CursorStatusPillPresenter {
         let currentGeneration = generation
         dismissCurrent()
 
-        let window = CursorStatusWindow(
+        let window = StatusPillWindow(
             text: text,
-            cursor: cursor,
             screenFrame: screen.frame,
             decoration: .plain
         )
@@ -44,7 +44,7 @@ final class CursorStatusPillPresenter {
         }
     }
 
-    private func scheduleDismiss(window: CursorStatusWindow, generation: Int) {
+    private func scheduleDismiss(window: StatusPillWindow, generation: Int) {
         dismissTask?.cancel()
         let displayDuration = AppSettings.shared.colorPillDuration.duration
         dismissTask = Task { @MainActor [weak self, weak window] in

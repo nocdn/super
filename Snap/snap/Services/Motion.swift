@@ -113,9 +113,6 @@ enum MotionSpec {
     static var textRecognitionSelectionFade: CFTimeInterval { Motion.duration(0.10) }
     static var ocrFadeIn: CFTimeInterval { Motion.duration(0.12) }
     static var ocrFadeOut: CFTimeInterval { Motion.duration(0.16) }
-    static var ocrLoadingFadeIn: CFTimeInterval { Motion.duration(0.10) }
-    static var ocrLoadingFadeOut: CFTimeInterval { Motion.duration(0.13) }
-    static var ocrStatusTransition: CFTimeInterval { Motion.duration(0.18) }
     static var cursorAttachmentFollowResponse: CFTimeInterval { Motion.duration(0.075) }
     static var screenshotFlashLeadIn: CFTimeInterval { Motion.duration(0.035) }
     static var screenshotTransition: CFTimeInterval { Motion.duration(0.85) }

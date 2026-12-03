@@ -24,6 +24,7 @@ final class HotkeyManager {
     private var carbonEventHandler: EventHandlerRef?
     private var configuredHotKeys: [AppShortcutAction: EventHotKeyRef] = [:]
     private var areaRecaptureHotKey: EventHotKeyRef?
+    private var lineBreakToggleHotKey: EventHotKeyRef?
     private var alternateRecordingFormatHotKey: EventHotKeyRef?
     private var configuredActionSuppressedForAlternate: AppShortcutAction?
     private var escapeHotKey: EventHotKeyRef?
@@ -67,6 +68,8 @@ final class HotkeyManager {
     private static let postSelectionSaveHotKeyID: UInt32 = 12
     private static let postSelectionAnnotatedHotKeyID: UInt32 = 13
     private static let areaRecaptureHotKeyID: UInt32 = 22
+    /// Not one of AppShortcutAction's IDs (1–25), which are matched first.
+    private static let lineBreakToggleHotKeyID: UInt32 = 26
 #if DEBUG
     private static let customConversionTestHotKeyID: UInt32 = 21
 #endif
@@ -545,6 +548,9 @@ final class HotkeyManager {
             }
             SnapLog.info(.hotkey, "Option variant repeated last area capture")
             Task { await SystemScreenshotService.recaptureLastSelectionToClipboard() }
+        case Self.lineBreakToggleHotKeyID:
+            SnapLog.info(.hotkey, "Option variant recognizing text with the other line breaks")
+            Task { await SystemScreenshotService.recognizeSelectionToClipboard(togglesLineBreaks: true) }
         default:
             return OSStatus(eventNotHandledErr)
         }
@@ -629,6 +635,28 @@ final class HotkeyManager {
             registerConfiguredHotKey(action)
         }
         registerAreaRecaptureHotKey()
+        registerLineBreakToggleHotKey()
+    }
+
+    /// Recognize Text plus Option: OCR with the other line-break setting.
+    private func registerLineBreakToggleHotKey() {
+        guard lineBreakToggleHotKey == nil,
+              let shortcut = AppSettings.shared.recognizeTextShortcut?.lineBreakToggleVariant
+        else { return }
+        guard AppSettings.shared.actionUsingShortcut(shortcut, excluding: .recognizeText) == nil,
+              shortcut != AppSettings.shared.screenshotSelectionShortcut?.areaRecaptureVariant else {
+            SnapLog.warning(
+                .hotkey,
+                "\(shortcut.displayString) other line breaks conflicts with another shortcut"
+            )
+            return
+        }
+        lineBreakToggleHotKey = registerCarbonHotKey(
+            keyCode: shortcut.keyCode,
+            modifiers: shortcut.carbonModifiers,
+            id: Self.lineBreakToggleHotKeyID,
+            label: "\(shortcut.displayString) recognize text, other line breaks"
+        )
     }
 
     private func registerConfiguredHotKey(_ action: AppShortcutAction) {
@@ -722,6 +750,10 @@ final class HotkeyManager {
         if let areaRecaptureHotKey {
             UnregisterEventHotKey(areaRecaptureHotKey)
             self.areaRecaptureHotKey = nil
+        }
+        if let lineBreakToggleHotKey {
+            UnregisterEventHotKey(lineBreakToggleHotKey)
+            self.lineBreakToggleHotKey = nil
         }
         for hotKey in configuredHotKeys.values {
             UnregisterEventHotKey(hotKey)

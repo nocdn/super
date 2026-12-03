@@ -67,6 +67,12 @@ struct MenuBarContent: View {
             }
             .keyboardShortcut(settings.recognizeTextShortcut?.swiftUIShortcut)
 
+            // The shortcut with Option: the other line-break setting.
+            Button(Self.lineBreakToggleTitle(settings.captureOptions)) {
+                Task { await SystemScreenshotService.recognizeSelectionToClipboard(togglesLineBreaks: true) }
+            }
+            .keyboardShortcut(settings.recognizeTextShortcut?.lineBreakToggleVariant?.swiftUIShortcut)
+
             Button("Pick Color") {
                 ColorSamplerService.shared.pickColor()
             }
@@ -166,6 +172,13 @@ struct MenuBarContent: View {
         fullScreenRecorder.isActive
             || measurementSession.isSelectionRecordingActive
             || regionRecorder.isActive
+    }
+
+    /// Recognize Text normally keeps line breaks unless Settings strips
+    /// them (the AI reader always keeps them); this item does the other.
+    private static func lineBreakToggleTitle(_ options: CaptureOptions) -> String {
+        let normallyStrips = options.ocrRecognitionMode != .llm && options.automaticallyStripOCRLineBreaks
+        return normallyStrips ? "Recognize Text with Line Breaks" : "Recognize Text without Line Breaks"
     }
 }
 
