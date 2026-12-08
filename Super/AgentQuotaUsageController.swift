@@ -4,9 +4,9 @@ import Combine
 import SwiftUI
 
 /// Agent Quota Usage: a gauge in the menu bar whose popover shows how much of
-/// the Codex and Claude Code rate limits is left. Refreshes every two minutes
-/// in the background and again whenever the popover opens, as long as each
-/// service's own rate limit allows it.
+/// the Codex, Claude Code, and Antigravity rate limits is left. Refreshes every
+/// two minutes in the background and again whenever the popover opens, as long
+/// as each service's own rate limit allows it.
 @MainActor
 final class AgentQuotaUsageController: NSObject, ObservableObject, NSPopoverDelegate {
     static let shared = AgentQuotaUsageController()
@@ -26,6 +26,8 @@ final class AgentQuotaUsageController: NSObject, ObservableObject, NSPopoverDele
     @Published private(set) var isSpinning = false
     @Published private(set) var lastUpdated: Date?
     @Published private(set) var isRenewingClaudeLogin = false
+    /// The last background renewal of an expired login did not work.
+    @Published private(set) var claudeLoginRenewalFailed = false
 
     private static let refreshInterval: TimeInterval = 2 * 60
     /// Tabler's gauge, a template vector in Assets.xcassets.
@@ -90,12 +92,14 @@ final class AgentQuotaUsageController: NSObject, ObservableObject, NSPopoverDele
         }
     }
 
-    /// Anthropic's usage endpoint only allows a few calls in a short burst, so
-    /// opening the popover repeatedly reuses numbers that are still fresh.
+    /// Anthropic's usage endpoint only allows a few calls in a short burst,
+    /// and Antigravity queries through the `agy` CLI, so opening the popover
+    /// repeatedly reuses numbers that are still fresh.
     private static func minimumRequestInterval(for provider: AgentQuotaProvider) -> TimeInterval {
         switch provider {
         case .codex: return 15
         case .claudeCode: return 60
+        case .antigravity: return 60
         }
     }
 
@@ -118,7 +122,7 @@ final class AgentQuotaUsageController: NSObject, ObservableObject, NSPopoverDele
     func refreshFromButton() {
         guard isEnabled, !isSpinning else { return }
         if refreshTask == nil {
-            refresh(reason: "button")
+            refresh(reason: "button", renewsExpiredLogin: true)
             if refreshTask != nil { return }
             queueQuietRefresh()
         }
@@ -155,7 +159,9 @@ final class AgentQuotaUsageController: NSObject, ObservableObject, NSPopoverDele
         }
     }
 
-    func refresh(reason: String, visible: Bool = true) {
+    /// `renewsExpiredLogin` skips the renewal cooldown: someone pressed
+    /// refresh, so an expired Claude Code login is renewed right away.
+    func refresh(reason: String, visible: Bool = true, renewsExpiredLogin: Bool = false) {
         guard isEnabled, refreshTask == nil else { return }
         let now = Date()
         let due = AgentQuotaProvider.allCases.filter { provider in
@@ -186,7 +192,7 @@ final class AgentQuotaUsageController: NSObject, ObservableObject, NSPopoverDele
                     }
                 }
                 for await (provider, result) in group where !Task.isCancelled {
-                    self?.apply(result, for: provider)
+                    self?.apply(result, for: provider, renewsExpiredLogin: renewsExpiredLogin)
                 }
             }
             guard !Task.isCancelled else { return }
@@ -195,15 +201,22 @@ final class AgentQuotaUsageController: NSObject, ObservableObject, NSPopoverDele
         updateSpinner()
     }
 
-    private func apply(_ result: Result<AgentQuotaUsage, AgentQuotaError>, for provider: AgentQuotaProvider) {
+    private func apply(
+        _ result: Result<AgentQuotaUsage, AgentQuotaError>,
+        for provider: AgentQuotaProvider,
+        renewsExpiredLogin: Bool
+    ) {
         var state = states[provider] ?? ProviderState()
         switch result {
         case .success(let usage):
             state = ProviderState(usage: usage, updatedAt: Date())
+            if provider == .claudeCode {
+                claudeLoginRenewalFailed = false
+            }
         case .failure(let error):
             // Keep the last good numbers on a transient failure, but drop them
-            // once the login is gone so stale quota is not shown as current.
-            if error == .notLoggedIn || error == .loginExpired {
+            // once the login or CLI is gone so stale quota is not shown as current.
+            if error == .notLoggedIn || error == .loginExpired || error == .notInstalled {
                 state.usage = nil
                 state.updatedAt = nil
             }
@@ -218,7 +231,7 @@ final class AgentQuotaUsageController: NSObject, ObservableObject, NSPopoverDele
             }
             SuperLog.warning("agent quota fetch failed; provider=\(provider.rawValue); error=\(error)")
             if provider == .claudeCode, error == .loginExpired {
-                renewClaudeLoginIfNeeded()
+                renewClaudeLoginIfNeeded(force: renewsExpiredLogin)
             }
         }
         states[provider] = state
@@ -257,22 +270,28 @@ final class AgentQuotaUsageController: NSObject, ObservableObject, NSPopoverDele
     }
 
     /// Claude Code's login lasts a few hours and is only renewed when Claude
-    /// Code runs, so run it once in the background and ask again.
-    private func renewClaudeLoginIfNeeded() {
+    /// Code runs, so run it once in the background and ask again. `force`
+    /// skips the cooldown for a refresh someone asked for.
+    private func renewClaudeLoginIfNeeded(force: Bool = false) {
         guard !isRenewingClaudeLogin else { return }
-        if let lastLoginRenewalAttempt,
+        if !force, let lastLoginRenewalAttempt,
            Date().timeIntervalSince(lastLoginRenewalAttempt) < Self.loginRenewalCooldown {
             return
         }
         lastLoginRenewalAttempt = Date()
         isRenewingClaudeLogin = true
-        SuperLog.info("agent quota renewing Claude Code login")
+        SuperLog.info("agent quota renewing Claude Code login; forced=\(force)")
         Task { [weak self] in
-            let renewed = await AgentQuotaUsageClient.renewClaudeLogin()
+            let failure = await AgentQuotaUsageClient.renewClaudeLogin()
             guard let self else { return }
             self.isRenewingClaudeLogin = false
-            SuperLog.info("agent quota Claude Code login renewal \(renewed ? "finished" : "failed")")
-            guard renewed, self.isEnabled else { return }
+            self.claudeLoginRenewalFailed = failure != nil
+            if let failure {
+                SuperLog.warning("agent quota Claude Code login renewal failed; \(failure)")
+            } else {
+                SuperLog.info("agent quota Claude Code login renewal finished")
+            }
+            guard failure == nil, self.isEnabled else { return }
             if self.refreshTask == nil {
                 self.refresh(reason: "login renewed")
             } else {
@@ -488,7 +507,8 @@ private struct AgentQuotaUsageView: View {
                     provider: provider,
                     state: controller.states[provider],
                     isRefreshing: controller.isRefreshing,
-                    isRenewingLogin: provider == .claudeCode && controller.isRenewingClaudeLogin
+                    isRenewingLogin: provider == .claudeCode && controller.isRenewingClaudeLogin,
+                    loginRenewalFailed: provider == .claudeCode && controller.claudeLoginRenewalFailed
                 )
             }
 
@@ -593,6 +613,7 @@ private struct AgentQuotaProviderSection: View {
     let state: AgentQuotaUsageController.ProviderState?
     let isRefreshing: Bool
     let isRenewingLogin: Bool
+    let loginRenewalFailed: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -637,6 +658,9 @@ private extension AgentQuotaProviderSection {
         if error == .loginExpired, isRenewingLogin {
             return "Login expired. Renewing it…"
         }
+        if error == .loginExpired, provider == .claudeCode, loginRenewalFailed {
+            return "Login expired and couldn’t be renewed. Press refresh to try again, or send a message in Claude Code."
+        }
         var parts = [error.message(for: provider)]
         if let retryAt = state?.retryAt, retryAt > Date() {
             parts.append("Retrying at \(retryAt.formatted(date: .omitted, time: .shortened)).")
@@ -649,20 +673,22 @@ private extension AgentQuotaProviderSection {
 }
 
 private extension AgentQuotaProvider {
-    /// Vector icons in Assets.xcassets, from LobeHub's icon set.
+    /// Provider icons in Assets.xcassets.
     var iconName: String {
         switch self {
         case .codex: return "CodexIcon"
         case .claudeCode: return "ClaudeCodeIcon"
+        case .antigravity: return "AntigravityIcon"
         }
     }
 
-    /// Claude's mark fills its whole canvas while the Codex cloud has a
-    /// margin, so Claude draws smaller to look the same size.
+    /// Claude's and Google's marks fill their whole canvas while the Codex
+    /// cloud has a margin, so they draw smaller to look the same size.
     var iconSize: CGFloat {
         switch self {
         case .codex: return 16
         case .claudeCode: return 13
+        case .antigravity: return 13
         }
     }
 }

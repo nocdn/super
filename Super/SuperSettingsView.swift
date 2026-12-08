@@ -1929,7 +1929,7 @@ private struct AgentQuotaUsageSettingsView: View {
                     set: { appState.setAgentQuotaUsageEnabled($0) }
                 ),
                 title: "Show quota in the menu bar",
-                subtitle: "Shows how much Codex and Claude Code quota is left, using the logins already on this Mac. Refreshes every 2 minutes and whenever it opens."
+                subtitle: "Shows how much Codex, Claude Code, and Antigravity quota is left, using the logins already on this Mac. Refreshes every 2 minutes and whenever it opens."
             )
 
             SuperKeyboardShortcutSettingRow(action: .showAgentQuotaUsage)

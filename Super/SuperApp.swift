@@ -254,9 +254,9 @@ private struct SuperMenuBarContent: View {
         )
         .help({
             if let shortcut = settings.agentQuotaUsageShortcut {
-                return "Shows a gauge in the menu bar with how much Codex and Claude Code quota is left. \(shortcut.displayString) opens it with fresh numbers."
+                return "Shows a gauge in the menu bar with how much Codex, Claude Code, and Antigravity quota is left. \(shortcut.displayString) opens it with fresh numbers."
             }
-            return "Shows a gauge in the menu bar with how much Codex and Claude Code quota is left. Assign a shortcut in Settings."
+            return "Shows a gauge in the menu bar with how much Codex, Claude Code, and Antigravity quota is left. Assign a shortcut in Settings."
         }())
     }
 
