@@ -337,7 +337,9 @@ private enum SettingsWindowPresenter {
 final class SuperAppDelegate: NSObject, NSApplicationDelegate {
     private var terminationTask: Task<Void, Never>?
     private var terminationWasPrepared = false
-    private let dictionaryFeedback = CursorProgressPillPresenter()
+    /// In the dictation pill near the bottom of the screen, as Snap's
+    /// colour and copy feedback is.
+    private let dictionaryFeedback = BottomPillMessagePresenter()
     private lazy var dictionaryService = DictateDictionaryService(
         add: {
             let addition = try DictatePreferences.shared.addDictionarySelection($0)
@@ -353,10 +355,7 @@ final class SuperAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func showDictionaryFeedback(_ title: String) {
-        dictionaryFeedback.show(title: title, count: 1, total: 1, showsCountForSingleItem: false)
-        Task { [dictionaryFeedback] in
-            await dictionaryFeedback.finish(holdFor: .milliseconds(1_200))
-        }
+        dictionaryFeedback.show(title, holdFor: .milliseconds(1_200))
     }
 
     func applicationDidResignActive(_ notification: Notification) {

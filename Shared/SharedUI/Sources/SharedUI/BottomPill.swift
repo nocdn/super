@@ -431,7 +431,8 @@ public final class BottomPillLabel {
 /// The dictation pill saying something: a scan while it waits, then a
 /// label (and on to another), morphing between them as dictation's pill
 /// does when it says "Copied text". Host it on a CursorFollowingPanel with
-/// `BottomPill.panelConfiguration`, sized `preferredSize`.
+/// `BottomPill.panelConfiguration`, sized as the view is (`preferredSize`,
+/// or `preferredSize(fitting:)` for longer labels).
 @MainActor
 public final class BottomPillMessageView: NSView {
     public enum Content: Equatable {
@@ -440,12 +441,22 @@ public final class BottomPillMessageView: NSView {
         case label(text: String, symbol: BottomPillLabel.Symbol? = nil, textColor: NSColor? = nil)
     }
 
-    /// Wide enough for most labels; a wider one is clipped to it.
-    public static let maximumPillWidth: CGFloat = 320
-    public static let preferredSize = CGSize(
+    /// Wide enough for most labels; `preferredSize(fitting:)` makes room
+    /// for wider ones.
+    nonisolated public static let maximumPillWidth: CGFloat = 320
+    /// The widest any label is drawn; wider text is clipped to it.
+    nonisolated public static let widestPillWidth: CGFloat = 640
+    nonisolated public static let preferredSize = CGSize(
         width: maximumPillWidth + BottomPill.shadowMargin * 2,
         height: BottomPill.height + BottomPill.shadowMargin * 2
     )
+
+    /// Room for each of `contents` without clipping (up to `widestPillWidth`).
+    public static func preferredSize(fitting contents: [Content]) -> CGSize {
+        let widest = contents.map(naturalWidth(for:)).max() ?? 0
+        let pillWidth = min(widestPillWidth, max(maximumPillWidth, widest))
+        return CGSize(width: pillWidth + BottomPill.shadowMargin * 2, height: preferredSize.height)
+    }
 
     private let chrome = BottomPillChrome()
     private var bars: BottomPillBars?
@@ -453,15 +464,18 @@ public final class BottomPillMessageView: NSView {
     /// What's fading out during a morph.
     private var outgoingLayer: CALayer?
     private var pillWidth: CGFloat
+    /// The widest the capsule gets in this view.
+    private let pillWidthLimit: CGFloat
     private var morph: (start: CFTimeInterval, fromWidth: CGFloat, toWidth: CGFloat, completion: (() -> Void)?)?
     private var scanStart: CFTimeInterval?
     private var displayLink: CADisplayLink?
     public private(set) var content: Content
 
-    public init(content: Content) {
+    public init(content: Content, size: CGSize = preferredSize) {
         self.content = content
-        pillWidth = Self.width(for: content)
-        super.init(frame: CGRect(origin: .zero, size: Self.preferredSize))
+        pillWidthLimit = max(BottomPill.height, size.width - BottomPill.shadowMargin * 2)
+        pillWidth = min(pillWidthLimit, Self.naturalWidth(for: content))
+        super.init(frame: CGRect(origin: .zero, size: size))
         wantsLayer = true
         // The morph blurs layers with a Core Image filter.
         layerUsesCoreImageFilters = true
@@ -526,7 +540,7 @@ public final class BottomPillMessageView: NSView {
         install(content)
         applyColors()
         updateAccessibility()
-        let toWidth = Self.width(for: content)
+        let toWidth = width(for: content)
         guard animated, window != nil, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
             outgoing?.removeFromSuperlayer()
             outgoingBarsStorage = nil
@@ -553,15 +567,25 @@ public final class BottomPillMessageView: NSView {
         morph = nil
     }
 
+    /// Whether `content` shows whole in this view.
+    public func fits(_ content: Content) -> Bool {
+        Self.naturalWidth(for: content) <= pillWidthLimit
+    }
+
     // MARK: Content
 
-    private static func width(for content: Content) -> CGFloat {
+    private func width(for content: Content) -> CGFloat {
+        min(pillWidthLimit, Self.naturalWidth(for: content))
+    }
+
+    /// The capsule's width around `content`, however wide that is.
+    private static func naturalWidth(for content: Content) -> CGFloat {
         switch content {
         case .scanning:
             return BottomPill.barsPillWidth
         case let .label(text, symbol, textColor):
             let width = BottomPillLabel(text: text, symbol: symbol, textColor: textColor).pillWidth
-            return min(maximumPillWidth, max(BottomPill.height, width))
+            return max(BottomPill.height, width)
         }
     }
 
@@ -722,5 +746,101 @@ public final class BottomPillMessageView: NSView {
         bars?.apply(palette)
         outgoingBars?.apply(palette)
         label?.apply(palette)
+    }
+}
+
+/// A message in the dictation pill near the bottom of the screen, which
+/// fades in, holds, then fades out as dictation's pill does. A new message
+/// while one shows morphs the pill to it. Super's dictionary feedback and
+/// Snap's colour and copy feedback use it.
+@MainActor
+public final class BottomPillMessagePresenter {
+    private let configureWindow: @MainActor (NSPanel) -> Void
+    private var panel: CursorFollowingPanel?
+    private var pillView: BottomPillMessageView?
+    private var holdTask: Task<Void, Never>?
+    private var isDismissing = false
+    private var generation = 0
+
+    /// `configureWindow` lets an app set its panels up its own way (Snap
+    /// keeps them out of its captures).
+    public init(configureWindow: @escaping @MainActor (NSPanel) -> Void = { _ in }) {
+        self.configureWindow = configureWindow
+    }
+
+    public func show(_ text: String, holdFor hold: Duration = .seconds(BottomPill.messageHoldDuration)) {
+        guard !text.isEmpty else { return }
+        show(.label(text: text), holdFor: hold)
+    }
+
+    public func show(
+        _ content: BottomPillMessageView.Content,
+        holdFor hold: Duration = .seconds(BottomPill.messageHoldDuration)
+    ) {
+        generation &+= 1
+        let current = generation
+        holdTask?.cancel()
+        holdTask = nil
+        if let pillView, panel != nil, !isDismissing, pillView.fits(content) {
+            pillView.show(content) { [weak self] in
+                self?.scheduleDismiss(after: hold, generation: current)
+            }
+            return
+        }
+        dismissImmediately()
+        // On the screen the pointer is on, as dictation's pill is.
+        let cursor = NSEvent.mouseLocation
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(cursor) })
+            ?? NSScreen.main else { return }
+        let size = BottomPillMessageView.preferredSize(fitting: [content])
+        let pillView = BottomPillMessageView(content: content, size: size)
+        let panel = CursorFollowingPanel(
+            hostedView: pillView,
+            contentSize: size,
+            cursor: cursor,
+            screenFrame: screen.frame,
+            configuration: BottomPill.panelConfiguration
+        )
+        configureWindow(panel)
+        self.panel = panel
+        self.pillView = pillView
+        panel.present { [weak self] in
+            guard let self, self.generation == current else { return }
+            self.scheduleDismiss(after: hold, generation: current)
+        }
+    }
+
+    /// Takes the pill down at once.
+    public func dismiss() {
+        generation &+= 1
+        dismissImmediately()
+    }
+
+    private func scheduleDismiss(after hold: Duration, generation current: Int) {
+        guard generation == current else { return }
+        holdTask?.cancel()
+        holdTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: hold)
+            } catch {
+                return
+            }
+            guard let self, self.generation == current, let panel = self.panel else { return }
+            self.isDismissing = true
+            panel.dismiss { [weak self, weak panel] in
+                guard let self, let panel, self.generation == current, self.panel === panel else { return }
+                self.dismissImmediately()
+            }
+        }
+    }
+
+    private func dismissImmediately() {
+        holdTask?.cancel()
+        holdTask = nil
+        isDismissing = false
+        pillView?.stop()
+        panel?.dismissImmediately()
+        panel = nil
+        pillView = nil
     }
 }
