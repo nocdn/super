@@ -662,6 +662,17 @@ nonisolated enum DictateProviderCatalog {
         cleanup: .optional
     )
 
+    static let cohereNanoLocal = DictateModel(
+        id: DictateCohereModel.nano.rawValue,
+        displayName: "Cohere Transcribe 2 Nano",
+        cleanup: .optional
+    )
+    static let cohereFullLocal = DictateModel(
+        id: DictateCohereModel.full.rawValue,
+        displayName: "Cohere Transcribe 2 2B",
+        cleanup: .optional
+    )
+
     static func models(for provider: DictateProvider) -> [DictateModel] {
         switch provider {
         case .openRouter: return [maiTranscribe]
@@ -676,7 +687,7 @@ nonisolated enum DictateProviderCatalog {
         case .assemblyAISync: return [assemblySyncLocal]
         case .assemblyAIRealtime: return [assemblyRealtime, assemblyRealtimeAgent]
         case .apple: return [appleSpeechTranscriber]
-        case .localParakeet: return [parakeetLocal, phononLocal, barkProLocal, graniteLocal]
+        case .localParakeet: return [parakeetLocal, phononLocal, barkProLocal, graniteLocal, cohereNanoLocal, cohereFullLocal]
         }
     }
 
@@ -789,6 +800,7 @@ nonisolated struct DictateProviderConfiguration: Sendable {
     /// user opted into "Share window context" at key-release time.
     /// The shared dictionary, already trimmed to this provider's limits.
     var dictionary: [String] = []
+    var recordingID: UUID?
     /// Foundry resource and deployment for Microsoft MAI.
     var microsoftMAITarget: DictateMicrosoftMAITarget?
     var microsoftMAILanguage: DictateMicrosoftMAILanguage = .automatic
@@ -1615,6 +1627,9 @@ final class DictatePreferences: ObservableObject {
         DictateBark.shared.setSelected(selected == DictateProviderCatalog.barkProLocal.id)
         DictatePhonon.shared.setSelected(selected == DictateProviderCatalog.phononLocal.id)
         DictateGranite.shared.setSelected(selected == DictateProviderCatalog.graniteLocal.id)
+        for model in DictateCohereModel.allCases {
+            DictateCohere.backend(model).setSelected(selected == model.rawValue)
+        }
         DictateParakeetServer.shared.setSelected(selected == DictateProviderCatalog.parakeetLocal.id)
     }
 

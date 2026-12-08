@@ -652,6 +652,8 @@ private struct DictateSettingsView: View {
     @ObservedObject private var phonon = DictatePhonon.shared
     @ObservedObject private var bark = DictateBark.shared
     @ObservedObject private var granite = DictateGranite.shared
+    @ObservedObject private var cohereNano = DictateCohere.nano
+    @ObservedObject private var cohereFull = DictateCohere.full
     @State private var handledInitialAppearance = false
     @State private var recordingSoundVolumeInput = String(
         DictatePreferences.shared.recordingSoundVolumePercent
@@ -744,6 +746,33 @@ private struct DictateSettingsView: View {
     /// mode and the offline fallback.
     @ViewBuilder
     private func localModelStatus(modelID: String) -> some View {
+        if let model = DictateCohereModel(rawValue: modelID) {
+            let backend = model == .nano ? cohereNano : cohereFull
+            let supported = DictateCohereFiles.supported()
+            HStack {
+                SettingLabel(
+                    title: "\(model.title) status",
+                    subtitle: supported
+                        ? "English · Apple silicon GPU · \(model.downloadSize) download. Audio stays on this Mac."
+                        : "Requires an Apple silicon Mac."
+                )
+                Spacer()
+                if supported {
+                    Text(backend.statusText)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                    if !backend.isInstalled {
+                        Button("Download model") { backend.install() }
+                            .disabled(backend.isInstalling)
+                    }
+                }
+            }
+            .task(id: modelID) {
+                if preferences.provider == .localParakeet { await backend.prepareIfInstalled() }
+            }
+        }
+
         if modelID == DictateProviderCatalog.graniteLocal.id {
             HStack {
                 SettingLabel(
@@ -866,7 +895,7 @@ private struct DictateSettingsView: View {
         case .apple:
             return "SpeechTranscriber is Apple's newer long-form model. It runs on this Mac and doesn't use your Dictionary."
         case .localParakeet:
-            return "Parakeet, Phonon, Bark and Granite run fully on this Mac. Granite uses the GPU and can recognize words from your Dictionary directly."
+            return "Parakeet, Phonon, Bark, Granite and Cohere run fully on this Mac. Granite uses the GPU and can recognize words from your Dictionary directly."
         }
     }
 
@@ -1063,7 +1092,7 @@ private struct DictateSettingsView: View {
                     set: { preferences.setUseOnlineModels(!$0) }
                 ),
                 title: "Offline mode",
-                    subtitle: "If enabled, use Parakeet, Phonon, Bark or Granite on this Mac. No internet needed after setup."
+                    subtitle: "Choose an on-device model. After setup, dictation works without internet."
             )
 
             if preferences.useOnlineModels {
@@ -1472,7 +1501,8 @@ private struct DictateSettingsView: View {
                 }
             }
 
-            if preferences.provider == .localParakeet {
+            if preferences.provider == .localParakeet,
+               DictateCohereModel(rawValue: preferences.currentModelID) == nil {
                 SwitchSettingRow(
                     isOn: $preferences.localChunkedTranscriptionEnabled,
                     title: "Transcribe while you speak",

@@ -30,6 +30,7 @@ final class DictateController {
     private var realtimeStream: DictateRealtimeStream?
     private var appleSpeechStream: DictateAppleSpeechStream?
     private var localChunks: (any DictateLocalAudioSession)?
+    private var cohereWarmupTask: Task<Void, Never>?
     private var releaseSpeculation: DictateReleaseSpeculation?
     /// When the trigger was physically released. The hold itself ends after
     /// the toggle grace, but latency is measured from the release.
@@ -108,11 +109,13 @@ final class DictateController {
         holdMonitor.onReleaseGraceBegan = { [weak self] in
             self?.releaseGraceStartedAt = CACurrentMediaTime()
             self?.realtimeStream?.beginReleaseGrace()
+            self?.stopCohereWarmup()
             self?.startReleaseSpeculation()
         }
         holdMonitor.onReleaseGraceCancelled = { [weak self] in
             self?.releaseGraceStartedAt = nil
             self?.realtimeStream?.cancelReleaseGrace()
+            if let self, let id = self.capturingHoldID { self.startCohereWarmup(holdID: id) }
             self?.cancelReleaseSpeculation(reason: "pressed again or cancelled")
         }
         holdMonitor.onCancellationRequested = { [weak self] in
@@ -164,6 +167,10 @@ final class DictateController {
                preferences.parakeetModelID == DictateProviderCatalog.graniteLocal.id,
                DictateGraniteFiles.isInstalled {
                 Task { try? await DictateGranite.shared.ensureReady() }
+            }
+            if preferences.provider == .localParakeet,
+               let model = DictateCohereModel(rawValue: preferences.parakeetModelID) {
+                Task { await DictateCohere.backend(model).prepareIfInstalled() }
             }
             // Loads the screen text recognizer at launch, not mid-dictation.
             if DictatePreferences.shared.shouldCaptureScreenContext {
@@ -222,6 +229,7 @@ final class DictateController {
 
     func prepareForTermination() async -> Bool {
         beginPreparingForTermination()
+        await DictateCohere.stop()
         return await textInserter.prepareForTermination()
     }
 
@@ -391,6 +399,7 @@ final class DictateController {
                 }
                 appleSpeechStream = appleSpeech
                 self.localChunks = localChunks
+                startCohereWarmup(holdID: holdID)
                 if localChunks != nil {
                     SuperLog.info("Dictate local block transcription started; audio transcribes on-device while recording")
                 }
@@ -622,6 +631,8 @@ final class DictateController {
         let preferences = DictatePreferences.shared
         guard preferences.provider == .localParakeet,
               preferences.localChunkedTranscriptionEnabled else { return nil }
+        // Cohere keeps full recording context and cuts at its own long-audio boundaries.
+        guard DictateCohereModel(rawValue: preferences.parakeetModelID) == nil else { return nil }
         let configuration = DictateProviderConfiguration(
             provider: .localParakeet,
             modelID: preferences.parakeetModelID,
@@ -916,6 +927,46 @@ final class DictateController {
         Task { await Self.ensureLocalReady(modelID: preferences.parakeetModelID) }
     }
 
+    /// Keep the GPU clocks up while the user speaks. Warmup text is
+    /// discarded and work stops at physical release, before final inference.
+    private func startCohereWarmup(holdID: UUID) {
+        stopCohereWarmup()
+        guard let (localID, modelID) = localRecording, localID == holdID,
+              let model = DictateCohereModel(rawValue: modelID),
+              DictateCohereFiles.isInstalled(model) else { return }
+        cohereWarmupTask = Task { [weak self] in
+            var warmed = 0
+            defer {
+                if warmed > 0 {
+                    SuperLog.info("Dictate Cohere recording warmup; model=\(model.rawValue); requests=\(warmed)")
+                }
+            }
+            var pcm: Data?
+            while !Task.isCancelled, let self, capturingHoldID == holdID {
+                do {
+                    try await Task.sleep(for: .milliseconds(200))
+                    guard capturingHoldID == holdID, releaseGraceStartedAt == nil else { break }
+                    if pcm == nil, let prefix = audioCapture.firstSecondOfCapture(),
+                       let samples = DictateLocalChunkedTranscription.resample(prefix.samples, from: prefix.sampleRate),
+                       samples.contains(where: { abs($0) > 0.001 }) {
+                        pcm = samples.withUnsafeBufferPointer { Data(buffer: $0) }
+                    }
+                    if let pcm, try await DictateCohere.backend(model).warm(pcm: pcm) { warmed += 1 }
+                } catch is CancellationError {
+                    break
+                } catch {
+                    SuperLog.warning("Dictate Cohere warmup failed; model=\(model.rawValue); error=\(error.localizedDescription)")
+                    break
+                }
+            }
+        }
+    }
+
+    private func stopCohereWarmup() {
+        cohereWarmupTask?.cancel()
+        cohereWarmupTask = nil
+    }
+
     private func endLocalTranscriptionRecording() {
         guard let (id, modelID) = localRecording else { return }
         localRecording = nil
@@ -950,6 +1001,10 @@ final class DictateController {
     // Shared by offline mode and the offline fallback.
 
     private static func beginLocalResidency(modelID: String, id: UUID) {
+        if let model = DictateCohereModel(rawValue: modelID) {
+            DictateCohere.backend(model).beginRecording(id: id)
+            return
+        }
         switch modelID {
         case DictateProviderCatalog.graniteLocal.id: DictateGranite.shared.beginRecording(id: id)
         case DictateProviderCatalog.phononLocal.id: DictatePhonon.shared.beginRecording(id: id)
@@ -959,6 +1014,10 @@ final class DictateController {
     }
 
     private static func endLocalResidency(modelID: String, id: UUID) {
+        if let model = DictateCohereModel(rawValue: modelID) {
+            DictateCohere.backend(model).endRecording(id: id)
+            return
+        }
         switch modelID {
         case DictateProviderCatalog.graniteLocal.id: DictateGranite.shared.endRecording(id: id)
         case DictateProviderCatalog.phononLocal.id: DictatePhonon.shared.endRecording(id: id)
@@ -968,6 +1027,10 @@ final class DictateController {
     }
 
     private static func ensureLocalReady(modelID: String) async {
+        if let model = DictateCohereModel(rawValue: modelID) {
+            await DictateCohere.backend(model).prepareIfInstalled()
+            return
+        }
         switch modelID {
         case DictateProviderCatalog.graniteLocal.id: try? await DictateGranite.shared.ensureReady()
         case DictateProviderCatalog.phononLocal.id: try? await DictatePhonon.shared.ensureReady()
@@ -1015,6 +1078,7 @@ final class DictateController {
         // Latency starts at the physical release, before the toggle grace;
         // a hands-free session ends on the press itself.
         let processingStartedAt = releaseGraceStartedAt ?? CACurrentMediaTime()
+        stopCohereWarmup()
         releaseGraceStartedAt = nil
         // A hold that ends before the Modal wake delay never wakes the GPU.
         if DictateModalGemmaSession.current == nil {
@@ -1173,6 +1237,7 @@ final class DictateController {
 
     private func cancelCurrentHold(immediate: Bool = false) {
         defer { endLocalTranscriptionRecording() }
+        stopCohereWarmup()
         guard activeHoldID != nil
                 || capturingHoldID != nil
                 || startTask != nil
@@ -1306,6 +1371,8 @@ final class DictateController {
                 // Every dictation is on disk before (and whatever) the
                 // provider answers; the write never delays the request.
                 let savedID = dictation?.id ?? operationID
+                var requestConfiguration = configuration
+                requestConfiguration.recordingID = savedID
                 savedRecording = Task.detached(priority: .utility) {
                     await Self.saveRecording(preparedAudio, id: savedID, configuration: configuration)
                 }
@@ -1325,7 +1392,7 @@ final class DictateController {
                     } else {
                         transcript = try await Self.transcribeWithProvider(
                             preparedAudio: preparedAudio,
-                            configuration: configuration,
+                            configuration: requestConfiguration,
                             liveUpload: liveUpload,
                             realtimeStream: realtimeStream,
                             appleSpeechStream: appleSpeechStream,
@@ -1333,6 +1400,11 @@ final class DictateController {
                         )
                     }
                     transcriptArrived.set()
+                    if configuration.provider == .localParakeet,
+                       DictateCohereModel(rawValue: configuration.modelID) != nil {
+                        let elapsed = Int(max(0, CACurrentMediaTime() - processingStartedAt) * 1000)
+                        await SuperLog.info("Dictate Cohere release to transcript; recording=\(savedID); model=\(configuration.modelID); milliseconds=\(elapsed)")
+                    }
                     if !alreadyCleanedUp {
                         transcript = await Self.cleanUpIfEnabled(
                             transcript,
@@ -1361,9 +1433,11 @@ final class DictateController {
                         )
                         do {
                             // The same on-device path offline mode uses.
+                            var fallback = offlineFallback
+                            fallback.recordingID = savedID
                             transcript = try await Self.transcribeWithProvider(
                                 preparedAudio: preparedAudio,
-                                configuration: offlineFallback
+                                configuration: fallback
                             )
                             // Cleaned up as an offline-mode dictation would be.
                             transcript = await Self.cleanUpIfEnabled(
@@ -1558,6 +1632,7 @@ final class DictateController {
                 preparedAudio: preparedAudio,
                 modelID: configuration.modelID,
                 dictionary: configuration.dictionary,
+                recordingID: configuration.recordingID,
                 blocks: localChunks
             )
         case .apple:
@@ -2159,6 +2234,7 @@ final class DictateController {
         preparedAudio: DictatePreparedAudio,
         modelID: String,
         dictionary: [String] = [],
+        recordingID: UUID? = nil,
         blocks: (any DictateLocalAudioSession)? = nil
     ) async throws -> String {
         if let blocks {
@@ -2183,6 +2259,7 @@ final class DictateController {
         do {
             var configuration = DictateProviderConfiguration(provider: .localParakeet, modelID: modelID, apiKey: "")
             configuration.dictionary = (blocks as? DictateGraniteStream)?.keywords ?? dictionary
+            configuration.recordingID = recordingID
             return try await DictateTranscriptionClient.transcribe(
                 audioData: preparedAudio.data,
                 format: preparedAudio.format,
@@ -2950,6 +3027,13 @@ private final class TemporaryMicrophoneCaptureController {
     func recentSamples(from start: Int) -> (samples: [Float], sampleRate: Double)? {
         guard let accumulator else { return nil }
         return (accumulator.copyWrittenSamples(from: start), accumulator.sampleRate)
+    }
+
+    func firstSecondOfCapture() -> (samples: [Float], sampleRate: Double)? {
+        guard let accumulator else { return nil }
+        let count = Int(accumulator.sampleRate.rounded())
+        let samples = accumulator.copyWrittenSamples(from: 0, limit: count)
+        return samples.count == count ? (samples, accumulator.sampleRate) : nil
     }
 
     var captureSampleRate: Double? { accumulator?.sampleRate }

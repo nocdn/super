@@ -1,0 +1,68 @@
+{
+  "version": 1,
+  "files": [
+    {
+      "name": "index.json",
+      "bytes": 130477,
+      "sha256": "acd78a4cfc7d2eb9df6021aaee9b4b1d9a484f377b214bcff64d258dcb743730"
+    },
+    {
+      "name": "vocab.json",
+      "bytes": 170589,
+      "sha256": "71fdbd5e26b07d5310d59ab46e3dda6e2bc9f143e9ed21a4c47b14ab1604517e"
+    },
+    {
+      "name": "weights.bin",
+      "bytes": 4269490176,
+      "sha256": "39a56f5c7194e73c095a3c62181f95c8522f65cd7d60ab2d1f310f77e26325a3"
+    }
+  ],
+  "downloads": {
+    "index.json": [
+      {
+        "url": "https://files.bartoszbak.org/api/files/1796727829951-super-cohere-transcribe-full-metal-v1-index.json",
+        "bytes": 130477,
+        "sha256": "acd78a4cfc7d2eb9df6021aaee9b4b1d9a484f377b214bcff64d258dcb743730"
+      }
+    ],
+    "vocab.json": [
+      {
+        "url": "https://files.bartoszbak.org/api/files/1796727830181-super-cohere-transcribe-full-metal-v1-vocab.json",
+        "bytes": 170589,
+        "sha256": "71fdbd5e26b07d5310d59ab46e3dda6e2bc9f143e9ed21a4c47b14ab1604517e"
+      }
+    ],
+    "weights.bin": [
+      {
+        "url": "https://files.bartoszbak.org/api/files/1796727830495-super-cohere-transcribe-full-metal-v1-weights-00.bin",
+        "bytes": 805306368,
+        "sha256": "dde3f0bbc546b6e7d79c00ccc9358de91c9a21a1fb8932d7efca2c997fdf5e40"
+      },
+      {
+        "url": "https://files.bartoszbak.org/api/files/1796728708680-super-cohere-transcribe-full-metal-v1-weights-01%20%282%29.bin",
+        "bytes": 805306368,
+        "sha256": "747ce5fd6796bad77e4e75c08fa940b716db4ebedbf429b8bb121c4319b2dbf2"
+      },
+      {
+        "url": "https://files.bartoszbak.org/api/files/1796728706679-super-cohere-transcribe-full-metal-v1-weights-02%20%282%29.bin",
+        "bytes": 805306368,
+        "sha256": "c4c58675171818768eb39538b07ac7141cd997130f540e0d1f0dcbca1e1f41e7"
+      },
+      {
+        "url": "https://files.bartoszbak.org/api/files/1796728725254-super-cohere-transcribe-full-metal-v1-weights-03.bin",
+        "bytes": 805306368,
+        "sha256": "7fc5ade4be42d2b3cf5b68a0e54041ead0e6d7ca47d4c0b0859b6146440d86b7"
+      },
+      {
+        "url": "https://files.bartoszbak.org/api/files/1796728750407-super-cohere-transcribe-full-metal-v1-weights-04.bin",
+        "bytes": 805306368,
+        "sha256": "d9dc148724948e0469fe74663750bd0bf67ac1b759a302cb89c454cbfcee8caa"
+      },
+      {
+        "url": "https://files.bartoszbak.org/api/files/1796728763579-super-cohere-transcribe-full-metal-v1-weights-05.bin",
+        "bytes": 242958336,
+        "sha256": "4025ee02321e7eaace2bc3f1706a0dce015c2831c6c127cc7af4ef3b152c26f8"
+      }
+    ]
+  }
+}

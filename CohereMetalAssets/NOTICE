@@ -1,0 +1,12 @@
+Cohere Metal inference code based on cohere-metal by Bradley Farquharson.
+https://github.com/BradleyFarquharson/cohere-metal
+Source revision 4b6b50d237301bcd5d165d38efe1979c4361ec5a. MIT.
+
+Super adapts the encoder for Cohere Transcribe 2 2B and adds local model
+management, silence handling, and a native worker protocol.
+
+Cohere Transcribe 2 and Transcribe 2 Nano model weights are by Cohere Labs,
+licensed under Apache License 2.0. Super's downloads are converted to
+FP16 Metal weights and omit the timestamp heads.
+https://huggingface.co/CohereLabs/cohere-transcribe-2.0
+https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano

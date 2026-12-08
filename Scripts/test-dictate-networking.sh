@@ -35,6 +35,8 @@ xcrun swiftc \
   "${ROOT}/Super/DictatePhonon.swift" \
   "${ROOT}/Super/DictateBark.swift" \
   "${ROOT}/Super/DictateGranite.swift" \
+  "${ROOT}/Super/DictateCohere.swift" \
+  "${ROOT}/Super/DictateCohereProcess.swift" \
   "${ROOT}/Super/DictateGraniteSetup.swift" \
   "${ROOT}/Super/DictateGraniteProcess.swift" \
   "${ROOT}/Super/DictateGraniteStream.swift" \

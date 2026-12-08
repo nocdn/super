@@ -825,12 +825,13 @@ nonisolated final class DictateAudioAccumulator: @unchecked Sendable {
     /// continues; the release grace period transcribes them early. Holds
     /// the append lock only for the copy (well under a millisecond for the
     /// few seconds a tail spans).
-    func copyWrittenSamples(from start: Int) -> [Float] {
+    func copyWrittenSamples(from start: Int, limit: Int? = nil) -> [Float] {
         appendLock.lock()
         defer { appendLock.unlock() }
         let start = max(0, start)
-        let end = writtenSampleCount
-        guard !storageIsSealed, chunkSampleCapacity > 0, start < end else { return [] }
+        guard !storageIsSealed, chunkSampleCapacity > 0, start < writtenSampleCount else { return [] }
+        let remaining = writtenSampleCount - start
+        let end = start + min(remaining, max(0, limit ?? remaining))
         return [Float](unsafeUninitializedCapacity: end - start) { destination, initializedCount in
             guard let base = destination.baseAddress else {
                 initializedCount = 0

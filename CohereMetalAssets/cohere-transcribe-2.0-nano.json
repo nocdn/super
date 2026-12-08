@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "files": [
+    {
+      "name": "index.json",
+      "bytes": 65321,
+      "sha256": "dd79bc963ac8ccba10c5a2003f5dfd622f7826717622c08b3e9de800c279e5c3"
+    },
+    {
+      "name": "vocab.json",
+      "bytes": 170589,
+      "sha256": "71fdbd5e26b07d5310d59ab46e3dda6e2bc9f143e9ed21a4c47b14ab1604517e"
+    },
+    {
+      "name": "weights.bin",
+      "bytes": 885800960,
+      "sha256": "352d349dd143375b0421cc295e367f85bb844df7c8906c31d1b30f65ef0d6918"
+    }
+  ],
+  "downloads": {
+    "index.json": [
+      {
+        "url": "https://files.bartoszbak.org/api/files/1796727769174-super-cohere-transcribe-nano-metal-v1-index.json",
+        "bytes": 65321,
+        "sha256": "dd79bc963ac8ccba10c5a2003f5dfd622f7826717622c08b3e9de800c279e5c3"
+      }
+    ],
+    "vocab.json": [
+      {
+        "url": "https://files.bartoszbak.org/api/files/1796727769171-super-cohere-transcribe-nano-metal-v1-vocab.json",
+        "bytes": 170589,
+        "sha256": "71fdbd5e26b07d5310d59ab46e3dda6e2bc9f143e9ed21a4c47b14ab1604517e"
+      }
+    ],
+    "weights.bin": [
+      {
+        "url": "https://files.bartoszbak.org/api/files/1796727769301-super-cohere-transcribe-nano-metal-v1-weights-00.bin",
+        "bytes": 805306368,
+        "sha256": "900e9785a7a0d286b4e7f20c1fc459670665d2afeb9e81ce65edb5135ee0339a"
+      },
+      {
+        "url": "https://files.bartoszbak.org/api/files/1796727769407-super-cohere-transcribe-nano-metal-v1-weights-01.bin",
+        "bytes": 80494592,
+        "sha256": "f73678e94b00a0c37b93ffc5006098d8bba9d4496e1f7712ed0b7f52acedcabc"
+      }
+    ]
+  }
+}

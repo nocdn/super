@@ -34,7 +34,7 @@ private enum DictateNetworkingTests {
         assemblyAISyncLiveTargetUsesSyncEndpoint()
         s1MiniPromptMatchesTheModelCard()
         s1MiniTokenCapTracksInputLength()
-        localCatalogOffersParakeetPhononAndBark()
+        localCatalogOffersAllOnDeviceModels()
         parakeetNeedsNoAPIKey()
         parakeetWarmupIsLocalhostAndCredentialFree()
         offlineFallbackTriggersOnlyWhenUnreachable()
@@ -1264,11 +1264,15 @@ private enum DictateNetworkingTests {
         )
     }
 
-    private static func localCatalogOffersParakeetPhononAndBark() {
+    private static func localCatalogOffersAllOnDeviceModels() {
         let models = DictateProviderCatalog.models(for: .localParakeet)
         expect(
-            models == [DictateProviderCatalog.parakeetLocal, DictateProviderCatalog.phononLocal, DictateProviderCatalog.barkProLocal, DictateProviderCatalog.graniteLocal],
-            "Local dictation must expose Parakeet, Phonon, Bark and Granite"
+            models == [
+                DictateProviderCatalog.parakeetLocal, DictateProviderCatalog.phononLocal,
+                DictateProviderCatalog.barkProLocal, DictateProviderCatalog.graniteLocal,
+                DictateProviderCatalog.cohereNanoLocal, DictateProviderCatalog.cohereFullLocal
+            ],
+            "Local dictation must expose both Cohere models alongside the existing models"
         )
         expect(
             DictateProviderCatalog.defaultModelID(for: .localParakeet)

@@ -856,6 +856,10 @@ nonisolated enum DictateTranscriptionClient {
                     transcript = try await DictateGranite.shared.transcribe(wavData: audioData, dictionary: configuration.dictionary)
                 } else if modelID == DictateProviderCatalog.barkProLocal.id {
                     transcript = try await DictateBark.shared.transcribe(wavData: audioData)
+                } else if let model = DictateCohereModel(rawValue: modelID) {
+                    transcript = try await DictateCohere.backend(model).transcribe(
+                        wavData: audioData, recordingID: configuration.recordingID
+                    )
                 } else {
                     transcript = try await transcribeWithParakeet(audioData: audioData)
                 }
