@@ -53,7 +53,8 @@ final class RightOptionHoldMonitor {
     var onHoldLatched: (() -> Void)?
     var onHoldEnded: ((RightOptionHoldState.EndReason) -> Void)?
     /// The trigger was released; the hold ends after the toggle grace
-    /// unless the trigger is pressed again first.
+    /// unless the trigger is pressed again first. Not called when a long
+    /// hold skips the grace and ends immediately.
     var onReleaseGraceBegan: (() -> Void)?
     /// A pending release was withdrawn (pressed again, or cancelled).
     var onReleaseGraceCancelled: (() -> Void)?
@@ -438,9 +439,11 @@ final class RightOptionHoldMonitor {
         eventTimestamp: CFTimeInterval = ProcessInfo.processInfo.systemUptime
     ) {
         let wasDown = state.isRightOptionDown
+        let heldSeconds = isDown ? nil : triggerDownTimestamp.map { max(0, eventTimestamp - $0) }
         let actions = state.rightOptionChanged(
             isDown: isDown,
-            isExclusiveModifier: canArm
+            isExclusiveModifier: canArm,
+            heldSeconds: heldSeconds
         )
         guard wasDown != state.isRightOptionDown else { return }
         if isDown {
@@ -510,6 +513,10 @@ final class RightOptionHoldMonitor {
                 SuperLog.info("Dictate shortcut hold began")
                 startWatchdog()
                 onHoldBegan?(triggerDownTimestamp ?? ProcessInfo.processInfo.systemUptime)
+            case .releaseWithoutGrace:
+                physicalStateReconciler.reset()
+                SuperLog.info("Dictate shortcut release grace skipped; long hold")
+                cancelWatchdogTask()
             case .scheduleEnd:
                 physicalStateReconciler.reset()
                 SuperLog.info("Dictate shortcut release grace began")

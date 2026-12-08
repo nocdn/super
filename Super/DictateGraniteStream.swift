@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 
 /// Uses resampled 16 kHz PCM before the WAV's final edge-silence trim. Pipe I/O
@@ -106,10 +107,24 @@ nonisolated final class DictateGraniteStream: DictateLocalAudioSession, @uncheck
               !audio.isEmpty, audio.count / 2 <= 330 * 16_000 else {
             throw DictateGraniteError.invalidAudio
         }
-        var samples = [Float]()
-        samples.reserveCapacity(audio.count / 2)
-        for index in stride(from: audio.lowerBound, to: audio.upperBound, by: 2) {
-            samples.append(Float(Int16(bitPattern: UInt16(u16(index)))) / 32_768)
+        let sampleCount = audio.count / 2
+        var samples = [Float](repeating: 0, count: sampleCount)
+        samples.withUnsafeMutableBufferPointer { destination in
+            guard let dst = destination.baseAddress else { return }
+            data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                let pcmPtr = base.advanced(by: audio.lowerBound)
+                if Int(bitPattern: pcmPtr).isMultiple(of: MemoryLayout<Int16>.alignment) {
+                    let int16Ptr = pcmPtr.assumingMemoryBound(to: Int16.self)
+                    vDSP_vflt16(int16Ptr, 1, dst, 1, vDSP_Length(sampleCount))
+                } else {
+                    var aligned = [Int16](repeating: 0, count: sampleCount)
+                    _ = aligned.withUnsafeMutableBytes { memcpy($0.baseAddress!, pcmPtr, audio.count) }
+                    vDSP_vflt16(aligned, 1, dst, 1, vDSP_Length(sampleCount))
+                }
+            }
+            var scale: Float = 1.0 / 32_768.0
+            vDSP_vsmul(dst, 1, &scale, dst, 1, vDSP_Length(sampleCount))
         }
         return samples.withUnsafeBufferPointer { Data(buffer: $0) }
     }

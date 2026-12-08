@@ -20,6 +20,7 @@ private enum DictateAudioProcessorTests {
         try trimsOnlyEdgeSilenceAndProducesReadableWAV()
         try await incrementalMatchesOfflineAcrossAwkwardBoundaries()
         copiesWrittenSamplesWhileCapturing()
+        try preparedAudioDetectsTrailingSpeechAfterRelease()
         await incrementalSilenceIsRejected()
         await cancellationReleasesIncrementalWorkerSafely()
         rejectsShortTransient()
@@ -80,6 +81,54 @@ private enum DictateAudioProcessorTests {
                 } catch DictateAudioAccumulator.SealedCapture.ConsumptionError.alreadyFinalized {}
             }
         }
+    }
+
+    private static func preparedAudioDetectsTrailingSpeechAfterRelease() throws {
+        let rate = 16_000.0
+        let total = Int(rate * 1.2)
+        let releaseSample = Int(rate * 1.0)
+
+        func makeSamples(tail: (Int) -> Float) -> [Float] {
+            (0..<total).map { i in
+                if i >= Int(rate * 0.1), i < Int(rate * 0.8) {
+                    return Float(sin(Double(i) / rate * 2 * .pi * 220)) * 0.25
+                }
+                if i >= releaseSample {
+                    return tail(i - releaseSample)
+                }
+                return 0
+            }
+        }
+
+        // Trailing silence after release must allow speculative transcript use.
+        let silentTail = try DictateAudioProcessor.prepare(
+            DictateRawAudio(samples: makeSamples { _ in 0 }, sampleRate: rate)
+        )
+        precondition(!silentTail.hasSpeech(from: releaseSample), "Trailing silence must not count as speech")
+
+        // A short 15 ms key-release click must not discard the speculative transcript.
+        let clickLength = Int(rate * 0.015)
+        let clickTail = try DictateAudioProcessor.prepare(
+            DictateRawAudio(
+                samples: makeSamples { offset in
+                    offset < clickLength ? Float(sin(Double(offset) / rate * 2 * .pi * 800)) * 0.3 : 0
+                },
+                sampleRate: rate
+            )
+        )
+        precondition(!clickTail.hasSpeech(from: releaseSample), "Short key-release click must not count as speech")
+
+        // Sustained 80 ms speech after release must trigger a full re-transcription.
+        let speechLength = Int(rate * 0.080)
+        let speechTail = try DictateAudioProcessor.prepare(
+            DictateRawAudio(
+                samples: makeSamples { offset in
+                    offset < speechLength ? Float(sin(Double(offset) / rate * 2 * .pi * 240)) * 0.25 : 0
+                },
+                sampleRate: rate
+            )
+        )
+        precondition(speechTail.hasSpeech(from: releaseSample), "Sustained speech after release must be detected")
     }
 
     private static func accumulatorDownmixesAndCapsCapture() {

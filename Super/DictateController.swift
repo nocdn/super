@@ -73,6 +73,10 @@ final class DictateController {
             return activeHoldID == nil && !isProcessingTranscription
         }
         savedRecordings.start()
+        textInserter.onRestorationFinished = { [weak self] in
+            guard let self, activeHoldID != nil || capturingHoldID != nil else { return }
+            startClipboardPreparation()
+        }
         holdMonitor.onHoldBegan = { [weak self] triggerTimestamp in
             self?.beginHold(triggerTimestamp: triggerTimestamp)
         }
@@ -365,7 +369,7 @@ final class DictateController {
                 liveUpload = Self.makeLiveUploadIfSupported()
                 realtime = Self.makeRealtimeStreamIfSupported()
                 appleSpeech = Self.makeAppleSpeechStreamIfSupported()
-                localChunks = Self.makeLocalChunksIfEnabled()
+                localChunks = Self.makeLocalChunksIfEnabled(recordingID: dictationContext?.id ?? holdID)
                 let tapHook: ((AVAudioPCMBuffer) -> Void)?
                         liveUpload?.appendTapBuffer(buffer)
                         realtime?.appendTapBuffer(buffer)
@@ -399,7 +403,6 @@ final class DictateController {
                 }
                 appleSpeechStream = appleSpeech
                 self.localChunks = localChunks
-                startCohereWarmup(holdID: holdID)
                 if localChunks != nil {
                     SuperLog.info("Dictate local block transcription started; audio transcribes on-device while recording")
                 }
@@ -547,11 +550,20 @@ final class DictateController {
     /// at hold end only if nothing was said after the release.
     private func startReleaseSpeculation() {
         cancelReleaseSpeculation(reason: nil)
-        guard let chunks = localChunks as? DictateLocalChunkedTranscription,
-              capturingHoldID != nil,
+        guard capturingHoldID != nil,
               let rate = audioCapture.captureSampleRate else { return }
         let configuration = DictatePreferences.shared.configuration()
         guard configuration.provider == .localParakeet else { return }
+        if let model = DictateCohereModel(rawValue: configuration.modelID),
+           DictateCohereFiles.isInstalled(model) {
+            startCohereReleaseSpeculation(
+                model: model,
+                rate: rate,
+                configuration: configuration
+            )
+            return
+        }
+        guard let chunks = localChunks as? DictateLocalChunkedTranscription else { return }
         let target = Double(DictateLocalChunkedTranscription.sampleRate)
         let point = chunks.speculationPoint()
         let nativeStart = Int((Double(point.sample) * rate / target).rounded(.down))
@@ -583,10 +595,65 @@ final class DictateController {
         releaseSpeculation = DictateReleaseSpeculation(
             task: task,
             coveredSample: coveredSample,
-            startedAt: CACurrentMediaTime()
+            startedAt: CACurrentMediaTime(),
+            checksPreparedAudio: false
         )
         SuperLog.info(
             "Dictate release speculation started; queuedBlocks=\(point.blocks); tailSeconds=\(String(format: "%.2f", Double(samples.count) / rate))"
+        )
+    }
+
+    /// Starts Cohere (Nano or 2B) at key release while the short-hold toggle
+    /// grace runs. Used at hold end only when no speech arrives after release.
+    private func startCohereReleaseSpeculation(
+        model: DictateCohereModel,
+        rate: Double,
+        configuration: DictateProviderConfiguration
+    ) {
+        guard localChunks?.hasBlocks != true else { return }
+        guard let recent = audioCapture.recentSamples(from: 0),
+              !recent.samples.isEmpty else { return }
+        let target = DictateAudioProcessor.targetSampleRate
+        let coveredSample = Int((Double(recent.samples.count) * target / rate).rounded(.down))
+        let samples = recent.samples
+        let recordingID = dictationContext?.id ?? capturingHoldID
+        let screenContext = screenContextTask
+        let dictation = dictationContext
+        let targetApp = targetAppName
+        let task = Task.detached(priority: .userInitiated) { () -> String? in
+            do {
+                let prepared = try DictateAudioProcessor.prepare(
+                    DictateRawAudio(samples: samples, sampleRate: rate)
+                )
+                try Task.checkCancellation()
+                let transcript = try await DictateCohere.backend(model).transcribe(
+                    wavData: prepared.data,
+                    recordingID: recordingID,
+                    phase: "release"
+                )
+                try Task.checkCancellation()
+                guard !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                let cleaned = await Self.cleanUpIfEnabled(
+                    transcript,
+                    configuration: configuration,
+                    screenContext: screenContext,
+                    dictation: dictation,
+                    targetApp: targetApp
+                )
+                try Task.checkCancellation()
+                return cleaned
+            } catch {
+                return nil
+            }
+        }
+        releaseSpeculation = DictateReleaseSpeculation(
+            task: task,
+            coveredSample: coveredSample,
+            startedAt: CACurrentMediaTime(),
+            checksPreparedAudio: true
+        )
+        SuperLog.info(
+            "Dictate release speculation started; model=\(model.rawValue); audioSeconds=\(String(format: "%.2f", Double(samples.count) / rate))"
         )
     }
 
@@ -600,15 +667,24 @@ final class DictateController {
     }
 
     /// The early result, when nothing was said after the release. Call
-    /// after the recording's `prepare()` returned, so the blocks hold
-    /// every sample.
+    /// after the recording's `prepare()` returned, so both the blocks and
+    /// `preparedAudio` hold every sample.
     private static func releaseSpeculationResult(
         _ speculation: DictateReleaseSpeculation?,
-        blocks: (any DictateLocalAudioSession)?
+        blocks: (any DictateLocalAudioSession)?,
+        preparedAudio: DictatePreparedAudio
     ) async -> String? {
         guard let speculation else { return nil }
-        guard let blocks = blocks as? DictateLocalChunkedTranscription,
-              !blocks.hasSpeech(from: speculation.coveredSample) else {
+        let hasTrailingSpeech: Bool
+        if let blocks = blocks as? DictateLocalChunkedTranscription {
+            hasTrailingSpeech = blocks.hasSpeech(from: speculation.coveredSample)
+        } else if speculation.checksPreparedAudio {
+            hasTrailingSpeech = preparedAudio.hasSpeech(from: speculation.coveredSample)
+        } else {
+            speculation.cancel()
+            return nil
+        }
+        guard !hasTrailingSpeech else {
             speculation.cancel()
             SuperLog.info("Dictate release speculation discarded; reason=speech after release")
             return nil
@@ -617,7 +693,7 @@ final class DictateController {
             SuperLog.info("Dictate release speculation discarded; reason=early transcription failed")
             return nil
         }
-        blocks.cancel()
+        blocks?.cancel()
         SuperLog.info(
             "Dictate release speculation used; millisecondsSinceRelease=\(Int((CACurrentMediaTime() - speculation.startedAt) * 1000))"
         )
@@ -627,20 +703,10 @@ final class DictateController {
     /// Transcribes local-model dictations in blocks while recording when
     /// "Transcribe while you speak" is on, through the same local path as a
     /// whole recording.
-    private static func makeLocalChunksIfEnabled() -> (any DictateLocalAudioSession)? {
+    private static func makeLocalChunksIfEnabled(recordingID: UUID?) -> (any DictateLocalAudioSession)? {
         let preferences = DictatePreferences.shared
         guard preferences.provider == .localParakeet,
               preferences.localChunkedTranscriptionEnabled else { return nil }
-        // Cohere keeps full recording context and cuts at its own long-audio boundaries.
-        guard DictateCohereModel(rawValue: preferences.parakeetModelID) == nil else { return nil }
-        let configuration = DictateProviderConfiguration(
-            provider: .localParakeet,
-            modelID: preferences.parakeetModelID,
-            apiKey: ""
-        )
-        if configuration.modelID == DictateProviderCatalog.graniteLocal.id {
-            return DictateGranite.shared.makeStream(dictionary: preferences.dictionaryTerms(for: .localParakeet))
-        }
         // Super Cleanup prefills each finished block while the user speaks,
         // so release leaves only the last block's tokens to process.
         var onProgress: DictateLocalChunkedTranscription.ProgressHandler?
@@ -657,6 +723,30 @@ final class DictateController {
             onProgress = { transcript in
                 DictateModalGemmaSession.current?.sendPartial(transcript)
             }
+        }
+        if let cohereModel = DictateCohereModel(rawValue: preferences.parakeetModelID) {
+            guard DictateCohereFiles.isInstalled(cohereModel) else { return nil }
+            // Keeps full recording context up to 35 s, and past 35 s cuts at
+            // Cohere's exact quietest-window boundary in the background so release
+            // only transcribes the remaining tail.
+            return DictateCohereChunkedSession(
+                transcribe: { pcm, phase in
+                    try await DictateCohere.backend(cohereModel).transcribe(
+                        pcmData: pcm,
+                        recordingID: recordingID,
+                        phase: phase
+                    )
+                },
+                onProgress: onProgress
+            )
+        }
+        let configuration = DictateProviderConfiguration(
+            provider: .localParakeet,
+            modelID: preferences.parakeetModelID,
+            apiKey: ""
+        )
+        if configuration.modelID == DictateProviderCatalog.graniteLocal.id {
+            return DictateGranite.shared.makeStream(dictionary: preferences.dictionaryTerms(for: .localParakeet))
         }
         return DictateLocalChunkedTranscription(
             blockSizing: configuration.modelID == DictateProviderCatalog.barkProLocal.id ? .bark : .standard,
@@ -925,10 +1015,12 @@ final class DictateController {
         localRecording = (holdID, preferences.parakeetModelID)
         Self.beginLocalResidency(modelID: preferences.parakeetModelID, id: holdID)
         Task { await Self.ensureLocalReady(modelID: preferences.parakeetModelID) }
+        startCohereWarmup(holdID: holdID)
     }
 
-    /// Keep the GPU clocks up while the user speaks. Warmup text is
-    /// discarded and work stops at physical release, before final inference.
+    /// Keep the GPU clocks up while the user speaks using short encoder-only
+    /// pulses (~3 ms when warm), starting immediately at key-down and stopping
+    /// at physical release before final inference.
     private func startCohereWarmup(holdID: UUID) {
         stopCohereWarmup()
         guard let (localID, modelID) = localRecording, localID == holdID,
@@ -938,20 +1030,14 @@ final class DictateController {
             var warmed = 0
             defer {
                 if warmed > 0 {
-                    SuperLog.info("Dictate Cohere recording warmup; model=\(model.rawValue); requests=\(warmed)")
+                    SuperLog.info("Dictate Cohere recording warmup; model=\(model.rawValue); mode=encoder-pulse; pulses=\(warmed)")
                 }
             }
-            var pcm: Data?
-            while !Task.isCancelled, let self, capturingHoldID == holdID {
+            while !Task.isCancelled, let self, activeHoldID == holdID, releaseGraceStartedAt == nil {
                 do {
+                    if try await DictateCohere.backend(model).warm() { warmed += 1 }
+                    guard !Task.isCancelled, activeHoldID == holdID, releaseGraceStartedAt == nil else { break }
                     try await Task.sleep(for: .milliseconds(200))
-                    guard capturingHoldID == holdID, releaseGraceStartedAt == nil else { break }
-                    if pcm == nil, let prefix = audioCapture.firstSecondOfCapture(),
-                       let samples = DictateLocalChunkedTranscription.resample(prefix.samples, from: prefix.sampleRate),
-                       samples.contains(where: { abs($0) > 0.001 }) {
-                        pcm = samples.withUnsafeBufferPointer { Data(buffer: $0) }
-                    }
-                    if let pcm, try await DictateCohere.backend(model).warm(pcm: pcm) { warmed += 1 }
                 } catch is CancellationError {
                     break
                 } catch {
@@ -1162,6 +1248,7 @@ final class DictateController {
         SuperLog.info(
             "Dictate hold teardown; stopMilliseconds=\(Self.millisecondsDescription(CACurrentMediaTime() - teardownStartedAt))"
         )
+        let handoffStartedAt = CACurrentMediaTime()
         guard recording.captureIsComplete, !recording.hasCaptureError else {
             liveUpload?.cancel()
             realtime?.cancel()
@@ -1184,8 +1271,12 @@ final class DictateController {
                 SuperLog.warning("Dictate original audio could not be retained; error=\(error.localizedDescription)")
             }
         }
+        let indicatorStartedAt = CACurrentMediaTime()
         indicatorPresenter.beginProcessing()
+        let indicatorDuration = CACurrentMediaTime() - indicatorStartedAt
+        let cueStartedAt = CACurrentMediaTime()
         DictateRecordingCue.playSuccess()
+        let cueDuration = CACurrentMediaTime() - cueStartedAt
         // Sync streams live only within the server deadline budget; longer
         // recordings finalize a stream the server would 504 on arrival, so
         // they go single-POST instead of paying for a doomed upload.
@@ -1213,6 +1304,9 @@ final class DictateController {
         }
         startTranscription(
             processingStartedAt: processingStartedAt,
+            handoffStartedAt: handoffStartedAt,
+            indicatorDuration: indicatorDuration,
+            cueDuration: cueDuration,
             recording: recording,
             configuration: configuration,
             keepInClipboard: keepInClipboard,
@@ -1277,6 +1371,9 @@ final class DictateController {
 
     private func startTranscription(
         processingStartedAt: TimeInterval,
+        handoffStartedAt: TimeInterval,
+        indicatorDuration: TimeInterval,
+        cueDuration: TimeInterval,
         recording: DictateAudioAccumulator.SealedCapture,
         configuration: DictateProviderConfiguration,
         keepInClipboard: Bool,
@@ -1295,7 +1392,6 @@ final class DictateController {
         // counts as "the cloud isn't answering".
         let transcriptArrived = DictateOnceFlag()
         transcriptionID = operationID
-        refreshMonitor()
         let uploadMode: String
         switch configuration.provider {
         case .assemblyAI, .assemblyAISync:
@@ -1309,9 +1405,6 @@ final class DictateController {
         default:
             uploadMode = "single"
         }
-        SuperLog.info(
-            "Dictate transcription processing began; provider=\(configuration.provider.rawValue); model=\(Self.logValue(configuration.modelID)); format=wav; preparation=incremental; upload=\(uploadMode); originalDurationSeconds=\(Self.durationDescription(recording.duration))"
-        )
 
         let task = Task.detached(priority: .userInitiated) { [weak self] in
             var preparedAudio: DictatePreparedAudio?
@@ -1385,7 +1478,8 @@ final class DictateController {
                     if configuration.provider == .localParakeet,
                        let early = await Self.releaseSpeculationResult(
                            releaseSpeculation,
-                           blocks: localChunks
+                           blocks: localChunks,
+                           preparedAudio: preparedAudio
                        ) {
                         transcript = early
                         alreadyCleanedUp = true
@@ -1403,7 +1497,7 @@ final class DictateController {
                     if configuration.provider == .localParakeet,
                        DictateCohereModel(rawValue: configuration.modelID) != nil {
                         let elapsed = Int(max(0, CACurrentMediaTime() - processingStartedAt) * 1000)
-                        await SuperLog.info("Dictate Cohere release to transcript; recording=\(savedID); model=\(configuration.modelID); milliseconds=\(elapsed)")
+                        await SuperLog.info("Dictate Cohere release to transcript; recording=\(savedID); model=\(configuration.modelID); speculated=\(alreadyCleanedUp); milliseconds=\(elapsed)")
                     }
                     if !alreadyCleanedUp {
                         transcript = await Self.cleanUpIfEnabled(
@@ -1589,6 +1683,13 @@ final class DictateController {
             }
         }
         transcriptionTask = task
+        let monitorStartedAt = CACurrentMediaTime()
+        refreshMonitor()
+        let monitorDuration = CACurrentMediaTime() - monitorStartedAt
+        let handoffDuration = CACurrentMediaTime() - handoffStartedAt
+        SuperLog.info(
+            "Dictate transcription processing began; provider=\(configuration.provider.rawValue); model=\(Self.logValue(configuration.modelID)); format=wav; preparation=incremental; upload=\(uploadMode); originalDurationSeconds=\(Self.durationDescription(recording.duration)); handoffMilliseconds=\(Self.millisecondsDescription(handoffDuration)); indicatorMilliseconds=\(Self.millisecondsDescription(indicatorDuration)); cueMilliseconds=\(Self.millisecondsDescription(cueDuration)); monitorMilliseconds=\(Self.millisecondsDescription(monitorDuration))"
+        )
         // "Feels like it's not gonna work": no transcript soon after release.
         if offlineFallback != nil {
             offlineFallbackTimer?.cancel()
@@ -3029,13 +3130,6 @@ private final class TemporaryMicrophoneCaptureController {
         return (accumulator.copyWrittenSamples(from: start), accumulator.sampleRate)
     }
 
-    func firstSecondOfCapture() -> (samples: [Float], sampleRate: Double)? {
-        guard let accumulator else { return nil }
-        let count = Int(accumulator.sampleRate.rounded())
-        let samples = accumulator.copyWrittenSamples(from: 0, limit: count)
-        return samples.count == count ? (samples, accumulator.sampleRate) : nil
-    }
-
     var captureSampleRate: Double? { accumulator?.sampleRate }
 
     func stopAndTakeRecording() -> DictateAudioAccumulator.SealedCapture? {
@@ -3919,6 +4013,9 @@ nonisolated struct DictateReleaseSpeculation: Sendable {
     /// 16 kHz sample the early transcript covers up to.
     let coveredSample: Int
     let startedAt: CFTimeInterval
+    /// True when trailing speech is checked against `DictatePreparedAudio`
+    /// (whole-clip models like Cohere) rather than chunked blocks.
+    let checksPreparedAudio: Bool
 
     func cancel() {
         task.cancel()

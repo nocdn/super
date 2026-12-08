@@ -228,11 +228,23 @@ final class DictateCohere: ObservableObject {
         await worker.stop(reason: "app termination")
     }
 
-    func warm(pcm: Data) async throws -> Bool {
-        try await Self.worker.warm(model, pcm: pcm)
+    func warm() async throws -> Bool {
+        try await Self.worker.warm(model)
     }
 
-    func transcribe(wavData: Data, recordingID: UUID?) async throws -> String {
+    func transcribe(wavData: Data, recordingID: UUID?, phase: String = "final") async throws -> String {
+        try await transcribe(recordingID: recordingID) {
+            try await Self.worker.transcribe(self.model, wav: wavData, recordingID: recordingID, phase: phase)
+        }
+    }
+
+    func transcribe(pcmData: Data, recordingID: UUID?, phase: String) async throws -> String {
+        try await transcribe(recordingID: recordingID) {
+            try await Self.worker.transcribe(self.model, pcm: pcmData, recordingID: recordingID, phase: phase)
+        }
+    }
+
+    private func transcribe(recordingID: UUID?, operation: @escaping () async throws -> String) async throws -> String {
         guard DictateCohereFiles.isInstalled(model) else {
             throw DictateCohereError.needsDownload(model.title)
         }
@@ -240,7 +252,7 @@ final class DictateCohere: ObservableObject {
         defer { residency.endOperation() }
         await residency.waitForUnload()
         do {
-            let result = try await Self.worker.transcribe(model, wav: wavData, recordingID: recordingID)
+            let result = try await operation()
             residency.didLoad()
             statusText = "Ready · Metal"
             return result

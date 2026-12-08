@@ -195,6 +195,10 @@ final class DictateTextInserter {
     private var inFlightPreparedCapture: DictateInFlightPreparedClipboard?
     private var restorationTask: Task<Void, Never>?
     private var restorationTaskID: UUID?
+    /// Fires on the main actor after a delayed clipboard restoration finishes,
+    /// so an in-progress back-to-back dictation can warm its clipboard snapshot
+    /// while recording instead of waiting at key-up.
+    var onRestorationFinished: (@MainActor () -> Void)?
 
     init(
         pasteboard: NSPasteboard = .general,
@@ -268,7 +272,11 @@ final class DictateTextInserter {
         }
         discardPreparedSnapshot()
         await pasteTargetChecker.prepareAccessibility()
+        // Wait until a previous dictation's delayed clipboard restore finishes
+        // rather than snapshotting its temporary transcript; `onRestorationFinished`
+        // lets an active recording re-prepare once the real clipboard is back.
         guard !Task.isCancelled,
+              restorationState.pendingGeneration == nil,
               let transaction = mutationCoordinator.beginIfAvailable(
                   for: pasteboard.name
               ) else { return }
@@ -834,6 +842,9 @@ final class DictateTextInserter {
                             result: result,
                             transaction: plan.transaction
                         )
+                        await MainActor.run { [weak self] in
+                            self?.onRestorationFinished?()
+                        }
                     } catch is CancellationError {
                         await state.cancel(
                             generation: generation,

@@ -32,6 +32,7 @@ nonisolated final class DictateCohereProcess: @unchecked Sendable {
         var error: String?
         var text: String?
         var device: String?
+        var encoderPrecision: String?
         var milliseconds: Double?
         var encoderGPU: Double?
         var decoder: Double?
@@ -64,23 +65,44 @@ nonisolated final class DictateCohereProcess: @unchecked Sendable {
 
     /// Only warm a process that is already resident. If it exited or a model
     /// switch intervened, the actual request will load the correct model.
-    func warm(_ model: DictateCohereModel, pcm: Data) async throws -> Bool {
+    func warm(_ model: DictateCohereModel) async throws -> Bool {
         try await perform {
             guard let child = self.child, child.model == model, child.process.isRunning else { return false }
-            let reply = try self.request(child, pcm: pcm)
-            return reply.event == "text"
+            let reply = try self.warmRequest(child)
+            return reply.event == "warm"
         }
     }
 
-    func transcribe(_ model: DictateCohereModel, wav: Data, recordingID: UUID?) async throws -> String {
+    func transcribe(_ model: DictateCohereModel, wav: Data, recordingID: UUID?, phase: String = "final") async throws -> String {
+        try await transcribe(model, audio: .wav(wav), recordingID: recordingID, phase: phase)
+    }
+
+    /// Mono 16 kHz Float32 samples. `phase` labels the log line, e.g.
+    /// "release" for the transcription started at key release.
+    func transcribe(_ model: DictateCohereModel, pcm: Data, recordingID: UUID?, phase: String) async throws -> String {
+        try await transcribe(model, audio: .pcm(pcm), recordingID: recordingID, phase: phase)
+    }
+
+    private enum Audio: Sendable {
+        case wav(Data)
+        case pcm(Data)
+    }
+
+    private func transcribe(_ model: DictateCohereModel, audio input: Audio, recordingID: UUID?, phase: String) async throws -> String {
         let queuedAt = ContinuousClock.now
         return try await perform {
             let started = ContinuousClock.now
             let identifier = recordingID.map(\.uuidString) ?? "-"
             do {
                 let pcm: Data
-                do { pcm = try DictateGraniteStream.floatPCM(fromWAV: wav) }
-                catch { throw DictateCohereError.invalidAudio }
+                switch input {
+                case .pcm(let samples):
+                    guard !samples.isEmpty, samples.count % 4 == 0 else { throw DictateCohereError.invalidAudio }
+                    pcm = samples
+                case .wav(let wav):
+                    do { pcm = try DictateGraniteStream.floatPCM(fromWAV: wav) }
+                    catch { throw DictateCohereError.invalidAudio }
+                }
                 let converted = ContinuousClock.now
                 let loaded = try self.load(model)
                 let ready = ContinuousClock.now
@@ -89,7 +111,7 @@ nonisolated final class DictateCohereProcess: @unchecked Sendable {
                 let text = result.text ?? ""
                 let wall = ready.duration(to: .now)
                 let audio = Double(pcm.count) / Double(4 * 16_000)
-                var timing = "model=\(model.rawValue); recording=\(identifier); audioSeconds=\(String(format: "%.3f", audio))"
+                var timing = "model=\(model.rawValue); recording=\(identifier); phase=\(phase); audioSeconds=\(String(format: "%.3f", audio))"
                 timing += "; queueMs=\(Self.ms(queuedAt.duration(to: started))); pcmMs=\(Self.ms(started.duration(to: converted)))"
                 timing += "; loadWaitMs=\(Self.ms(converted.duration(to: ready))); gpuIdleMs=\(idle); requestMs=\(Self.ms(wall))"
                 timing += "; workerMs=\(Self.ms(result.milliseconds)); encoderGPUMs=\(Self.ms(result.encoderGPU))"
@@ -105,7 +127,7 @@ nonisolated final class DictateCohereProcess: @unchecked Sendable {
                 }
                 return text
             } catch {
-                Self.log(warning: true, "Dictate Cohere failed; model=\(model.rawValue); recording=\(identifier); elapsedMs=\(Self.ms(queuedAt.duration(to: .now))); error=\(error.localizedDescription)")
+                Self.log(warning: true, "Dictate Cohere failed; model=\(model.rawValue); recording=\(identifier); phase=\(phase); elapsedMs=\(Self.ms(queuedAt.duration(to: .now))); error=\(error.localizedDescription)")
                 throw error
             }
         }
@@ -167,12 +189,29 @@ nonisolated final class DictateCohereProcess: @unchecked Sendable {
             self.child = child
             let ready = try child.withTimeout(.seconds(20)) { try child.nextReply() }
             guard ready.event == "ready" else { throw DictateCohereError.worker("unexpected startup response") }
-            Self.log("Dictate Cohere ready; model=\(model.rawValue); backend=Metal; decoderBits=4; tilePolicy=\(model == .full ? "long" : "default"); device=\(ready.device ?? "unknown"); pid=\(process.processIdentifier); loadMs=\(Self.ms(started.duration(to: .now))); engineLoadMs=\(Self.ms(ready.milliseconds))")
+            Self.log("Dictate Cohere ready; model=\(model.rawValue); backend=Metal; encPrecision=\(ready.encoderPrecision ?? "fp16"); decoderBits=4; device=\(ready.device ?? "unknown"); pid=\(process.processIdentifier); loadMs=\(Self.ms(started.duration(to: .now))); engineLoadMs=\(Self.ms(ready.milliseconds))")
             return child
         } catch {
             if self.child == nil { child.close() }
             close(reason: "startup error")
             Self.log(warning: true, "Dictate Cohere load failed; model=\(model.rawValue); elapsedMs=\(Self.ms(started.duration(to: .now))); error=\(error.localizedDescription)")
+            throw error
+        }
+    }
+
+    private func warmRequest(_ child: Child) throws -> Reply {
+        do {
+            let reply = try child.withTimeout(.seconds(10)) {
+                var zero = UInt32(0).littleEndian
+                let header = withUnsafeBytes(of: &zero) { Data($0) }
+                try child.input.write(contentsOf: header)
+                return try child.nextReply()
+            }
+            guard reply.event == "warm" else { throw DictateCohereError.worker("unexpected warmup response") }
+            lastGPUWork = .now
+            return reply
+        } catch {
+            close(reason: "warmup error")
             throw error
         }
     }

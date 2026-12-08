@@ -5,6 +5,7 @@ private struct Reply: Encodable {
     var error: String? = nil
     var text: String? = nil
     var device: String? = nil
+    var encoderPrecision: String? = nil
     var milliseconds: Double? = nil
     var encoderGPU: Double? = nil
     var decoder: Double? = nil
@@ -41,10 +42,23 @@ private func run() throws {
     let engine = try Engine(folder: URL(fileURLWithPath: args[1]), kernels: URL(fileURLWithPath: args[2]))
     guard engine.model.config.model == args[3] else { throw EngineError.badModel("wrong checkpoint") }
     try send(Reply(event: "ready", device: engine.device.name,
+                   encoderPrecision: engine.encoderPrecision,
                    milliseconds: elapsed(from: loadStart)))
     // stdin requests are a little-endian UInt32 sample count and PCM32F.
+    // A zero count runs a lightweight GPU clock pulse with no PCM payload.
     while let header = try read(4) {
         let count = Int(UInt32(littleEndian: header.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }))
+        if count == 0 {
+            let start = DispatchTime.now().uptimeNanoseconds
+            do {
+                try engine.warmPulse()
+                try send(Reply(event: "warm", milliseconds: elapsed(from: start)))
+            } catch {
+                try send(Reply(event: "error", error: error.localizedDescription))
+                return
+            }
+            continue
+        }
         guard (1...(330 * 16_000)).contains(count),
               let pcm = try read(count * MemoryLayout<Float>.stride) else {
             throw EngineError.badModel("invalid worker PCM request")

@@ -51,6 +51,7 @@ private enum DictateTextInserterTests {
         try await discardedPreparationCancelsWithoutBlockingInsertion()
         try await changedClipboardCancelsStaleInFlightPreparation()
         try await prepareSkipsWhileRestoreTransactionIsActive()
+        try await prepareSkipsWhileDelayedRestorationIsPendingAndCallbackRewarms()
         try await keepModePreservesBeforeWritingAnOrdinaryString()
         try await oversizedClipboardStillPastesAndRetainsTranscript()
         try await oversizedClipboardRetainsTranscriptWhenPasteFails()
@@ -1195,6 +1196,46 @@ private enum DictateTextInserterTests {
         }
         try await inserter.insert("after restore", keepInClipboard: true)
         precondition(pasteboard.string(forType: .string) == "after restore")
+    }
+
+    @MainActor
+    private static func prepareSkipsWhileDelayedRestorationIsPendingAndCallbackRewarms() async throws {
+        let pasteboard = makePasteboard()
+        defer { pasteboard.releaseGlobally() }
+        writeString("original", to: pasteboard)
+        let worker = CountingSnapshotWorker(snapshot: stringSnapshot("original"))
+        let inserter = makeInserter(
+            pasteboard: pasteboard,
+            snapshotWorker: worker,
+            restorationDelay: .milliseconds(40)
+        )
+        var rewarmTask: Task<Void, Never>?
+        inserter.onRestorationFinished = {
+            rewarmTask = Task { @MainActor in await inserter.prepare() }
+        }
+
+        // First dictation completes and schedules its delayed clipboard restore.
+        try await inserter.insert("first", keepInClipboard: false)
+        let afterFirst = await worker.captureCallCount()
+        precondition(afterFirst == 1)
+
+        // A back-to-back dictation starts before the delayed restore runs:
+        // prepare() must not wastefully snapshot the previous transcript.
+        await inserter.prepare()
+        let whilePending = await worker.captureCallCount()
+        precondition(whilePending == 1, "prepare() must skip while delayed restore is pending")
+
+        // Once the delayed restore finishes, the callback re-prepares the restored clipboard.
+        try await waitUntil { rewarmTask != nil }
+        await rewarmTask?.value
+        let afterRewarm = await worker.captureCallCount()
+        precondition(afterRewarm == 2, "Re-prepare after restore must capture the restored clipboard")
+
+        // The second dictation's insert reuses that warmed snapshot with no extra capture.
+        try await inserter.insert("second", keepInClipboard: true)
+        let afterSecond = await worker.captureCallCount()
+        precondition(afterSecond == 2, "Second insert must reuse the snapshot warmed after restore")
+        precondition(pasteboard.string(forType: .string) == "second")
     }
 
     @MainActor

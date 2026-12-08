@@ -302,6 +302,7 @@
 				4EBE48442FE9A8CD00188242 /* Sources */,
 				4EBE48452FE9A8CD00188242 /* Frameworks */,
 				4EBE48462FE9A8CD00188242 /* Resources */,
+				F60000010000000100000014 /* Compile Cohere Metal Kernels */,
 				C90000020000000100000001 /* Bundle Quick Chat React UI */,
 				A1B2C3D40000000100000040 /* Embed Foundation Extensions */,
 				B70000010000000100000040 /* Embed Privileged Helper */,
@@ -471,6 +472,17 @@
 /* End PBXProject section */
 
 /* Begin PBXShellScriptBuildPhase section */
+		F60000010000000100000014 /* Compile Cohere Metal Kernels */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			inputPaths = ("$(SRCROOT)/CohereMetalAssets/Kernels.metal",);
+			name = "Compile Cohere Metal Kernels";
+			outputPaths = ("$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/CohereMetalAssets/Kernels.metallib",);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "bash \"${SRCROOT}/Scripts/build-cohere-metallib.sh\" \"${SRCROOT}/CohereMetalAssets/Kernels.metal\" \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/CohereMetalAssets/Kernels.metallib\"\n";
+		};
 		C90000020000000100000001 /* Bundle Quick Chat React UI */ = {
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;

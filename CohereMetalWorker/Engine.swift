@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Metal
 
@@ -14,33 +15,71 @@ public final class Engine {
     let gpu: GPU
     public let model: Model
     public var device: MTLDevice { gpu.device }
+    /// Selected encoder compute precision after the startup micro-probe (`"w8a8"` on M5+, `"w8a16"` if faster on Apple8/9).
+    public private(set) var encoderPrecision: String = "w8a8"
+    private var useW8A8: Bool = true
     private let detok: Detokenizer
     private let cfg: Model.Config
 
     // sizes
     static let maxClipSeconds = 35.0
+    static let maxRows = 8
+    private static let decodeBatchSteps = 6
     private let maxFrames: Int, maxT1: Int, maxT2: Int, maxT3: Int, maxLen: Int
+    private let activeVocab: Int
 
     // encoder buffers
-    private let audioBuf, melBuf, melStats, melCos, melSin, sub0, sub1, sub1p, sub2, sub2p: MTLBuffer
-    private let x, xn, h, qkv, ah, g, g2, enc: MTLBuffer
+    private let audioBuf, melWinBuf, melBuf, melStats, sub0, sub1, sub1p, sub2, sub2p: MTLBuffer
+    private let x, xn, h, qkv, ah, g, g2, actQ8, actScale: MTLBuffer
     private let encCos, encSin, decCos, decSin: MTLBuffer
-    // decoder buffers
-    private let crossKV, xd, dqkv, dah, dq, dh, logits, cacheK, cacheV, tokens, state: MTLBuffer
-    /// Decoder rows fed per step at most (Kernels.metal MAX_ROWS): the first step feeds the whole prompt.
-    static let maxRows = 8
-    // The decoder's matrices re-packed at load (see quantizeDecoder), and what each step needs, resolved once.
-    private var packed: MTLBuffer!
-    private var dec: DecoderRefs!
 
-    /// `int4`: decoder roles stored at 4 bits; the rest are int8. All 4-bit scores the same as fp16 (see README, Accuracy)
-    /// and reads 37% fewer bytes per token than int8.
-    /// `rows`: rows per simdgroup in a role's matrix-vector product (tuning).
-    public init(folder: URL, kernels: URL, int4: Set<Role> = Set(Role.allCases), rows: [Role: Int] = [:]) throws {
+    // cross-KV buffers (batched across all decoder layers, stored INT8 head-contiguous)
+    private let crossKVRaw, crossKq, crossVq, crossSc, knAll: MTLBuffer
+
+    // decoder buffers
+    private let xd, dqkv, dah, dq, dh, cacheK, cacheV, tokens, state: MTLBuffer
+    private let partVal, partIdx, vocabMapBuf: MTLBuffer
+
+    // quantized weights
+    private var encPacked: MTLBuffer!
+    private var decPacked: MTLBuffer!
+    private var encRefs: [String: (q: Int, s: Int)] = [:]
+    private var crossKVMat: (q: Int, s: Int)!
+
+    private struct Q4Mat {
+        let q: Int, s: Int
+        let pipe1: MTLComputePipelineState
+        let pipeRows: MTLComputePipelineState
+        let rowsPerSimdgroup: Int
+    }
+
+    private struct DecLayer {
+        let qkv, selfO, crossQ, crossO, gateUp, down: Q4Mat
+        let inputNorm, crossNorm, mlpNorm: Int
+        let qNorm, kNorm, crossQNorm: Int
+        let cache: Int
+    }
+
+    private var decLayers: [DecLayer] = []
+    private var headMat: Q4Mat!
+    private var embedOff = 0, finalNormOff = 0
+
+    // cached pipelines (resolved once at init)
+    private var pMelFft, pMelStats, pSubConv0, pSubDw: MTLComputePipelineState!
+    private var pRmsQ8, pRmsF16, pQuantF, pQuantD, pDwQ8, pDwF16, pQkRope, pAttnDev, pCrossNormQ8: MTLComputePipelineState!
+    private var pDecEmbed, pDecPrep, pDecSelfAttn, pDecSelfAttnOne: MTLComputePipelineState!
+    private var pDecCrossI8_16, pDecCrossI8_32, pDecNextPart: MTLComputePipelineState!
+
+    public init(folder: URL, kernels: URL) throws {
         gpu = try GPU(kernels: kernels)
         model = try Model(device: gpu.device, folder: folder)
         cfg = model.config
         detok = try Detokenizer(folder: folder)
+
+        guard cfg.decoder.dim == 1024 else { throw EngineError.badModel("dec_next expects a decoder width of 1024") }
+        guard cfg.prompts.values.allSatisfy({ $0.count <= Engine.maxRows }) else {
+            throw EngineError.badModel("prompt longer than \(Engine.maxRows)")
+        }
 
         maxFrames = Int(Engine.maxClipSeconds * 16000) / cfg.mel.hop + 1
         maxT1 = (maxFrames - 1) / 2 + 1
@@ -55,25 +94,13 @@ public final class Engine {
             }
             return buffer
         }
+
         audioBuf = try b(Int(Engine.maxClipSeconds * 16000 + 16000) * 4)
+        let win = model.floats("mel.window")
+        guard let melWinBuf = device.makeBuffer(bytes: win, length: win.count * 4) else { throw EngineError.allocation }
+        self.melWinBuf = melWinBuf
         melBuf = try b(maxFrames * 128 * 4)
         melStats = try b(128 * 8)
-        // DFT table over the window's 400 samples (they sit at 56..<456 of the 512-point frame), window folded in
-        let win = model.floats("mel.window"), nb = cfg.mel.n_fft / 2 + 1, left = (cfg.mel.n_fft - win.count) / 2
-        var cosT = [Float](repeating: 0, count: win.count * nb), sinT = cosT
-        for i in 0..<win.count {
-            for k in 0..<nb {
-                let a = 2 * Double.pi * Double(k) * Double(i + left) / Double(cfg.mel.n_fft)
-                cosT[i * nb + k] = Float(Double(win[i]) * cos(a))
-                sinT[i * nb + k] = Float(Double(win[i]) * sin(a))
-            }
-        }
-        guard let melCos = device.makeBuffer(bytes: cosT, length: cosT.count * 4),
-              let melSin = device.makeBuffer(bytes: sinT, length: sinT.count * 4) else {
-            throw EngineError.allocation
-        }
-        self.melCos = melCos
-        self.melSin = melSin
         sub0 = try b(maxT1 * 64 * 256 * 2)
         sub1 = try b(maxT2 * 32 * 256 * 2)
         sub1p = try b(maxT2 * 32 * 256 * 2)
@@ -82,23 +109,43 @@ public final class Engine {
         x = try b(maxT3 * D * 4)
         xn = try b(maxT3 * D * 2)
         h = try b(maxT3 * F * 2)
-        qkv = try b((maxT3 + 32) * 3 * D * 2)  // attn_enc reads queries in blocks of 32
+        qkv = try b((maxT3 + 32) * 3 * D * 2)
         ah = try b(maxT3 * D * 2)
         g = try b(maxT3 * D * 2)
         g2 = try b(maxT3 * D * 2)
-        enc = try b(maxT3 * D * 2)
-        crossKV = try b(L * maxT3 * 2 * DD * 2)
+        actQ8 = try b(maxT3 * max(D, F))
+        actScale = try b(maxT3 * 4)
+
+        crossKVRaw = try b(maxT3 * L * 2 * DD * 2)
+        crossKq = try b(L * 8 * maxT3 * 128)
+        crossVq = try b(L * 8 * maxT3 * 128)
+        crossSc = try b(L * 8 * maxT3 * 4)
+        knAll = try b(L * 128 * 4)
+        for i in 0..<L {
+            memcpy(knAll.contents().advanced(by: i * 128 * 4),
+                   model.buffer.contents().advanced(by: model.offset("dec.\(i).cross.kn")), 128 * 4)
+        }
+
         let R = Engine.maxRows
         xd = try b(R * DD * 4)
         dqkv = try b(R * (cfg.decoder.heads + 2 * cfg.decoder.kv_heads) * cfg.decoder.head_dim * 2)
         dah = try b(R * DD * 2)
         dq = try b(R * DD * 2)
         dh = try b(R * cfg.decoder.ffn * 2)
-        logits = try b(cfg.decoder.vocab * 4)
         cacheK = try b(L * cfg.decoder.kv_heads * maxLen * cfg.decoder.head_dim * 2)
         cacheV = try b(L * cfg.decoder.kv_heads * maxLen * cfg.decoder.head_dim * 2)
         tokens = try b(maxLen * 4)
         state = try b(32)
+        partVal = try b(4096 * 4)
+        partIdx = try b(4096 * 4)
+
+        // Order head rows so Latin/ASCII + special pieces sit in [0..<activeVocab] in strictly ascending original ID order.
+        let vocabOrder = try Self.buildVocabMap(folder: folder)
+        activeVocab = vocabOrder.activeCount
+        guard let vmb = device.makeBuffer(bytes: vocabOrder.ids, length: vocabOrder.ids.count * 4) else {
+            throw EngineError.allocation
+        }
+        vocabMapBuf = vmb
 
         func ropeTables(_ positions: Int, _ headDim: Int, _ theta: Double) throws -> (MTLBuffer, MTLBuffer) {
             let half = headDim / 2
@@ -117,111 +164,303 @@ public final class Engine {
         }
         (encCos, encSin) = try ropeTables(maxT3 + 8, D / cfg.encoder.heads, cfg.encoder.rope_theta)
         (decCos, decSin) = try ropeTables(maxLen + 8, cfg.decoder.head_dim, cfg.decoder.rope_theta)
+
+        try quantizeAllWeights()
+        try selectEncoderPrecision()
         try warmPipelines()
-        guard cfg.decoder.dim == 1024 else { throw EngineError.badModel("dec_next expects a decoder width of 1024") }
-        guard cfg.prompts.values.allSatisfy({ $0.count <= Engine.maxRows }) else { throw EngineError.badModel("prompt longer than \(Engine.maxRows)") }
-        try quantizeDecoder(int4: int4, rows: rows)
+        gpu.persistBinaryArchive()
     }
 
-    /// The decoder's matrices, by role. Each is stored as int8 (a scale per row) or 4-bit (a scale and offset per group
-    /// of 32), chosen per role: `int4` lists the roles kept at 4 bits.
-    public enum Role: String, CaseIterable { case qkv, selfO = "self-o", crossQ = "cross-q", crossO = "cross-o", gateUp = "gate-up", down, head }
+    private struct VocabFile: Decodable { let pieces: [String]; let special: [Int] }
 
-    /// One quantised matrix in `packed`, with the pipelines that multiply by it: one token, or several (the prompt).
-    private struct Mat {
-        let q: Int, s: Int  // offsets of the packed weights and of the scales
-        let pipeline: MTLComputePipelineState
-        let rowsPerSimdgroup: Int
-        let multiRow: MTLComputePipelineState  // one row per simdgroup, up to maxRows tokens
-    }
-
-    /// Everything a decoder step binds, so encoding a step does no lookups.
-    private struct DecoderRefs {
-        struct Layer {
-            let qkv, selfO, crossQ, crossO, gateUp, down: Mat
-            let inputNorm, crossNorm, mlpNorm: Int  // offsets in the model buffer: the RMSNorm weights before qkv, cross.q, gate-up
-            let qNorm, kNorm, crossQNorm: Int
-            let cache: Int, crossKV: Int  // offsets in cacheK/cacheV and crossKV
+    private static func buildVocabMap(folder: URL) throws -> (ids: [Int32], activeCount: Int) {
+        let data = try Data(contentsOf: folder.appendingPathComponent("vocab.json"))
+        let vf = try JSONDecoder().decode(VocabFile.self, from: data)
+        let special = Set(vf.special)
+        var latin: [Int32] = []
+        var rest: [Int32] = []
+        latin.reserveCapacity(vf.pieces.count)
+        for (i, tok) in vf.pieces.enumerated() {
+            if special.contains(i) || (tok.hasPrefix("<|") && tok.hasSuffix("|>")) {
+                latin.append(Int32(i))
+                continue
+            }
+            let clean = tok.replacingOccurrences(of: "\u{2581}", with: "")
+            let isLatin = clean.unicodeScalars.allSatisfy { sc in
+                let v = sc.value
+                return v < 0x0250 || (v >= 0x2000 && v <= 0x206F) || v == 0x20AC || v == 0x00A3 || v == 0x00A5
+                    || (v >= 0x1E00 && v <= 0x1EFF)
+            }
+            if isLatin { latin.append(Int32(i)) } else { rest.append(Int32(i)) }
         }
-        let layers: [Layer]
-        let head: Mat
-        let embed, finalNorm: Int
-        let prep, selfAttn, selfAttnOne, crossAttn, next, embedRow: MTLComputePipelineState
+        return (latin + rest, latin.count)
     }
 
-    /// Makes the quantised copies of the decoder's matrices on the GPU. The tied embedding gets a copy for the output
-    /// head; the fp16 original stays for looking up token embeddings.
-    private func quantizeDecoder(int4: Set<Role>, rows rowChoice: [Role: Int]) throws {
-        let dc = cfg.decoder
-        let names: [(Role, String)] = [(.qkv, "self.qkv.w"), (.selfO, "self.o.w"), (.crossQ, "cross.q.w"), (.crossO, "cross.o.w"),
-                                       (.gateUp, "mlp.gu.w"), (.down, "mlp.down.w")]
-        var jobs: [(role: Role, name: String)] = [(.head, "dec.embed")]
-        for i in 0..<dc.layers { jobs += names.map { ($0.0, "dec.\(i).\($0.1)") } }
+    private enum Epi: Int32 { case store = 0, swiglu = 1, glu = 2, silu = 3, residual = 4, float = 5 }
 
-        var at: [String: (q: Int, s: Int)] = [:]
-        var size = 0
-        for job in jobs {
-            let shape = model.entries[job.name]!.shape, rows = shape[0], K = shape[1]
-            let four = int4.contains(job.role)
-            let q = size, sc = q + (four ? rows * K / 2 : rows * K)
-            size = (sc + (four ? rows * K / 32 * 4 : rows * 4) + 255) / 256 * 256
-            at[job.name] = (q, sc)
+    /// Quantizes encoder weights to symmetric per-row INT8 (block-32 interleaved for SwiGLU/GLU + batched cross-KV)
+    /// and decoder weights to Q4 group-32 (interleaved paired gate-up + Latin-first head), then releases the quantized
+    /// FP16 pages of `weights.bin` from resident memory via `MADV_DONTNEED`.
+    private func quantizeAllWeights() throws {
+        let c = cfg.encoder, dc = cfg.decoder, L = dc.layers
+        var encJobs: [(name: String, paired: Bool)] = []
+        for i in 0..<c.layers {
+            let o = "enc.\(i)."
+            encJobs += [
+                (o + "ff1.gu.w", true), (o + "ff1.down.w", false),
+                (o + "attn.qkv.w", false), (o + "attn.o.w", false),
+                (o + "conv.pw1.w", true), (o + "conv.pw2.w", false),
+                (o + "ff2.gu.w", true), (o + "ff2.down.w", false),
+            ]
         }
-        guard let buffer = gpu.device.makeBuffer(length: size, options: .storageModeShared),
+
+        var encSize = 0
+        for job in encJobs {
+            let sh = model.entries[job.name]!.shape
+            let qOff = encSize
+            let sOff = ((qOff + sh[0] * sh[1] + 255) / 256) * 256
+            encSize = ((sOff + sh[0] * 4 + 255) / 256) * 256
+            encRefs[job.name] = (qOff, sOff)
+        }
+        let ckvRows = L * 2 * dc.dim, ckvK = c.dim
+        let ckvQ = encSize
+        let ckvS = ((ckvQ + ckvRows * ckvK + 255) / 256) * 256
+        encSize = ((ckvS + ckvRows * 4 + 255) / 256) * 256
+        crossKVMat = (ckvQ, ckvS)
+        guard let encBuf = gpu.device.makeBuffer(length: encSize, options: .storageModeShared) else {
+            throw EngineError.allocation
+        }
+        encPacked = encBuf
+
+        // Decoder Q4 group-32 layout
+        var decSize = 0
+        var decAt: [String: (q: Int, s: Int, rows: Int, K: Int, mode: Int32, nHalf: Int)] = [:]
+        func reg(_ key: String, rows: Int, K: Int, mode: Int32, nHalf: Int) {
+            let q = decSize
+            let s = ((q + rows * K / 2 + 255) / 256) * 256
+            decSize = ((s + rows * (K / 32) * 4 + 255) / 256) * 256
+            decAt[key] = (q, s, rows, K, mode, nHalf)
+        }
+        reg("dec.embed", rows: dc.vocab, K: dc.dim, mode: 2, nHalf: dc.vocab)
+        for i in 0..<L {
+            let o = "dec.\(i)."
+            let qkvR = model.entries[o + "self.qkv.w"]!.shape[0]
+            reg(o + "self.qkv.w", rows: qkvR, K: dc.dim, mode: 0, nHalf: qkvR)
+            reg(o + "self.o.w", rows: dc.dim, K: dc.dim, mode: 0, nHalf: dc.dim)
+            reg(o + "cross.q.w", rows: dc.dim, K: dc.dim, mode: 0, nHalf: dc.dim)
+            reg(o + "cross.o.w", rows: dc.dim, K: dc.dim, mode: 0, nHalf: dc.dim)
+            reg(o + "mlp.gu.w", rows: 2 * dc.ffn, K: dc.dim, mode: 1, nHalf: dc.ffn)
+            reg(o + "mlp.down.w", rows: dc.dim, K: dc.ffn, mode: 0, nHalf: dc.dim)
+        }
+        guard let decBuf = gpu.device.makeBuffer(length: decSize, options: .storageModeShared),
               let cb = gpu.queue.makeCommandBuffer(),
               let e = cb.makeComputeCommandEncoder() else { throw EngineError.allocation }
-        let q8Pipe = try gpu.pipeline("quantize_rows"), q4Pipe = try gpu.pipeline("quantize_rows_q4")
-        for job in jobs {
-            let shape = model.entries[job.name]!.shape, (q, sc) = at[job.name]!
-            var K = Int32(shape[1])
+        decPacked = decBuf
+
+        let pI8 = try gpu.pipeline("quantize_rows_i8")
+        let pPairI8 = try gpu.pipeline("quantize_paired_i8")
+        for job in encJobs {
+            let sh = model.entries[job.name]!.shape
+            let (qOff, sOff) = encRefs[job.name]!
             e.setBuffer(model.buffer, offset: model.offset(job.name), index: 0)
-            e.setBuffer(buffer, offset: q, index: 1)
-            e.setBuffer(buffer, offset: sc, index: 2)
-            e.setBytes(&K, length: 4, index: 3)
-            if int4.contains(job.role) {
-                e.setComputePipelineState(q4Pipe)
-                e.dispatchThreads(MTLSize(width: shape[1] / 32, height: shape[0], depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 8, depth: 1))
+            e.setBuffer(encBuf, offset: qOff, index: 1)
+            e.setBuffer(encBuf, offset: sOff, index: 2)
+            if job.paired {
+                var nk = SIMD2<Int32>(Int32(sh[0] / 2), Int32(sh[1]))
+                e.setComputePipelineState(pPairI8)
+                e.setBytes(&nk, length: 8, index: 3)
             } else {
-                e.setComputePipelineState(q8Pipe)
-                e.dispatchThreadgroups(MTLSize(width: shape[0], height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                var k32 = Int32(sh[1])
+                e.setComputePipelineState(pI8)
+                e.setBytes(&k32, length: 4, index: 3)
             }
+            e.dispatchThreadgroups(MTLSize(width: sh[0], height: 1, depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        }
+        e.setComputePipelineState(pI8)
+        for i in 0..<L {
+            let perL = 2 * dc.dim
+            var k32 = Int32(ckvK)
+            e.setBuffer(model.buffer, offset: model.offset("dec.\(i).cross.kv.w"), index: 0)
+            e.setBuffer(encBuf, offset: ckvQ + i * perL * ckvK, index: 1)
+            e.setBuffer(encBuf, offset: ckvS + i * perL * 4, index: 2)
+            e.setBytes(&k32, length: 4, index: 3)
+            e.dispatchThreadgroups(MTLSize(width: perL, height: 1, depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        }
+
+        let pQ4 = try gpu.pipeline("quantize_q4_g32")
+        e.setComputePipelineState(pQ4)
+        for (name, info) in decAt {
+            e.setBuffer(model.buffer, offset: model.offset(name), index: 0)
+            e.setBuffer(decBuf, offset: info.q, index: 1)
+            e.setBuffer(decBuf, offset: info.s, index: 2)
+            e.setBuffer(vocabMapBuf, offset: 0, index: 3)
+            var par = SIMD3<Int32>(Int32(info.nHalf), Int32(info.K), info.mode)
+            e.setBytes(&par, length: 16, index: 4)
+            e.dispatchThreads(MTLSize(width: info.K / 32, height: info.rows, depth: 1),
+                              threadsPerThreadgroup: MTLSize(width: 32, height: 8, depth: 1))
         }
         e.endEncoding()
         cb.commit()
         cb.waitUntilCompleted()
-        if let error = cb.error { throw error }
-        packed = buffer
+        if let err = cb.error { throw err }
 
-        func mat(_ name: String, _ role: Role) throws -> Mat {
-            let (epi, norm): (Epi, Bool) = switch role {
-            case .qkv, .crossQ: (.store, true)
-            case .selfO, .crossO, .down: (.residual, false)
-            case .gateUp: (.swiglu, true)
-            case .head: (.float, true)
-            }
-            let four = int4.contains(role), rows = rowChoice[role] ?? (four ? (role == .head ? 2 : 1) : role == .gateUp ? 2 : 4)
-            let kind = four ? "q4" : "q8"
-            let pipeline = try gpu.pipeline("gemv_\(kind)_r\(rows)", ints: [0: epi.rawValue], bools: [2: true, 4: norm])
-            let multiRow = try gpu.pipeline("gemv_\(kind)_r1_rows", ints: [0: epi.rawValue], bools: [2: true, 4: norm])
-            let (q, sc) = at[name]!
-            return Mat(q: q, s: sc, pipeline: pipeline, rowsPerSimdgroup: rows, multiRow: multiRow)
+        // Release strictly-interior FP16 pages of quantized encoder & decoder weights (keeping norms/biases/embed hot).
+        let pageSize = Int(getpagesize())
+        let base = model.buffer.contents()
+        var quantizedNames = encJobs.map(\.name)
+        for i in 0..<L {
+            let o = "dec.\(i)."
+            quantizedNames += [o + "cross.kv.w", o + "self.qkv.w", o + "self.o.w",
+                               o + "cross.q.w", o + "cross.o.w", o + "mlp.gu.w", o + "mlp.down.w"]
         }
+        for name in quantizedNames {
+            guard let entry = model.entries[name] else { continue }
+            let byteCount = entry.shape.reduce(1, *) * 2
+            let start = ((entry.offset + pageSize - 1) / pageSize) * pageSize
+            let end = ((entry.offset + byteCount) / pageSize) * pageSize
+            if end > start {
+                madvise(base.advanced(by: start), end - start, MADV_DONTNEED)
+            }
+        }
+
+        func makeMat(_ name: String, epi: Epi, norm: Bool, rows: Int = 1, isHead: Bool = false) throws -> Q4Mat {
+            let info = decAt[name]!
+            let k1 = isHead ? "dec_q4_hd_r\(rows)" : "dec_q4_r\(rows)"
+            let p1 = try gpu.pipeline(k1, ints: [0: epi.rawValue], bools: [2: true, 4: norm])
+            let pr = try gpu.pipeline("dec_gemv_q4_rows", ints: [0: epi.rawValue], bools: [2: true, 4: norm])
+            return Q4Mat(q: info.q, s: info.s, pipe1: p1, pipeRows: pr, rowsPerSimdgroup: rows)
+        }
+        headMat = try makeMat("dec.embed", epi: .float, norm: true, rows: 2, isHead: true)
+        embedOff = model.offset("dec.embed")
+        finalNormOff = model.offset("dec.norm")
         let cacheStride = dc.kv_heads * maxLen * dc.head_dim * 2
-        dec = DecoderRefs(
-            layers: try (0..<dc.layers).map { i in
-                let o = "dec.\(i)."
-                return .init(qkv: try mat(o + "self.qkv.w", .qkv), selfO: try mat(o + "self.o.w", .selfO),
-                             crossQ: try mat(o + "cross.q.w", .crossQ), crossO: try mat(o + "cross.o.w", .crossO),
-                             gateUp: try mat(o + "mlp.gu.w", .gateUp), down: try mat(o + "mlp.down.w", .down),
-                             inputNorm: model.offset(o + "input_layernorm"), crossNorm: model.offset(o + "post_attention_layernorm"),
-                             mlpNorm: model.offset(o + "final_layernorm"),
-                             qNorm: model.offset(o + "self.qn"), kNorm: model.offset(o + "self.kn"), crossQNorm: model.offset(o + "cross.qn"),
-                             cache: i * cacheStride, crossKV: i * maxT3 * 2 * dc.dim * 2)
-            },
-            head: try mat("dec.embed", .head), embed: model.offset("dec.embed"), finalNorm: model.offset("dec.norm"),
-            prep: try gpu.pipeline("dec_prep"), selfAttn: try gpu.pipeline("dec_self_attn"),
-            selfAttnOne: try gpu.pipeline("dec_self_attn_one"), crossAttn: try gpu.pipeline("dec_cross_attn"),
-            next: try gpu.pipeline("dec_next"), embedRow: try gpu.pipeline("dec_embed"))
+        decLayers = try (0..<L).map { i in
+            let o = "dec.\(i)."
+            return DecLayer(
+                qkv: try makeMat(o + "self.qkv.w", epi: .store, norm: true),
+                selfO: try makeMat(o + "self.o.w", epi: .residual, norm: false),
+                crossQ: try makeMat(o + "cross.q.w", epi: .store, norm: true),
+                crossO: try makeMat(o + "cross.o.w", epi: .residual, norm: false),
+                gateUp: try makeMat(o + "mlp.gu.w", epi: .swiglu, norm: true),
+                down: try makeMat(o + "mlp.down.w", epi: .residual, norm: false),
+                inputNorm: model.offset(o + "input_layernorm"),
+                crossNorm: model.offset(o + "post_attention_layernorm"),
+                mlpNorm: model.offset(o + "final_layernorm"),
+                qNorm: model.offset(o + "self.qn"),
+                kNorm: model.offset(o + "self.kn"),
+                crossQNorm: model.offset(o + "cross.qn"),
+                cache: i * cacheStride
+            )
+        }
+    }
+
+    /// 1 ms startup probe comparing W8A8 (native INT8xINT8 on M5+) vs W8A16 (FP16xINT8, often faster on Apple8/9 M2/M3/M4)
+    /// on the exact same quantized INT8 encoder weights.
+    private func selectEncoderPrecision() throws {
+        if ProcessInfo.processInfo.environment["COHERE_FORCE_W8A16"] == "1" {
+            useW8A8 = false
+            encoderPrecision = "w8a16"
+            return
+        }
+        let D = cfg.encoder.dim, M = 160, N = 3 * D, K = D
+        guard let ref = encRefs["enc.0.attn.qkv.w"] else { return }
+        let p8 = try gpu.pipeline("w8a8_tge_64x64_4", ints: [0: Epi.store.rawValue], bools: [1: false])
+        let p16 = try gpu.pipeline("w8a16_tge_64x64_4", ints: [0: Epi.store.rawValue], bools: [1: false])
+        let grid = MTLSize(width: (M + 63) / 64, height: (N + 63) / 64, depth: 1)
+        let tg = MTLSize(width: 128, height: 1, depth: 1)
+        var par = (Int32(M), Int32(N), Int32(K), Float(1))
+
+        func measure(w8a8: Bool) throws -> Double {
+            func once() throws -> Double {
+                guard let cb = gpu.queue.makeCommandBuffer(), let e = cb.makeComputeCommandEncoder() else {
+                    throw EngineError.allocation
+                }
+                e.setComputePipelineState(w8a8 ? p8 : p16)
+                for _ in 0..<4 {
+                    if w8a8 {
+                        e.setBuffer(actQ8, offset: 0, index: 0)
+                        e.setBuffer(encPacked, offset: ref.q, index: 1)
+                        e.setBuffer(actScale, offset: 0, index: 2)
+                        e.setBuffer(encPacked, offset: ref.s, index: 3)
+                        e.setBuffer(model.buffer, offset: 0, index: 4)
+                        e.setBuffer(qkv, offset: 0, index: 5)
+                        e.setBytes(&par, length: 16, index: 6)
+                    } else {
+                        e.setBuffer(xn, offset: 0, index: 0)
+                        e.setBuffer(encPacked, offset: ref.q, index: 1)
+                        e.setBuffer(encPacked, offset: ref.s, index: 2)
+                        e.setBuffer(model.buffer, offset: 0, index: 3)
+                        e.setBuffer(qkv, offset: 0, index: 4)
+                        e.setBytes(&par, length: 16, index: 5)
+                    }
+                    e.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
+                }
+                e.endEncoding()
+                cb.commit()
+                cb.waitUntilCompleted()
+                if let err = cb.error { throw err }
+                return cb.gpuEndTime - cb.gpuStartTime
+            }
+            _ = try once()
+            var times = [try once(), try once(), try once()]
+            times.sort()
+            return times[1]
+        }
+
+        let t8 = try measure(w8a8: true)
+        let t16 = try measure(w8a8: false)
+        // Prefer W8A8 when it clears the small dynamic-quantization overhead (~5%).
+        useW8A8 = t8 < t16 * 0.95
+        encoderPrecision = useW8A8 ? "w8a8" : "w8a16"
+    }
+
+    /// Compiles every pipeline needed by the selected precision up front so the first transcription never stalls.
+    private func warmPipelines() throws {
+        let D = cfg.encoder.dim, F = cfg.encoder.ffn
+        pMelFft = try gpu.pipeline("mel_frames_fft")
+        pMelStats = try gpu.pipeline("mel_stats")
+        pSubConv0 = try gpu.pipeline("sub_conv0_fast")
+        pSubDw = try gpu.pipeline("sub_dw")
+        pQkRope = try gpu.pipeline("qk_norm_rope\(D / cfg.encoder.heads)")
+        pAttnDev = try gpu.pipeline("attn_dev_\(D / cfg.encoder.heads)")
+        pCrossNormQ8 = try gpu.pipeline("cross_kv_norm_q8")
+
+        if useW8A8 {
+            pRmsQ8 = try gpu.pipeline("rmsnorm_q8_\(D)")
+            pQuantF = try gpu.pipeline("quant_q8_\(F)")
+            pQuantD = try gpu.pipeline("quant_q8_\(D)")
+            pDwQ8 = try gpu.pipeline("dwconv_silu_q8_\(D)")
+        } else {
+            pRmsF16 = try gpu.pipeline("rmsnorm_f16_\(D)")
+            pDwF16 = try gpu.pipeline("dwconv_silu_f16")
+        }
+
+        for tn in [32, 64] {
+            _ = try gpu.pipeline("gemm_fp16_64x\(tn)_4", ints: [0: Epi.silu.rawValue], bools: [1: true])
+            _ = try gpu.pipeline("gemm_fp16_64x\(tn)_4", ints: [0: Epi.float.rawValue], bools: [1: true])
+        }
+        let pfx = useW8A8 ? "w8a8" : "w8a16"
+        for epi in [Epi.swiglu, .glu] {
+            for tm in [32, 64] {
+                _ = try gpu.pipeline("\(pfx)_p1_\(tm)x64_4", ints: [0: epi.rawValue], bools: [1: true])
+            }
+        }
+        let tiles = ["16x32_2", "16x32_4", "32x64_2", "64x32_2", "64x64_4"]
+        for (epi, bias) in [(Epi.residual, true), (Epi.store, false)] {
+            for t in tiles {
+                _ = try gpu.pipeline("\(pfx)_tge_\(t)", ints: [0: epi.rawValue], bools: [1: bias])
+            }
+        }
+
+        pDecEmbed = try gpu.pipeline("dec_embed")
+        pDecPrep = try gpu.pipeline("dec_prep")
+        pDecSelfAttn = try gpu.pipeline("dec_self_attn")
+        pDecSelfAttnOne = try gpu.pipeline("dec_self_attn_one")
+        pDecCrossI8_16 = try gpu.pipeline("dec_cross_i8_s16")
+        pDecCrossI8_32 = try gpu.pipeline("dec_cross_i8_s32")
+        pDecNextPart = try gpu.pipeline("dec_next_part")
     }
 
     // MARK: - public API
@@ -275,18 +514,35 @@ public final class Engine {
         return out
     }
 
+    /// Lightweight GPU clock pulse: runs the frontend and the first `layers`
+    /// Conformer layers on 0.2 s of silence with no decoder work (~2 ms when
+    /// warm), keeping Apple silicon GPU clocks boosted while recording without
+    /// blocking release-time transcription.
+    public func warmPulse(layers: Int = 2) throws {
+        let count = 3_200
+        let T = count / cfg.mel.hop
+        let T1 = (T - 1) / 2 + 1, T2 = (T1 - 1) / 2 + 1, T3 = (T2 - 1) / 2 + 1
+        memset(audioBuf.contents(), 0, count * MemoryLayout<Float>.stride)
+        guard let cb = gpu.queue.makeCommandBuffer() else { throw EngineError.allocation }
+        let pass = try Pass(cb)
+        try encodeEncoder(pass, samples: count, T: T, T1: T1, T2: T2, T3: T3, layerLimit: layers)
+        pass.end()
+        cb.commit()
+        cb.waitUntilCompleted()
+        if let error = cb.error { throw error }
+    }
+
     // MARK: - one chunk
 
     private func transcribeChunk(_ audio: [Float], mode: Mode) throws -> (String, Timing) {
         var timing = Timing()
         let t0 = Date()
-        let T = audio.count / cfg.mel.hop  // the frames the extractor keeps
+        let T = audio.count / cfg.mel.hop
         guard T >= 2 else { return ("", timing) }
         let T1 = (T - 1) / 2 + 1, T2 = (T1 - 1) / 2 + 1, T3 = (T2 - 1) / 2 + 1
         audio.withUnsafeBytes { _ = memcpy(audioBuf.contents(), $0.baseAddress!, $0.count) }
-        timing.mel = Date().timeIntervalSince(t0)  // the copy; the features themselves are made on the GPU
+        timing.mel = Date().timeIntervalSince(t0)
 
-        // decoder state
         let prompt = cfg.prompts[mode.rawValue]!
         let tok = tokens.contents().assumingMemoryBound(to: Int32.self)
         for (i, id) in prompt.enumerated() { tok[i] = Int32(id) }
@@ -302,27 +558,31 @@ public final class Engine {
         cb.commit()
         timing.cpuEncode = Date().timeIntervalSince(t1)
 
-        // Decoder steps (the first feeds the whole prompt, each later one a token), committed in chunks as they are
-        // encoded so the GPU never waits for the CPU. Up to an estimate of the length (speech runs at about 5 tokens a
-        // second) nothing waits; past it, chunks are smaller and one runs while the next is encoded, with `done` checked
-        // between them. Steps after the end token return at once, but still cost their launches (~40 µs each).
+        // Zero-overshoot pipelined decoder scheduler: keep 2 decoder CBs in flight (batch=6 steps)
+        // so the GPU never waits for the CPU and stops within <=11 steps of EOS instead of running 60-100 idle steps.
         let maxSteps = maxLen - prompt.count
-        let estimate = min(1 + Int(Double(audio.count) / 16000 * 5) + 4, maxSteps)
         var encodedSteps = 0
         var inflight: [MTLCommandBuffer] = [cb]
         while encodedSteps < maxSteps && st[1] == 0 {
-            if encodedSteps >= estimate {
-                while inflight.count >= 2 {
-                    let submitted = inflight.removeFirst()
-                    submitted.waitUntilCompleted()
-                    if let error = submitted.error {
-                        for pending in inflight { pending.waitUntilCompleted() }
-                        throw error
-                    }
+            while inflight.count >= 3 {
+                let submitted = inflight.removeFirst()
+                submitted.waitUntilCompleted()
+                if let error = submitted.error {
+                    for pending in inflight { pending.waitUntilCompleted() }
+                    throw error
+                }
+            }
+            if st[1] != 0 { break }
+            if inflight.count >= 2 && inflight[0] !== cb {
+                let submitted = inflight.removeFirst()
+                submitted.waitUntilCompleted()
+                if let error = submitted.error {
+                    for pending in inflight { pending.waitUntilCompleted() }
+                    throw error
                 }
                 if st[1] != 0 { break }
             }
-            let n = min(encodedSteps < estimate ? min(8, estimate - encodedSteps) : 4, maxSteps - encodedSteps)
+            let n = min(Engine.decodeBatchSteps, maxSteps - encodedSteps)
             guard let cbStep = gpu.queue.makeCommandBuffer() else {
                 for submitted in inflight { submitted.waitUntilCompleted() }
                 throw EngineError.allocation
@@ -337,7 +597,7 @@ public final class Engine {
         for c in inflight { c.waitUntilCompleted() }
         if let error = cb.error ?? inflight.compactMap(\.error).first { throw error }
         let end = Date()
-        timing.encoder = cb.gpuEndTime - cb.gpuStartTime  // GPU time of the encoder
+        timing.encoder = cb.gpuEndTime - cb.gpuStartTime
         timing.decoder = end.timeIntervalSince(t1) - timing.encoder
         let count = Int(st[0]) + 2
         let ids = (prompt.count..<min(count, maxLen)).map { Int(tok[$0]) }
@@ -347,123 +607,45 @@ public final class Engine {
         return (detok.decode(ids), timing)
     }
 
-    // MARK: - encoding helpers
+    // MARK: - encoder encoding
 
-    private enum Epi: Int32 { case store = 0, swiglu = 1, glu = 2, silu = 3, residual = 4, float = 5 }
-
-    private func w(_ name: String) -> (MTLBuffer, Int) { (model.buffer, model.offset(name)) }
-
-    /// Tile for the sequence matrix multiply (rows, columns, simdgroups), from timings on an M5 Pro with weights streamed
-    /// from memory (gemmbench). Short clips (M ~ 65 rows) want small tiles, so more threadgroups pull weights at once.
-    private func gemmTile(M: Int, N: Int, K: Int, paired: Bool) -> (Int, Int, Int) {
-        if cfg.encoder.dim == 1280 && M > 160 { return (64, 64, 4) }
-        return switch (N, K, paired) {
-        case (2304, 768, true): M <= 80 ? (32, 32, 2) : (32, 128, 4)
-        case (768, 2304, false): M <= 160 ? (32, 32, 4) : (64, 32, 2)
-        case (2304, 768, false), (2048, 768, false): M <= 160 ? (64, 32, 4) : (32, 128, 4)
-        case (768, 768, true): M <= 80 ? (16, 32, 2) : M <= 160 ? (32, 32, 4) : (64, 32, 2)
-        case (768, 768, false): M <= 80 ? (16, 32, 4) : M <= 160 ? (16, 32, 2) : (32, 64, 4)
-        default: (64, 32, 4)
+    private func encTile(M: Int, N: Int, K: Int) -> (Int, Int, Int) {
+        if cfg.encoder.dim == 1280 {
+            if M <= 64 { return N == 1280 ? (16, 32, 4) : (64, 32, 2) }
+            if M <= 180 { return N == 1280 ? (32, 64, 2) : (64, 32, 2) }
+            return (N == 3840 || N > 4096) ? (64, 32, 2) : (64, 64, 4)
+        } else {
+            if M <= 64 { return (16, 32, 4) }
+            if M <= 180 { return (N == 768 && K == 768) ? (16, 32, 2) : (32, 64, 2) }
+            return N >= 2048 ? (64, 64, 4) : (64, 32, 2)
         }
     }
 
-    /// Every (shape, epilogue, bias) the encoder multiplies with, for compiling pipelines up front.
-    private var gemmShapes: [(N: Int, K: Int, epi: Epi, bias: Bool)] {
-        let D = cfg.encoder.dim, F = cfg.encoder.ffn
-        return [(256, 256, .silu, true), (D, 4096, .float, true), (F, D, .swiglu, true), (D, F, .residual, true), (3 * D, D, .store, false),
-                (D, D, .residual, true), (D, D, .glu, true), (2 * cfg.decoder.dim, D, .store, false)]
-    }
-
-    private func gemm(_ pass: Pass, x: (MTLBuffer, Int), w wt: String, bias: String?, out: (MTLBuffer, Int),
-                      M: Int, N: Int, K: Int, epi: Epi, scale: Float = 1) throws {
-        let (tm, tn, sgs) = gemmTile(M: M, N: N, K: K, paired: epi == .swiglu || epi == .glu)
-        let p = try gpu.pipeline("gemm_\(tm)x\(tn)_\(sgs)", ints: [0: epi.rawValue], bools: [1: bias != nil])
-        let e = pass.begin("gemm \(epi) \(N)x\(K)")
-        e.setComputePipelineState(p)
-        e.setBuffer(x.0, offset: x.1, index: 0)
-        e.setBuffer(model.buffer, offset: model.offset(wt), index: 1)
-        if let bias { e.setBuffer(model.buffer, offset: model.offset(bias), index: 2) } else { e.setBuffer(model.buffer, offset: 0, index: 2) }
-        e.setBuffer(out.0, offset: out.1, index: 3)
-        var params = (Int32(M), Int32(N), Int32(K), scale)
-        e.setBytes(&params, length: 16, index: 4)
-        e.dispatchThreadgroups(MTLSize(width: (N + tn - 1) / tn, height: (M + tm - 1) / tm, depth: 1),
-                               threadsPerThreadgroup: MTLSize(width: 32 * sgs, height: 1, depth: 1))
-    }
-
-    /// y = W x for `rows` consecutive rows of x (row stride K) into rows of y (stride N). norm: offset of the RMSNorm
-    /// weight in front of this matrix (for the pipelines built with NORM). xOffset: byte offset of the first row.
-    private func gemv(_ pass: Pass, _ label: String, _ w: Mat, x: MTLBuffer, xOffset: Int = 0, out: MTLBuffer, N: Int, K: Int,
-                      rows: Int, norm: Int = 0) {
-        let e = pass.begin(label)
-        e.setComputePipelineState(rows > 1 ? w.multiRow : w.pipeline)
-        e.setBuffer(packed, offset: w.q, index: 0)
-        e.setBuffer(x, offset: xOffset, index: 1)
-        e.setBuffer(packed, offset: w.s, index: 2)
-        e.setBuffer(out, offset: 0, index: 3)
-        var params = (Int32(N), Int32(K), Int32(rows), Float(1), Float(cfg.decoder.eps))
-        e.setBytes(&params, length: 20, index: 4)
-        e.setBuffer(state, offset: 0, index: 5)
-        e.setBuffer(model.buffer, offset: norm, index: 6)
-        let perGroup = 8 * (rows > 1 ? 1 : w.rowsPerSimdgroup)
-        e.dispatchThreadgroups(MTLSize(width: (N + perGroup - 1) / perGroup, height: 1, depth: 1),
-                               threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-    }
-
-    private func rmsnorm(_ pass: Pass, x xin: MTLBuffer, w wt: String, y: MTLBuffer, rows: Int, D: Int, eps: Double) throws {
-        let e = pass.begin("enc rmsnorm")
-        e.setComputePipelineState(try gpu.pipeline("rmsnorm_rows"))
-        e.setBuffer(xin, offset: 0, index: 0)
-        e.setBuffer(model.buffer, offset: model.offset(wt), index: 1)
-        e.setBuffer(y, offset: 0, index: 2)
-        var params = (Int32(D), Float(eps))
-        e.setBytes(&params, length: 8, index: 3)
-        e.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-    }
-
-    private func normRope(_ pass: Pass, buf: (MTLBuffer, Int), hd: Int, rows: Int, rowStride: Int, qHeads: Int,
-                          kHeads: Int, qOff: Int, kOff: Int, qw: String?, kw: String, rope: Bool, eps: Double) throws {
-        let p = try gpu.pipeline("qk_norm_rope\(hd)")
-        let e = pass.begin("qk_norm_rope\(hd)")
-        e.setComputePipelineState(p)
-        e.setBuffer(buf.0, offset: buf.1, index: 0)
-        e.setBuffer(model.buffer, offset: model.offset(qw ?? kw), index: 1)
-        e.setBuffer(model.buffer, offset: model.offset(kw), index: 2)
-        e.setBuffer(rope ? encCos : decCos, offset: 0, index: 3)
-        e.setBuffer(rope ? encSin : decSin, offset: 0, index: 4)
-        var params = (Int32(rowStride), Int32(qHeads), Int32(kHeads), Int32(qOff), Int32(kOff), Int32(0), Int32(rope ? 1 : 0), Float(eps))
-        e.setBytes(&params, length: 32, index: 5)
-        e.dispatchThreadgroups(MTLSize(width: rows, height: qHeads + kHeads, depth: 1),
-                               threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
-    }
-
-    private func encodeEncoder(_ pass: Pass, samples: Int, T: Int, T1: Int, T2: Int, T3: Int) throws {
+    private func encodeEncoder(_ pass: Pass, samples: Int, T: Int, T1: Int, T2: Int, T3: Int, layerLimit: Int? = nil) throws {
         let c = cfg.encoder, D = c.dim, F = c.ffn
-        // features
-        var p = try gpu.pipeline("mel_frames")
+        // Frontend: FFT mel + mel_stats + fast shared-TG sub_conv0 + sub_dw
         var e = pass.begin("mel")
-        e.setComputePipelineState(p)
+        e.setComputePipelineState(pMelFft)
         e.setBuffer(audioBuf, offset: 0, index: 0)
-        e.setBuffer(melCos, offset: 0, index: 1)
-        e.setBuffer(melSin, offset: 0, index: 2)
-        e.setBuffer(model.buffer, offset: model.offset("mel.filters"), index: 3)
-        e.setBuffer(melBuf, offset: 0, index: 4)
+        e.setBuffer(melWinBuf, offset: 0, index: 1)
+        e.setBuffer(model.buffer, offset: model.offset("mel.filters"), index: 2)
+        e.setBuffer(melBuf, offset: 0, index: 3)
         var nt = SIMD2<Int32>(Int32(samples), Int32(T)), pg = SIMD2<Float>(Float(cfg.mel.preemphasis), Float(cfg.mel.log_guard))
-        e.setBytes(&nt, length: 8, index: 5)
-        e.setBytes(&pg, length: 8, index: 6)
-        e.dispatchThreadgroups(MTLSize(width: (T + 7) / 8, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-        p = try gpu.pipeline("mel_stats")
-        e = pass.begin("mel")
-        e.setComputePipelineState(p)
+        e.setBytes(&nt, length: 8, index: 4)
+        e.setBytes(&pg, length: 8, index: 5)
+        e.dispatchThreadgroups(MTLSize(width: T, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+
+        e = pass.begin("mel_stats")
+        e.setComputePipelineState(pMelStats)
         e.setBuffer(melBuf, offset: 0, index: 0)
         e.setBuffer(melStats, offset: 0, index: 1)
         var tFrames = Int32(T), normEps = Float(cfg.mel.norm_eps)
         e.setBytes(&tFrames, length: 4, index: 2)
         e.setBytes(&normEps, length: 4, index: 3)
         e.dispatchThreadgroups(MTLSize(width: 128, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-        // subsampler
-        p = try gpu.pipeline("sub_conv0")
+
         e = pass.begin("sub_conv0")
-        e.setComputePipelineState(p)
+        e.setComputePipelineState(pSubConv0)
         e.setBuffer(melBuf, offset: 0, index: 0)
         e.setBuffer(model.buffer, offset: model.offset("sub.conv0.w"), index: 1)
         e.setBuffer(model.buffer, offset: model.offset("sub.conv0.b"), index: 2)
@@ -471,85 +653,216 @@ public final class Engine {
         var d2 = SIMD2<Int32>(Int32(T), Int32(T1))
         e.setBytes(&d2, length: 8, index: 4)
         e.setBuffer(melStats, offset: 0, index: 5)
-        e.dispatchThreads(MTLSize(width: 256, height: 64, depth: T1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        e.dispatchThreadgroups(MTLSize(width: T1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
 
-        func dw(_ input: MTLBuffer, _ output: MTLBuffer, Ti: Int, To: Int, Fi: Int, w: String, b: String) throws {
-            p = try gpu.pipeline("sub_dw")
-            e = pass.begin("sub_dw")
-            e.setComputePipelineState(p)
-            e.setBuffer(input, offset: 0, index: 0)
+        func dw(_ inp: MTLBuffer, _ outp: MTLBuffer, Ti: Int, To: Int, Fi: Int, w: String, b: String) {
+            let e = pass.begin("sub_dw")
+            e.setComputePipelineState(pSubDw)
+            e.setBuffer(inp, offset: 0, index: 0)
             e.setBuffer(model.buffer, offset: model.offset(w), index: 1)
             e.setBuffer(model.buffer, offset: model.offset(b), index: 2)
-            e.setBuffer(output, offset: 0, index: 3)
+            e.setBuffer(outp, offset: 0, index: 3)
             var d3 = SIMD3<Int32>(Int32(Ti), Int32(To), Int32(Fi))
             e.setBytes(&d3, length: 16, index: 4)
             e.dispatchThreads(MTLSize(width: 256, height: Fi / 2, depth: To), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         }
-        try dw(sub0, sub1, Ti: T1, To: T2, Fi: 64, w: "sub.dw1.w", b: "sub.dw1.b")
-        try gemm(pass, x: (sub1, 0), w: "sub.pw1.w", bias: "sub.pw1.b", out: (sub1p, 0), M: T2 * 32, N: 256, K: 256, epi: .silu)
-        try dw(sub1p, sub2, Ti: T2, To: T3, Fi: 32, w: "sub.dw2.w", b: "sub.dw2.b")
-        try gemm(pass, x: (sub2, 0), w: "sub.pw2.w", bias: "sub.pw2.b", out: (sub2p, 0), M: T3 * 16, N: 256, K: 256, epi: .silu)
-        try gemm(pass, x: (sub2p, 0), w: "sub.out.w", bias: "sub.out.b", out: (x, 0), M: T3, N: D, K: 4096, epi: .float)
+        func gemmFP16(_ xb: MTLBuffer, _ wt: String, _ bi: String, _ ob: MTLBuffer, M: Int, N: Int, K: Int, epi: Epi) throws {
+            let tn = M > 160 ? 64 : 32
+            let e = pass.begin("gemm_fp16")
+            e.setComputePipelineState(try gpu.pipeline("gemm_fp16_64x\(tn)_4", ints: [0: epi.rawValue], bools: [1: true]))
+            e.setBuffer(xb, offset: 0, index: 0)
+            e.setBuffer(model.buffer, offset: model.offset(wt), index: 1)
+            e.setBuffer(model.buffer, offset: model.offset(bi), index: 2)
+            e.setBuffer(ob, offset: 0, index: 3)
+            var par = (Int32(M), Int32(N), Int32(K), Float(1))
+            e.setBytes(&par, length: 16, index: 4)
+            e.dispatchThreadgroups(MTLSize(width: (N + tn - 1) / tn, height: (M + 63) / 64, depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        }
+        dw(sub0, sub1, Ti: T1, To: T2, Fi: 64, w: "sub.dw1.w", b: "sub.dw1.b")
+        try gemmFP16(sub1, "sub.pw1.w", "sub.pw1.b", sub1p, M: T2 * 32, N: 256, K: 256, epi: .silu)
+        dw(sub1p, sub2, Ti: T2, To: T3, Fi: 32, w: "sub.dw2.w", b: "sub.dw2.b")
+        try gemmFP16(sub2, "sub.pw2.w", "sub.pw2.b", sub2p, M: T3 * 16, N: 256, K: 256, epi: .silu)
+        try gemmFP16(sub2p, "sub.out.w", "sub.out.b", x, M: T3, N: D, K: 4096, epi: .float)
+
+        let pfx = useW8A8 ? "w8a8" : "w8a16"
+        func rms(_ wt: String) {
+            let e = pass.begin("enc rmsnorm")
+            var eps = Float(c.eps)
+            if useW8A8 {
+                e.setComputePipelineState(pRmsQ8)
+                e.setBuffer(x, offset: 0, index: 0)
+                e.setBuffer(model.buffer, offset: model.offset(wt), index: 1)
+                e.setBuffer(actQ8, offset: 0, index: 2)
+                e.setBuffer(actScale, offset: 0, index: 3)
+                e.setBytes(&eps, length: 4, index: 4)
+            } else {
+                e.setComputePipelineState(pRmsF16)
+                e.setBuffer(x, offset: 0, index: 0)
+                e.setBuffer(model.buffer, offset: model.offset(wt), index: 1)
+                e.setBuffer(xn, offset: 0, index: 2)
+                e.setBytes(&eps, length: 4, index: 3)
+            }
+            e.dispatchThreadgroups(MTLSize(width: T3, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+        }
+        func quantAct(_ src: MTLBuffer, isF: Bool) {
+            guard useW8A8 else { return }
+            let e = pass.begin("quant_q8")
+            e.setComputePipelineState(isF ? pQuantF : pQuantD)
+            e.setBuffer(src, offset: 0, index: 0)
+            e.setBuffer(actQ8, offset: 0, index: 1)
+            e.setBuffer(actScale, offset: 0, index: 2)
+            e.dispatchThreadgroups(MTLSize(width: T3, height: 1, depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: isF ? (F == 3840 ? 256 : 128) : 64, height: 1, depth: 1))
+        }
+        func gemmPaired(_ wt: String, _ bi: String, _ ob: MTLBuffer, N: Int, K: Int, epi: Epi) throws {
+            let tm = T3 <= 64 ? 32 : 64
+            let (qO, sO) = encRefs[wt]!
+            let e = pass.begin("gemm \(epi)")
+            e.setComputePipelineState(try gpu.pipeline("\(pfx)_p1_\(tm)x64_4", ints: [0: epi.rawValue], bools: [1: true]))
+            var par = (Int32(T3), Int32(N), Int32(K), Float(1))
+            if useW8A8 {
+                e.setBuffer(actQ8, offset: 0, index: 0)
+                e.setBuffer(encPacked, offset: qO, index: 1)
+                e.setBuffer(actScale, offset: 0, index: 2)
+                e.setBuffer(encPacked, offset: sO, index: 3)
+                e.setBuffer(model.buffer, offset: model.offset(bi), index: 4)
+                e.setBuffer(ob, offset: 0, index: 5)
+                e.setBytes(&par, length: 16, index: 6)
+            } else {
+                e.setBuffer(xn, offset: 0, index: 0)
+                e.setBuffer(encPacked, offset: qO, index: 1)
+                e.setBuffer(encPacked, offset: sO, index: 2)
+                e.setBuffer(model.buffer, offset: model.offset(bi), index: 3)
+                e.setBuffer(ob, offset: 0, index: 4)
+                e.setBytes(&par, length: 16, index: 5)
+            }
+            e.dispatchThreadgroups(MTLSize(width: (T3 + tm - 1) / tm, height: (N + 31) / 32, depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        }
+        func gemmNonPaired(_ srcF16: MTLBuffer, _ qO: Int, _ sO: Int, _ bi: String?, _ ob: MTLBuffer, N: Int, K: Int, epi: Epi, sc: Float = 1) throws {
+            let (tm, tn, sgs) = encTile(M: T3, N: N, K: K)
+            let e = pass.begin("gemm \(epi)")
+            e.setComputePipelineState(try gpu.pipeline("\(pfx)_tge_\(tm)x\(tn)_\(sgs)", ints: [0: epi.rawValue], bools: [1: bi != nil]))
+            var par = (Int32(T3), Int32(N), Int32(K), sc)
+            if useW8A8 {
+                e.setBuffer(actQ8, offset: 0, index: 0)
+                e.setBuffer(encPacked, offset: qO, index: 1)
+                e.setBuffer(actScale, offset: 0, index: 2)
+                e.setBuffer(encPacked, offset: sO, index: 3)
+                e.setBuffer(model.buffer, offset: bi.map { model.offset($0) } ?? 0, index: 4)
+                e.setBuffer(ob, offset: 0, index: 5)
+                e.setBytes(&par, length: 16, index: 6)
+            } else {
+                e.setBuffer(srcF16, offset: 0, index: 0)
+                e.setBuffer(encPacked, offset: qO, index: 1)
+                e.setBuffer(encPacked, offset: sO, index: 2)
+                e.setBuffer(model.buffer, offset: bi.map { model.offset($0) } ?? 0, index: 3)
+                e.setBuffer(ob, offset: 0, index: 4)
+                e.setBytes(&par, length: 16, index: 5)
+            }
+            e.dispatchThreadgroups(MTLSize(width: (T3 + tm - 1) / tm, height: (N + tn - 1) / tn, depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: 32 * sgs, height: 1, depth: 1))
+        }
 
         var tBytes = Int32(T3)
-        for i in 0..<c.layers {
+        let layerCount = min(layerLimit ?? c.layers, c.layers)
+        for i in 0..<layerCount {
             let o = "enc.\(i)."
             // feed-forward 1 (half step)
-            try rmsnorm(pass, x: x, w: o + "norm_feed_forward1", y: xn, rows: T3, D: D, eps: c.eps)
-            try gemm(pass, x: (xn, 0), w: o + "ff1.gu.w", bias: o + "ff1.gu.b", out: (h, 0), M: T3, N: F, K: D, epi: .swiglu)
-            try gemm(pass, x: (h, 0), w: o + "ff1.down.w", bias: o + "ff1.down.b", out: (x, 0), M: T3, N: D, K: F, epi: .residual, scale: 0.5)
+            rms(o + "norm_feed_forward1")
+            try gemmPaired(o + "ff1.gu.w", o + "ff1.gu.b", h, N: F, K: D, epi: .swiglu)
+            quantAct(h, isF: true)
+            let d1 = encRefs[o + "ff1.down.w"]!
+            try gemmNonPaired(h, d1.q, d1.s, o + "ff1.down.b", x, N: D, K: F, epi: .residual, sc: 0.5)
             // self-attention
-            try rmsnorm(pass, x: x, w: o + "norm_self_att", y: xn, rows: T3, D: D, eps: c.eps)
-            try gemm(pass, x: (xn, 0), w: o + "attn.qkv.w", bias: nil, out: (qkv, 0), M: T3, N: 3 * D, K: D, epi: .store)
-            try normRope(pass, buf: (qkv, 0), hd: D / c.heads, rows: T3, rowStride: 3 * D, qHeads: c.heads, kHeads: c.heads, qOff: 0, kOff: D,
-                         qw: o + "attn.qn", kw: o + "attn.kn", rope: true, eps: c.eps)
-            p = try gpu.pipeline(D == 1280 ? "attn_enc160" : "attn_enc")
-            e = pass.begin("attn_enc")
-            e.setComputePipelineState(p)
+            rms(o + "norm_self_att")
+            let qr = encRefs[o + "attn.qkv.w"]!
+            try gemmNonPaired(xn, qr.q, qr.s, nil, qkv, N: 3 * D, K: D, epi: .store)
+
+            e = pass.begin("qk_norm_rope")
+            e.setComputePipelineState(pQkRope)
+            e.setBuffer(qkv, offset: 0, index: 0)
+            e.setBuffer(model.buffer, offset: model.offset(o + "attn.qn"), index: 1)
+            e.setBuffer(model.buffer, offset: model.offset(o + "attn.kn"), index: 2)
+            e.setBuffer(encCos, offset: 0, index: 3)
+            e.setBuffer(encSin, offset: 0, index: 4)
+            var nrp = (Int32(3 * D), Int32(c.heads), Int32(c.heads), Int32(0), Int32(D), Int32(0), Int32(1), Float(c.eps))
+            e.setBytes(&nrp, length: 32, index: 5)
+            e.dispatchThreadgroups(MTLSize(width: T3, height: 2 * c.heads, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+
+            e = pass.begin("attn_dev")
+            e.setComputePipelineState(pAttnDev)
             e.setBuffer(qkv, offset: 0, index: 0)
             e.setBuffer(ah, offset: 0, index: 1)
             e.setBytes(&tBytes, length: 4, index: 2)
             e.dispatchThreadgroups(MTLSize(width: (T3 + 31) / 32, height: c.heads, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-            try gemm(pass, x: (ah, 0), w: o + "attn.o.w", bias: o + "attn.o.b", out: (x, 0), M: T3, N: D, K: D, epi: .residual)
-            // convolution module
-            try rmsnorm(pass, x: x, w: o + "norm_conv", y: xn, rows: T3, D: D, eps: c.eps)
-            try gemm(pass, x: (xn, 0), w: o + "conv.pw1.w", bias: o + "conv.pw1.b", out: (g, 0), M: T3, N: D, K: D, epi: .glu)
-            p = try gpu.pipeline("dwconv_silu")
-            e = pass.begin("dwconv_silu")
-            e.setComputePipelineState(p)
-            e.setBuffer(g, offset: 0, index: 0)
-            e.setBuffer(model.buffer, offset: model.offset(o + "conv.dw.w"), index: 1)
-            e.setBuffer(model.buffer, offset: model.offset(o + "conv.dw.b"), index: 2)
-            e.setBuffer(g2, offset: 0, index: 3)
-            var convShape = SIMD2<Int32>(tBytes, Int32(D))
-            e.setBytes(&convShape, length: 8, index: 4)
-            e.dispatchThreads(MTLSize(width: D, height: T3, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-            try gemm(pass, x: (g2, 0), w: o + "conv.pw2.w", bias: o + "conv.pw2.b", out: (x, 0), M: T3, N: D, K: D, epi: .residual)
-            // feed-forward 2 (half step)
-            try rmsnorm(pass, x: x, w: o + "norm_feed_forward2", y: xn, rows: T3, D: D, eps: c.eps)
-            try gemm(pass, x: (xn, 0), w: o + "ff2.gu.w", bias: o + "ff2.gu.b", out: (h, 0), M: T3, N: F, K: D, epi: .swiglu)
-            try gemm(pass, x: (h, 0), w: o + "ff2.down.w", bias: o + "ff2.down.b", out: (x, 0), M: T3, N: D, K: F, epi: .residual, scale: 0.5)
-        }
-        try rmsnorm(pass, x: x, w: "enc.out_norm", y: enc, rows: T3, D: D, eps: c.eps)
 
-        // cross-attention keys and values for every decoder layer, once per clip
-        let dc = cfg.decoder, DD = dc.dim
-        for i in 0..<dc.layers {
-            let off = i * maxT3 * 2 * DD * 2
-            try gemm(pass, x: (enc, 0), w: "dec.\(i).cross.kv.w", bias: nil, out: (crossKV, off), M: T3, N: 2 * DD, K: D, epi: .store)
-            try normRope(pass, buf: (crossKV, off), hd: 128, rows: T3, rowStride: 2 * DD, qHeads: 0, kHeads: dc.heads, qOff: 0, kOff: 0,
-                         qw: nil, kw: "dec.\(i).cross.kn", rope: false, eps: dc.eps)
+            quantAct(ah, isF: false)
+            let ao = encRefs[o + "attn.o.w"]!
+            try gemmNonPaired(ah, ao.q, ao.s, o + "attn.o.b", x, N: D, K: D, epi: .residual)
+            // convolution module
+            rms(o + "norm_conv")
+            try gemmPaired(o + "conv.pw1.w", o + "conv.pw1.b", g, N: D, K: D, epi: .glu)
+
+            if useW8A8 {
+                e = pass.begin("dwconv_silu_q8")
+                e.setComputePipelineState(pDwQ8)
+                e.setBuffer(g, offset: 0, index: 0)
+                e.setBuffer(model.buffer, offset: model.offset(o + "conv.dw.w"), index: 1)
+                e.setBuffer(model.buffer, offset: model.offset(o + "conv.dw.b"), index: 2)
+                e.setBuffer(actQ8, offset: 0, index: 3)
+                e.setBuffer(actScale, offset: 0, index: 4)
+                e.setBytes(&tBytes, length: 4, index: 5)
+                e.dispatchThreadgroups(MTLSize(width: T3, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+            } else {
+                e = pass.begin("dwconv_silu_f16")
+                e.setComputePipelineState(pDwF16)
+                e.setBuffer(g, offset: 0, index: 0)
+                e.setBuffer(model.buffer, offset: model.offset(o + "conv.dw.w"), index: 1)
+                e.setBuffer(model.buffer, offset: model.offset(o + "conv.dw.b"), index: 2)
+                e.setBuffer(g2, offset: 0, index: 3)
+                var convShape = SIMD2<Int32>(tBytes, Int32(D))
+                e.setBytes(&convShape, length: 8, index: 4)
+                e.dispatchThreads(MTLSize(width: D, height: T3, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            }
+
+            let pw2 = encRefs[o + "conv.pw2.w"]!
+            try gemmNonPaired(g2, pw2.q, pw2.s, o + "conv.pw2.b", x, N: D, K: D, epi: .residual)
+            // feed-forward 2 (half step)
+            rms(o + "norm_feed_forward2")
+            try gemmPaired(o + "ff2.gu.w", o + "ff2.gu.b", h, N: F, K: D, epi: .swiglu)
+            quantAct(h, isF: true)
+            let d2r = encRefs[o + "ff2.down.w"]!
+            try gemmNonPaired(h, d2r.q, d2r.s, o + "ff2.down.b", x, N: D, K: F, epi: .residual, sc: 0.5)
         }
-        // reset the self-attention cache is unnecessary: positions are written before they are read
+        if layerLimit != nil { return }
+
+        // Batched cross-KV projection + single-launch norm/transpose/INT8 quantization across all decoder layers.
+        rms("enc.out_norm")
+        let dc = cfg.decoder, L = dc.layers
+        try gemmNonPaired(xn, crossKVMat.q, crossKVMat.s, nil, crossKVRaw, N: L * 2 * dc.dim, K: D, epi: .store)
+
+        var tl = SIMD2<Int32>(Int32(T3), Int32(L)), deps = Float(dc.eps)
+        e = pass.begin("cross_kv_norm_q8")
+        e.setComputePipelineState(pCrossNormQ8)
+        e.setBuffer(crossKVRaw, offset: 0, index: 0)
+        e.setBuffer(knAll, offset: 0, index: 1)
+        e.setBuffer(crossKq, offset: 0, index: 2)
+        e.setBuffer(crossVq, offset: 0, index: 3)
+        e.setBuffer(crossSc, offset: 0, index: 4)
+        e.setBytes(&tl, length: 8, index: 5)
+        e.setBytes(&deps, length: 4, index: 6)
+        e.dispatchThreadgroups(MTLSize(width: T3, height: L * 8, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
     }
 
-    /// GPU milliseconds per decoder step, for tuning: `idle` steps return at once (what a step costs in launches alone);
+    // MARK: - decoder encoding
 
     private func encodeEmbedding(_ pass: Pass, rows: Int) {
         var M = Int32(rows)
         let e = pass.begin("dec_embed")
-        e.setComputePipelineState(dec.embedRow)
-        e.setBuffer(model.buffer, offset: dec.embed, index: 0)
+        e.setComputePipelineState(pDecEmbed)
+        e.setBuffer(model.buffer, offset: embedOff, index: 0)
         e.setBuffer(tokens, offset: 0, index: 1)
         e.setBuffer(xd, offset: 0, index: 2)
         e.setBuffer(state, offset: 0, index: 3)
@@ -557,26 +870,60 @@ public final class Engine {
         e.dispatchThreads(MTLSize(width: rows * cfg.decoder.dim, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
     }
 
-    /// `count` decoder steps, the first feeding `firstRows` tokens (the prompt) and the rest one each. Every kernel reads
-    /// the position from `state`, so the CPU needs to know nothing about where decoding has got to.
     private func encodeSteps(_ pass: Pass, count: Int, S: Int, firstRows: Int) {
         let dc = cfg.decoder, DD = dc.dim
         let qkvN = (dc.heads + 2 * dc.kv_heads) * dc.head_dim
-        var sBytes = Int32(S), eps = Float(dc.eps), vocab = Int32(dc.vocab)
-        let attnThreads = MTLSize(width: 1024, height: 1, depth: 1)
+        var sBytes = Int32(S), eps = Float(dc.eps)
+        let selfAttnThreads = MTLSize(width: 512, height: 1, depth: 1) // DA_SG=16
+        let crossPipe = S <= 96 ? pDecCrossI8_16! : pDecCrossI8_32!
+        let crossThreads = MTLSize(width: S <= 96 ? 512 : 1024, height: 1, depth: 1)
+
+        func gemv(_ label: String, _ m: Q4Mat, xBuf: MTLBuffer, xOff: Int = 0, out: MTLBuffer, N: Int, K: Int, rows: Int, norm: Int = 0) -> Int {
+            let e = pass.begin(label)
+            var par = (Int32(N), Int32(K), Int32(rows), Float(1), eps)
+            if rows == 1 {
+                e.setComputePipelineState(m.pipe1)
+                e.setBuffer(decPacked, offset: m.q, index: 0)
+                e.setBuffer(xBuf, offset: xOff, index: 1)
+                e.setBuffer(decPacked, offset: m.s, index: 2)
+                e.setBuffer(out, offset: 0, index: 3)
+                e.setBuffer(partVal, offset: 0, index: 4)
+                e.setBuffer(partIdx, offset: 0, index: 5)
+                e.setBytes(&par, length: 20, index: 6)
+                e.setBuffer(state, offset: 0, index: 7)
+                e.setBuffer(model.buffer, offset: norm, index: 8)
+                let perGroup = 8 * m.rowsPerSimdgroup
+                let nTG = (N + perGroup - 1) / perGroup
+                e.dispatchThreadgroups(MTLSize(width: nTG, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                return nTG
+            } else {
+                e.setComputePipelineState(m.pipeRows)
+                e.setBuffer(decPacked, offset: m.q, index: 0)
+                e.setBuffer(xBuf, offset: xOff, index: 1)
+                e.setBuffer(decPacked, offset: m.s, index: 2)
+                e.setBuffer(out, offset: 0, index: 3)
+                e.setBytes(&par, length: 20, index: 4)
+                e.setBuffer(state, offset: 0, index: 5)
+                e.setBuffer(model.buffer, offset: norm, index: 6)
+                let nTG = (N + 7) / 8
+                e.dispatchThreadgroups(MTLSize(width: nTG, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                return nTG
+            }
+        }
+
         for step in 0..<count {
             let rows = step == 0 ? firstRows : 1
             var M = Int32(rows)
             let heads = MTLSize(width: dc.heads, height: rows, depth: 1)
-            for l in dec.layers {
-                gemv(pass, "gemv qkv (norm)", l.qkv, x: xd, out: dqkv, N: qkvN, K: DD, rows: rows, norm: l.inputNorm)
+            for (li, l) in decLayers.enumerated() {
+                _ = gemv("gemv qkv", l.qkv, xBuf: xd, out: dqkv, N: qkvN, K: DD, rows: rows, norm: l.inputNorm)
                 var e: MTLComputeCommandEncoder
                 if rows == 1 {
-                    e = pass.begin("dec_self_attn (one)")
-                    e.setComputePipelineState(dec.selfAttnOne)
+                    e = pass.begin("dec_self_attn_one")
+                    e.setComputePipelineState(pDecSelfAttnOne)
                 } else {
                     e = pass.begin("dec_prep")
-                    e.setComputePipelineState(dec.prep)
+                    e.setComputePipelineState(pDecPrep)
                 }
                 e.setBuffer(dqkv, offset: 0, index: 0)
                 e.setBuffer(model.buffer, offset: l.qNorm, index: 1)
@@ -589,62 +936,56 @@ public final class Engine {
                 e.setBytes(&eps, length: 4, index: 8)
                 if rows == 1 {
                     e.setBuffer(dah, offset: 0, index: 9)
-                    e.dispatchThreadgroups(heads, threadsPerThreadgroup: attnThreads)
+                    e.dispatchThreadgroups(heads, threadsPerThreadgroup: selfAttnThreads)
                 } else {
                     e.setBytes(&M, length: 4, index: 9)
                     e.dispatchThreadgroups(MTLSize(width: dc.heads + dc.kv_heads, height: rows, depth: 1),
                                            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
                     e = pass.begin("dec_self_attn")
-                    e.setComputePipelineState(dec.selfAttn)
+                    e.setComputePipelineState(pDecSelfAttn)
                     e.setBuffer(dqkv, offset: 0, index: 0)
                     e.setBuffer(cacheK, offset: l.cache, index: 1)
                     e.setBuffer(cacheV, offset: l.cache, index: 2)
                     e.setBuffer(dah, offset: 0, index: 3)
                     e.setBuffer(state, offset: 0, index: 4)
                     e.setBytes(&M, length: 4, index: 5)
-                    e.dispatchThreadgroups(heads, threadsPerThreadgroup: attnThreads)
+                    e.dispatchThreadgroups(heads, threadsPerThreadgroup: selfAttnThreads)
                 }
-                gemv(pass, "gemv self.o", l.selfO, x: dah, out: xd, N: DD, K: DD, rows: rows)
-                gemv(pass, "gemv cross.q (norm)", l.crossQ, x: xd, out: dq, N: DD, K: DD, rows: rows, norm: l.crossNorm)
+                _ = gemv("gemv self.o", l.selfO, xBuf: dah, out: xd, N: DD, K: DD, rows: rows)
+                _ = gemv("gemv cross.q", l.crossQ, xBuf: xd, out: dq, N: DD, K: DD, rows: rows, norm: l.crossNorm)
+
                 e = pass.begin("dec_cross_attn")
-                e.setComputePipelineState(dec.crossAttn)
+                e.setComputePipelineState(crossPipe)
                 e.setBuffer(dq, offset: 0, index: 0)
                 e.setBuffer(model.buffer, offset: l.crossQNorm, index: 1)
-                e.setBuffer(crossKV, offset: l.crossKV, index: 2)
-                e.setBuffer(dah, offset: 0, index: 3)
-                e.setBuffer(state, offset: 0, index: 4)
-                e.setBytes(&sBytes, length: 4, index: 5)
-                e.setBytes(&eps, length: 4, index: 6)
-                e.dispatchThreadgroups(heads, threadsPerThreadgroup: attnThreads)
-                gemv(pass, "gemv cross.o", l.crossO, x: dah, out: xd, N: DD, K: DD, rows: rows)
-                gemv(pass, "gemv gate-up (norm)", l.gateUp, x: xd, out: dh, N: dc.ffn, K: DD, rows: rows, norm: l.mlpNorm)
-                gemv(pass, "gemv down", l.down, x: dh, out: xd, N: DD, K: dc.ffn, rows: rows)
-            }
-            // only the last row's next token matters
-            gemv(pass, "gemv head (norm)", dec.head, x: xd, xOffset: (rows - 1) * DD * 4, out: logits, N: dc.vocab, K: DD, rows: 1,
-                 norm: dec.finalNorm)
-            let e = pass.begin("dec_next")
-            e.setComputePipelineState(dec.next)
-            e.setBuffer(logits, offset: 0, index: 0)
-            e.setBuffer(tokens, offset: 0, index: 1)
-            e.setBuffer(state, offset: 0, index: 2)
-            e.setBytes(&vocab, length: 4, index: 3)
-            e.setBuffer(model.buffer, offset: dec.embed, index: 4)
-            e.setBuffer(xd, offset: 0, index: 5)
-            e.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 1024, height: 1, depth: 1))
-        }
-    }
+                e.setBuffer(crossKq, offset: li * 8 * S * 128, index: 2)
+                e.setBuffer(crossVq, offset: li * 8 * S * 128, index: 3)
+                e.setBuffer(crossSc, offset: li * 8 * S * 4, index: 4)
+                e.setBuffer(dah, offset: 0, index: 5)
+                e.setBuffer(state, offset: 0, index: 6)
+                e.setBytes(&sBytes, length: 4, index: 7)
+                e.setBytes(&eps, length: 4, index: 8)
+                e.dispatchThreadgroups(heads, threadsPerThreadgroup: crossThreads)
 
-    /// Compiles every pipeline up front so the first transcription doesn't pay for it.
-    private func warmPipelines() throws {
-        for shape in gemmShapes {
-            for M in [64, 128, 400] {
-                let (tm, tn, sgs) = gemmTile(M: M, N: shape.N, K: shape.K, paired: shape.epi == .swiglu || shape.epi == .glu)
-                _ = try gpu.pipeline("gemm_\(tm)x\(tn)_\(sgs)", ints: [0: shape.epi.rawValue], bools: [1: shape.bias])
+                _ = gemv("gemv cross.o", l.crossO, xBuf: dah, out: xd, N: DD, K: DD, rows: rows)
+                _ = gemv("gemv gate-up", l.gateUp, xBuf: xd, out: dh, N: dc.ffn, K: DD, rows: rows, norm: l.mlpNorm)
+                _ = gemv("gemv down", l.down, xBuf: dh, out: xd, N: DD, K: dc.ffn, rows: rows)
             }
-        }
-        for name in ["rmsnorm_rows", "qk_norm_rope\(cfg.encoder.dim / cfg.encoder.heads)", "qk_norm_rope128", cfg.encoder.dim == 1280 ? "attn_enc160" : "attn_enc", "dwconv_silu", "sub_conv0", "sub_dw", "mel_frames", "mel_stats"] {
-            _ = try gpu.pipeline(name)
+
+            // Head + fused partial argmax across Latin/ASCII+special vocab rows
+            let numPart = gemv("gemv head", headMat, xBuf: xd, xOff: (rows - 1) * DD * 4, out: partVal, N: activeVocab, K: DD, rows: 1, norm: finalNormOff)
+            var np32 = Int32(numPart)
+            let e = pass.begin("dec_next")
+            e.setComputePipelineState(pDecNextPart)
+            e.setBuffer(partVal, offset: 0, index: 0)
+            e.setBuffer(partIdx, offset: 0, index: 1)
+            e.setBuffer(vocabMapBuf, offset: 0, index: 2)
+            e.setBuffer(tokens, offset: 0, index: 3)
+            e.setBuffer(state, offset: 0, index: 4)
+            e.setBytes(&np32, length: 4, index: 5)
+            e.setBuffer(model.buffer, offset: embedOff, index: 6)
+            e.setBuffer(xd, offset: 0, index: 7)
+            e.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 1024, height: 1, depth: 1))
         }
     }
 }

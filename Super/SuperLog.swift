@@ -72,11 +72,25 @@ enum SuperLog {
         fileManager.createFile(atPath: logFileURL.path, contents: nil)
     }
 
-    private static func write(level: String, message: String) {
-        let line = "\(Self.timestamp()) [\(level)] \(message)"
+    private static var isBundledSuperProcess: Bool {
+        Bundle.main.bundleIdentifier?.hasPrefix("bartoszbak.org.Super") == true
+    }
 
+    private static func write(level: String, message: String) {
+        if isBundledSuperProcess {
+            let line = "\(Self.timestamp()) [\(level)] \(message)"
+            NSLog("Super %@", line)
+            appendToFile(line + "\n")
+            return
+        }
+
+        // Unbundled test runners and smoke checks link SuperLog; label them
+        // and keep production Super.log clean unless explicitly opted in.
+        let line = "\(Self.timestamp()) [SELF-CHECK] [\(level)] \(message)"
         NSLog("Super %@", line)
-        appendToFile(line + "\n")
+        if ProcessInfo.processInfo.environment["SUPER_LOG_SELF_CHECK"] == "1" {
+            appendToFile(line + "\n")
+        }
     }
 
     private static func appendToFile(_ text: String) {

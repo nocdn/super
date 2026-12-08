@@ -1325,11 +1325,15 @@ nonisolated struct DictatePreparedAudio: Sendable {
     let processedDuration: TimeInterval
     let originalDuration: TimeInterval
     let bytes: Int
+    /// 20 ms frame levels in dBFS across the full 16 kHz capture before edge
+    /// trimming, used to detect trailing speech after a release-time snapshot.
+    let frameLevelsDB: [Double]
 
     init(
         data: Data,
         processedDuration: TimeInterval,
-        originalDuration: TimeInterval
+        originalDuration: TimeInterval,
+        frameLevelsDB: [Double] = []
     ) {
         self.data = data
         format = "wav"
@@ -1337,6 +1341,30 @@ nonisolated struct DictatePreparedAudio: Sendable {
         self.processedDuration = processedDuration
         self.originalDuration = originalDuration
         bytes = data.count
+        self.frameLevelsDB = frameLevelsDB
+    }
+
+    /// Whether the capture from `sample` (at 16 kHz) onward contains speech:
+    /// at least 60 ms of 20 ms frames well above the pause level. A key-release
+    /// click is shorter.
+    func hasSpeech(from sample: Int) -> Bool {
+        let frameSamples = Int(
+            DictateAudioProcessor.targetSampleRate * DictateAudioProcessor.vadFrameDuration
+        )
+        guard frameSamples > 0 else { return false }
+        let firstFrame = max(0, sample) / frameSamples
+        guard firstFrame < frameLevelsDB.count else { return false }
+        let levels = frameLevelsDB.filter { $0 > -100 }.sorted()
+        let pauseDB: Double
+        if levels.isEmpty {
+            pauseDB = DictateAudioProcessor.staticSpeechFloorDB
+        } else {
+            let noiseFloor = levels[levels.count / 10]
+            let speech = levels[levels.count * 3 / 4]
+            pauseDB = min(noiseFloor + 10.0, speech - 15.0)
+        }
+        let threshold = max(DictateAudioProcessor.staticSpeechFloorDB, pauseDB + 6.0)
+        return frameLevelsDB[firstFrame...].filter { $0 >= threshold }.count >= 3
     }
 }
 
@@ -1842,7 +1870,8 @@ private nonisolated final class DictateStreamingAudioProcessor {
         return DictatePreparedAudio(
             data: wav,
             processedDuration: processedDuration,
-            originalDuration: originalDuration
+            originalDuration: originalDuration,
+            frameLevelsDB: targetAudio.frameLevelsDB
         )
     }
 

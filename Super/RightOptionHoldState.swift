@@ -8,6 +8,9 @@ nonisolated struct RightOptionHoldState {
 
     enum Action: Equatable {
         case begin
+        /// The trigger was released after a long hold: the hold ends at
+        /// once, with no toggle grace. Always followed by `.end(.released)`.
+        case releaseWithoutGrace
         case scheduleEnd
         case cancelScheduledEnd
         case latch
@@ -39,9 +42,15 @@ nonisolated struct RightOptionHoldState {
         return actions
     }
 
+    /// Holds at least this long end at release without the toggle grace: a
+    /// double-tap to go hands-free only makes sense near the start, and the
+    /// hands-free switch shortcut still latches a long hold.
+    static let releaseGraceHoldLimit: TimeInterval = 7
+
     mutating func rightOptionChanged(
         isDown: Bool,
-        isExclusiveModifier: Bool
+        isExclusiveModifier: Bool,
+        heldSeconds: TimeInterval? = nil
     ) -> [Action] {
         guard isEnabled, isRightOptionDown != isDown else { return [] }
         isRightOptionDown = isDown
@@ -49,6 +58,11 @@ nonisolated struct RightOptionHoldState {
         if !isDown {
             switch phase {
             case .active:
+                if let heldSeconds, heldSeconds >= Self.releaseGraceHoldLimit {
+                    phase = .idle
+                    isActive = false
+                    return [.releaseWithoutGrace, .end(.released)]
+                }
                 phase = .pendingEnd
                 return [.scheduleEnd]
             case .latched:

@@ -4,6 +4,7 @@ import Foundation
 private enum RightOptionHoldStateTests {
     static func main() {
         normalReleaseWaitsForToggleGrace()
+        longHoldSkipsReleaseGrace()
         secondPressLatchesUntilThirdPress()
         handsFreeSwitchLatchesMidHold()
         handsFreeSwitchLatchesDuringReleaseGrace()
@@ -49,6 +50,39 @@ private enum RightOptionHoldStateTests {
                 expect(state.rightOptionChanged(isDown: true, isExclusiveModifier: true), equals: [.begin])
             }
         }
+    }
+
+    private static func longHoldSkipsReleaseGrace() {
+        // Just under the limit still waits for a possible double-tap.
+        var short = RightOptionHoldState()
+        _ = short.setEnabled(true)
+        _ = short.rightOptionChanged(isDown: true, isExclusiveModifier: true)
+        expect(
+            short.rightOptionChanged(isDown: false, isExclusiveModifier: true, heldSeconds: 6.99),
+            equals: [.scheduleEnd]
+        )
+
+        var long = RightOptionHoldState()
+        _ = long.setEnabled(true)
+        _ = long.rightOptionChanged(isDown: true, isExclusiveModifier: true)
+        expect(
+            long.rightOptionChanged(isDown: false, isExclusiveModifier: true, heldSeconds: 7),
+            equals: [.releaseWithoutGrace, .end(.released)]
+        )
+        expect(long.isActive, equals: false)
+        expect(long.completionDelayElapsed(), equals: [])
+        // The next press starts a new dictation rather than latching.
+        expect(long.rightOptionChanged(isDown: true, isExclusiveModifier: true), equals: [.begin])
+
+        // A latched session ignores hold length; its next press ends it.
+        var latched = RightOptionHoldState()
+        _ = latched.setEnabled(true)
+        _ = latched.rightOptionChanged(isDown: true, isExclusiveModifier: true)
+        expect(latched.latchHeldTrigger(), equals: [.latch])
+        expect(
+            latched.rightOptionChanged(isDown: false, isExclusiveModifier: true, heldSeconds: 30),
+            equals: []
+        )
     }
 
     private static func normalReleaseWaitsForToggleGrace() {
