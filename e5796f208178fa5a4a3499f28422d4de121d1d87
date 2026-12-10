@@ -1,0 +1,19 @@
+Super/SuperApp.swift
+  s_5575b7ee2ba386::t_9d750bb20cb6ba 36
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.10",
+  "base_commit_sha": "e5796f208178fa5a4a3499f28422d4de121d1d87",
+  "prompts": {},
+  "sessions": {
+    "s_5575b7ee2ba386": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_02ec04b1bffefdIV16rW69bnA1",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    }
+  }
+}
