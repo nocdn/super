@@ -145,6 +145,7 @@ nonisolated enum DictateAppleSpeech {
         do {
             try await AssetInventory.reserve(locale: locale)
         } catch {
+            DictateLog.warning("Dictate Apple speech locale reservation failed; locale=\(locale.identifier); error=\(error.localizedDescription)")
         }
     }
 
@@ -354,6 +355,7 @@ nonisolated final class DictateAppleSpeechStream: @unchecked Sendable {
         if wasCancelled { throw CancellationError() }
         if let failure { throw failure }
         let streamedSeconds = worker.sync { Double(streamedFrames) / format.sampleRate }
+        DictateLog.info(
             "Dictate Apple speech stream finished; model=\(settings.modelID); locale=\(prepared.locale.identifier); readyMilliseconds=\(readyMilliseconds); streamedSeconds=\(String(format: "%.2f", streamedSeconds)); releaseToTextMilliseconds=\(releaseToText.map(String.init) ?? "unknown"); chars=\(transcript.count)"
         )
         return transcript
@@ -566,6 +568,7 @@ final class DictateAppleSpeechAssets: ObservableObject {
                 publish(.installed, for: settings)
                 return
             }
+            DictateLog.info("Dictate Apple speech model download started; model=\(settings.modelID); locale=\(locale.identifier)")
             let progress = request.progress
             let poller = Task { [weak self] in
                 while !Task.isCancelled {
@@ -576,8 +579,10 @@ final class DictateAppleSpeechAssets: ObservableObject {
             defer { poller.cancel() }
             try await request.downloadAndInstall()
             await DictateAppleSpeech.reserve(locale)
+            DictateLog.info("Dictate Apple speech model download finished; model=\(settings.modelID); locale=\(locale.identifier)")
             publish(.installed, for: settings)
         } catch {
+            DictateLog.warning("Dictate Apple speech model download failed; model=\(settings.modelID); locale=\(locale.identifier); error=\(error.localizedDescription)")
             publish(.failed("Download failed"), for: settings)
         }
     }

@@ -43,6 +43,7 @@ xcrun swiftc \
   "${ROOT}/Super/DictateLocalChunkedTranscription.swift" \
   "${ROOT}/Super/DictateFileDownload.swift" \
   "${ROOT}/Super/DictateAppleSpeech.swift" \
+  "${ROOT}/Super/DictateFocusedText.swift" \
   "${ROOT}/Tests/DictateNetworkingTests.swift" \
   "${ROOT}/Tests/MicrosoftMAIRealtimeMock.swift" \
   "${ROOT}/Tests/FishAudioRealtimeMock.swift" \

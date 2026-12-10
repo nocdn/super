@@ -46,9 +46,11 @@ private enum DictateNetworkingTests {
         realTimeFactorCalculations()
         successfulDiscoveryReconcilesModels()
         discoveryFallbackPreservesTheStoredSelection()
+        dictionaryParsesAndValidates()
         try dictionaryServiceSavesOnlyTheSelectedPhrase()
         sharedDictionaryReachesEveryKeytermProvider()
         llmCleanupOffersOnlyVerbatimModels()
+        focusedTextSplitsAroundSelection()
         print("Dictate networking tests passed")
     }
 
@@ -879,9 +881,7 @@ private enum DictateNetworkingTests {
             (.assemblyAIRealtime, "https://streaming.assemblyai.com/"),
         ]
         for (provider, endpoint) in endpoints {
-            let request = DictateTranscriptionClient.warmupRequest(
-                provider: provider,
-            )
+            let request = DictateTranscriptionClient.warmupRequest(provider: provider)
             expect(request.url?.absoluteString == endpoint, "Warmup endpoint changed")
             expect(request.httpMethod == "GET", "Warmup must not invoke inference")
             expect(request.httpBody == nil, "Warmup must not send audio")
@@ -889,9 +889,6 @@ private enum DictateNetworkingTests {
             expect(request.timeoutInterval == 5, "Warmup must have a short timeout")
             expect(request.cachePolicy == .reloadIgnoringLocalCacheData, "Warmup must contact the origin")
         }
-        )
-        expect(
-        )
     }
 
     private static func deepgramCatalogContainsOnlyCurrentBatchModels() {
@@ -1286,10 +1283,10 @@ private enum DictateNetworkingTests {
             !DictateProvider.localParakeet.requiresAPIKey,
             "On-device transcription must not require an API key"
         )
-        // app's session token instead of a stored API key. Apple's model
-        // is on-device like Parakeet.
+        // Apple's model is on-device like Parakeet.
         expect(!DictateProvider.apple.requiresAPIKey, "Apple's on-device provider must not require an API key")
         for provider in DictateProvider.allCases
+        where provider != .localParakeet && provider != .apple {
             expect(
                 provider.requiresAPIKey,
                 "\(provider.displayName) must still require an API key"
@@ -1620,741 +1617,6 @@ private enum DictateNetworkingTests {
         )
     }
 
-        expect(
-            models.map(\.id) == [
-            ],
-        )
-        expect(
-        )
-        expect(
-            "formatted model must map to the transcribe-align-format pipeline"
-        )
-        expect(
-            "verbatim model must map to the transcribe-only pipeline"
-        )
-        expect(
-        )
-    }
-
-        expect(
-        )
-        expect(
-        )
-        expect(
-        )
-    }
-
-        let audio = Data([0x52, 0x49, 0x46, 0x46, 0x00, 0x01, 0x57, 0x41])
-            audioData: audio,
-            sessionID: "session-uuid",
-            transcriptEntityUUID: "entity-uuid",
-                firstName: "Bartek",
-                lastName: "Bak",
-                userID: "user-uuid"
-            )
-        )
-        expect(
-        )
-        expect(
-            request.cachePolicy == .reloadIgnoringLocalCacheData,
-        )
-        expect(
-            request.value(forHTTPHeaderField: "Authorization")
-        )
-        expect(
-            request.value(forHTTPHeaderField: "Content-Type") == "application/json",
-        )
-        expect(
-            request.value(forHTTPHeaderField: "Accept") == "application/json",
-        )
-        expect(
-        )
-        guard let body = request.httpBody,
-              let object = (try? JSONSerialization.jsonObject(with: body))
-                  as? [String: Any],
-              let inner = object["request"] as? [String: Any] else {
-        }
-        expect(
-        )
-        expect(
-            inner["audio"] as? String == audio.base64EncodedString(),
-        )
-        expect(
-            inner["audio_packets"] is NSNull,
-        )
-        expect(
-        )
-        expect(
-            (inner["language"] as? [String]) == ["en"],
-        )
-        expect(
-            inner["app"] as? String == "other",
-        )
-        guard let metadata = inner["metadata"] as? [String: Any] else {
-        }
-        expect(
-            metadata["session_id"] as? String == "session-uuid",
-        )
-        expect(
-            metadata["transcript_entity_uuid"] as? String == "entity-uuid",
-        )
-        expect(
-        )
-        expect(
-            metadata["client_platform"] as? String == "darwin",
-        )
-        expect(
-            inner["prev_detected_language"] is NSNull,
-        )
-        expect(
-            (inner["debug_mode"] as? Bool) == false && (inner["test_mode"] as? Bool) == false,
-        )
-        guard let context = inner["context"] as? [String: Any],
-              let textbox = context["textbox_contents"] as? [String: Any] else {
-        }
-        expect(
-            (textbox["isEditable"] as? Bool) == true,
-        )
-        expect(
-            context["user_first_name"] as? String == "Bartek"
-                && context["user_last_name"] as? String == "Bak"
-                && (inner["user"] as? [String: Any])?["uuid"] as? String == "user-uuid",
-        )
-
-            audioData: audio,
-            sessionID: "session-uuid",
-            transcriptEntityUUID: "entity-uuid"
-        )
-        guard let verbatimBody = verbatim.httpBody,
-              let verbatimObject = (try? JSONSerialization.jsonObject(with: verbatimBody))
-                  as? [String: Any],
-              let verbatimInner = verbatimObject["request"] as? [String: Any] else {
-        }
-        expect(
-            "verbatim model must send the transcribe-only pipeline"
-        )
-    }
-
-        let formattedJSON = """
-        {"status":"formatted","asr_time":0.79,"asr_text":"okay um so i hope you're doing well","llm_time":0.31,"llm_text":"Okay so I hope you're doing well.","detected_language":"en","total_time":1.11}
-        """
-            from: Data(formattedJSON.utf8),
-        )
-        expect(
-            formatted == "Okay so I hope you're doing well.",
-            "formatted model must prefer the rewritten llm_text"
-        )
-            from: Data(formattedJSON.utf8),
-        )
-        expect(
-            verbatim == "okay um so i hope you're doing well",
-            "verbatim model must return the raw asr_text"
-        )
-
-        let rewriteFailedJSON = """
-        {"status":"raw_transcript","asr_text":"hello there","llm_text":""}
-        """
-            from: Data(rewriteFailedJSON.utf8),
-        )
-        expect(
-            fallback == "hello there",
-            "formatted model must fall back to asr_text when the rewrite is blank"
-        )
-
-        let emptyJSON = """
-        {"status":"empty","asr_text":"","llm_text":null}
-        """
-        do {
-                from: Data(emptyJSON.utf8),
-            )
-        } catch let error as DictateTranscriptionError {
-            if case .emptyTranscript = error {} else {
-                preconditionFailure("expected emptyTranscript, got \(error)")
-            }
-        }
-
-        do {
-                from: Data("not json".utf8),
-            )
-        } catch let error as DictateTranscriptionError {
-            if case .malformedResponse = error {} else {
-                preconditionFailure("expected malformedResponse, got \(error)")
-            }
-        }
-    }
-
-        let appFormat = """
-        {"sb-dodjkfqhwrzqjwkfnthl-auth-token":"{\\"access_token\\":\\"token-a\\",\\"refresh_token\\":\\"refresh-a\\",\\"expires_at\\":2000000000,\\"user\\":{\\"email\\":\\"test@example.com\\"}}"}
-        """
-            Data(appFormat.utf8)
-        ) else {
-            preconditionFailure("the wrapped app session format must parse")
-        }
-        expect(
-            appParsed.session.accessToken == "token-a",
-            "app-format access token must decode"
-        )
-        expect(
-            appParsed.session.refreshToken == "refresh-a",
-            "app-format refresh token must decode"
-        )
-        expect(
-            appParsed.session.email == "test@example.com",
-            "app-format email must decode"
-        )
-        expect(
-            appParsed.session.authTokenStorageKey
-                == "sb-dodjkfqhwrzqjwkfnthl-auth-token",
-            "app-format storage key must be remembered for write-back"
-        )
-        expect(
-            !appParsed.session.needsRefresh(now: 1_900_000_000),
-            "a session with time left must not need a refresh"
-        )
-        expect(
-            appParsed.session.needsRefresh(now: 1_999_999_999),
-            "a session inside the margin must need a refresh"
-        )
-
-            payload: appParsed.payload,
-            authTokenStorageKey: appParsed.session.authTokenStorageKey
-            preconditionFailure("app-format write-back must round-trip")
-        }
-        expect(
-            roundTripParsed.session.accessToken == "token-a",
-            "write-back must preserve the session fields"
-        )
-        expect(
-            roundTripParsed.session.authTokenStorageKey
-                == appParsed.session.authTokenStorageKey,
-            "write-back must preserve the wrapped storage format"
-        )
-
-        let plainFormat = """
-        {"access_token":"token-b","refresh_token":"refresh-b","expires_at":0,"user":{"email":"test2@example.com"}}
-        """
-            Data(plainFormat.utf8)
-        ) else {
-            preconditionFailure("the portable plain session format must parse")
-        }
-        expect(
-            plainParsed.session.accessToken == "token-b",
-            "plain-format access token must decode"
-        )
-        expect(
-            plainParsed.session.authTokenStorageKey == nil,
-            "plain format must carry no storage key"
-        )
-        expect(
-            plainParsed.session.needsRefresh(now: 1),
-            "a zero expiry must read as needing a refresh"
-        )
-            payload: plainParsed.payload,
-            authTokenStorageKey: nil
-            plainRoundTrip
-        ) else {
-            preconditionFailure("plain-format write-back must round-trip")
-        }
-        expect(
-            plainRoundTripParsed.session.refreshToken == "refresh-b",
-            "plain write-back must preserve the refresh token"
-        )
-        expect(
-            plainRoundTripParsed.session.authTokenStorageKey == nil,
-            "plain write-back must stay plain"
-        )
-
-        expect(
-            "a session without tokens must not parse"
-        )
-        expect(
-            "non-JSON session data must not parse"
-        )
-    }
-
-            refreshToken: "refresh-token-under-test"
-        )
-        expect(
-            request.url?.absoluteString
-        )
-        expect(request.httpMethod == "POST", "token refresh must use POST")
-        expect(
-            request.timeoutInterval == 30,
-            "token refresh timeout changed"
-        )
-        expect(
-            request.value(forHTTPHeaderField: "apikey")
-            "token refresh must carry the public anon key"
-        )
-        expect(
-            request.value(forHTTPHeaderField: "Content-Type") == "application/json",
-            "token refresh must post JSON"
-        )
-        expect(
-            request.value(forHTTPHeaderField: "Authorization") == nil,
-            "token refresh must not send a bearer token"
-        )
-        guard let body = request.httpBody,
-              let object = (try? JSONSerialization.jsonObject(with: body))
-                  as? [String: Any] else {
-            preconditionFailure("token refresh body must decode")
-        }
-        expect(
-            object["refresh_token"] as? String == "refresh-token-under-test",
-            "token refresh body must carry only the refresh token"
-        )
-    }
-
-        expect(
-        )
-        expect(
-            "any non-empty recording inside the bound is valid"
-        )
-        expect(
-            "the bound itself is valid"
-        )
-        expect(
-            "empty audio is invalid"
-        )
-        expect(
-            "audio past the bound must fail fast"
-        )
-    }
-
-        let longToken = String(repeating: "a", count: 40)
-            + "SECRET-MIDDLE"
-            + String(repeating: "z", count: 40)
-        expect(
-            fingerprint == "\(longToken.prefix(10))…\(longToken.suffix(6)) (93 chars)",
-            "token fingerprint format changed"
-        )
-        expect(
-            "short tokens fingerprint to their length"
-        )
-
-            audioBase64: "QUJDREVG",
-            accessToken: longToken,
-            sessionID: "session-uuid",
-            transcriptEntityUUID: "entity-uuid",
-            languages: ["en"]
-        )
-        expect(
-            description.contains(fingerprint),
-            "the redacted body must show the token fingerprint"
-        )
-        expect(
-            !description.contains(longToken),
-            "the redacted body must not contain the full token"
-        )
-        expect(
-            description.contains("<8 b64 chars>"),
-            "audio must be reduced to its base64 length"
-        )
-        expect(
-            !description.contains("QUJDREVG"),
-            "the raw audio base64 must not survive redaction"
-        )
-        expect(
-            description.contains("\"pipeline\":[\"transcribe\"]"),
-            "the pipeline must stay intact for wire-format diffing"
-        )
-        expect(
-            description.contains("\"isEditable\":true"),
-            "the context block must stay intact for wire-format diffing"
-        )
-
-        expect(
-            "empty previews render as empty"
-        )
-        expect(
-            "previews collapse whitespace onto one line"
-        )
-        let longText = String(repeating: "word ", count: 60)
-        expect(
-            preview.hasSuffix("…\"") && preview.count <= 25,
-            "previews cap their length with an ellipsis"
-        )
-    }
-
-        func base64URL(_ text: String) -> String {
-            Data(text.utf8).base64EncodedString()
-                .replacingOccurrences(of: "+", with: "-")
-                .replacingOccurrences(of: "/", with: "_")
-                .replacingOccurrences(of: "=", with: "")
-        }
-        let payload = """
-        """
-        let token = "\(base64URL("{}")).\(base64URL(payload)).signature"
-            preconditionFailure("JWT claims must decode")
-        }
-        expect(claims["sub"] == "user-uuid", "JWT sub claim must decode")
-        expect(claims["exp"] == "2000000000", "JWT exp claim must decode")
-        expect(claims["session_id"] == "sid-1", "JWT session_id claim must decode")
-        expect(claims["email"] == "a@b.c", "JWT email claim must decode")
-        expect(
-            "non-JWT strings must not decode claims"
-        )
-        expect(
-            claimsDescription.contains("session_id=sid-1")
-                && claimsDescription.contains("exp=2000000000"),
-            "the claims description must include identity and expiry"
-        )
-
-        func makeWav(dataBytes: Int) -> Data {
-            var wav = Data()
-            func appendU32(_ value: Int) {
-                wav.append(UInt8(value & 0xff))
-                wav.append(UInt8((value >> 8) & 0xff))
-                wav.append(UInt8((value >> 16) & 0xff))
-                wav.append(UInt8((value >> 24) & 0xff))
-            }
-            func appendU16(_ value: Int) {
-                wav.append(UInt8(value & 0xff))
-                wav.append(UInt8((value >> 8) & 0xff))
-            }
-            wav.append(Data("RIFF".utf8))
-            appendU32(36 + dataBytes)
-            wav.append(Data("WAVE".utf8))
-            wav.append(Data("fmt ".utf8))
-            appendU32(16)
-            appendU16(1)
-            appendU16(1)
-            appendU32(16_000)
-            appendU32(32_000)
-            appendU16(2)
-            appendU16(16)
-            wav.append(Data("data".utf8))
-            appendU32(dataBytes)
-            wav.append(Data(repeating: 0, count: dataBytes))
-            return wav
-        }
-        expect(
-                == "PCM16 mono 16000Hz 1.00s 32000B",
-            "the WAV summary must read the header exactly"
-        )
-        expect(
-                == "PCM16 mono 16000Hz 0.50s 16000B",
-            "the WAV duration must derive from the data chunk size"
-        )
-        expect(
-            "non-RIFF audio must report unparsed"
-        )
-    }
-
-            disableFormatting: false
-        )
-        expect(
-            request.url?.absoluteString
-        )
-        expect(
-        )
-        expect(
-            request.value(forHTTPHeaderField: "TE") == "trailers",
-        )
-        expect(
-        )
-        expect(
-            request.value(forHTTPHeaderField: "authorization")
-        )
-        expect(
-            request.value(forHTTPHeaderField: "baseten-authorization")
-            "the app's embedded inference key must ride along"
-        )
-        expect(
-            request.value(forHTTPHeaderField: "baseten-model-id") == "model-",
-            "the app leaves the model id blank against the inference host"
-        )
-        expect(
-            request.value(forHTTPHeaderField: "x-baseten-environment") ?? "" == "",
-            "the app leaves the model environment blank against the inference host"
-        )
-        expect(
-            request.value(forHTTPHeaderField: "accept-encoding") == "identity"
-            "the stream must not accept compressed responses Super cannot decode"
-        )
-        expect(
-            request.value(forHTTPHeaderField: "flow-debug") == "false",
-            "flow debugging must stay off"
-        )
-        expect(
-            request.value(forHTTPHeaderField: "disable-formatting") == "false",
-            "the formatted model must leave formatting enabled"
-        )
-        expect(
-        )
-            disableFormatting: true
-        )
-        expect(
-            verbatim.value(forHTTPHeaderField: "disable-formatting") == "true",
-            "the verbatim model must disable server formatting"
-        )
-    }
-
-        // Regression for the varint overflow crash: 200 requires two bytes.
-        writer.writeString(field: 1, String(repeating: "a", count: 200))
-        expect(
-            writer.data.count == 3 + 200,
-            "a 200-char string must encode as tag + two-byte length + payload"
-        )
-        expect(
-            writer.data[1] == 0xC8 && writer.data[2] == 0x01,
-            "the 200 length must encode as the multi-byte varint C8 01"
-        )
-
-                    userID: "user-uuid",
-                    sessionID: "session-uuid",
-                    requestID: "request-uuid",
-                    ),
-                    debug: false,
-                    referralCode: "",
-                    alwaysWaitScribe: false
-                ),
-                        firstName: "Bartek",
-                        lastName: "Bak",
-                        email: "a@b.c"
-                    ),
-                )
-            ),
-            context: nil,
-            ),
-        )
-        let encoded = request.encoded()
-        var sawInit = false
-        var sawPayload = false
-        var sawCommit = false
-        while let header = reader.nextField() {
-            switch (header.field, header.wire) {
-                var metadataBytes: Data?
-                while let inner = initReader.nextField() {
-                    if inner.field == 1 {
-                        metadataBytes = initReader.readBytes()
-                    } else {
-                        initReader.skip(wire: inner.wire)
-                    }
-                }
-                var userID = ""
-                while let inner = metadataReader.nextField() {
-                    if inner.field == 1 {
-                        userID = metadataReader.readString()
-                    } else {
-                        metadataReader.skip(wire: inner.wire)
-                    }
-                }
-                expect(userID == "user-uuid", "Init.metadata.user_id must round-trip")
-                sawInit = true
-                let payload = reader.readBytes()
-                expect(payload.contains(Data([1, 2, 3])), "AudioPackets items must carry the frame bytes")
-                sawPayload = true
-                expect(reader.readInt() == 1, "commit TRUE must encode as varint 1")
-                sawCommit = true
-            default:
-                reader.skip(wire: header.wire)
-            }
-        }
-        expect(sawInit, "Request.init must be present on the wire")
-        expect(sawPayload, "Request.payload must be present on the wire")
-        expect(sawCommit, "Request.commit must be present on the wire")
-    }
-
-            .init(phrase: "btw", replacement: "by the way", isSnippet: false),
-            .init(phrase: "PDF", replacement: "pdf", isSnippet: false),
-            .init(phrase: "my email address", replacement: "me@example.com", isSnippet: true),
-        ])
-        expect(
-            replacements.apply(to: "BTW the PDF is ready, btw.") == "by the way the pdf is ready, by the way.",
-            "replacements must match whole words case-insensitively"
-        )
-        expect(
-            replacements.apply(to: "abtw and btwx stay") == "abtw and btwx stay",
-            "replacements must not match inside other words"
-        )
-        expect(
-            replacements.apply(to: "My email address.") == "me@example.com",
-            "a dictation that is only a snippet trigger becomes the expansion"
-        )
-        expect(
-            replacements.apply(to: "send my email address to Sam") == "send me@example.com to Sam",
-            "snippet triggers inside a sentence expand in place"
-        )
-
-                replacementsPersonal: replacements.personalReplacements,
-                snippetsPersonal: replacements.personalSnippets
-            )
-        ).encoded()
-        var replacementsBytes = Data()
-        while let header = reader.nextField() {
-            if header.field == 4 {
-                replacementsBytes = reader.readBytes()
-            } else {
-                reader.skip(wire: header.wire)
-            }
-        }
-        var decoded: [Int: [String: String]] = [:]
-        while let header = mapReader.nextField() {
-            var key = ""
-            var value = ""
-            while let entry = entryReader.nextField() {
-                if entry.field == 1 { key = entryReader.readString() }
-                else if entry.field == 2 { value = entryReader.readString() }
-                else { entryReader.skip(wire: entry.wire) }
-            }
-            decoded[header.field, default: [:]][key] = value
-        }
-        expect(
-            decoded[1] == ["btw": "by the way", "pdf": "pdf"]
-                && decoded[3] == ["my email address": "me@example.com"],
-            "Preferences.replacements must encode lowercased maps like the app"
-        )
-    }
-
-        expect(
-            components.major == 1 && components.minor == 6 && components.patch == 937,
-            "the app version must split into proto Version parts"
-        )
-        expect(
-                appVersion: "1.6.937",
-                chromeVersion: "148.0.7778.280",
-                electronVersion: "42.11.2"
-            "the HTTP user agent must match the captured app's"
-        )
-    }
-
-        func submessage(_ fields: [(Int, Int, Data)]) -> Data {
-            for (field, wire, payload) in fields {
-                writer.writeTag(field: field, wire: wire)
-                writer.writeVarint(UInt64(payload.count))
-                writer.writeRawBytes(payload)
-            }
-            return writer.data
-        }
-        func transcription(plaintext: String) -> Data {
-            writer.writeString(field: 2, plaintext)
-            return writer.data
-        }
-        func text(_ content: String) -> Data {
-            writer.writeString(field: 1, content)
-            return writer.data
-        }
-        let output = transcription(plaintext: "Hello there")
-        resultWriter.writeVarint(UInt64(output.count))
-        resultWriter.writeRawBytes(output)
-        let state = submessage([
-        ])
-        heartbeatWriter.writeFloat(field: 1, 2.5)
-        heartbeatWriter.writeBool(field: 2, true)
-        for (field, payload) in [(1, resultWriter.data), (2, state), (4, heartbeatWriter.data)] {
-            responseWriter.writeVarint(UInt64(payload.count))
-            responseWriter.writeRawBytes(payload)
-        }
-
-            preconditionFailure("the crafted Response must decode")
-        }
-        expect(
-            response.result?.output?.plaintext == "Hello there",
-            "Result.output.plaintext must decode"
-        )
-        expect(
-            "Result.status must decode"
-        )
-        expect(
-            response.state?.formattedText == "Hello there friend",
-            "State.formatted_text must decode"
-        )
-        expect(
-            response.heartbeat?.audioReceivedSeconds == 2.5,
-            "Heartbeat.audio_received_seconds must decode as a float"
-        )
-        expect(
-            response.heartbeat?.commitAck == true,
-            "Heartbeat.commit_ack must decode"
-        )
-    }
-
-        let message = Data((0..<64).map { UInt8($0) })
-        expect(
-            frame.count == 5 + message.count,
-            "a frame adds exactly the five-byte prefix"
-        )
-        expect(frame[0] == 0, "the compression flag must stay identity")
-        expect(frame[1] == 0 && frame[2] == 0 && frame[3] == 0 && frame[4] == 64, "the length must be big-endian")
-
-        parser.append(frame.prefix(3))
-        expect(parser.nextMessage() == nil, "a partial prefix must not yield a message")
-        parser.append(frame.dropFirst(3))
-        expect(parser.nextMessage() == message, "a split frame must reassemble")
-
-        expect(burstParser.nextMessage() == Data("one".utf8), "the first queued frame must come out first")
-        expect(burstParser.nextMessage() == Data("two".utf8), "the second queued frame must come out second")
-        expect(burstParser.nextMessage() == nil, "the parser must drain to empty")
-    }
-
-        expect(all.count == 105, "the catalog must carry every selectable language")
-        expect(
-            Set(all.map(\.code)).count == all.count,
-            "language codes must be unique"
-        )
-        expect(
-            Set(all.map(\.protoValue)).count == all.count,
-            "proto values must be unique"
-        )
-        expect(
-            all.allSatisfy { (1...106).contains($0.protoValue) },
-        )
-        func value(_ code: String) -> Int? {
-        }
-        expect(value("en") == 1, "en must map to ENGLISH_US")
-        expect(value("engb") == 2, "engb must map to ENGLISH_UK")
-        expect(value("zhcn") == 3, "zhcn must map to CHINESE_SIMPLIFIED")
-        expect(value("zh") == 4, "zh must map to CHINESE_TRADITIONAL")
-        expect(value("pl") == 13, "pl must map to POLISH")
-        expect(value("hien") == 21, "hien must map to HINGLISH")
-        expect(value("yue") == 103, "yue must map to CANTONESE")
-        expect(value("dech") == 104, "dech must map to GERMAN_SWISS")
-        expect(value("enca") == 105, "enca must map to ENGLISH_CA")
-        expect(
-            "unknown codes must not resolve"
-        )
-        expect(
-                == ["pl", "en"],
-            "normalization drops unknowns and duplicates while keeping order"
-        )
-        expect(
-            "an empty selection behaves as English"
-        )
-        expect(
-            "proto values must follow the selection order"
-        )
-        expect(
-            "a single selection summarizes to its name"
-        )
-        expect(
-            "multiple selections count the extras"
-        )
-        expect(
-            all.first?.code == "en",
-            "English (US) must lead the picker"
-        )
-    }
-
-        let audio = Data([1, 2, 3])
-            audioData: audio,
-            accessToken: "token",
-            sessionID: "s",
-            transcriptEntityUUID: "e",
-            languages: ["en", "pl"]
-        )
-        guard let body = request.httpBody,
-              let object = (try? JSONSerialization.jsonObject(with: body))
-                  as? [String: Any],
-              let inner = object["request"] as? [String: Any] else {
-            preconditionFailure("request body must decode")
-        }
-        expect(
-            (inner["language"] as? [String]) == ["en", "pl"],
-            "the HTTP body must carry the selected language codes in order"
-        )
-    }
-
     private static func llmCleanupOffersOnlyVerbatimModels() {
         func cleanup(_ provider: DictateProvider, _ model: DictateModel) -> DictateCleanupSupport {
             DictateProviderCatalog.cleanup(provider: provider, modelID: model.id)
@@ -2485,6 +1747,7 @@ private enum DictateNetworkingTests {
         expect(!duplicateInFull.wasAdded, "existing entries remain valid when the dictionary is full")
     }
 
+    private static func dictionaryParsesAndValidates() {
         let clean = DictateDictionary.parse("Bartek Bak, Stremio,  qBittorrent ")
         expect(clean.words == ["Bartek Bak", "Stremio", "qBittorrent"], "phrases trim and keep order")
         expect(clean.isValid, "a well-formed list is valid")
@@ -2492,6 +1755,8 @@ private enum DictateNetworkingTests {
         let empty = DictateDictionary.parse("   ")
         expect(empty.words.isEmpty && empty.isValid, "blank input is a valid empty dictionary")
 
+        let deduped = DictateDictionary.parse("Stremio, Stremio, Flow")
+        expect(deduped.words == ["Stremio", "Flow"], "exact duplicates collapse")
         expect(deduped.isValid, "duplicates are not a formatting error")
 
         for malformed in ["a,,b", "a, b,", ",a", "a , , b"] {
@@ -2505,6 +1770,7 @@ private enum DictateNetworkingTests {
         let oversized = DictateDictionary.parse(
             String(repeating: "a", count: DictateDictionary.maximumPhraseLength + 1)
         )
+        expect(!oversized.isValid, "phrases past the length limit must be flagged invalid")
 
         let tooMany = DictateDictionary.parse(
             (0...DictateDictionary.maximumPhraseCount)
@@ -2518,89 +1784,8 @@ private enum DictateNetworkingTests {
         )
     }
 
-            audioData: Data([1, 2, 3]),
-            accessToken: "token",
-            sessionID: "s",
-            transcriptEntityUUID: "e",
-            languages: ["en"],
-            dictionary: ["Bartek Bak", "Kumo Kit"]
-        )
-        guard let body = request.httpBody,
-              let object = (try? JSONSerialization.jsonObject(with: body))
-                  as? [String: Any],
-              let inner = object["request"] as? [String: Any],
-              let context = inner["context"] as? [String: Any] else {
-            preconditionFailure("request body must decode")
-        }
-        expect(
-            (context["dictionary_context"] as? [String]) == ["Bartek Bak", "Kumo Kit"],
-            "the HTTP body must carry the dictionary in the captured field"
-        )
-    }
-
-                firstName: "Bartek",
-                lastName: "Bak",
-                email: "a@b.c"
-            ),
-                dictionaryPersonal: ["Tauri", "shadcn"]
-            )
-        )
-        preferences.encode(to: &writer)
-        var vocabularyBytes: Data?
-        while let header = reader.nextField() {
-            if header.field == 3 {
-                vocabularyBytes = reader.readBytes()
-            } else {
-                reader.skip(wire: header.wire)
-            }
-        }
-        guard let vocabularyBytes else {
-            preconditionFailure("Preferences.vocabulary must be present on the wire")
-        }
-        let vocabularyText = String(
-            data: vocabularyBytes,
-            encoding: .utf8
-        ) ?? ""
-        expect(
-            vocabularyText.contains("Tauri") && vocabularyText.contains("shadcn"),
-            "the vocabulary message must carry every dictionary phrase"
-        )
-            languages: [],
-            vocabulary: nil
-        )
-        empty.encode(to: &emptyWriter)
-        expect(
-            emptyWriter.data.isEmpty,
-            "an empty preferences message must stay absent-able"
-        )
-    }
-
-        expect(
-                secondsRemaining: 60,
-                appIsRunning: false
-            ) == .refresh,
-            "with the app closed, near-expiry tokens refresh immediately"
-        )
-        expect(
-                secondsRemaining: 60,
-                appIsRunning: true
-            ) == .deferToApp,
-            "a running app owns near-expiry refreshes"
-        )
-        expect(
-                secondsRemaining: 0,
-                appIsRunning: true
-            ) == .refresh,
-            "a fully expired token refreshes even with the app running — an idle app has already failed to keep it fresh"
-        )
-        expect(
-                secondsRemaining: -3600,
-                appIsRunning: true
-            ) == .refresh,
-            "long-expired tokens refresh even with the app running"
-        )
-    }
-
+    private static func focusedTextSplitsAroundSelection() {
+        let middle = DictateFocusedText.splitTextbox(
             value: "hello world",
             selectedRange: CFRangeMake(6, 5)
         )
@@ -2609,11 +1794,13 @@ private enum DictateNetworkingTests {
         expect(middle.selected == "world", "selected covers the range")
         expect(middle.after == "", "after covers the tail")
 
+        let none = DictateFocusedText.splitTextbox(value: "abc", selectedRange: nil)
         expect(
             none.before == "abc" && none.selected.isEmpty && none.after.isEmpty,
             "a missing selection treats the value as leading text"
         )
 
+        let emptySelection = DictateFocusedText.splitTextbox(
             value: "abc",
             selectedRange: CFRangeMake(1, 0)
         )
@@ -2622,6 +1809,7 @@ private enum DictateNetworkingTests {
             "a zero-length range splits at the cursor"
         )
 
+        let stale = DictateFocusedText.splitTextbox(
             value: "hi",
             selectedRange: CFRangeMake(50, 90)
         )
@@ -2630,6 +1818,7 @@ private enum DictateNetworkingTests {
             "stale out-of-bounds ranges clamp instead of crashing"
         )
 
+        let negative = DictateFocusedText.splitTextbox(
             value: "hi",
             selectedRange: CFRangeMake(-4, 1)
         )
@@ -2639,193 +1828,8 @@ private enum DictateNetworkingTests {
         )
     }
 
-            appName: "OpenCode",
-            appBundleID: "ai.opencode.desktop",
-            windowTitle: "Notes",
-            textboxContents: "Dear team, hello",
-            beforeText: "Dear team, ",
-            selectedText: "hello",
-            afterText: "",
-            contentText: "Meeting notes\nDear team, hello"
-        )
-            audioData: Data([1, 2, 3]),
-            accessToken: "token",
-            sessionID: "s",
-            transcriptEntityUUID: "e",
-            languages: ["en"],
-            dictionary: [],
-            context: context
-        )
-        guard let body = request.httpBody,
-              let object = (try? JSONSerialization.jsonObject(with: body))
-                  as? [String: Any],
-              let inner = object["request"] as? [String: Any],
-              let requestContext = inner["context"] as? [String: Any],
-              let app = requestContext["app"] as? [String: Any],
-              let textbox = requestContext["textbox_contents"] as? [String: Any] else {
-            preconditionFailure("request body must decode")
-        }
-        expect(
-            app["name"] as? String == "OpenCode"
-                && app["bundle_id"] as? String == "ai.opencode.desktop",
-            "the HTTP body must carry the focused app"
-        )
-        expect(
-            (requestContext["ax_context"] as? [String])?.contains("Notes") == true,
-            "the HTTP body must carry the window title as AX context"
-        )
-        expect(
-            textbox["contents"] as? String == "Dear team, hello"
-                && textbox["beforeText"] as? String == "Dear team, "
-                && textbox["selectedText"] as? String == "hello",
-            "the HTTP body must carry the textbox split"
-        )
-        expect(
-            requestContext["content_text"] as? String
-                == "Meeting notes\nDear team, hello",
-            "the HTTP body must carry the window text"
-        )
-
-            audioBase64: "QUJD",
-            accessToken: "secret-token-value",
-            sessionID: "s",
-            transcriptEntityUUID: "e",
-            languages: ["en"],
-            dictionary: [],
-            context: context
-        )
-        expect(
-            !description.contains("Meeting notes"),
-            "window text must not survive redaction"
-        )
-        expect(
-            !description.contains("Dear team"),
-            "textbox text must not survive redaction"
-        )
-        expect(
-            !description.contains("secret-token-value"),
-            "the access token must not survive redaction"
-        )
-        expect(
-            description.contains("<30 chars>"),
-            "redacted fields keep their lengths for wire-format diffing"
-        )
-    }
-
     /// Pins the default-off behavior: with no context snapshot, the wire
     /// body carries no window text — only placeholders.
-            audioData: Data([1, 2, 3]),
-            accessToken: "token",
-            sessionID: "s",
-            transcriptEntityUUID: "e",
-            languages: ["en"],
-            dictionary: []
-        )
-        guard let body = request.httpBody,
-              let object = (try? JSONSerialization.jsonObject(with: body))
-                  as? [String: Any],
-              let inner = object["request"] as? [String: Any],
-              let requestContext = inner["context"] as? [String: Any],
-              let textbox = requestContext["textbox_contents"] as? [String: Any] else {
-            preconditionFailure("request body must decode")
-        }
-        expect(
-            requestContext["content_text"] as? String == "",
-            "default requests must send no window text"
-        )
-        expect(
-            textbox["contents"] as? String == ""
-                && textbox["beforeText"] as? String == "",
-            "default requests must send no textbox text"
-        )
-        expect(
-            (requestContext["ax_context"] as? [Any])?.isEmpty == true,
-            "default requests must send no AX context"
-        )
-    }
-
-        let payload = """
-        {"access_token":"token-i","refresh_token":"refresh-i","expires_at":2000000000,"user":{"id":"user-123","email":"ada@example.com","user_metadata":{"full_name":"Ada Lovelace"}}}
-        """
-            Data(payload.utf8)
-        ) else {
-            preconditionFailure("the session with user metadata must parse")
-        }
-        expect(
-            parsed.session.userID == "user-123",
-        )
-        expect(
-            parsed.session.firstName == "Ada"
-                && parsed.session.lastName == "Lovelace",
-            "full_name must split into first and last name"
-        )
-
-        let singleName = """
-        {"access_token":"token-j","refresh_token":"refresh-j","expires_at":2000000000,"user":{"user_metadata":{"name":"Plato"}}}
-        """
-            Data(singleName.utf8)
-        ) else {
-            preconditionFailure("the single-name session must parse")
-        }
-        expect(
-            single.session.firstName == "Plato" && single.session.lastName == nil,
-            "a single name fills first name only"
-        )
-    }
-
-            audioData: Data([1, 2, 3]),
-            accessToken: "token",
-            sessionID: "s",
-            transcriptEntityUUID: "e",
-            languages: ["en"],
-            dictionary: [],
-                firstName: "Ada",
-                lastName: "Lovelace",
-                userID: "user-123"
-            )
-        )
-        guard let body = request.httpBody,
-              let object = (try? JSONSerialization.jsonObject(with: body))
-                  as? [String: Any],
-              let inner = object["request"] as? [String: Any],
-              let requestContext = inner["context"] as? [String: Any],
-              let user = inner["user"] as? [String: Any] else {
-            preconditionFailure("request body must decode")
-        }
-        expect(
-            requestContext["user_first_name"] as? String == "Ada"
-                && requestContext["user_last_name"] as? String == "Lovelace",
-            "the HTTP body must carry the session names"
-        )
-        expect(
-            user["uuid"] as? String == "user-123",
-        )
-
-            audioBase64: "QUJD",
-            accessToken: "token",
-            sessionID: "s",
-            transcriptEntityUUID: "e",
-            languages: ["en"],
-            dictionary: [],
-                firstName: "Ada",
-                lastName: "Lovelace",
-                userID: "user-123"
-            )
-        )
-        expect(
-            !description.contains("Ada") && !description.contains("Lovelace"),
-            "names must not survive redaction"
-        )
-        expect(
-            !description.contains("user-123"),
-            "the UUID must not survive redaction"
-        )
-        expect(
-            description.contains("<3 chars>") && description.contains("<8 chars>"),
-            "redacted names keep their lengths"
-        )
-    }
-
     private static func assertHTTPError(
         statusCode: Int,
         code expectedCode: String,

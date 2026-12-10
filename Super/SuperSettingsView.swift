@@ -926,7 +926,6 @@ private struct DictateSettingsView: View {
             return base + (preferences.cleanupModel == .superCleanup
                 ? " Here it goes to Super Cleanup, which spells these words as written."
                 : " Here it goes to the cloud cleanup, which spells these words as written.")
-            return base
         }
     }
 
@@ -1156,51 +1155,18 @@ private struct DictateSettingsView: View {
                 }
             }
 
-                HStack {
-                    SettingLabel(
-                    )
-                    Spacer()
-                    HStack(spacing: 4) {
-                        case .ready:
-                            Text("Ready")
-                                .foregroundStyle(
-                                    Color(red: 0.13, green: 0.55, blue: 0.28)
-                                )
-                        case .expired:
-                            Text("Expired")
-                                .foregroundStyle(.orange)
-                                .fontWeight(.semibold)
-                        case .missing:
-                            Text("No session")
-                                .foregroundStyle(.red)
-                                .fontWeight(.semibold)
-                        }
-                        PlaceholderHelpButton(
-                                PlaceholderHelpItem(token: row.key, description: row.value)
-                            },
-                            valueMonospaced: true,
-                        )
-                    }
-                }
-                .task(id: preferences.provider) {
-                }
-            }
-
             if preferences.provider != .assemblyAI
                 && preferences.provider != .assemblyAISync
                 && preferences.provider != .assemblyAIRealtime {
-                // The availability row earns its keep for OpenRouter's live
-                // themselves in the picker below.
-                    SettingsModelAvailabilityRow(
-                        title: "Available \(preferences.provider.displayName) models",
-                        subtitle: modelStatusText,
-                        isLoading: preferences.isLoadingOpenRouterModels,
-                        isRefreshDisabled: preferences.isLoadingOpenRouterModels,
-                        onRefresh: preferences.provider == .openRouter
-                            ? { preferences.refreshOpenRouterModels() }
-                            : nil
-                    )
-                }
+                SettingsModelAvailabilityRow(
+                    title: "Available \(preferences.provider.displayName) models",
+                    subtitle: modelStatusText,
+                    isLoading: preferences.isLoadingOpenRouterModels,
+                    isRefreshDisabled: preferences.isLoadingOpenRouterModels,
+                    onRefresh: preferences.provider == .openRouter
+                        ? { preferences.refreshOpenRouterModels() }
+                        : nil
+                )
 
                 modelPicker
             }
@@ -1342,33 +1308,6 @@ private struct DictateSettingsView: View {
                         Text(mode.displayName).tag(mode)
                     }
                 }
-            }
-
-                HStack {
-                    SettingLabel(
-                        title: "Languages",
-                    )
-                    Spacer()
-                    // Toggle items draw native checkmarks; the id keyed on
-                    // the selection rebuilds the menu so marks never go
-                    // stale across reopen (the macOS Menu snapshot bug).
-                    Menu {
-                            Toggle(
-                                    for: language.code
-                                )
-                            ) {
-                                Text(language.displayName)
-                            }
-                        }
-                    } label: {
-                            .foregroundStyle(.secondary)
-                    }
-                    .fixedSize()
-                }
-
-                SwitchSettingRow(
-                    title: "Share window context",
-                )
             }
 
             if DictateDictionary.limits(for: preferences.provider, modelID: preferences.currentModelID) != nil {

@@ -1,13 +1,12 @@
 import CoreGraphics
 import Combine
 import Foundation
-import SQLite3
 import Security
 import SwiftUI
 
 /// The one Dictate dictionary, shared by every provider that can bias
 /// recognition toward custom terms: comma-separated input parsing,
-/// validation, per-provider limits, and the one-time copy-over from the
+/// validation and per-provider limits.
 nonisolated enum DictateDictionary {
     /// What a provider accepts. `nil` limits mean the provider has none.
     struct Limits: Equatable, Sendable {
@@ -23,7 +22,6 @@ nonisolated enum DictateDictionary {
     /// and Parakeet and Cartesia's batch fallback have no such input.
     static func limits(for provider: DictateProvider, modelID: String? = nil) -> Limits? {
         switch provider {
-            return Limits(maximumTerms: maximumPhraseCount, maximumTotalCharacters: nil, maximumEstimatedTokens: nil)
         case .cartesia:
             return Limits(maximumTerms: 100, maximumTotalCharacters: 1_200, maximumEstimatedTokens: nil)
         case .assemblyAI, .assemblyAISync, .assemblyAIRealtime:
@@ -86,6 +84,7 @@ nonisolated enum DictateDictionary {
         return max(words, (term.count + 2) / 3)
     }
 
+    /// Longest accepted phrase and most phrases kept in the dictionary.
     static let maximumPhraseLength = 255
     static let maximumPhraseCount = 500
 
@@ -160,52 +159,6 @@ nonisolated enum DictateDictionary {
         return (words, isValid)
     }
 
-    /// app's local database, read-only, for the first-run copy-over.
-        home: URL = FileManager.default.homeDirectoryForCurrentUser
-    ) -> [String] {
-        let databasePath = home.appendingPathComponent(
-        ).path
-        guard FileManager.default.fileExists(atPath: databasePath) else {
-            return []
-        }
-        var handle: OpaquePointer?
-        guard sqlite3_open_v2(
-            databasePath,
-            &handle,
-            SQLITE_OPEN_READONLY,
-            nil
-        ) == SQLITE_OK, let handle else {
-            if let handle {
-                sqlite3_close(handle)
-            }
-            return []
-        }
-        defer { sqlite3_close(handle) }
-        let query = """
-        SELECT phrase FROM Dictionary
-        WHERE isDeleted = 0 AND isSnippet = 0
-          AND teamDictionaryId = '00000000-0000-0000-0000-000000000000'
-        ORDER BY phrase COLLATE NOCASE
-        """
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(handle, query, -1, &statement, nil)
-            == SQLITE_OK, let statement else {
-            return []
-        }
-        defer { sqlite3_finalize(statement) }
-        var phrases: [String] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
-            guard let text = sqlite3_column_text(statement, 0) else {
-                continue
-            }
-            let phrase = String(cString: text)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !phrase.isEmpty {
-                phrases.append(phrase)
-            }
-        }
-        return phrases
-    }
 }
 
 nonisolated enum DictateProvider: String, CaseIterable, Identifiable, Sendable {
@@ -266,8 +219,10 @@ nonisolated enum DictateProvider: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    /// Local providers need no API key at all.
     var requiresAPIKey: Bool {
         switch self {
+        case .localParakeet, .apple: return false
         default: return true
         }
     }
@@ -548,17 +503,6 @@ nonisolated struct DictateModel: Identifiable, Equatable, Sendable {
     }
 }
 
-    let key: String
-    let value: String
-
-    var id: String { key }
-}
-
-    case ready
-    case expired
-    case missing
-}
-
 /// Every provider's models, each marked with how its transcript is
 /// cleaned up. `.optional` models get the LLM cleanup switch.
 nonisolated enum DictateProviderCatalog {
@@ -590,14 +534,6 @@ nonisolated enum DictateProviderCatalog {
     static let assemblySyncLocal = DictateModel(
         id: "sync-s1mini",
         displayName: "Sync",
-        cleanup: .optional
-    )
-        id: "dictation-formatted",
-        displayName: "Dictation (formatted)",
-        cleanup: .builtIn
-    )
-        id: "dictation-verbatim",
-        displayName: "Dictation (verbatim)",
         cleanup: .optional
     )
     static let cartesiaInk2 = DictateModel(id: "ink-2", displayName: "Ink 2", cleanup: .optional)
@@ -797,7 +733,6 @@ nonisolated struct DictateProviderConfiguration: Sendable {
     let provider: DictateProvider
     let modelID: String
     let apiKey: String
-    /// user opted into "Share window context" at key-release time.
     /// The shared dictionary, already trimmed to this provider's limits.
     var dictionary: [String] = []
     var recordingID: UUID?
@@ -842,7 +777,6 @@ final class DictatePreferences: ObservableObject {
                 Task {
                     await DictateS1MiniServer.shared.ensureReady()
                 }
-            }
             }
         }
     }
@@ -1089,13 +1023,6 @@ final class DictatePreferences: ObservableObject {
             )
         }
     }
-    /// (the formatter's LLM context). Off by default; when off, only the
-    /// frontmost app identity goes out and no window text ever leaves.
-        didSet {
-            defaults.set(
-            )
-        }
-    }
 
     @Published var cartesiaLanguage: DictateCartesiaLanguage {
         didSet {
@@ -1214,10 +1141,7 @@ final class DictatePreferences: ObservableObject {
         let storedAssemblyAISyncModelID = Self.storedAssemblyAISyncModelID(
             defaults.string(forKey: PreferenceKey.assemblyAISyncModel)
         )
-        )
-            .normalizedCodes(
-            )
-            forKey: PreferenceKey.dictionary
+        let storedDictionaryWords = Self.storedDictionaryWords(defaults)
         let storedParakeetModelID = Self.storedParakeetModelID(
             defaults.string(forKey: PreferenceKey.parakeetModel)
         )
@@ -1352,7 +1276,6 @@ final class DictatePreferences: ObservableObject {
         localChunkedTranscriptionEnabled = defaults.object(
             forKey: PreferenceKey.localChunkedTranscriptionEnabled
         ) as? Bool ?? true
-        ) as? Bool ?? false
         let storedLastOnline = DictateProvider(
             rawValue: defaults.string(forKey: PreferenceKey.lastOnlineProvider) ?? ""
         )
@@ -1387,6 +1310,8 @@ final class DictatePreferences: ObservableObject {
         assemblyAISyncModelID = storedAssemblyAISyncModelID
         appleModelID = Self.storedAppleModelID(defaults.string(forKey: PreferenceKey.appleModel))
         appleLocaleIdentifier = defaults.string(forKey: PreferenceKey.appleLocale) ?? ""
+        dictionaryWords = storedDictionaryWords
+        dictionaryInput = storedDictionaryWords
             .joined(separator: ", ")
         parakeetModelID = storedParakeetModelID
         openRouterModels = DictateOpenRouterModelReconciler.fallbackModels(
@@ -1452,18 +1377,6 @@ final class DictatePreferences: ObservableObject {
                 forKey: PreferenceKey.assemblyAISyncModel
             )
         }
-            defaults.set(
-            )
-        }
-            defaults.set(
-            )
-        }
-        if defaults.stringArray(forKey: PreferenceKey.dictionary)
-            == nil {
-            defaults.set(
-                forKey: PreferenceKey.dictionary
-            )
-        }
         if defaults.string(forKey: PreferenceKey.parakeetModel)
             != storedParakeetModelID {
             defaults.set(
@@ -1473,7 +1386,6 @@ final class DictatePreferences: ObservableObject {
         }
         if provider == .openRouter {
             refreshOpenRouterModels()
-        }
         }
     }
 
@@ -1648,6 +1560,7 @@ final class DictatePreferences: ObservableObject {
         case .deepgram: return deepgramAPIKey
         case .cartesia: return cartesiaAPIKey
         case .assemblyAI, .assemblyAISync, .assemblyAIRealtime: return assemblyAIAPIKey
+        case .apple, .localParakeet: return ""
         }
     }
 
@@ -1680,6 +1593,7 @@ final class DictatePreferences: ObservableObject {
                 cartesiaAPIKey = apiKey
             case .assemblyAI, .assemblyAISync, .assemblyAIRealtime:
                 assemblyAIAPIKey = apiKey
+            case .localParakeet, .apple:
                 break // Unreachable: guarded above, kept for exhaustiveness.
             }
         }
@@ -1938,10 +1852,6 @@ final class DictatePreferences: ObservableObject {
         }) ? modelID : DictateProviderCatalog.assemblySyncLocal.id
     }
 
-        let modelID = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            $0.id == modelID
-    }
-
     private static func storedAppleModelID(_ value: String?) -> String {
         let modelID = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return DictateProviderCatalog.models(for: .apple).contains(where: {
@@ -1962,42 +1872,6 @@ final class DictatePreferences: ObservableObject {
 
     func setSuperCleanupStatusText(_ text: String) {
         superCleanupStatusText = text
-    }
-
-    /// Selection is stored verbatim (possibly empty); an empty picker
-    /// behaves as English at request time, exactly like the app's list.
-    }
-
-        if let index = codes.firstIndex(of: code) {
-            codes.remove(at: index)
-        } else {
-            codes.append(code)
-        }
-    }
-
-        if selected {
-            if !codes.contains(code) {
-                codes.append(code)
-            }
-        } else {
-            codes.removeAll { $0 == code }
-        }
-    }
-
-    /// Toggle-menu binding: checkmark state per language, idempotent on
-    /// redundant sets.
-        Binding(
-            get: { [weak self] in
-            },
-            set: { [weak self] isSelected in
-            }
-        )
-    }
-
-    }
-
-    }
-
     }
 
     /// Dictionary terms to send to a provider; empty when the dictionary is
@@ -2028,54 +1902,16 @@ final class DictatePreferences: ObservableObject {
         parakeetStatusText = text
     }
 
-    /// snapshot: the row's state plus the detail rows behind the help
-    /// popover. Synchronous by design — a sub-millisecond file read — so
-    /// selecting the provider paints the correct state in the same render
-    /// pass, with no loading flash. Never refreshes or writes anything.
-                ),
-                    key: "fix",
-                ),
-            ]
-            return
+    /// The saved dictionary, moved from its legacy key on first launch; the
+    /// removed provider's other settings are cleared at the same time.
+    private static func storedDictionaryWords(_ defaults: UserDefaults) -> [String] {
+        if defaults.object(forKey: PreferenceKey.dictionary) == nil,
+           let legacy = defaults.stringArray(forKey: PreferenceKey.legacyDictionary) {
+            defaults.set(legacy, forKey: PreferenceKey.dictionary)
         }
-        let remaining = session.secondsRemaining()
-        let expiresText: String
-        if session.expiresAt <= 0 {
-            expiresText = "unknown — refreshes on the next dictation"
-        } else if remaining > 0 {
-        } else {
-        }
-                key: "account",
-                value: session.email ?? "unknown"
-            ),
-                key: "user id",
-                value: session.userID ?? "unknown"
-            ),
-                key: "session file",
-                    .currentSessionSourceDisplayPath() ?? "not found"
-            ),
-                key: "storage format",
-                value: session.authTokenStorageKey == nil
-                    ? "plain"
-                    : "wrapped (app session.json)"
-            ),
-            ),
-            ),
-                key: "languages",
-            ),
-                key: "dictionary",
-                value: dictionaryWords.isEmpty
-                    ? "empty"
-                    : "\(dictionaryWords.count) words"
-            ),
-                key: "fallback",
-                value: "HTTP POST /llm/dictation"
-            ),
-        ]
-    }
-
-            ? "backed off (dictations use the HTTP fallback)"
-            : "ready"
+        defaults.removeObject(forKey: PreferenceKey.legacyDictionary)
+        PreferenceKey.removedProviderKeys.forEach(defaults.removeObject(forKey:))
+        return defaults.stringArray(forKey: PreferenceKey.dictionary) ?? []
     }
 
     private static func boundedMessage(_ message: String) -> String? {
@@ -2105,7 +1941,15 @@ final class DictatePreferences: ObservableObject {
         static let assemblyAISyncModel = "super.dictate.assemblyai-sync.model"
         static let appleModel = "super.dictate.apple.model"
         static let appleLocale = "super.dictate.apple.locale"
-        /// Shared by every provider; the key predates that, so words saved
+        static let dictionary = "super.dictate.dictionary"
+        /// Where builds before 2026-12-10 kept the dictionary, and settings
+        /// of a dictation provider since removed; moved or cleared on launch.
+        static let legacyDictionary = "super.dictate.wispr-flow.dictionary"
+        static let removedProviderKeys = [
+            "super.dictate.wispr-flow.model",
+            "super.dictate.wispr-flow.languages",
+            "super.dictate.wispr-flow.share-window-context",
+        ]
         /// The old S1-mini-only switch, read once by the migration.
         static let legacyLocalRewriteEnabled = "super.dictate.local-rewrite.enabled"
         /// Cleanup was Cartesia-only first; its keys carry over unchanged.

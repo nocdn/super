@@ -363,6 +363,7 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
         if adapter.requiresCompletion || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             fail(DictateTranscriptionError.timedOut(provider))
         } else {
+            DictateLog.warning(
                 "Dictate \(adapter.logName) drain timed out; using the streamed text; chars=\(text.count)"
             )
             resolve(via: "timeout")
@@ -398,6 +399,7 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
             task.cancel(with: .normalClosure, reason: nil)
             session.finishTasksAndInvalidate()
         }
+        DictateLog.info(
             "Dictate \(adapter.logName) stream finished; model=\(adapter.modelDescription); streamedSeconds=\(String(format: "%.2f", streamedSeconds)); releaseToTextMilliseconds=\(releaseToText.map { String(Int($0 * 1_000)) } ?? "unknown"); releaseGraceToTextMilliseconds=\(releaseGraceToText.map { String(Int($0 * 1_000)) } ?? "unknown"); releaseCheckpoints=\(releaseCheckpoints); charsAtRelease=\(charactersAtRelease); finalChars=\(text.count); accumulatedChars=\(accumulated.count); resolvedBy=\(reason); \(timing)"
         )
     }
@@ -479,6 +481,7 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
             lock.unlock()
             if finished { resolve(via: "completed", transcript: full) }
         case .failed(let statusCode, let message):
+            DictateLog.warning(
                 "Dictate \(adapter.logName) error event; status=\(statusCode.map(String.init) ?? "none"); message=\(message)"
             )
             fail(error(forStatusCode: statusCode))
@@ -629,6 +632,7 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
                 }
                 self.lock.unlock()
                 if let opened {
+                    DictateLog.info(
                         "Dictate \(self.adapter.logName) socket open; firstSendAckMilliseconds=\(opened)"
                     )
                 }

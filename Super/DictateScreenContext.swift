@@ -196,6 +196,7 @@ nonisolated enum DictateScreenContext {
             let startedAt = Date()
             guard let image = recognitionSample() else { return }
             let lines = (try? recognizeLines(in: image)) ?? []
+            DictateLog.info(
                 "Dictate screen text recognizer warmed; milliseconds=\(milliseconds(startedAt, Date())); lines=\(lines.count)"
             )
         }

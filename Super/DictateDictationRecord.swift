@@ -52,6 +52,9 @@ nonisolated final class DictateDictationContext: @unchecked Sendable {
         focus = Task.detached(priority: .userInitiated) {
             guard let processID else { return Focus() }
             let started = CACurrentMediaTime()
+            let title = DictateFocusedText.windowTitle(fromApplicationPID: processID)
+            let field = DictateSuperCleanupModel.fieldContext(DictateFocusedText.textBeforeCursor(applicationPID: processID))
+            DictateLog.info(
                 "Dictate focus context captured; windowTitle=\(String(reflecting: title ?? "")); fieldChars=\(field?.count ?? 0); milliseconds=\(Int((CACurrentMediaTime() - started) * 1000)); field=\(String(reflecting: field ?? ""))"
             )
             return Focus(windowTitle: title, field: field)
@@ -232,6 +235,7 @@ final class DictateDictationLog {
                         try audio.data.write(to: target, options: .atomic)
                         record["audioWAV"] = relative
                     } catch {
+                        DictateLog.warning("Dictate training WAV failed; error=\(error.localizedDescription)")
                     }
                     if let path = Self.saveAudio(audio.data, id: context.id, directory: directory) {
                         record["audio"] = path
@@ -253,6 +257,7 @@ final class DictateDictationLog {
                     record["audioOriginalChannels"] = 1
                     record["audioOriginalFormat"] = "float32"
                 } catch {
+                    DictateLog.warning("Dictate original training WAV failed; error=\(error.localizedDescription)")
                 }
             }
             Self.append(record, directory: directory, on: writer)
@@ -298,6 +303,7 @@ final class DictateDictationLog {
             return relative
         } catch {
             try? fileManager.removeItem(at: target)
+            DictateLog.warning("Dictate training audio failed; error=\(error.localizedDescription)")
             return nil
         }
     }
@@ -316,6 +322,7 @@ final class DictateDictationLog {
                 try handle.seekToEnd()
                 try handle.write(contentsOf: data + Data([0x0A]))
             } catch {
+                DictateLog.warning("Dictate training record failed; error=\(error.localizedDescription)")
             }
         }
     }
@@ -326,6 +333,8 @@ final class DictateDictationLog {
     /// readable text field. Long values keep a window around the paste.
     private nonisolated static func watchEdits(processID: pid_t, pasted: String) async -> (afterPaste: String, final: String, seconds: Int)? {
         try? await Task.sleep(for: .milliseconds(500))
+        guard let element = DictateFocusedText.focusedTextElement(applicationPID: processID),
+              let afterPaste = DictateFocusedText.textValue(of: element),
               let pasteRange = afterPaste.range(of: pasted, options: .backwards) else { return nil }
         let start = afterPaste.distance(from: afterPaste.startIndex, to: pasteRange.lowerBound)
         var final = afterPaste
@@ -333,6 +342,7 @@ final class DictateDictationLog {
         while seconds < editWatchSeconds {
             try? await Task.sleep(for: .seconds(editPollSeconds))
             seconds += editPollSeconds
+            guard let value = DictateFocusedText.textValue(of: element),
                   !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { break }
             final = value
         }

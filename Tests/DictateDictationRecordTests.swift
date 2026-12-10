@@ -177,10 +177,13 @@ enum DictateSuperCleanupModel {
         var field: String?
     }
 }
+enum DictateFocusedText {
     static func windowTitle(fromApplicationPID pid: pid_t) -> String? { fatalError("UI access forbidden in tests") }
     static func textBeforeCursor(applicationPID pid: pid_t) -> String? { fatalError("UI access forbidden in tests") }
     static func focusedTextElement(applicationPID pid: pid_t) -> AXUIElement? { fatalError("UI access forbidden in tests") }
     static func textValue(of element: AXUIElement) -> String? { fatalError("UI access forbidden in tests") }
-    static func logInfo(_ text: String) {}
-    static func logWarning(_ text: String) { print(text) }
+}
+enum DictateLog {
+    static func info(_ text: String) {}
+    static func warning(_ text: String) { print(text) }
 }

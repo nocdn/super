@@ -371,6 +371,8 @@ final class DictateController {
                 appleSpeech = Self.makeAppleSpeechStreamIfSupported()
                 localChunks = Self.makeLocalChunksIfEnabled(recordingID: dictationContext?.id ?? holdID)
                 let tapHook: ((AVAudioPCMBuffer) -> Void)?
+                if liveUpload != nil || realtime != nil || appleSpeech != nil {
+                    tapHook = { [weak liveUpload, weak realtime, weak appleSpeech] buffer in
                         liveUpload?.appendTapBuffer(buffer)
                         realtime?.appendTapBuffer(buffer)
                         appleSpeech?.appendTapBuffer(buffer)
@@ -416,9 +418,6 @@ final class DictateController {
                 }
                 if liveUpload != nil {
                     SuperLog.info("Dictate live upload started")
-                }
-                    SuperLog.info(
-                    )
                 }
                 SuperLog.info("Dictate microphone capture started")
                 guard holdMonitor.reconcilePhysicalState() else { return }
@@ -480,21 +479,6 @@ final class DictateController {
             apiKey: apiKey,
             target: target,
             keyterms: DictatePreferences.shared.dictionaryTerms(for: provider)
-        )
-    }
-
-    /// user speaks, exactly like the app's fast path. Nil (HTTP single
-    /// POST) without a session token or while the stream path is in
-    /// connect-failure backoff.
-        else {
-            return nil
-        }
-        let disableFormatting = DictatePreferences.shared.currentModelID
-        let languageProtoValues = DictatePreferences.shared
-            session: session,
-            disableFormatting: disableFormatting,
-            languages: languageProtoValues,
-            )
         )
     }
 
@@ -786,10 +770,12 @@ final class DictateController {
         screenContextTask = Task.detached(priority: .userInitiated) {
             do {
                 let snapshot = try await DictateScreenContext.capture()
+                DictateLog.info(
                     "Dictate screen context captured; chars=\(snapshot.text.count); lines=\(snapshot.lineCount); truncated=\(snapshot.truncated); captureMilliseconds=\(snapshot.captureMilliseconds); ocrMilliseconds=\(snapshot.ocrMilliseconds); text=\(String(reflecting: snapshot.text))"
                 )
                 return snapshot
             } catch {
+                DictateLog.warning("Dictate screen context failed; error=\(error.localizedDescription)")
                 return nil
             }
         }
@@ -816,6 +802,7 @@ final class DictateController {
                 let processID = application.processIdentifier
                 return Task.detached(priority: .utility) { () -> DictateAccessibilityText.Snapshot? in
                     let snapshot = DictateAccessibilityText.capture(applicationPID: processID)
+                    DictateLog.info(
                         "Dictate accessibility text captured; lines=\(snapshot?.lines.count ?? 0); elements=\(snapshot?.elements ?? 0); truncated=\(snapshot?.truncated ?? false); milliseconds=\(snapshot?.milliseconds ?? 0)"
                     )
                     return snapshot
@@ -929,6 +916,7 @@ final class DictateController {
                     try? await Task.sleep(for: .seconds(wait))
                 }
                 guard await stillRecording() else {
+                    DictateLog.info("Dictate cleanup prompt warmup skipped; service=\(service.id); released within \(Int(shortDictationWarmUpDelay)) s, likely short enough for Super Cleanup")
                     return
                 }
             }
@@ -944,6 +932,7 @@ final class DictateController {
             if warmed != nil, await stillRecording() {
                 await postCleanupPrimed()
             }
+            DictateLog.info(
                 "Dictate cleanup prompt warmup; service=\(service.id); succeeded=\(warmed != nil); milliseconds=\(milliseconds); promptTokens=\(warmed?.promptTokens.map(String.init) ?? "unavailable"); cachedTokens=\(warmed?.cachedTokens.map(String.init) ?? "unavailable"); serverMilliseconds=\(warmed?.serverMilliseconds.map(String.init) ?? "unavailable")"
             )
         }
@@ -1290,17 +1279,6 @@ final class DictateController {
             streamableUpload = nil
         } else {
             streamableUpload = liveUpload
-        }
-        // single-POST over HTTP rather than paying for a doomed stream.
-            SuperLog.info(
-            )
-        } else {
-        }
-        // Snapshot the focused window/field while it still has focus; the
-        // HTTP fallback sends this as the formatter's context. Full text
-        // only when the user opted into "Share window context" — otherwise
-        // just the frontmost app identity, never any window text.
-            )
         }
         startTranscription(
             processingStartedAt: processingStartedAt,
@@ -1725,9 +1703,6 @@ final class DictateController {
                 configuration: configuration,
                 liveUpload: liveUpload
             )
-                preparedAudio: preparedAudio,
-                configuration: configuration,
-            )
         case .localParakeet:
             return try await transcribeLocal(
                 preparedAudio: preparedAudio,
@@ -1857,73 +1832,6 @@ final class DictateController {
         let configuration = DictatePreferences.shared.configuration()
         let raw = try await transcribeWithProvider(preparedAudio: audio, configuration: configuration)
         return await cleanUpIfEnabled(raw, configuration: configuration)
-    }
-
-    /// audio since key-down. Any failure — or a blank stream result —
-    /// falls back to the HTTP single-POST provider with the finished WAV,
-    /// propagates: a cancelled dictation never pays for the fallback.
-        preparedAudio: DictatePreparedAudio,
-        configuration: DictateProviderConfiguration,
-    ) async throws -> String {
-            preparedAudio: preparedAudio,
-            configuration: configuration,
-            liveStream: liveStream
-        )
-        // The app also applies replacements and snippets on the client
-        // after every dictation, whichever path produced the text.
-    }
-
-        preparedAudio: DictatePreparedAudio,
-        configuration: DictateProviderConfiguration,
-    ) async throws -> String {
-        guard let liveStream else {
-            return try await DictateTranscriptionClient.transcribe(
-                audioData: preparedAudio.data,
-                format: preparedAudio.format,
-                mimeType: preparedAudio.mimeType,
-                configuration: configuration
-            )
-        }
-        do {
-            let transcript = try await liveStream.finish()
-            let summary = liveStream.sentFrameSummary
-            SuperLog.info(
-            )
-            guard !transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-                .isEmpty else {
-            }
-            // Guard against server-side stream garbling (observed
-            // 2026-09-20: healthy streams returning fragments like
-            // "wait, wait, wait" for full sentences): slower than ~4
-            // characters per second of VAD-trimmed speech is implausible,
-            // so cross-check once via the HTTP path, which was clean
-            // throughout the incident. A false positive only costs one
-            // slow retry; a true positive saves a silently wrong paste.
-            let speechSeconds = preparedAudio.processedDuration
-            if speechSeconds > 4,
-               Double(transcript.count) < speechSeconds * 4 {
-                SuperLog.warning(
-                )
-                return try await DictateTranscriptionClient.transcribe(
-                    audioData: preparedAudio.data,
-                    format: preparedAudio.format,
-                    mimeType: preparedAudio.mimeType,
-                    configuration: configuration
-                )
-            }
-            return transcript
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            SuperLog.warning(
-            )
-            return try await DictateTranscriptionClient.transcribe(
-                audioData: preparedAudio.data,
-                format: preparedAudio.format,
-                mimeType: preparedAudio.mimeType,
-                configuration: configuration
-            )
-        }
     }
 
     /// Realtime fast path (Cartesia, Microsoft MAI, Mistral, Fish Audio): the socket has been

@@ -154,6 +154,7 @@ nonisolated final class DictateModalGemmaSession: @unchecked Sendable {
                 self.receive()
             case let .failure(error):
                 if self.phase != .closed {
+                    DictateLog.warning("Dictate Modal Gemma socket failed; afterMilliseconds=\(self.elapsedMilliseconds); error=\(error.localizedDescription)")
                 }
                 self.close(reason: nil)
             }
@@ -167,6 +168,7 @@ nonisolated final class DictateModalGemmaSession: @unchecked Sendable {
         switch type {
         case "ready":
             state.withLock { if $0.phase == .connecting { $0.phase = .connected } }
+            DictateLog.info("Dictate Modal Gemma worker ready; millisecondsSinceKeyDown=\(elapsedMilliseconds); device=\(message["device"] as? String ?? "")")
         case "context_ok":
             let primed = state.withLock { state -> Bool in
                 guard state.phase == .connected else { return false }
@@ -174,6 +176,7 @@ nonisolated final class DictateModalGemmaSession: @unchecked Sendable {
                 return true
             }
             guard primed else { return }
+            DictateLog.info("Dictate Modal Gemma context cached; millisecondsSinceKeyDown=\(elapsedMilliseconds); prefixTokens=\(message["prefix_tokens"] ?? ""); prefillMilliseconds=\(message["prefill_ms"] ?? "")")
             DispatchQueue.main.async {
                 NotificationCenter.default.post(name: Self.primedNotification, object: nil)
             }
@@ -189,6 +192,7 @@ nonisolated final class DictateModalGemmaSession: @unchecked Sendable {
             let continuation = state.withLock { $0.pending.removeValue(forKey: id) }
             continuation?.resume(returning: result)
         case "error":
+            DictateLog.warning("Dictate Modal Gemma worker error; message=\(message["message"] as? String ?? "")")
             if let id = message["id"] as? String {
                 let continuation = state.withLock { $0.pending.removeValue(forKey: id) }
                 continuation?.resume(returning: nil)
@@ -219,6 +223,7 @@ nonisolated final class DictateModalGemmaSession: @unchecked Sendable {
     /// not ready by now is dropped so it stops costing money.
     func clean(_ transcript: String) async -> Result? {
         guard phase == .primed else {
+            DictateLog.info("Dictate Modal Gemma skipped; worker not ready at release; phase=\(phase.rawValue); millisecondsSinceKeyDown=\(elapsedMilliseconds)")
             close(reason: "not ready at release")
             return nil
         }
@@ -228,6 +233,7 @@ nonisolated final class DictateModalGemmaSession: @unchecked Sendable {
             guard !Task.isCancelled, let self else { return }
             let continuation = self.state.withLock { $0.pending.removeValue(forKey: id) }
             if continuation != nil {
+                DictateLog.warning("Dictate Modal Gemma timed out; using raw text")
             }
             continuation?.resume(returning: nil)
         }
@@ -267,6 +273,7 @@ nonisolated final class DictateModalGemmaSession: @unchecked Sendable {
             urlSession.finishTasksAndInvalidate()
         }
         if let reason {
+            DictateLog.info("Dictate Modal Gemma socket closed; reason=\(reason); millisecondsSinceKeyDown=\(elapsedMilliseconds)")
         }
     }
 }

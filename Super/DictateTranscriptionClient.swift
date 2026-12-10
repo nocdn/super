@@ -52,7 +52,6 @@ nonisolated enum DictateTranscriptionError: LocalizedError, Sendable {
         case let .emptyTranscript(provider):
             return "\(provider.displayName) returned an empty transcript."
         case let .unauthorized(provider):
-            }
             return "\(provider.displayName) rejected the API key. Check it in Super Settings → Dictate."
         case let .forbidden(provider):
             return "\(provider.displayName) denied access. Check your API key and model access."
@@ -95,7 +94,7 @@ nonisolated enum DictateTranscriptionError: LocalizedError, Sendable {
         }
     }
 
-    /// trigger.
+    /// Session or key rejected: surfaced instead of retried.
     var isUnauthorized: Bool {
         switch self {
         case .unauthorized:
@@ -481,8 +480,7 @@ nonisolated enum DictateTranscriptionClient {
 
     static func warmupRequest(
         provider: DictateProvider,
-        microsoftMAITarget: DictateMicrosoftMAITarget? = nil,
-            .shared.currentSession()?.accessToken
+        microsoftMAITarget: DictateMicrosoftMAITarget? = nil
     ) -> URLRequest {
         let url: URL
         switch provider {
@@ -512,8 +510,6 @@ nonisolated enum DictateTranscriptionClient {
             // Same no-op on the Sync host. Pre-warming is per host, so the
             // dictation warmup is no use to Sync requests.
             url = DictateAssemblyAISync.warmEndpoint
-            // The app's authenticated /warmup when a session exists; the
-            // anonymous /geo still pools the connection without one.
         case .localParakeet:
             // The sidecar itself is the warmup: baseURL is nil until ready.
             url = DictateParakeetServer.healthURL
@@ -530,13 +526,6 @@ nonisolated enum DictateTranscriptionClient {
             timeoutInterval: 5
         )
         request.httpMethod = "GET"
-            // Raw JWT like the dictation POST, plus the app's headers.
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.setValue(
-                "no-cache, no-store, must-revalidate",
-                forHTTPHeaderField: "Cache-Control"
-            )
-        }
         if provider == .assemblyAISync {
             // The warmed path must match the transcription request's.
             request.setValue(
@@ -547,7 +536,8 @@ nonisolated enum DictateTranscriptionClient {
         return request
     }
 
-    /// Flow sends a credential, because its app warms with one.
+    /// Transport warmup, using the same connection pool as POST; no
+    /// credential is sent.
     /// Neither failure nor its five-second deadline delays transcription.
     static func warmConnection(
         provider: DictateProvider,
@@ -831,17 +821,6 @@ nonisolated enum DictateTranscriptionClient {
                     keyterms: configuration.dictionary,
                     apiKey: apiKey
                 )
-                    where: { $0.id == modelID }
-                ) else {
-                }
-                guard format.caseInsensitiveCompare("wav") == .orderedSame,
-                      ["audio/wav", "audio/x-wav"].contains(mimeType) else {
-                }
-                }
-                    audioData: audioData,
-                    modelID: modelID,
-                    context: configuration.llmContext
-                )
             case .localParakeet:
                 guard DictateProviderCatalog.models(for: .localParakeet).contains(where: { $0.id == modelID }) else {
                     throw DictateTranscriptionError.invalidModel(.localParakeet)
@@ -1069,141 +1048,6 @@ nonisolated enum DictateTranscriptionClient {
         let data = try await perform(request, provider: .assemblyAISync)
         logAssemblyAIServerTiming(data)
         return try assemblyAISyncTranscript(from: data)
-    }
-
-    /// raw `Authorization` header. A 401 retries once on a force-reloaded
-    /// since it was cached, or a nearly-expired cached token slipped past
-    /// the margin. Every request and response is logged in full (modulo
-    /// token/audio redaction) so the wire format can be diffed against a
-    /// capture of the real app.
-        audioData: Data,
-        modelID: String,
-    ) async throws -> String {
-        let (languages, dictionary) = await MainActor.run {
-            (
-            )
-        }
-        let transcriptEntityUUID = UUID().uuidString
-            audioData: audioData,
-            modelID: modelID,
-            accessToken: firstToken,
-            sessionID: sessionID,
-            transcriptEntityUUID: transcriptEntityUUID,
-            languages: languages,
-            dictionary: dictionary,
-            context: context,
-            )
-        )
-            firstRequest,
-            audioData: audioData,
-            modelID: modelID,
-            accessToken: firstToken,
-            sessionID: sessionID,
-            transcriptEntityUUID: transcriptEntityUUID,
-            languages: languages,
-            dictionary: dictionary,
-            context: context,
-            )
-        )
-        do {
-            let startedAt = Date()
-            let (data, http) = try await performWithDiagnostics(
-                firstRequest,
-            )
-                data: data,
-                httpStatusCode: http.statusCode,
-                elapsedSeconds: Date().timeIntervalSince(startedAt)
-            )
-        } catch let error as DictateTranscriptionError
-            where error.isUnauthorized {
-                .accessToken(forceReload: true)
-            )
-                audioData: audioData,
-                modelID: modelID,
-                accessToken: secondToken,
-                sessionID: sessionID,
-                transcriptEntityUUID: transcriptEntityUUID,
-                languages: languages,
-                dictionary: dictionary,
-                context: context,
-                )
-            )
-                secondRequest,
-                audioData: audioData,
-                modelID: modelID,
-                accessToken: secondToken,
-                sessionID: sessionID,
-                transcriptEntityUUID: transcriptEntityUUID,
-                languages: languages,
-                dictionary: dictionary,
-                context: context,
-                )
-            )
-            let startedAt = Date()
-            let (data, http) = try await performWithDiagnostics(
-                secondRequest,
-            )
-                data: data,
-                httpStatusCode: http.statusCode,
-                elapsedSeconds: Date().timeIntervalSince(startedAt)
-            )
-        }
-    }
-
-    /// the HTTP status, all response headers, and a bounded error body
-    /// are recorded in Super.log before the standard error mapping, so a
-    /// rejected header or malformed body can be inspected after the fact.
-    private static func performWithDiagnostics(
-        _ request: URLRequest,
-        provider: DictateProvider
-    ) async throws -> (Data, HTTPURLResponse) {
-        try Task.checkCancellation()
-        let (bytes, response) = try await session.bytes(
-            for: request,
-            delegate: DictateRequestMetricsDelegate(
-                provider: provider,
-                phase: "transcription"
-            )
-        )
-        try Task.checkCancellation()
-        guard let http = response as? HTTPURLResponse else {
-            throw DictateTranscriptionError.invalidResponse(provider)
-        }
-
-        guard (200...299).contains(http.statusCode) else {
-            let prefix = (try? await boundedData(
-                from: bytes,
-                maximumBytes: 2_048,
-                provider: provider
-            )) ?? Data()
-            let headers = http.allHeaderFields
-                .sorted { String(describing: $0.key) < String(describing: $1.key) }
-                .compactMap { key, value -> String? in
-                    let name = String(describing: key).lowercased()
-                    guard !name.contains("cookie"), !name.contains("authorization") else {
-                        return nil
-                    }
-                    return "\(key)=\(value)"
-                }
-                .joined(separator: "; ")
-            let body = String(data: prefix, encoding: .utf8)
-                ?? "<\(prefix.count) binary bytes>"
-                "Dictate \(provider.displayName) HTTP failure; status=\(http.statusCode); headers=\(headers); body=\(body)"
-            )
-            throw httpError(statusCode: http.statusCode, provider: provider)
-        }
-
-        if let contentLength = http.value(forHTTPHeaderField: "Content-Length")
-            .flatMap(Int.init),
-           contentLength > maximumResponseBytes {
-            throw DictateTranscriptionError.responseTooLarge(provider)
-        }
-        let data = try await boundedData(
-            from: bytes,
-            maximumBytes: maximumResponseBytes,
-            provider: provider
-        )
-        return (data, http)
     }
 
     /// On-device transcription via the resident sidecar. Waits (bounded)
