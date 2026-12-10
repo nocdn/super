@@ -1,0 +1,21 @@
+Snap/snap/Controllers/MeasurementSession.swift
+  s_f9bd7dad5e2826::t_ee242bf7d75a47 992-995
+Snap/snap/Overlay/OverlayWindowController.swift
+  s_f9bd7dad5e2826::t_c383ceeb8d403d 542-543
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.10",
+  "base_commit_sha": "2c5bbe0ea367d8bff0f237c170947618eeff386d",
+  "prompts": {},
+  "sessions": {
+    "s_f9bd7dad5e2826": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_fe024cfbdffeAOhybzxCnljKuA",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    }
+  }
+}
