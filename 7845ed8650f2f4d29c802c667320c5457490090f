@@ -1,0 +1,45 @@
+QuickChatWeb/package-lock.json
+  s_809e85018fcd01::t_35a49ad6841788 11,13,36-312,755-792,1179-1191,1453-1479,1519-1527,1994-2002,2029-2068,2549-2557,4036-4057,4239-4244,4552-4560
+QuickChatWeb/package.json
+  s_809e85018fcd01::t_3508ac7fbe56cd 15,17
+QuickChatWeb/src/App.tsx
+  s_a4fc35cae07dbf::t_0d76bfd134811d 1-4,8,16-34,49-50,78-90,252,254,258-286,440-441,455-481
+QuickChatWeb/src/styles.css
+  s_a4fc35cae07dbf::t_5306bdd37847c2 1-2,13-16,28,34,38,40,127,129,156,200-201,223,229-230,235,248,275
+Super/QuickChat/EmptyRectangleOverlay.swift
+  s_2b347d0106a961::t_62d2d7109b9cea 4977,4983-4988,4990-4992,5001,5061,5180-5183
+Tests/QuickChatWebViewTests.swift
+  s_a4fc35cae07dbf::t_c4c4848982c317 38,72-77,225
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.10",
+  "base_commit_sha": "7845ed8650f2f4d29c802c667320c5457490090f",
+  "prompts": {},
+  "sessions": {
+    "s_2b347d0106a961": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a0a9d7-edfd-7482-aad1-9337dd0e44bb",
+        "model": "unknown"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    },
+    "s_809e85018fcd01": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_f5bacab3effeyc2jjbN6HBqia3",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    },
+    "s_a4fc35cae07dbf": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a0aa76-b125-7310-adec-b49ab9d3405c",
+        "model": "unknown"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    }
+  }
+}
