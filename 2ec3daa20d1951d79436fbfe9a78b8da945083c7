@@ -1,0 +1,19 @@
+Super/QuickChat/ChatHistoryStore.swift
+  s_38dfcb60db05a6::t_8db021d04b41b9 14,53,58-60,63-67,136-159,174,177,179,182,186,188-199,204,206,211,214-277,281-283,294,298-455
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.10",
+  "base_commit_sha": "2ec3daa20d1951d79436fbfe9a78b8da945083c7",
+  "prompts": {},
+  "sessions": {
+    "s_38dfcb60db05a6": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_fc643dfa0ffewEFXridxQdDp6p",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    }
+  }
+}
