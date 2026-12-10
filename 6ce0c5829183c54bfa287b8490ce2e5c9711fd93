@@ -1,0 +1,31 @@
+Scripts/test-quick-chat-openai-streaming.sh
+  s_a9330a6ec6eaf6::t_50925863949be9 1-30
+Super/QuickChat/ChatSession.swift
+  s_b6ce3deb7e85b3::t_e0adb1fade5749 129,162-163,212,235,738-744
+Super/QuickChat/QuickChatPerformanceMonitor.swift
+  s_b6ce3deb7e85b3::t_9aed343261deee 5,48,98-103
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.10",
+  "base_commit_sha": "6ce0c5829183c54bfa287b8490ce2e5c9711fd93",
+  "prompts": {},
+  "sessions": {
+    "s_a9330a6ec6eaf6": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_f7fc2183cffeMPPZZc0GjLUftz",
+        "model": "grok-4.6"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    },
+    "s_b6ce3deb7e85b3": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_f7e99253bffehXjUuxTJEFgcS7",
+        "model": "grok-4.6"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    }
+  }
+}
