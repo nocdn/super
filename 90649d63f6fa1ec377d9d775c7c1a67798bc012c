@@ -1,0 +1,35 @@
+Snap/README.md
+  s_01a882b03b2a20::t_e97355be1a66a7 71-76,86-91,103
+Snap/snap/Overlay/OverlayWindowController.swift
+  s_822a20d1341f62::t_615445853bd4a2 201-207,216-217
+Snap/snap/Services/PermissionService.swift
+  s_822a20d1341f62::t_7183c09a4b5e32 79-83,195
+Snap/snap/Services/ScreenCaptureService.swift
+  s_822a20d1341f62::t_a65c35696ed505 17,26-27,54-236,363-367
+Snap/snap/SnapApp.swift
+  s_822a20d1341f62::t_fc3c55596010b6 75-83,90
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.10",
+  "base_commit_sha": "90649d63f6fa1ec377d9d775c7c1a67798bc012c",
+  "prompts": {},
+  "sessions": {
+    "s_01a882b03b2a20": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_fc6d15dd0ffe3j4Q3EEnoCkqOX",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    },
+    "s_822a20d1341f62": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_fc700b69bffeMenDNb4LDw5rVA",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    }
+  }
+}
