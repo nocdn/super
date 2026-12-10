@@ -1,0 +1,45 @@
+Scripts/test-quick-chat-search-activation.sh
+  s_132682422bcea2::t_702061ac0681a1 1-17
+Super/BrightScreenController.swift
+  s_b2f44fdc32977e::t_f36ab4f2e92f86 6,55,84,88,93,98,104,118,148,153,164,173,185,207,218,233,245,247,263,395,406,445,451,462,474,479,500,551,567,580,634,675,701,719,722,725
+Super/FeatureStatusItems.swift
+  s_b2f44fdc32977e::t_2f49bf6e749c9f 4,7-8,17,30-36,52,59-62,73-91,173-177
+Super/QuickChat/EmptyRectangleOverlay.swift
+  s_b2f44fdc32977e::t_44b77a6bb1e709 140-141,258-263,294,302,311,640,652-653,718-719,1581,1632-1634,1644-1650,1652-1654,1701-1739,1902,1931,1946-1950,2499,2575-2577,2579-2583,2589-2592,2598,2602,2606,2611,2614-2618,2631-2632,2640,2645-2646,2668-2672,2716-2839,2856,3202,3307-3309,3470-3572
+Super/SuperApp.swift
+  s_b2f44fdc32977e::t_93d18641a4e6d0 95,257
+Super/SuperAppState.swift
+  s_6233aa94bc48af::t_9028d0c3737446 360,363,368-371,865,1189
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.10",
+  "base_commit_sha": "cdc718e2c52305e3d0d87f20fe1f5678dd8fcb52",
+  "prompts": {},
+  "sessions": {
+    "s_132682422bcea2": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_fbc855743ffe8BCWQQM1T37nb0",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    },
+    "s_6233aa94bc48af": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_fbd5896d7ffeMDxsyjQXNVYWrY",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    },
+    "s_b2f44fdc32977e": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_fbcada26affeVHeFnmmsyFvO5J",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    }
+  }
+}
