@@ -161,6 +161,8 @@ struct MenuBarContent: View {
 
             Divider()
 
+            CheckForUpdatesMenuButton()
+
             Button("Quit Snap Snap") {
                 NSApplication.shared.terminate(nil)
             }

@@ -4,7 +4,6 @@ import json
 from pathlib import Path
 import sys
 import tempfile
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -20,7 +19,7 @@ def load(name):
     return module
 
 
-signing, publishing = load("sign-release"), load("publish-release")
+signing, publishing = load("sign-release"), load("public-release")
 
 
 class ReleaseAssetTests(unittest.TestCase):
@@ -32,22 +31,6 @@ class ReleaseAssetTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
                 signing.install_intermediates("unused-test-keychain", directory)
             command.assert_not_called()
-
-    def test_draft_release_is_found_when_tag_endpoint_returns_404(self):
-        response = SimpleNamespace(returncode=1, stderr="HTTP 404: Not Found")
-        draft = {"tag_name": "v0.0.3", "draft": True, "assets": []}
-        with patch.object(publishing.subprocess, "run", return_value=response), patch.object(
-            publishing, "gh", return_value=json.dumps([[draft]])
-        ):
-            self.assertEqual(publishing.release_for_tag("owner/repo", "v0.0.3"), draft)
-            self.assertIsNone(publishing.release_for_tag("owner/repo", "v0.0.4"))
-
-    def test_release_lookup_does_not_treat_permission_errors_as_missing(self):
-        response = SimpleNamespace(returncode=1, stderr="HTTP 403: Forbidden")
-        with patch.object(publishing.subprocess, "run", return_value=response), patch.object(publishing, "gh") as cli:
-            with self.assertRaisesRegex(RuntimeError, "403"):
-                publishing.release_for_tag("owner/repo", "v0.0.3")
-            cli.assert_not_called()
 
     def test_distribution_removes_debugger_access_and_preserves_app_permissions(self):
         original = {
@@ -101,6 +84,68 @@ class ReleaseAssetTests(unittest.TestCase):
                 publishing.verify_assets(release, files)
             with self.assertRaisesRegex(RuntimeError, "exactly"):
                 publishing.verify_assets({"assets": release["assets"][:1]}, files)
+
+    def request(self, version, notes):
+        return {"version": version, "build": int(version.rsplit(".", 1)[1]), "source_commit": "a" * 40, "notes": notes}
+
+    def test_only_changed_apps_are_rebuilt_with_their_own_notes(self):
+        requests = [
+            self.request("0.0.62", {"Super": ["Faster dictation startup."]}),
+            self.request("0.0.63", {"Super": ["Clearer settings labels."]}),
+        ]
+        published = [{"tag_name": "v0.0.61", "draft": False, "prerelease": False}]
+        plan = publishing.make_plan(requests, published)
+        self.assertEqual(plan["apps"], ["Super"])
+        self.assertEqual(plan["notes"], {"Super": ["Faster dictation startup.", "Clearer settings labels."]})
+        self.assertEqual((plan["version"], plan["previous_tag"], plan["skip"]), ("0.0.63", "v0.0.61", False))
+
+    def test_failed_requests_carry_into_the_next_release_and_published_ones_skip(self):
+        requests = [self.request("0.0.62", {"Snap": ["Fix crop."]}), self.request("0.0.63", {"Super": ["Fix pill."]})]
+        plan = publishing.make_plan(requests, [{"tag_name": "v0.0.61", "draft": False, "prerelease": False}])
+        self.assertEqual(plan["apps"], ["Snap", "Super"])
+        drafts = [{"tag_name": "v0.0.63", "draft": True, "prerelease": False}]
+        self.assertFalse(publishing.make_plan(requests, drafts)["skip"])
+        done = [{"tag_name": "v0.0.63", "draft": False, "prerelease": False}]
+        self.assertTrue(publishing.make_plan(requests, done)["skip"])
+
+    def test_first_public_release_builds_both_apps(self):
+        plan = publishing.make_plan([self.request("0.0.62", {"Super": ["Add updates."]})], [])
+        self.assertEqual(plan["apps"], ["Snap", "Super"])
+        self.assertIsNone(plan["previous_tag"])
+
+    def test_requests_must_group_notes_by_app(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "0.0.62.json"
+            path.write_text(json.dumps(self.request("0.0.62", {"Other": ["Not an app."]})))
+            with self.assertRaisesRegex(ValueError, "grouped"):
+                publishing.load_requests(temp)
+            path.write_text(json.dumps(self.request("0.0.63", {"Snap": ["Mismatched name."]})))
+            with self.assertRaisesRegex(ValueError, "differ"):
+                publishing.load_requests(temp)
+
+    def test_appcast_items_round_trip_and_escape_notes(self):
+        item = {
+            "title": "Snap 0.0.62", "pubDate": "Thu, 10 Dec 2026 15:00:00 +0000", "version": "62",
+            "shortVersion": "0.0.62", "minimumSystemVersion": "26.0",
+            "description": publishing.notes_html(["Copy <svg> & `code`."]),
+            "url": "https://github.com/o/r/releases/download/v0.0.62/Snap-0.0.62-macOS-arm64.zip",
+            "length": "10", "signature": "c2lnbmF0dXJl",
+        }
+        self.assertIn("&lt;svg&gt; &amp; <code>code</code>", item["description"])
+        older = dict(item, version="61", shortVersion="0.0.61")
+        xml = publishing.render_appcast("Snap", "o/r", [item, older])
+        self.assertEqual(publishing.parse_appcast(xml), [item, older])
+        self.assertIn('sparkle:edSignature="c2lnbmF0dXJl"', xml)
+
+    def test_publication_refuses_forbidden_strings_without_printing_them(self):
+        with tempfile.TemporaryDirectory() as temp:
+            archive = Path(temp) / "Snap.zip"
+            with zipfile.ZipFile(archive, "w") as zipped:
+                zipped.writestr("Snap.app/Contents/Info.plist", "Owner: Person@Example.org".encode("utf-16-le"))
+            with self.assertRaises(RuntimeError) as raised:
+                publishing.check_forbidden([archive], ["clean"], ["person@example.org"])
+            self.assertNotIn("example", str(raised.exception).lower())
+            publishing.check_forbidden([archive], ["clean"], ["someone@else.test"])
 
 
 if __name__ == "__main__":

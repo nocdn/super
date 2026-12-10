@@ -94,6 +94,8 @@ private struct GeneralSettingsView: View {
 
             FinderContextMenuSettingRow()
 
+            UpdateSettingsRows(appName: "Snap Snap")
+
             SwitchSettingRow(
                 isOn: $motionSettings.isDebugModeEnabled,
                 title: "Debug mode",

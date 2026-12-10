@@ -7,6 +7,7 @@
 
 import AppKit
 import CoreGraphics
+import SharedUI
 import SwiftUI
 
 @main
@@ -55,6 +56,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 #endif
+
+        // Published builds check their appcast for updates (Docs/releases.md).
+        AppUpdater.shared.start()
 
         // The editor's windows are there to pick colours from, like any app's.
         CaptureViewerWindowController.onEditorWindowsChange = { numbers in

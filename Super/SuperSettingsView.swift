@@ -2046,6 +2046,8 @@ private struct GeneralSettingsView: View {
             .onAppear {
                 appState.refreshPrivilegedHelperStatus()
             }
+
+            UpdateSettingsRows(appName: "Super")
         }
     }
 }

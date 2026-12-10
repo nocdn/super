@@ -49,5 +49,14 @@
 	<string>NSApplication</string>
 	<key>NSScreenCaptureUsageDescription</key>
 	<string>Snap Snap captures on-screen content for measurements, screenshots, and screen recordings.</string>
+	<!-- Sparkle (Docs/releases.md): updates must be signed with this key's private half. SUFeedURL is empty except in release builds. -->
+	<key>SUFeedURL</key>
+	<string>$(SPARKLE_FEED_URL)</string>
+	<key>SUPublicEDKey</key>
+	<string>XvQB7NlzIoIbmBAHZXPQO48fTwJ7LvuDq667QFeqp/M=</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
 </dict>
 </plist>

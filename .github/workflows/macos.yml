@@ -1,5 +1,10 @@
 name: macOS apps
 
+# Builds, signing, and publication happen in the public release repository
+# (nocdn/super-releases) on GitHub-hosted Macs; see Docs/releases.md. This
+# private repository only validates release notes and, for main, sends a
+# build request there. Keep this file's name: its run counter is the version.
+
 on:
   push:
     branches: ['**']
@@ -13,66 +18,38 @@ defaults:
     shell: bash
 
 jobs:
-  build:
-    name: Validate both apps
-    # Persistent personal Macs only execute code from this private repository.
-    # Main pushes use the release job; forks never execute on these machines.
-    if: >-
-      github.event.repository.private == true &&
-      !(github.event_name == 'push' && github.ref == 'refs/heads/main') &&
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, macOS, ARM64, super-release]
-    timeout-minutes: 120
+  notes:
+    name: Validate release notes
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: ./.github/actions/build-macos
-      - name: Remove temporary build products
-        if: always()
-        run: rm -rf -- release-output
+      - name: Test release tooling
+        run: python3 -m unittest discover -s Tests -p 'test_release_*.py' -v
+      - name: Require committed bullet notes
+        run: python3 Scripts/release_notes.py ci
 
-  release:
-    name: Build, sign, and publish both apps
-    if: github.event.repository.private == true && github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: [self-hosted, macOS, ARM64, super-release]
-    timeout-minutes: 150
+  request:
+    name: Request a signed public release
+    needs: notes
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment: release
-    # This trusted-main job publishes directly, without Actions artifact storage.
-    # Apple credentials are exposed only to the signing step below.
-    permissions:
-      contents: write
     concurrency:
-      group: macos-release-publish
+      group: public-release-request
       queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: ./.github/actions/build-macos
-        id: build
-      - name: Sign inside out, notarize, staple, and check Gatekeeper
+      - name: Send this commit's notes to nocdn/super-releases
         env:
-          VERSION: ${{ steps.build.outputs.version }}
-          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
-          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-          APPLE_API_PRIVATE_KEY_BASE64: ${{ secrets.APPLE_API_PRIVATE_KEY_BASE64 }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
-        run: python3 Scripts/sign-release.py --input-dir release-output/packages --output-dir release-output/signed --version "$VERSION"
-      - name: Publish a complete release with the committed bullet notes
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.build.outputs.version }}
-        run: python3 Scripts/publish-release.py --asset-dir release-output/signed --version "$VERSION"
-      - name: Show notarization diagnostics on failure
-        if: failure()
-        run: |
-          if [[ -d release-output/signed/diagnostics ]]; then
-            find release-output/signed/diagnostics -name '*.json' -type f -exec cat {} \;
-          fi
-      - name: Remove temporary build products
-        if: always()
-        run: rm -rf -- release-output
+          RELEASES_DEPLOY_KEY: ${{ secrets.RELEASES_DEPLOY_KEY }}
+          FORBIDDEN_STRINGS: ${{ secrets.FORBIDDEN_STRINGS }}
+        run: python3 Scripts/request-public-build.py

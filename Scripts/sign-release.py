@@ -152,6 +152,8 @@ def main():
     parser.add_argument("--input-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--version", required=True)
+    parser.add_argument("--apps", nargs="+", choices=sorted(APPS), default=sorted(APPS),
+                        help="Apps built for this release; an unchanged app is not rebuilt")
     args = parser.parse_args()
     if not re.fullmatch(r"0\.0\.[1-9][0-9]*", args.version):
         parser.error("Expected an automatically generated 0.0.N version")
@@ -190,6 +192,8 @@ def main():
                 diagnostic = run(["security", "find-identity", "-p", "codesigning", keychain], sensitive=True)
                 raise RuntimeError("The export must contain exactly one valid Developer ID Application identity for the app's team. Certificate trust diagnostics:\n" + diagnostic)
             for asset, bundle in APPS.items():
+                if asset not in args.apps:
+                    continue
                 name = f"{asset}-{args.version}-macOS-arm64.zip"
                 source = args.input_dir / name
                 validate_archive(source, bundle)

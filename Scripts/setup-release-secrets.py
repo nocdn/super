@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Store local Apple exports as encrypted GitHub release-environment secrets."""
+"""Store local Apple exports and the Sparkle key as encrypted release-environment secrets."""
 
 import argparse
 import base64
@@ -15,12 +15,17 @@ def main():
     parser.add_argument("--notary-key", type=Path, required=True, help="App Store Connect team API .p8 key")
     parser.add_argument("--key-id", required=True)
     parser.add_argument("--issuer-id", required=True)
-    parser.add_argument("--repo", default="nocdn/super")
+    parser.add_argument("--sparkle-key", type=Path, required=True,
+                        help="Sparkle EdDSA private key exported with generate_keys -x")
+    parser.add_argument("--repo", default="nocdn/super-releases")
     args = parser.parse_args()
     certificate = args.certificate.expanduser().read_bytes()
     private_key = args.notary_key.expanduser().read_bytes()
     if b"PRIVATE KEY" not in private_key:
         parser.error("The notarization key is not a PEM private key")
+    sparkle_key = args.sparkle_key.expanduser().read_text().strip()
+    if len(base64.b64decode(sparkle_key, validate=True)) not in {32, 64, 96}:
+        parser.error("The Sparkle key is not an exported EdDSA private key")
     password = getpass.getpass("Password protecting the .p12 export (hidden): ")
     if not password:
         parser.error("Use a password-protected certificate export")
@@ -52,6 +57,7 @@ def main():
         "APPLE_API_PRIVATE_KEY_BASE64": base64.b64encode(private_key).decode(),
         "APPLE_API_KEY_ID": args.key_id,
         "APPLE_API_ISSUER_ID": args.issuer_id,
+        "SPARKLE_PRIVATE_KEY": sparkle_key,
     }
     for name, value in values.items():
         subprocess.run([

@@ -189,6 +189,8 @@ private struct SuperMenuBarContent: View {
 
         Divider()
 
+        CheckForUpdatesMenuButton()
+
         Button("Quit Super") {
             NSApplication.shared.terminate(nil)
         }
@@ -354,6 +356,8 @@ final class SuperAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.servicesProvider = dictionaryService
         NSUpdateDynamicServices()
+        // Published builds check their appcast for updates (Docs/releases.md).
+        AppUpdater.shared.start()
     }
 
     private func showDictionaryFeedback(_ title: String) {
