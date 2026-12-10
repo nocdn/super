@@ -161,13 +161,8 @@ final class SuperAppState: ObservableObject {
         self.miniBrowserEnabled = false
         UserDefaults.standard.set(false, forKey: miniBrowserDefaultsKey)
 
-        // Quick Chat is available immediately after integration; its panel still
-        // opens only on left Command + right Command and requires an API key to send.
-        if UserDefaults.standard.object(forKey: quickChatDefaultsKey) == nil {
-            self.quickChatEnabled = true
-        } else {
-            self.quickChatEnabled = UserDefaults.standard.bool(forKey: quickChatDefaultsKey)
-        }
+        // Off until turned on (SuperDefaultsMigration keeps earlier installs as they were).
+        self.quickChatEnabled = UserDefaults.standard.bool(forKey: quickChatDefaultsKey)
         self.dictateEnabled = UserDefaults.standard.bool(forKey: dictateDefaultsKey)
         self.dictateMicrophoneStatusText = dictateController.microphoneAuthorizationStatusText
 
@@ -175,20 +170,11 @@ final class SuperAppState: ObservableObject {
         self.stableMouseEnabled = UserDefaults.standard.bool(forKey: stableMouseDefaultsKey)
         self.appWheelEnabled = UserDefaults.standard.bool(forKey: appWheelDefaultsKey)
 
-        if UserDefaults.standard.object(forKey: windowManagementDefaultsKey) == nil {
-            self.windowManagementEnabled = true
-        } else {
-            self.windowManagementEnabled = UserDefaults.standard.bool(forKey: windowManagementDefaultsKey)
-        }
+        self.windowManagementEnabled = UserDefaults.standard.bool(forKey: windowManagementDefaultsKey)
 
         self.brightScreenEnabled = UserDefaults.standard.bool(forKey: brightScreenDefaultsKey)
 
-        // Pure Paste defaults on so ⌘⇧V works after permissions are granted.
-        if UserDefaults.standard.object(forKey: purePasteDefaultsKey) == nil {
-            self.purePasteEnabled = true
-        } else {
-            self.purePasteEnabled = UserDefaults.standard.bool(forKey: purePasteDefaultsKey)
-        }
+        self.purePasteEnabled = UserDefaults.standard.bool(forKey: purePasteDefaultsKey)
 
         // Starts off and locked until the launch check reads the kernel flag,
         // which may still be on from before a restart (`adoptLidSleepStateOnLaunch`).
@@ -199,7 +185,7 @@ final class SuperAppState: ObservableObject {
 
         self.clipboardJSEnabled = UserDefaults.standard.bool(forKey: clipboardJSDefaultsKey)
         self.agentQuotaUsageEnabled = UserDefaults.standard.bool(forKey: agentQuotaUsageDefaultsKey)
-        self.preventAppleMusicEnabled = UserDefaults.standard.object(forKey: preventAppleMusicDefaultsKey) as? Bool ?? true
+        self.preventAppleMusicEnabled = UserDefaults.standard.bool(forKey: preventAppleMusicDefaultsKey)
 
         self.monitorCopyFolderEnabled = UserDefaults.standard.bool(forKey: monitorCopyFolderDefaultsKey)
         self.monitorCopyFolderPath = UserDefaults.standard.string(forKey: monitorCopyFolderPathDefaultsKey)

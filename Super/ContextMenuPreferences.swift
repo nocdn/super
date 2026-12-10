@@ -73,7 +73,7 @@ nonisolated enum ContextMenuPreferences {
 
     /// On unless turned off in settings.
     static func isTranscribeEnabled() -> Bool {
-        boolValue(for: transcribeEnabled, default: true)
+        boolValue(for: transcribeEnabled)
     }
 
     /// Writes selected file paths for the host app to AirDrop, then posts a notification.
@@ -133,9 +133,9 @@ nonisolated enum ContextMenuPreferences {
         return []
     }
 
-    private static func boolValue(for key: String, default defaultValue: Bool = false) -> Bool {
+    private static func boolValue(for key: String) -> Bool {
         guard let value = loadValues()[key] else {
-            return defaultValue
+            return false
         }
         if let bool = value as? Bool {
             return bool

@@ -1280,9 +1280,10 @@ final class DictatePreferences: ObservableObject {
 
         self.defaults = defaults
         self.keyStore = keyStore
+        // Offline mode with Cohere Transcribe 2 2B unless another is chosen.
         provider = DictateProvider(
             rawValue: defaults.string(forKey: PreferenceKey.provider) ?? ""
-        ) ?? .assemblyAI
+        ) ?? .localParakeet
         recordingSoundsEnabled = defaults.object(
             forKey: PreferenceKey.recordingSoundsEnabled
         ) as? Bool ?? true
@@ -1332,12 +1333,12 @@ final class DictatePreferences: ObservableObject {
         shortCleanupOnDevice = defaults.object(
             forKey: PreferenceKey.shortCleanupOnDevice
         ) as? Bool ?? true
-        saveDictationsForTraining = defaults.object(
+        saveDictationsForTraining = defaults.bool(
             forKey: PreferenceKey.saveDictationsForTraining
-        ) as? Bool ?? true
-        saveDictationAudio = defaults.object(
+        )
+        saveDictationAudio = defaults.bool(
             forKey: PreferenceKey.saveDictationAudio
-        ) as? Bool ?? true
+        )
         Self.migrateLocalRewriteSwitch(defaults)
         cleanupEnabledProviders = Set(DictateProvider.allCases.filter {
             defaults.bool(forKey: PreferenceKey.cleanupEnabled(for: $0))
@@ -1952,7 +1953,7 @@ final class DictatePreferences: ObservableObject {
         let modelID = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return DictateProviderCatalog.models(for: .localParakeet).contains(where: {
             $0.id == modelID
-        }) ? modelID : DictateProviderCatalog.parakeetLocal.id
+        }) ? modelID : DictateProviderCatalog.cohereFullLocal.id
     }
 
     func setS1MiniStatusText(_ text: String) {

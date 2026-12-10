@@ -22,6 +22,8 @@ struct SuperApp: App {
             exit(ClipboardJavaScriptRunner.runFromStandardInput())
         }
 
+        // Before any setting is read: earlier installs keep their defaults.
+        SuperDefaultsMigration.run()
         let appState = SuperAppState.shared
 
         _appState = StateObject(wrappedValue: appState)

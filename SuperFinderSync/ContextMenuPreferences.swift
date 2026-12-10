@@ -49,9 +49,9 @@ nonisolated enum ContextMenuPreferences {
         boolValue(for: dimensionsEnabled)
     }
 
-    /// On unless turned off in Super's settings.
+    /// Off unless turned on in Super's settings.
     static func isTranscribeEnabled() -> Bool {
-        boolValue(for: transcribeEnabled, default: true)
+        boolValue(for: transcribeEnabled)
     }
 
     static func requestAirDrop(for urls: [URL]) {
@@ -94,9 +94,9 @@ nonisolated enum ContextMenuPreferences {
         )
     }
 
-    private static func boolValue(for key: String, default defaultValue: Bool = false) -> Bool {
+    private static func boolValue(for key: String) -> Bool {
         guard let value = loadValues()[key] else {
-            return defaultValue
+            return false
         }
         if let bool = value as? Bool {
             return bool

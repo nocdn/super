@@ -270,7 +270,7 @@ final class SuperSettings: ObservableObject {
             SuperPreferenceKey.purePasteConvertHEICImages: false,
             SuperPreferenceKey.contextMenuAirDrop: false,
             SuperPreferenceKey.contextMenuDimensions: false,
-            SuperPreferenceKey.contextMenuTranscribe: true,
+            SuperPreferenceKey.contextMenuTranscribe: false,
             SuperPreferenceKey.clipboardJSScript: Self.defaultClipboardJSScript,
             SuperPreferenceKey.miniBrowserShortcut: Self.encodedShortcut(.defaultMiniBrowser),
             SuperPreferenceKey.brightScreenShortcut: Self.encodedShortcut(.defaultBrightScreen),
@@ -281,7 +281,7 @@ final class SuperSettings: ObservableObject {
             SuperPreferenceKey.lowerFanSpeedShortcut: Self.encodedShortcut(.defaultLowerFanSpeed),
             SuperPreferenceKey.agentQuotaUsageShortcut: Self.encodedShortcut(.defaultAgentQuotaUsage),
             SuperPreferenceKey.addToDictationDictionaryShortcut: Self.encodedShortcut(.defaultAddToDictationDictionary),
-            SuperPreferenceKey.appWheelFourFingerHold: true,
+            SuperPreferenceKey.appWheelFourFingerHold: false,
         ])
 
         brightScreenReminderDelay = ReminderDelay(
