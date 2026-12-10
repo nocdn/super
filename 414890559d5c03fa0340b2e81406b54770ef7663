@@ -1,0 +1,25 @@
+Super/Assets.xcassets/AssistantInfo.imageset/assistant-info.svg
+  s_5575b7ee2ba386::t_88df7a3451d7db 1-7
+Super/Assets.xcassets/AssistantRotateLeft.imageset/assistant-rotate-left.svg
+  s_5575b7ee2ba386::t_9ab4ecd137c492 1-3
+Super/QuickChat/EmptyRectangleOverlay.swift
+  s_5575b7ee2ba386::t_2d2d68716c03f5 265-270,780-782,826,2229,2237,2247,2256-2257,2265,2284,2294,2301,2308-2311,2321-2324,2430-2435,2450,2452-2453,2828,2832,2837,2845-2846,2864-2868,2875-2876,2894-2896,2930-2945,2967,3015,3023,3033,3043,3051-3052,3059
+Super/QuickChat/OpenCodeSearchTool.swift
+  s_5575b7ee2ba386::t_4466ee349e87fe 1-237
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.10",
+  "base_commit_sha": "414890559d5c03fa0340b2e81406b54770ef7663",
+  "prompts": {},
+  "sessions": {
+    "s_5575b7ee2ba386": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_02ec04b1bffefdIV16rW69bnA1",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    }
+  }
+}
