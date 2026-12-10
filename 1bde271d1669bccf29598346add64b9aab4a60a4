@@ -1,0 +1,31 @@
+Snap/Scripts/test-last-area-capture.sh
+  s_cb26940a41080c::t_2f72ebbf369aa0 1-40
+Snap/snap/Overlay/AreaScreenshotController.swift
+  s_132682422bcea2::t_21e655b35bfde4 146-149,209-213,367-373
+Snap/snap/Services/ScreenshotDeliveryService.swift
+  s_132682422bcea2::t_de6d12e70b5d49 23,59,68
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.10",
+  "base_commit_sha": "1bde271d1669bccf29598346add64b9aab4a60a4",
+  "prompts": {},
+  "sessions": {
+    "s_132682422bcea2": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_fbc855743ffe8BCWQQM1T37nb0",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    },
+    "s_cb26940a41080c": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_f7ed77648ffewX7Qv5MCGQlJap",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    }
+  }
+}
