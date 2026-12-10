@@ -1,0 +1,21 @@
+Super/QuickChat/QuickChatPreferences.swift
+  s_5c3879ef02a1b8::t_2059c963d097dd 65-73,156-158,524-525
+Super/SuperSettingsView.swift
+  s_5c3879ef02a1b8::t_65a4d4f900c9e0 270-275,281
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.10",
+  "base_commit_sha": "e93517ea1bc77c3e1929686cebadc69486bc302e",
+  "prompts": {},
+  "sessions": {
+    "s_5c3879ef02a1b8": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_fe6932255ffeojbFo6OQxgg8Vw",
+        "model": "gpt-5.6-luna"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    }
+  }
+}
