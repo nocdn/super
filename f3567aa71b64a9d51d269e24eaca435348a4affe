@@ -1,0 +1,19 @@
+Scripts/test-quick-chat-attachments.sh
+  s_dff286b1ad7238::t_c1bbff2cbd667f 1-18
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.10",
+  "base_commit_sha": "f3567aa71b64a9d51d269e24eaca435348a4affe",
+  "prompts": {},
+  "sessions": {
+    "s_dff286b1ad7238": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_fe5da003bffe4Ah0sq3bjvkz4g",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    }
+  }
+}
