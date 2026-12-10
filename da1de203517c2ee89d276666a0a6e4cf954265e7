@@ -1,0 +1,63 @@
+Scripts/test-cursor-attachment-layout.sh
+  s_dff286b1ad7238::t_74991db7d29964 1-15
+Scripts/test-dictate-shortcut.sh
+  s_ed0ea2796b0677::t_917a8b3bd91220 1-19
+Snap/Scripts/test-recording-frame-rate.sh
+  s_dff286b1ad7238::t_61c97b3578a3ce 1-15
+Super/DictateClipboardHelperSecurity.swift
+  s_61126d3d086aba::t_f70e173e7daeff 1-108
+Super/QuickChat/EmptyRectangleOverlay.swift
+  s_6233aa94bc48af::t_3e2a62cae353c1 1791-1812,1823-1829,1839-1845,1851-1857,3080,3122,3311
+Super/SuperAppState.swift
+  s_61126d3d086aba::t_ce4818e0493f32 13-14,35,63,84,103-104,137-138,173,175-185,277,338-348,730,735-736,746,758-759,766-777,790-811,934,946,958-961,1106-1110,1151-1153
+Tests/DictateAudioProcessorTests.swift
+  s_d9bd35f309d605::t_18e428a32dfc6a 1-893
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.10",
+  "base_commit_sha": "da1de203517c2ee89d276666a0a6e4cf954265e7",
+  "prompts": {},
+  "sessions": {
+    "s_61126d3d086aba": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_f9837f8fcffeZ936wbOLEKC6MD",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    },
+    "s_6233aa94bc48af": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_fbd5896d7ffeMDxsyjQXNVYWrY",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    },
+    "s_d9bd35f309d605": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_f84e1dfb0ffeqdDwhHD9OteZdC",
+        "model": "grok-4.6"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    },
+    "s_dff286b1ad7238": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_fe5da003bffe4Ah0sq3bjvkz4g",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    },
+    "s_ed0ea2796b0677": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_f9954faddffeSUhD5inrEm95rR",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    }
+  }
+}
