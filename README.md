@@ -7,7 +7,8 @@ Three native macOS menu bar apps.
 Get the latest apps from [Releases](https://github.com/nocdn/super/releases/latest).
 Download the Super or Snap ZIP, unzip it, and drag the `.app` into **Applications**.
 Release downloads are signed and notarized, for **Apple silicon Macs on macOS
-26 or later**. Each release includes concise notes about what changed.
+26 or later**. Both apps then update themselves (**Check for Updates…** in their
+menu, or automatically once a day), each only when that app has changed.
 
 For contributors, [release and signing instructions](Docs/releases.md) explain
 automatic versions, required changelog entries, and the one-time Apple setup.

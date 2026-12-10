@@ -13,8 +13,8 @@ case "${APP}" in
   snap) PROJECT="${ROOT}/Snap/snap.xcodeproj"; SCHEME=snap; BUNDLE='Snap Snap.app'; ASSET=Snap ;;
   *) echo 'Expected super or snap' >&2; exit 1 ;;
 esac
-# Published builds read Sparkle's appcast for their app from the public
-# release repository (Docs/releases.md). Without UPDATE_FEED_REPO the build
+# Published builds read Sparkle's appcast for their app from this
+# repository's latest release (Docs/releases.md). Without UPDATE_FEED_REPO the build
 # has no feed, like a local development build, and never updates itself.
 FEED_URL=""
 if [[ -n "${UPDATE_FEED_REPO:-}" ]]; then

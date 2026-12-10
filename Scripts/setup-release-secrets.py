@@ -17,7 +17,7 @@ def main():
     parser.add_argument("--issuer-id", required=True)
     parser.add_argument("--sparkle-key", type=Path, required=True,
                         help="Sparkle EdDSA private key exported with generate_keys -x")
-    parser.add_argument("--repo", default="nocdn/super-releases")
+    parser.add_argument("--repo", default="nocdn/super")
     args = parser.parse_args()
     certificate = args.certificate.expanduser().read_bytes()
     private_key = args.notary_key.expanduser().read_bytes()

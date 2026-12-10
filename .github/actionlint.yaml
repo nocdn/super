@@ -1,5 +1,4 @@
 self-hosted-runner:
-  # GitHub-hosted Xcode 27 image used by the public release workflow
-  # (Distribution/super-releases); actionlint may not know it yet.
+  # GitHub-hosted Xcode 27 image; actionlint may not know it yet.
   labels:
     - xcode-27

@@ -18,7 +18,7 @@ class ReleaseNoteTests(unittest.TestCase):
         os.chdir(self.temp.name)
         self.git("init", "-q", "-b", "main")
         self.git("config", "user.name", "Release test")
-        self.git("config", "user.email", "release-test@example.invalid")
+        self.git("config", "user.email", "1+release-test@users.noreply.github.com")
         self.git("config", "core.hooksPath", "/dev/null")
         Path("app.swift").write_text("original\n")
         self.base = self.commit()
@@ -129,6 +129,15 @@ class ReleaseNoteTests(unittest.TestCase):
         self.note()
         head = self.commit()
         notes.check_push("origin", [f"refs/heads/feature {head} refs/heads/feature {'0' * 40}\n"])
+
+    def test_pre_push_refuses_private_commit_emails(self):
+        self.git("update-ref", "refs/remotes/origin/main", self.base)
+        self.note()
+        self.git("config", "user.email", "person@example.invalid")
+        head = self.commit()
+        with self.assertRaisesRegex(ValueError, "noreply") as raised:
+            notes.check_push("origin", [f"refs/heads/main {head} refs/heads/main {self.base}\n"])
+        self.assertNotIn("person@", str(raised.exception))
 
     def test_tag_pushes_and_deletions_do_not_need_notes(self):
         notes.check_push("origin", [f"refs/tags/v0.0.1 {self.base} refs/tags/v0.0.1 {'0' * 40}\n"])

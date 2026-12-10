@@ -1,6 +1,5 @@
 import hashlib
 import importlib.util
-import json
 from pathlib import Path
 import sys
 import tempfile
@@ -19,7 +18,7 @@ def load(name):
     return module
 
 
-signing, publishing = load("sign-release"), load("public-release")
+signing, publishing = load("sign-release"), load("publish-release")
 
 
 class ReleaseAssetTests(unittest.TestCase):
@@ -85,43 +84,38 @@ class ReleaseAssetTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "exactly"):
                 publishing.verify_assets({"assets": release["assets"][:1]}, files)
 
-    def request(self, version, notes):
-        return {"version": version, "build": int(version.rsplit(".", 1)[1]), "source_commit": "a" * 40, "notes": notes}
+    def plan(self, build, published, notes, draft=False):
+        releases = [{"tag_name": tag, "draft": draft, "prerelease": False} for tag in published]
+        self.asked = []
+        return publishing.make_plan(build, releases, lambda tag: self.asked.append(tag) or notes)
 
     def test_only_changed_apps_are_rebuilt_with_their_own_notes(self):
-        requests = [
-            self.request("0.0.62", {"Super": ["Faster dictation startup."]}),
-            self.request("0.0.63", {"Super": ["Clearer settings labels."]}),
-        ]
-        published = [{"tag_name": "v0.0.61", "draft": False, "prerelease": False}]
-        plan = publishing.make_plan(requests, published)
+        plan = self.plan(64, ["v0.0.62", "v0.0.63"], [("Super", "- Faster startup."), ("Super", "- Clearer labels.")])
         self.assertEqual(plan["apps"], ["Super"])
-        self.assertEqual(plan["notes"], {"Super": ["Faster dictation startup.", "Clearer settings labels."]})
-        self.assertEqual((plan["version"], plan["previous_tag"], plan["skip"]), ("0.0.63", "v0.0.61", False))
+        self.assertEqual(plan["notes"], {"Super": ["Faster startup.", "Clearer labels."]})
+        self.assertEqual((plan["version"], plan["build"], plan["previous_tag"], plan["skip"]), ("0.0.64", 64, "v0.0.63", False))
 
-    def test_failed_requests_carry_into_the_next_release_and_published_ones_skip(self):
-        requests = [self.request("0.0.62", {"Snap": ["Fix crop."]}), self.request("0.0.63", {"Super": ["Fix pill."]})]
-        plan = publishing.make_plan(requests, [{"tag_name": "v0.0.61", "draft": False, "prerelease": False}])
-        self.assertEqual(plan["apps"], ["Snap", "Super"])
-        drafts = [{"tag_name": "v0.0.63", "draft": True, "prerelease": False}]
-        self.assertFalse(publishing.make_plan(requests, drafts)["skip"])
-        done = [{"tag_name": "v0.0.63", "draft": False, "prerelease": False}]
-        self.assertTrue(publishing.make_plan(requests, done)["skip"])
+    def test_notes_start_at_the_last_published_release(self):
+        # 0.0.64 failed, so its notes are still unpublished when 0.0.65 runs.
+        notes = [("Snap", "- Fix crop."), ("Super", "- Fix pill.")]
+        self.assertEqual(self.plan(65, ["v0.0.63"], notes)["apps"], ["Snap", "Super"])
+        self.assertEqual(self.asked, ["v0.0.63"])
+        self.assertFalse(self.plan(65, ["v0.0.65"], notes, draft=True)["skip"])
 
-    def test_first_public_release_builds_both_apps(self):
-        plan = publishing.make_plan([self.request("0.0.62", {"Super": ["Add updates."]})], [])
-        self.assertEqual(plan["apps"], ["Snap", "Super"])
-        self.assertIsNone(plan["previous_tag"])
+    def test_published_or_unchanged_versions_are_skipped(self):
+        self.assertTrue(self.plan(64, ["v0.0.65"], [("Snap", "- Fix crop.")])["skip"])
+        self.assertTrue(self.plan(66, ["v0.0.65"], [])["skip"])
 
-    def test_requests_must_group_notes_by_app(self):
-        with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / "0.0.62.json"
-            path.write_text(json.dumps(self.request("0.0.62", {"Other": ["Not an app."]})))
-            with self.assertRaisesRegex(ValueError, "grouped"):
-                publishing.load_requests(temp)
-            path.write_text(json.dumps(self.request("0.0.63", {"Snap": ["Mismatched name."]})))
-            with self.assertRaisesRegex(ValueError, "differ"):
-                publishing.load_requests(temp)
+    def test_versions_continue_from_the_releases_before_this_workflow(self):
+        self.assertEqual(publishing.release_build("1"), 64)
+        with self.assertRaises(ValueError):
+            publishing.release_build("0")
+
+    def test_items_from_the_former_repository_name_link_here(self):
+        self.assertEqual(
+            publishing.in_repository("https://github.com/o/old/releases/download/v0.0.62/Snap.zip", "o/new"),
+            "https://github.com/o/new/releases/download/v0.0.62/Snap.zip",
+        )
 
     def test_appcast_items_round_trip_and_escape_notes(self):
         item = {
