@@ -1,0 +1,19 @@
+Snap/Scripts/test-window-capture-selection.sh
+  s_dff286b1ad7238::t_874eeb6cf11425 1-15
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.10",
+  "base_commit_sha": "51d818b006d56786d1f64d94d726c20ea66cb2db",
+  "prompts": {},
+  "sessions": {
+    "s_dff286b1ad7238": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_fe5da003bffe4Ah0sq3bjvkz4g",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    }
+  }
+}
