@@ -52,4 +52,5 @@ jobs:
         env:
           RELEASES_DEPLOY_KEY: ${{ secrets.RELEASES_DEPLOY_KEY }}
           FORBIDDEN_STRINGS: ${{ secrets.FORBIDDEN_STRINGS }}
+          GH_TOKEN: ${{ github.token }}
         run: python3 Scripts/request-public-build.py

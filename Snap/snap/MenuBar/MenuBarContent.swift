@@ -161,6 +161,8 @@ struct MenuBarContent: View {
 
             Divider()
 
+            Text("Snap Snap \(Self.appVersion)")
+
             CheckForUpdatesMenuButton()
 
             Button("Quit Snap Snap") {
@@ -169,6 +171,8 @@ struct MenuBarContent: View {
             .keyboardShortcut("q", modifiers: .command)
         }
     }
+
+    private static let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
 
     private var recordingControlsDisabled: Bool {
         fullScreenRecorder.isActive

@@ -48,7 +48,11 @@ def check_forbidden(text):
 def github_known_hosts():
     # GitHub's SSH host keys, from its HTTPS metadata endpoint, so the deploy
     # key is only ever offered to github.com.
-    with urllib.request.urlopen("https://api.github.com/meta", timeout=30) as response:
+    request = urllib.request.Request("https://api.github.com/meta")
+    if os.environ.get("GH_TOKEN"):
+        # Anonymous API calls from shared runners are rate limited.
+        request.add_header("Authorization", f"Bearer {os.environ['GH_TOKEN']}")
+    with urllib.request.urlopen(request, timeout=30) as response:
         keys = json.load(response)["ssh_keys"]
     return "".join(f"github.com {key}\n" for key in keys)
 

@@ -38,6 +38,7 @@ jobs:
       - name: Fetch the requested source commit
         env:
           SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           commit="$(python3 - <<'PY'
@@ -52,8 +53,10 @@ jobs:
           install -d -m 700 "$keys"
           printf '%s\n' "$SOURCE_DEPLOY_KEY" > "$keys/key"
           chmod 600 "$keys/key"
-          curl -fsSL https://api.github.com/meta |
-            python3 -c 'import json, sys; [print("github.com", key) for key in json.load(sys.stdin)["ssh_keys"]]' > "$keys/known_hosts"
+          # GitHub's SSH host keys from its authenticated API (anonymous calls
+          # from shared runners are rate limited).
+          gh api meta --jq '.ssh_keys[] | "github.com " + .' > "$keys/known_hosts"
+          test -s "$keys/known_hosts"
           git init -q source
           GIT_SSH_COMMAND="ssh -i $keys/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$keys/known_hosts -o StrictHostKeyChecking=yes" \
             git -C source fetch -q --depth 1 git@github.com:nocdn/super.git "$commit"
