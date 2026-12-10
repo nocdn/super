@@ -1,0 +1,41 @@
+Docs/MaxFanSpeedSafety.md
+  s_e39f34a11f2dca::t_fb69a9676a65ec 1-75
+Scripts/test-max-fan-speed.sh
+  s_e39f34a11f2dca::t_285f09dc1d99a6 1-18
+Super/MaxFanSpeedController.swift
+  s_e39f34a11f2dca::t_77826387994734 7-9,11,67-69,71-75,78-80
+Super/SuperApp.swift
+  s_e39f34a11f2dca::t_eed685e683882d 15-17
+Super/SuperAppState.swift
+  s_e39f34a11f2dca::t_41d1c375b88520 470
+Super/SuperPrivilegedHelperClient.swift
+  s_e39f34a11f2dca::t_ebc692a0520c77 1,161-163,169-171,217-307,446,454-455,728-730,732-736,872-874
+SuperPrivilegedHelper/PrivilegedHoldLease.swift
+  s_e39f34a11f2dca::t_1c8bb770ba0437 1-48
+SuperPrivilegedHelper/SuperPrivilegedDaemon.swift
+  s_e39f34a11f2dca::t_59347538e8e2bf 15-16,18,55-59,160-162,187-189,192,197-202,223-227,230-233,235-238,240-242,245-248,260,267,273,280,331-333,336,353-354,357-363,367,384-387,461,466-467,475,477,484-486,489-492,494-497
+SuperPrivilegedShared/SMCConnection.swift
+  s_e39f34a11f2dca::t_927e5415081889 5-52,55-57,66,111-120,145,149-151,155,158-160,165-169,172,175-176,181-183,185-186,188-189,192-194,197,201-202,206,211-212,229-249
+SuperPrivilegedShared/SMCFanHardware.swift
+  s_e39f34a11f2dca::t_f02fa687fa9d62 13-21,23-26,32-33,35,37,41-43,47-48,53,59,63-64,67-69,75-78,84-97,103-115,119,123-131,133-143,146-162,164,166-172,178,182-200,202-206,208-211,214-216,218-219,221-224,228-231,238-243,245,247-251,257,260-261,263-266,268-272,275,279-280,286-288,290-292,294,307,315,321,323,325,328-329
+SuperPrivilegedShared/SuperPrivilegedXPC.swift
+  s_e39f34a11f2dca::t_2be49694c47aa3 34-38
+Tests/MaxFanSpeedSafetyTests.swift
+  s_e39f34a11f2dca::t_47dd7ef679e242 1-330
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.10",
+  "base_commit_sha": "8245c517e669832a5b263e8ad881181e371b015c",
+  "prompts": {},
+  "sessions": {
+    "s_e39f34a11f2dca": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a0a599-c8ef-7bc1-aa04-e1fe8b7f0f11",
+        "model": "unknown"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    }
+  }
+}
