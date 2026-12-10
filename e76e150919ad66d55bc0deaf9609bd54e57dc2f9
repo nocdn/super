@@ -1,0 +1,35 @@
+Snap/Scripts/test-capture-viewer-layout.sh
+  s_4c4282c2b1ef39::t_24312d63e2efd7 1-12
+Snap/Tests/CaptureViewerLayoutTests.swift
+  s_4c4282c2b1ef39::t_f8e9b4bead2272 1-53
+Snap/snap/Overlay/CaptureViewerLayout.swift
+  s_fd8a64e7b44203::t_fcc926ed190b91 1-209
+Snap/snap/Overlay/CaptureViewerWindowController.swift
+  s_4c4282c2b1ef39::t_506ad72b3f9837 1-1071
+Snap/snap/Overlay/ScreenshotPreviewController.swift
+  s_fd8a64e7b44203::t_76c2f34c7094f1 3063-3064,3066-3075,3077-3101,3103,3269
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.10",
+  "base_commit_sha": "e76e150919ad66d55bc0deaf9609bd54e57dc2f9",
+  "prompts": {},
+  "sessions": {
+    "s_4c4282c2b1ef39": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_f1261210dffeYyfUkxnRm9tsW5",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    },
+    "s_fd8a64e7b44203": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_090c6f2a6ffeVdTtFU5NgJnlI5",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    }
+  }
+}
