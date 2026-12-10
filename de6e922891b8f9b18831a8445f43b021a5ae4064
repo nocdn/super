@@ -1,0 +1,33 @@
+Scripts/test-window-frame-convergence.sh
+  s_fd774dee30344e::t_7498375c041d84 1-16
+Super/WindowFrameConvergence.swift
+  s_d0ae1cde90a1c6::t_03dd3d7233689b 1-132
+Super/WindowManagementController.swift
+  s_d0ae1cde90a1c6::t_186519409567e4 17-24,29-30,92-93,157,191,197-198,231-237,240,257,263,280,283,300,311,336,361,373,386-629,648,652-683,689-801,859-863,872,877-898
+Tests/WindowFrameConvergenceTests.swift
+  s_d0ae1cde90a1c6::t_9374df3597c1f4 1-176
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.10",
+  "base_commit_sha": "de6e922891b8f9b18831a8445f43b021a5ae4064",
+  "prompts": {},
+  "sessions": {
+    "s_d0ae1cde90a1c6": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a0aa4e-1b4b-7233-841d-582095c17c8a",
+        "model": "unknown"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    },
+    "s_fd774dee30344e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a0aa22-d0a0-7350-b3a7-04bd5f414917",
+        "model": "unknown"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    }
+  }
+}
