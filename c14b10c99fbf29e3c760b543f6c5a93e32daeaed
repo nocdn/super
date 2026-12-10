@@ -1,0 +1,21 @@
+Scripts/test-quick-chat-stream-publication-buffer.sh
+  s_dff286b1ad7238::t_5ee1f3a9f38e5f 1-17
+Scripts/test-quick-chat-user-message-edit-policy.sh
+  s_dff286b1ad7238::t_fd4418c395a1f2 1-17
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.10",
+  "base_commit_sha": "c14b10c99fbf29e3c760b543f6c5a93e32daeaed",
+  "prompts": {},
+  "sessions": {
+    "s_dff286b1ad7238": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_fe5da003bffe4Ah0sq3bjvkz4g",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    }
+  }
+}
