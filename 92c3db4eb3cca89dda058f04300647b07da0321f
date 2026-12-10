@@ -1,0 +1,89 @@
+EcosystemMCP/EcosystemMCP/Calendar/CalendarDateParsing.swift
+  s_dff286b1ad7238::t_a328c27b0d3d88 1-100
+EcosystemMCP/EcosystemMCP/Calendar/CalendarError.swift
+  s_dff286b1ad7238::t_98ba0e47a36ab2 1-25
+EcosystemMCP/EcosystemMCP/Calendar/CalendarModels.swift
+  s_dff286b1ad7238::t_b0305e750c112d 1-251
+EcosystemMCP/EcosystemMCP/Calendar/CalendarRecurrence.swift
+  s_dff286b1ad7238::t_bc8a61715ddfc5 1-133
+EcosystemMCP/EcosystemMCP/Calendar/CalendarService.swift
+  s_dff286b1ad7238::t_285c66006178be 1-475
+EcosystemMCP/EcosystemMCP/Calendar/EventKitLabels.swift
+  s_dff286b1ad7238::t_da553b152fb528 1-113
+EcosystemMCP/EcosystemMCP/EcosystemMCPApp.swift
+  s_dff286b1ad7238::t_74f1ed2cb5e29f 29,43,54
+EcosystemMCP/EcosystemMCP/Info.plist
+  s_dff286b1ad7238::t_2c656cb56e59ad 31-32,39-40
+EcosystemMCP/EcosystemMCP/MCP/CalendarMCPTools.swift
+  s_dff286b1ad7238::t_d1f62bb658d67e 1-525
+EcosystemMCP/EcosystemMCP/MCP/MCPHTTPServer.swift
+  s_dff286b1ad7238::t_40cdf54fb73013 1-277
+EcosystemMCP/EcosystemMCP/MCP/MCPJSON.swift
+  s_dff286b1ad7238::t_2b95d2bc002873 1-164
+EcosystemMCP/EcosystemMCP/MCP/MCPProtocolHandler.swift
+  s_dff286b1ad7238::t_83d65c5108be64 1-314
+EcosystemMCP/EcosystemMCP/MCP/MCPToolRouter.swift
+  s_dff286b1ad7238::t_3a29b709f26662 1-75
+EcosystemMCP/EcosystemMCP/MCP/ReminderMCPTools.swift
+  s_dff286b1ad7238::t_b5105ac63163e8 1-449
+EcosystemMCP/EcosystemMCP/MenuBar/MenuBarContent.swift
+  s_dff286b1ad7238::t_d0f8ea89834c4a 14,24-39
+EcosystemMCP/EcosystemMCP/Reminders/ReminderModels.swift
+  s_dff286b1ad7238::t_0687fb73517662 1-288
+EcosystemMCP/EcosystemMCP/Reminders/ReminderService.swift
+  s_dff286b1ad7238::t_520d62245d7b56 1-489
+EcosystemMCP/EcosystemMCP/Services/EventStoreService.swift
+  s_dff286b1ad7238::t_6cb02193f8fb71 1-14
+EcosystemMCP/EcosystemMCP/Services/MCPAuthTokenStore.swift
+  s_dff286b1ad7238::t_cbfcf46d10cdb2 1-101
+EcosystemMCP/EcosystemMCP/Services/MCPServerService.swift
+  s_dff286b1ad7238::t_fbd706a12a77f4 1-310
+EcosystemMCP/EcosystemMCP/Services/PermissionService.swift
+  s_dff286b1ad7238::t_d8185a10f54c92 46,48-49,62-74,80-92,163-224
+EcosystemMCP/EcosystemMCP/Settings/SettingsView.swift
+  s_dff286b1ad7238::t_42a1b5e83d329e 12,21-34,36-41,44-46,60,230,233,282-300,326-327,334,398-403,459-510,523,677
+Shared/SharedUI/Sources/SharedUI/SettingsColors.swift
+  s_dff286b1ad7238::t_79e92ffcd91974 2,15-28
+Shared/SharedUI/Sources/SharedUI/SettingsSectionHeader.swift
+  s_dff286b1ad7238::t_74e527f480d5c0 1-21
+Snap/Scripts/test-finder-conversion-request.sh
+  s_dff286b1ad7238::t_b25c5965a0a3db 13
+Snap/SnapFinderExtension/FinderConversionMenuCatalog.swift
+  s_dff286b1ad7238::t_2147441f53beb0 21-23
+Snap/SnapFinderExtension/FinderSync.swift
+  s_dff286b1ad7238::t_5d5ae94b987eab 42-49,57-67,81-84,91,94
+Snap/Tests/FinderConversionRequestTests.swift
+  s_dff286b1ad7238::t_ce0a6c4194d22e 32-35,88-186
+Snap/snap/Overlay/FinderCustomConversionWindowController.swift
+  s_dff286b1ad7238::t_4f897b83ce2393 1-476
+Snap/snap/Services/FinderConversionOptions.swift
+  s_dff286b1ad7238::t_f4fd1266cec975 1-106
+Snap/snap/Services/FinderConversionRequest.swift
+  s_dff286b1ad7238::t_fdb103487bda8d 9-12
+Snap/snap/Services/FinderConversionRequestHandler.swift
+  s_dff286b1ad7238::t_171d99859deb89 22-42,55-82,84,90-91,120-121,174
+Snap/snap/Services/FinderGIFConversionSettings.swift
+  s_dff286b1ad7238::t_ad04ed9423d78d 8-9,14-15,17-31,38
+Snap/snap/Services/FinderMediaConversionService.swift
+  s_dff286b1ad7238::t_b9649f5a8a6be1 75-83,87-88,99-102,134-137,144-145,176-177,185-186,203-211,218,224-226,231,234,237-241,245-249,268-269,289-290,301-302,307-319,323-324,329,339-340,358-368,371
+Snap/snap/Services/HotkeyManager.swift
+  s_dff286b1ad7238::t_9a83c5a972bed8 29-31,56-58,67-69,130-132,402-405,578-648
+Snap/snap/Settings/SettingsView.swift
+  s_dff286b1ad7238::t_553c139c250066 12,30,37,45-46,111,128,192,259,334,369,374-375,413,453
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.10",
+  "base_commit_sha": "92c3db4eb3cca89dda058f04300647b07da0321f",
+  "prompts": {},
+  "sessions": {
+    "s_dff286b1ad7238": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_fe5da003bffe4Ah0sq3bjvkz4g",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    }
+  }
+}
