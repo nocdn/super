@@ -1,0 +1,19 @@
+Super/QuickChat/EmptyRectangleOverlay.swift
+  s_a539e5598ae836::t_b4d7e8cd9ca31d 189,193-203
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.10",
+  "base_commit_sha": "f12af1f95b4775b0ef23938b1db256f62aa0af7c",
+  "prompts": {},
+  "sessions": {
+    "s_a539e5598ae836": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_0296d18f0ffe0iSFp7rAG5YOZ2",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    }
+  }
+}
