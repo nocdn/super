@@ -1,0 +1,55 @@
+QuickChatWeb/package-lock.json
+  s_132682422bcea2::t_79c6192f8fba16 12,15,862-1062,1518,1528,1651,1828-1850,3459-3495,3958-3963
+QuickChatWeb/package.json
+  s_132682422bcea2::t_97b4e7a2011bba 11-13,16,19,22-23
+Snap/Scripts/test-held-measurement-edits.sh
+  s_798209bad2856d::t_062b3d198fe860 1-9
+Snap/Scripts/test-measure-interactions.sh
+  s_798209bad2856d::t_dda6636bc732c2 13,18-19
+Snap/Tests/MeasureInteractionTests.swift
+  s_798209bad2856d::t_a9e76376a0278d 4-10,16-17,169-253
+Snap/snap/Controllers/AppState.swift
+  s_798209bad2856d::t_e46ad968ee5934 63-65,210-211,276-279,292-295,305,313-314,318-319,324-329,369,381
+Snap/snap/Controllers/MeasurementSession.swift
+  s_798209bad2856d::t_73024c91080ad8 62,91-101,147,200-201,250-253,429,1007,1026-1027,1032-1033,1036-1050,1053,1055,1057,1060,1071,1073,1085,1087,1093,1102,1109,1112,1126-1127,1223-1224,1303-1304,1433,1469,1510-1694,1771,2362-2365,2370-2387,2484-2497,2499-2505,2575-2577,2673-2755
+Snap/snap/Models/Measurement.swift
+  s_798209bad2856d::t_fcffe39ce70cf6 101-105,107-113,117-133,138-139,151-153,163-165,174-176,180-237
+Snap/snap/Overlay/OverlayView.swift
+  s_798209bad2856d::t_935645f0dad100 22-23,54-55,144-145,412,617-620,623-626,629-640
+Snap/snap/Overlay/OverlayWindowController.swift
+  s_798209bad2856d::t_00fd052597e259 34,762-766
+Snap/snap/Services/HeldMeasurementScreenshotRenderer.swift
+  s_798209bad2856d::t_4d57d4e35bfacb 172-174,177-183,194,198-201,203-205,211-214,216-218,226-227,234-235,256-257,273
+Snap/snap/Services/HotkeyManager.swift
+  s_798209bad2856d::t_fa9f9227a159ac 799-802,980-983
+Snap/snap/Services/MeasurementChromeRenderer.swift
+  s_798209bad2856d::t_63930f17a65577 64,92,109,149-166,169-171,173-175,177-183,185-192
+Snap/snap/Services/Motion.swift
+  s_798209bad2856d::t_560362c0d05297 229-273
+Snap/snap/SnapApp.swift
+  s_798209bad2856d::t_9611ee363f3bb6 35-47,74-76
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.10",
+  "base_commit_sha": "b5989a415916acc18eb553ca3ab0919fcf485171",
+  "prompts": {},
+  "sessions": {
+    "s_132682422bcea2": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_fbc855743ffe8BCWQQM1T37nb0",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    },
+    "s_798209bad2856d": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a09f0c-d9fb-7781-ac31-0f4c1090027e",
+        "model": "unknown"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    }
+  }
+}
