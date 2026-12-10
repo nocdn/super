@@ -1,0 +1,19 @@
+Scripts/test-transform-menu.sh
+  s_f0dd29f399a6db::t_20d749e3573578 1-17
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.10",
+  "base_commit_sha": "b989acdb29ec2da87643d08ddcac529c3c1e7deb",
+  "prompts": {},
+  "sessions": {
+    "s_f0dd29f399a6db": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_f3cd14565ffeU1rdDL404XXCO7",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "Bartosz Bak <99417935+nocdn@users.noreply.github.com>"
+    }
+  }
+}
