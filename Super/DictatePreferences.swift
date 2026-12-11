@@ -36,6 +36,8 @@ nonisolated enum DictateDictionary {
             // Context bias shares the model's window with the audio and has
             // no documented cap; Super keeps it to Deepgram-sized lists.
             return Limits(maximumTerms: 100, maximumTotalCharacters: nil, maximumEstimatedTokens: 1_000)
+        case .gemini:
+            return Limits(maximumTerms: 1_000, maximumTotalCharacters: nil, maximumEstimatedTokens: nil)
         case .localParakeet:
             guard modelID == DictateProviderCatalog.graniteLocal.id else { return nil }
             // IBM supports 2,000 keywords. Keep the live prompt short; the
@@ -170,6 +172,7 @@ nonisolated enum DictateProvider: String, CaseIterable, Identifiable, Sendable {
     case mistral
     case fishAudio = "fish-audio"
     case elevenLabs = "elevenlabs"
+    case gemini
     case assemblyAI = "assemblyai"
     case assemblyAISync = "assemblyai-sync"
     case assemblyAIRealtime = "assemblyai-realtime"
@@ -188,6 +191,7 @@ nonisolated enum DictateProvider: String, CaseIterable, Identifiable, Sendable {
         case .mistral: return "Mistral"
         case .fishAudio: return "Fish Audio"
         case .elevenLabs: return "ElevenLabs"
+        case .gemini: return "Google Gemini"
         case .assemblyAI: return "AssemblyAI"
         case .assemblyAISync: return "AssemblyAI Sync"
         case .assemblyAIRealtime: return "AssemblyAI Realtime"
@@ -568,6 +572,11 @@ nonisolated enum DictateProviderCatalog {
         displayName: "Scribe v3 Live",
         cleanup: .optional
     )
+    static let geminiTranscribeLive1 = DictateModel(
+        id: DictateGemini.realtimeModelID,
+        displayName: "Gemini Transcribe Live 1",
+        cleanup: .optional
+    )
     static let appleSpeechTranscriber = DictateModel(
         id: "apple-speech-transcriber",
         displayName: "SpeechTranscriber",
@@ -617,6 +626,7 @@ nonisolated enum DictateProviderCatalog {
         case .mistral: return [voxtralRealtime3]
         case .fishAudio: return [fishTranscribeStream1]
         case .elevenLabs: return [scribeV3Live]
+        case .gemini: return [geminiTranscribeLive1]
         case .deepgram: return [nova3, nova2]
         case .cartesia: return [cartesiaInk2, cartesiaInkPreview]
         case .assemblyAI: return [assemblyDictation]
@@ -741,6 +751,7 @@ nonisolated struct DictateProviderConfiguration: Sendable {
     var microsoftMAILanguage: DictateMicrosoftMAILanguage = .automatic
     var cartesiaLanguage: DictateCartesiaLanguage = .english
     var mistralLanguage: DictateMistralLanguage = .english
+    var geminiLanguage: DictateGeminiLanguage = .english
     /// Apple speech locale; empty follows the system language.
     var appleLocaleIdentifier = ""
 
@@ -1042,6 +1053,12 @@ final class DictatePreferences: ObservableObject {
         }
     }
 
+    @Published var geminiLanguage: DictateGeminiLanguage {
+        didSet {
+            defaults.set(geminiLanguage.rawValue, forKey: PreferenceKey.geminiLanguage)
+        }
+    }
+
     @Published var mistralDelay: DictateMistralDelay {
         didSet {
             defaults.set(mistralDelay.rawValue, forKey: PreferenceKey.mistralDelay)
@@ -1104,6 +1121,7 @@ final class DictatePreferences: ObservableObject {
     @Published private(set) var mistralAPIKey: String
     @Published private(set) var fishAudioAPIKey: String
     @Published private(set) var elevenLabsAPIKey: String
+    @Published private(set) var geminiAPIKey: String
     @Published private(set) var assemblyAIAPIKey: String
     @Published private(set) var s1MiniStatusText: String
     @Published private(set) var superCleanupStatusText: String
@@ -1195,6 +1213,12 @@ final class DictatePreferences: ObservableObject {
             loadedElevenLabsAPIKey = try keyStore.apiKey(for: .elevenLabs)
         } catch {
             keyStoreErrors[.elevenLabs] = error.localizedDescription
+        }
+        var loadedGeminiAPIKey = ""
+        do {
+            loadedGeminiAPIKey = try keyStore.apiKey(for: .gemini)
+        } catch {
+            keyStoreErrors[.gemini] = error.localizedDescription
         }
         do {
             loadedAssemblyAIAPIKey = try keyStore.apiKey(for: .assemblyAI)
@@ -1297,6 +1321,9 @@ final class DictatePreferences: ObservableObject {
         mistralLanguage = DictateMistralLanguage(
             rawValue: defaults.string(forKey: PreferenceKey.mistralLanguage) ?? DictateMistralLanguage.english.rawValue
         ) ?? .english
+        geminiLanguage = DictateGeminiLanguage(
+            rawValue: defaults.string(forKey: PreferenceKey.geminiLanguage) ?? DictateGeminiLanguage.english.rawValue
+        ) ?? .english
         mistralDelay = DictateMistralDelay(
             rawValue: defaults.integer(forKey: PreferenceKey.mistralDelay)
         ) ?? .balanced
@@ -1328,6 +1355,7 @@ final class DictatePreferences: ObservableObject {
         mistralAPIKey = loadedMistralAPIKey
         fishAudioAPIKey = loadedFishAudioAPIKey
         elevenLabsAPIKey = loadedElevenLabsAPIKey
+        geminiAPIKey = loadedGeminiAPIKey
         assemblyAIAPIKey = loadedAssemblyAIAPIKey
         apiKeyStorageErrors = keyStoreErrors
         s1MiniStatusText = "Local rewrite is not running."
@@ -1438,6 +1466,7 @@ final class DictatePreferences: ObservableObject {
         case .mistral: return [DictateProviderCatalog.voxtralRealtime3]
         case .fishAudio: return [DictateProviderCatalog.fishTranscribeStream1]
         case .elevenLabs: return [DictateProviderCatalog.scribeV3Live]
+        case .gemini: return [DictateProviderCatalog.geminiTranscribeLive1]
         case .deepgram: return DictateProviderCatalog.models(for: .deepgram)
         case .cartesia: return DictateProviderCatalog.models(for: .cartesia)
         case .assemblyAI: return [DictateProviderCatalog.assemblyDictation]
@@ -1456,6 +1485,7 @@ final class DictatePreferences: ObservableObject {
         case .mistral: return DictateProviderCatalog.voxtralRealtime3.id
         case .fishAudio: return DictateProviderCatalog.fishTranscribeStream1.id
         case .elevenLabs: return DictateProviderCatalog.scribeV3Live.id
+        case .gemini: return DictateProviderCatalog.geminiTranscribeLive1.id
         case .deepgram: return deepgramModelID
         case .cartesia: return cartesiaModelID
         case .assemblyAI: return assemblyAIModelID
@@ -1483,7 +1513,7 @@ final class DictatePreferences: ObservableObject {
             defaults.set(modelID, forKey: PreferenceKey.smallestAIModel)
         case .microsoftMAI:
             break // One model; the deployment name is set separately.
-        case .mistral, .fishAudio, .elevenLabs:
+        case .mistral, .fishAudio, .elevenLabs, .gemini:
             break // One model.
         case .deepgram:
             guard deepgramModelID != modelID else { return }
@@ -1557,6 +1587,7 @@ final class DictatePreferences: ObservableObject {
         case .mistral: return mistralAPIKey
         case .fishAudio: return fishAudioAPIKey
         case .elevenLabs: return elevenLabsAPIKey
+        case .gemini: return geminiAPIKey
         case .deepgram: return deepgramAPIKey
         case .cartesia: return cartesiaAPIKey
         case .assemblyAI, .assemblyAISync, .assemblyAIRealtime: return assemblyAIAPIKey
@@ -1587,6 +1618,8 @@ final class DictatePreferences: ObservableObject {
                 fishAudioAPIKey = apiKey
             case .elevenLabs:
                 elevenLabsAPIKey = apiKey
+            case .gemini:
+                geminiAPIKey = apiKey
             case .deepgram:
                 deepgramAPIKey = apiKey
             case .cartesia:
@@ -1699,6 +1732,7 @@ final class DictatePreferences: ObservableObject {
         )
         configuration.cartesiaLanguage = cartesiaLanguage
         configuration.mistralLanguage = mistralLanguage
+        configuration.geminiLanguage = geminiLanguage
         configuration.appleLocaleIdentifier = appleLocaleIdentifier
         configuration.dictionary = dictionaryTerms(for: provider)
         configuration.microsoftMAITarget = microsoftMAITarget
@@ -1724,6 +1758,8 @@ final class DictatePreferences: ObservableObject {
             return "Transcribe Stream 1 streams while you speak and commits each finished turn, so the text is ready when you let go."
         case .elevenLabs:
             return "Scribe v3 Live streams while you speak and commits the rest when you let go."
+        case .gemini:
+            return "Gemini Transcribe Live 1 streams while you speak and finishes the last turn when you let go."
         case .deepgram:
             return "Nova-3 and Nova-2 batch transcription models are available."
         case .cartesia:
@@ -1935,6 +1971,7 @@ final class DictatePreferences: ObservableObject {
         static let cartesiaLanguage = "super.dictate.cartesia.language"
         static let mistralLanguage = "super.dictate.mistral.language"
         static let mistralDelay = "super.dictate.mistral.delay"
+        static let geminiLanguage = "super.dictate.gemini.language"
         static let fishAudioTurnMode = "super.dictate.fish-audio.turn-mode"
         static let assemblyAIModel = "super.dictate.assemblyai.model"
         static let assemblyAIRealtimeModel = "super.dictate.assemblyai-realtime.model"

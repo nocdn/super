@@ -522,6 +522,12 @@ final class DictateController {
             )
         case .elevenLabs:
             return DictateElevenLabsRealtimeAdapter.stream(apiKey: apiKey)
+        case .gemini:
+            return DictateGeminiRealtimeAdapter.stream(
+                apiKey: apiKey,
+                language: preferences.geminiLanguage,
+                vocabulary: preferences.dictionaryTerms(for: .gemini)
+            )
         default:
             return nil
         }
@@ -1374,7 +1380,7 @@ final class DictateController {
         switch configuration.provider {
         case .assemblyAI, .assemblyAISync:
             uploadMode = liveUpload != nil ? "live" : "single"
-        case .cartesia, .microsoftMAI, .mistral, .fishAudio, .elevenLabs, .assemblyAIRealtime:
+        case .cartesia, .microsoftMAI, .mistral, .fishAudio, .elevenLabs, .gemini, .assemblyAIRealtime:
             uploadMode = realtimeStream != nil ? "websocket" : "single"
         case .apple:
             uploadMode = appleSpeechStream != nil ? "on-device-stream" : "on-device-file"
@@ -1717,7 +1723,7 @@ final class DictateController {
                 configuration: configuration,
                 liveStream: appleSpeechStream
             )
-        case .cartesia, .microsoftMAI, .mistral, .fishAudio, .elevenLabs, .assemblyAIRealtime:
+        case .cartesia, .microsoftMAI, .mistral, .fishAudio, .elevenLabs, .gemini, .assemblyAIRealtime:
             return try await transcribeRealtimeWithBatchFallback(
                 preparedAudio: preparedAudio,
                 configuration: configuration,

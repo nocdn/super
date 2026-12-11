@@ -83,6 +83,13 @@ nonisolated protocol DictateRealtimeAdapter: Sendable {
     /// Some providers need a finalization command followed by a session
     /// termination fence. Sent in order, after all audio has been flushed.
     var finishMessages: [DictateRealtimeMessage] { get }
+    /// For providers that may not answer the finish command: once this long
+    /// passes after it without a word from the server, ask what that means.
+    var unansweredFinishDelay: TimeInterval? { get }
+    func finishWentUnanswered() -> DictateRealtimeEvent
+    /// For providers that report errors only as the socket's close reason:
+    /// the HTTP status it amounts to.
+    func statusCode(forCloseReason reason: String) -> Int?
     func parse(_ payload: Data) -> (event: DictateRealtimeEvent, requestID: String?)
 }
 
@@ -96,6 +103,9 @@ nonisolated extension DictateRealtimeAdapter {
     func releaseCheckpointMessage() -> DictateRealtimeMessage? { nil }
     func willFinish() {}
     var cleanupMessage: DictateRealtimeMessage? { nil }
+    var unansweredFinishDelay: TimeInterval? { nil }
+    func finishWentUnanswered() -> DictateRealtimeEvent { .ignored }
+    func statusCode(forCloseReason reason: String) -> Int? { nil }
 }
 
 /// One realtime dictation session over a WebSocket, shared by every
@@ -157,6 +167,7 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
     private var sendInFlight = false
     private var tailDrained = false
     private var audioControlMessages: [DictateRealtimeMessage] = []
+    private var unansweredFinishCheck: DispatchWorkItem?
     /// A byte boundary in `outgoing`, so later microphone buffers cannot
     /// push the release checkpoint back behind the rest of the recording.
     private var releaseCheckpointBytesRemaining: Int?
@@ -456,7 +467,15 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
         let (event, requestID) = adapter.parse(payload)
         lock.lock()
         timeline.record(event, requestID: requestID, at: Self.now)
+        let finishing = finishSent
         lock.unlock()
+        apply(event)
+        if finishing {
+            worker.async { [weak self] in self?.awaitFinishAnswer() }
+        }
+    }
+
+    private func apply(_ event: DictateRealtimeEvent) {
         switch event {
         case .opened:
             lock.lock()
@@ -500,7 +519,11 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
             resolve(via: "socket-close")
             return
         }
-        if let status = (task.response as? HTTPURLResponse)?.statusCode, status != 101 {
+        let closeReason = task.closeReason.map { String(decoding: $0, as: UTF8.self) } ?? ""
+        if !closeReason.isEmpty, let status = adapter.statusCode(forCloseReason: closeReason) {
+            DictateLog.warning("Dictate \(adapter.logName) socket closed; code=\(task.closeCode.rawValue); status=\(status)")
+            fail(self.error(forStatusCode: status))
+        } else if let status = (task.response as? HTTPURLResponse)?.statusCode, status != 101 {
             fail(self.error(forStatusCode: status))
         } else if let urlError = error as? URLError {
             fail(mappedNetworkError(urlError))
@@ -606,6 +629,18 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
         }
     }
 
+    /// Restarted by everything the server says after the finish command.
+    private func awaitFinishAnswer() {
+        unansweredFinishCheck?.cancel()
+        guard let delay = adapter.unansweredFinishDelay, !isFinished else { return }
+        let check = DispatchWorkItem { [weak self] in
+            guard let self, !self.isFinished else { return }
+            self.apply(self.adapter.finishWentUnanswered())
+        }
+        unansweredFinishCheck = check
+        worker.asyncAfter(deadline: .now() + delay, execute: check)
+    }
+
     private func send(_ message: DictateRealtimeMessage, samples: Int, isFinish: Bool) {
         sendInFlight = true
         let wire: URLSessionWebSocketTask.Message
@@ -636,6 +671,7 @@ nonisolated final class DictateRealtimeStream: @unchecked Sendable {
                         "Dictate \(self.adapter.logName) socket open; firstSendAckMilliseconds=\(opened)"
                     )
                 }
+                if isFinish { self.awaitFinishAnswer() }
                 self.pump()
             }
         }

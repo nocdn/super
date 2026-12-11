@@ -18,7 +18,9 @@ private enum DictateNetworkingTests {
         messagePackRoundTripsFishAudioMessages()
         fishAudioRealtimeSpeaksTheMessagePackProtocol()
         try await FishAudioRealtimeMock.runTests()
+        try await GeminiRealtimeMock.runTests()
         elevenLabsRealtimeSpeaksTheScribeProtocol()
+        geminiSpeaksTheLiveAPI()
         assemblyAIRealtimeUsesFinalTurnsAndTermination()
         try await AssemblyAIRealtimeMock.runTests()
         try await AssemblyAIRealtimeManualMock.runTests()
@@ -417,6 +419,115 @@ private enum DictateNetworkingTests {
         expect(
             (try? DictateFishAudio.batchTranscript(from: Data(#"{"text":" Hi there. ","duration":1.2,"segments":[]}"#.utf8))) == "Hi there.",
             "the batch fallback reads text"
+        )
+    }
+
+    private static func geminiSpeaksTheLiveAPI() {
+        expect(DictateProvider.pickerProviders.contains(.gemini), "Gemini is an online provider")
+        expect(DictateProviderCatalog.models(for: .gemini).map(\.id) == ["gemini-transcribe-live-1"], "Gemini offers Transcribe Live 1")
+        expect(DictateGeminiRealtimeAdapter.stream(apiKey: "", language: .english, vocabulary: []) == nil, "no key, no socket")
+
+        func makeAdapter(_ language: DictateGeminiLanguage = .english, _ words: [String] = []) -> DictateGeminiRealtimeAdapter {
+            DictateGeminiRealtimeAdapter(apiKey: "key", language: language, vocabulary: words)
+        }
+        func transcription(_ setup: String) -> [String: Any] {
+            let object = try? JSONSerialization.jsonObject(with: Data(setup.utf8)) as? [String: Any]
+            return (object?["setup"] as? [String: Any])?["inputAudioTranscription"] as? [String: Any] ?? ["missing": true]
+        }
+        let adapter = makeAdapter(.english, ["Super", "Voxtral"])
+        expect(adapter.request.url?.query == nil, "the key stays out of the URL")
+        expect(adapter.request.value(forHTTPHeaderField: "x-goog-api-key") == "key", "the key goes in a header")
+        expect(adapter.openingMessages == [.text(adapter.setupMessage)] && adapter.waitsForReady, "setup first, then audio")
+        expect(adapter.setupMessage.contains(#""model":"models/gemini-transcribe-live-1""#), "setup names the model")
+        expect(adapter.setupMessage.contains(#""silenceDurationMs":2000"#), "thinking pauses must not split sentences")
+        expect(transcription(adapter.setupMessage)["languageCodes"] as? [String] == ["en-US"], "the picked language is sent")
+        expect(transcription(adapter.setupMessage)["customVocabulary"] as? [String] == ["Super", "Voxtral"], "the dictionary is sent")
+        expect(transcription(makeAdapter(.automatic).setupMessage).isEmpty, "automatic and no dictionary send nothing")
+        expect(
+            adapter.audioMessage(Data([1, 2]))
+                == .text(#"{"realtimeInput":{"audio":{"data":"AQI=","mimeType":"audio/pcm;rate=16000"}}}"#),
+            "audio goes as base64"
+        )
+
+        func event(_ adapter: DictateGeminiRealtimeAdapter, _ json: String) -> DictateRealtimeEvent { adapter.parse(Data(json.utf8)).event }
+        func started(_ adapter: DictateGeminiRealtimeAdapter) -> DictateRealtimeEvent {
+            event(adapter, #"{"serverContent":{},"voiceActivity":{"type":"ACTIVITY_START","audioOffset":"0.360s"}}"#)
+        }
+        func ended(_ adapter: DictateGeminiRealtimeAdapter, _ offset: String) -> DictateRealtimeEvent {
+            event(adapter, #"{"serverContent":{},"voiceActivity":{"type":"ACTIVITY_END","audioOffset":"\#(offset)"}}"#)
+        }
+        func speak(_ adapter: DictateGeminiRealtimeAdapter, seconds: Int, level: Int16 = 3_000) {
+            let samples = [Int16](repeating: level, count: seconds * 16_000)
+            _ = adapter.audioMessage(samples.withUnsafeBytes { Data($0) })
+        }
+        expect(event(adapter, #"{"setupComplete":{}}"#) == .ready, "setupComplete unlocks audio")
+        expect(
+            event(adapter, #"{"serverContent":{"interimInputTranscription":{"text":"Hel"}}}"#) == .text("Hel", isFinal: false),
+            "guesses are not final"
+        )
+        expect(
+            event(adapter, #"{"serverContent":{"inputTranscription":{"text":" Hello."}}}"#) == .text(" Hello.", isFinal: true),
+            "a turn's text keeps its leading space"
+        )
+        expect(event(adapter, #"{"serverContent":{"generationComplete":true}}"#) == .ignored, "only ACTIVITY_END closes a turn")
+
+        // Released while speaking: the turn that reaches the end answers.
+        let speaking = makeAdapter()
+        expect(started(speaking) == .ignored, "a turn opens")
+        speak(speaking, seconds: 5)
+        speaking.willFinish()
+        expect(speaking.finishWentUnanswered() == .ignored, "an open turn is waited for")
+        expect(ended(speaking, "2.5s") == .ignored, "an earlier turn's end is not the answer")
+        expect(started(speaking) == .ignored, "the next turn opens")
+        expect(ended(speaking, "4.995s") == .completed(nil), "the end of the audio is, give or take rounding")
+
+        // Released long after the last word: no answer is coming.
+        let paused = makeAdapter()
+        _ = started(paused)
+        speak(paused, seconds: 2)
+        speak(paused, seconds: 3, level: 10)
+        expect(ended(paused, "4s") == .ignored, "a silence ends a turn before key-up")
+        paused.willFinish()
+        expect(paused.finishWentUnanswered() == .completed(nil), "nothing was said since, so the text is complete")
+
+        // Words after that silence that the server never mentioned.
+        let late = makeAdapter()
+        _ = started(late)
+        speak(late, seconds: 2)
+        _ = ended(late, "2s")
+        speak(late, seconds: 1)
+        late.willFinish()
+        guard case .failed = late.finishWentUnanswered() else { preconditionFailure("missing words must fail over to the recording") }
+
+        expect(adapter.statusCode(forCloseReason: "API key not valid. Please pass a valid API key.") == 401, "a bad key is surfaced")
+        expect(adapter.statusCode(forCloseReason: "You exceeded your current quota, please check your plan") == 429, "quota is a rate limit")
+        expect(adapter.statusCode(forCloseReason: "This model is currently experiencing high demand.") == 503, "busy is temporary")
+        expect(adapter.statusCode(forCloseReason: "Precondition check failed.") == nil, "other reasons stay network failures")
+
+        let batch = DictateGemini.batchRequest(
+            audioData: Data([1]), mimeType: "audio/wav", language: .polish, vocabulary: ["Super"], apiKey: "key"
+        )
+        let body = String(decoding: batch.httpBody ?? Data(), as: UTF8.self)
+        expect(
+            batch.url?.absoluteString
+                == "https://generativelanguage.googleapis.com/v1beta/models/gemini-transcribe-1:generateContent",
+            "the fallback uses the file model"
+        )
+        expect(batch.value(forHTTPHeaderField: "x-goog-api-key") == "key", "the fallback's key goes in a header")
+        expect(body.contains(#""inlineData":{"data":"AQ==","mimeType":"audio/wav"}"#), "the recording goes inline")
+        expect(
+            body.contains(#""audioTranscriptionConfig":{"customVocabulary":["Super"],"languageCodes":["pl-PL"]}"#),
+            "the fallback keeps the language and dictionary"
+        )
+        expect(
+            (try? DictateGemini.batchTranscript(from: Data(
+                #"{"candidates":[{"content":{"parts":[{"text":"Hi there."},{"text":"Cześć."}]}}]}"#.utf8
+            ))) == "Hi there. Cześć.",
+            "parts in different languages are joined with spaces"
+        )
+        expect(
+            (try? DictateGemini.batchTranscript(from: Data(#"{"candidates":[{"finishReason":"STOP"}]}"#.utf8))) == "",
+            "silence has no parts"
         )
     }
 
@@ -878,6 +989,7 @@ private enum DictateNetworkingTests {
             (.mistral, "https://api.mistral.ai/"),
             (.fishAudio, "https://api.fish.audio/"),
             (.elevenLabs, "https://api.elevenlabs.io/"),
+            (.gemini, "https://generativelanguage.googleapis.com/"),
             (.assemblyAIRealtime, "https://streaming.assemblyai.com/"),
         ]
         for (provider, endpoint) in endpoints {

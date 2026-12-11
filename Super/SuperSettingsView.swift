@@ -886,6 +886,8 @@ private struct DictateSettingsView: View {
             return "Transcribe Stream 1 (preview) streams while you speak and commits each finished turn, so little is left when you let go. If the stream fails, the recording goes to Transcribe 1 Pro."
         case .elevenLabs:
             return "Scribe v3 Live streams while you speak, so only the last moment is left when you let go. If the stream fails, the recording goes to Scribe v3."
+        case .gemini:
+            return "Gemini Transcribe Live 1 streams while you speak and finishes about half a second after you let go. If the stream fails, the recording goes to Gemini Transcribe 1. With a free-tier key, Google uses what you dictate to improve its products."
         case .assemblyAI:
             return "Dictation API on Universal-3.5 Pro. Returns cleaned dictation ready to send."
         case .assemblyAISync:
@@ -915,6 +917,8 @@ private struct DictateSettingsView: View {
             return base + " AssemblyAI uses the first 100 terms."
         case .mistral:
             return base + " Mistral uses the first 100 terms as context."
+        case .gemini:
+            return base + " Gemini uses up to 1,000 terms."
         case .fishAudio:
             return base + " Fish Audio uses the first 100 terms of up to 32 characters while streaming."
         case .deepgram:
@@ -1293,6 +1297,19 @@ private struct DictateSettingsView: View {
                 ) {
                     ForEach(DictateMistralDelay.allCases) { delay in
                         Text(delay.displayName).tag(delay)
+                    }
+                }
+            }
+
+            if preferences.provider == .gemini {
+                SettingsMenuRow(
+                    title: "Language",
+                    subtitle: "The language you dictate in. Automatic detects it, and suits mixed languages.",
+                    selection: $preferences.geminiLanguage,
+                    menuWidth: 160
+                ) {
+                    ForEach(DictateGeminiLanguage.allCases) { language in
+                        Text(language.displayName).tag(language)
                     }
                 }
             }

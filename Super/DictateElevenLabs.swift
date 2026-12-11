@@ -188,7 +188,7 @@ nonisolated struct DictateElevenLabsRealtimeAdapter: DictateRealtimeAdapter {
             samplesSinceCommit += samples
             guard samplesSinceCommit >= DictateElevenLabsRealtimeAdapter.segmentAfterSamples else { return false }
             guard samplesSinceCommit >= DictateElevenLabsRealtimeAdapter.forceSegmentAfterSamples
-                    || Self.rms(pcm16) < DictateElevenLabsRealtimeAdapter.pauseRMS else { return false }
+                    || DictateElevenLabsRealtimeAdapter.rms(pcm16) < DictateElevenLabsRealtimeAdapter.pauseRMS else { return false }
             samplesSinceCommit = 0
             midDictationCommits += 1
             return true
@@ -207,19 +207,20 @@ nonisolated struct DictateElevenLabsRealtimeAdapter: DictateRealtimeAdapter {
             return answers > midDictationCommits
         }
 
-        private static func rms(_ pcm16: Data) -> Double {
-            let count = pcm16.count / 2
-            guard count > 0 else { return 0 }
-            let sum = pcm16.withUnsafeBytes { raw -> Double in
-                var sum = 0.0
-                for index in 0..<count {
-                    let sample = Double(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: index * 2, as: Int16.self)))
-                    sum += sample * sample
-                }
-                return sum
+    }
+
+    static func rms(_ pcm16: Data) -> Double {
+        let count = pcm16.count / 2
+        guard count > 0 else { return 0 }
+        let sum = pcm16.withUnsafeBytes { raw -> Double in
+            var sum = 0.0
+            for index in 0..<count {
+                let sample = Double(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: index * 2, as: Int16.self)))
+                sum += sample * sample
             }
-            return (sum / Double(count)).squareRoot()
+            return sum
         }
+        return (sum / Double(count)).squareRoot()
     }
 
     private struct Message: Decodable {
