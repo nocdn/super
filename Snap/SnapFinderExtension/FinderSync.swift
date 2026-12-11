@@ -26,9 +26,9 @@ final class FinderSync: FIFinderSync {
               let selectedURLs = FIFinderSyncController.default().selectedItemURLs() else {
             return nil
         }
-        guard !selectedURLs.isEmpty else { return nil }
         let supportsMarkup = Self.supportsMarkup(selectedURLs)
         let menuConfiguration = Self.menuConfiguration(for: selectedURLs)
+        guard supportsMarkup || menuConfiguration != nil else { return nil }
 
         let menu = NSMenu(title: "")
         if supportsMarkup {
@@ -36,17 +36,7 @@ final class FinderSync: FIFinderSync {
             markupItem.target = self
             menu.addItem(markupItem)
         }
-        if let menuConfiguration {
-            addConversionItems(menuConfiguration, to: menu)
-        }
-        // Any files or folders at all can be sent.
-        let airDropItem = NSMenuItem(title: "AirDrop", action: #selector(airDrop(_:)), keyEquivalent: "")
-        airDropItem.target = self
-        menu.addItem(airDropItem)
-        return menu
-    }
-
-    private func addConversionItems(_ menuConfiguration: MenuConfiguration, to menu: NSMenu) {
+        guard let menuConfiguration else { return menu }
         // The one-click item, then Convert to for the rest.
         if let title = menuConfiguration.directActionTitle,
            let target = menuConfiguration.directActionTarget {
@@ -83,24 +73,7 @@ final class FinderSync: FIFinderSync {
         let convertItem = NSMenuItem(title: "Convert to", action: nil, keyEquivalent: "")
         convertItem.submenu = submenu
         menu.addItem(convertItem)
-    }
-
-    /// Hands the selection to Snap, which opens the system AirDrop picker
-    /// (an extension can't present it itself).
-    @objc private func airDrop(_ sender: NSMenuItem) {
-        guard let selectedURLs = FIFinderSyncController.default().selectedItemURLs(),
-              !selectedURLs.isEmpty,
-              var components = URLComponents(string: "snapsnap://airdrop") else {
-            return
-        }
-        components.queryItems = selectedURLs.map { URLQueryItem(name: "source", value: $0.absoluteString) }
-        guard let requestURL = components.url else { return }
-        Self.logger.info("Opening AirDrop for \(selectedURLs.count) item(s)")
-        NSWorkspace.shared.open(requestURL, configuration: NSWorkspace.OpenConfiguration()) { _, error in
-            if let error {
-                Self.logger.error("Could not open Snap Snap: \(error.localizedDescription, privacy: .public)")
-            }
-        }
+        return menu
     }
 
     /// Opens each selected photo or video in Snap's editor.

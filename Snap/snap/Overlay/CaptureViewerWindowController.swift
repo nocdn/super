@@ -456,7 +456,6 @@ final class CaptureViewerWindowController: NSObject, NSWindowDelegate {
         window.onSaveCopy = { [weak self] in self?.viewerView.saveCopy() ?? false }
         window.onCopy = { [weak self] in self?.viewerView.copy() ?? false }
         window.onRename = { [weak self] in self?.viewerView.beginRenaming() ?? false }
-        window.onAirDrop = { [weak self] in self?.viewerView.airDrop() ?? false }
         // Copy what's there (or the crop being drawn) and go, without saving:
         // the tab closes, or the window with its last.
         window.onCopyAndClose = { [weak self] in
@@ -1253,9 +1252,6 @@ private final class CaptureViewerWindow: NSWindow {
     /// ⌘R: the name in the title bar, ready to type over, as a click on
     /// it does; whether there was one to edit.
     var onRename: (() -> Bool)?
-    /// ⇧⌘R (Finder's own AirDrop key): AirDrop, ready to send the
-    /// capture; whether it could.
-    var onAirDrop: (() -> Bool)?
     /// ⌃Tab and ⌘⇧] (1), ⌃⇧Tab and ⌘⇧[ (-1); whether there was another tab.
     var onSwitchTab: ((Int) -> Bool)?
 
@@ -1312,10 +1308,6 @@ private final class CaptureViewerWindow: NSWindow {
             return true
         }
         if plain == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "s", onSaveCopy?() == true {
-            return true
-        }
-        if plain == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "r", let onAirDrop {
-            if !onAirDrop() { NSSound.beep() }
             return true
         }
         if plain == [.command, .shift], let key = event.charactersIgnoringModifiers, ["[", "]", "{", "}"].contains(key) {
@@ -1748,23 +1740,11 @@ private final class CaptureViewerContentView: NSView {
         saveCopyItem.keyEquivalentModifierMask = [.command, .shift]
         saveCopyItem.target = self
         saveMenu.addItem(saveCopyItem)
-        saveMenu.addItem(makeAirDropItem())
         saveButton.menu = saveMenu
         saveButton.onSecondaryPress = { [weak self] in
             guard let self, let event = NSApp.currentEvent else { return }
             NSMenu.popUpContextMenu(saveMenu, with: event, for: self.saveButton)
         }
-        // Copy's right-click (faded too) and the name's offer AirDrop.
-        let copyMenu = NSMenu()
-        copyMenu.addItem(makeAirDropItem())
-        copyButton.menu = copyMenu
-        copyButton.onSecondaryPress = { [weak self] in
-            guard let self, let event = NSApp.currentEvent else { return }
-            NSMenu.popUpContextMenu(copyMenu, with: event, for: self.copyButton)
-        }
-        let titleMenu = NSMenu()
-        titleMenu.addItem(makeAirDropItem())
-        titlebarDragView.titleMenu = titleMenu
         saveButton.setLabel(saveLabel) { CaptureViewerSaveLabel(model: saveLabel) }
         copyButton.setLabel(copyLabel) { CaptureViewerCopyLabel(model: copyLabel) }
         copyButton.setSelected(true, animated: false)
@@ -2580,76 +2560,6 @@ private final class CaptureViewerContentView: NSView {
 
     @objc private func saveCopyFromMenu(_ sender: NSMenuItem) {
         if !saveCopy() { NSSound.beep() }
-    }
-
-    private func makeAirDropItem() -> NSMenuItem {
-        let item = NSMenuItem(title: "AirDrop", action: #selector(airDropFromMenu(_:)), keyEquivalent: "r")
-        item.keyEquivalentModifierMask = [.command, .shift]
-        item.target = self
-        return item
-    }
-
-    @objc private func airDropFromMenu(_ sender: NSMenuItem) {
-        if !airDrop() { NSSound.beep() }
-    }
-
-    /// ⇧⌘R, or AirDrop on Save's, Copy's or the name's right-click menu:
-    /// the capture as edited, as Copy has it, under the name the title
-    /// shows. A photo with markup or a crop (or not saved yet, or renamed)
-    /// goes as a new file drawn for it; a video or sound goes as its file
-    /// as saved, as Copy has it. Whether there was something to send.
-    @discardableResult
-    func airDrop() -> Bool {
-        // A name still being typed counts, as if Return was pressed.
-        titlebarDragView.endEditingTitle()
-        guard window != nil else { return false }
-        let stem = titlebarDragView.currentTitle
-        let isRenamed = titlebarDragView.pendingTitle != nil || titlebarDragView.pendingExtension != nil
-        if mediaView is CaptureViewerImageView {
-            if let fileURL, !hasPhotoEdits, !isRenamed, FileManager.default.fileExists(atPath: fileURL.path) {
-                return AirDropService.shared.share([fileURL], from: window)
-            }
-            guard let photo = renderedPhoto() else { return false }
-            // In the format the title shows, if Snap writes it.
-            let writable = PreviewImageEncoder.supportedExtensions
-            let pathExtension = [titlebarDragView.currentExtension, fileURL?.pathExtension ?? ""]
-                .first { writable.contains($0.lowercased()) } ?? "png"
-            stageForAirDrop { folder in
-                let staged = folder.appendingPathComponent(stem).appendingPathExtension(pathExtension)
-                try PreviewImageEncoder.write(photo, to: staged)
-                return staged
-            }
-            return true
-        }
-        guard let source = videoEditor?.url ?? fileURL,
-              FileManager.default.fileExists(atPath: source.path) else { return false }
-        let name = CaptureViewerInfo.fileName(stem: stem, pathExtension: source.pathExtension)
-        guard name != source.lastPathComponent else {
-            return AirDropService.shared.share([source], from: window)
-        }
-        // Renamed: a copy under the new name (a clone, so instant).
-        stageForAirDrop { folder in
-            let staged = folder.appendingPathComponent(name)
-            try FileManager.default.copyItem(at: source, to: staged)
-            return staged
-        }
-        return true
-    }
-
-    /// Writes a file to send off the main thread, then opens AirDrop for it.
-    private func stageForAirDrop(_ write: @escaping @Sendable (URL) throws -> URL) {
-        Task { @MainActor [weak self] in
-            do {
-                let staged = try await Task.detached(priority: .userInitiated) {
-                    try write(try AirDropService.makeStagingFolder())
-                }.value
-                guard let self, let window = self.window else { return }
-                AirDropService.shared.share([staged], from: window)
-            } catch {
-                SnapLog.error(.capture, "AirDrop staging failed: \((error as NSError).description)")
-                NSSound.beep()
-            }
-        }
     }
 
     /// Whether the sound, as edited, can be written under the extension
@@ -4334,8 +4244,6 @@ private final class CaptureViewerTitlebarDragView: NSView, NSTextFieldDelegate {
     }
     /// A new name was typed (or the old one put back).
     var onTitleEdit: (() -> Void)?
-    /// A right-click (or ⌃-click) on the name, while it isn't being edited.
-    var titleMenu: NSMenu?
     /// Where typing goes once the name is done.
     weak var focusAfterEditing: NSView?
     private var isEditingTitle = false
@@ -4600,20 +4508,8 @@ private final class CaptureViewerTitlebarDragView: NSView, NSTextFieldDelegate {
         return label
     }
 
-    override func menu(for event: NSEvent) -> NSMenu? {
-        guard let titleMenu, !isEditingTitle, !titleLabel.isHidden,
-              titleLabel.frame.contains(convert(event.locationInWindow, from: nil)) else {
-            return super.menu(for: event)
-        }
-        return titleMenu
-    }
-
     override func mouseDown(with event: NSEvent) {
         guard let window else { return }
-        if event.modifierFlags.contains(.control), let menu = menu(for: event) {
-            NSMenu.popUpContextMenu(menu, with: event, for: self)
-            return
-        }
         // On the title: a click edits the name, a drag still moves the window.
         if event.clickCount == 1, !titleLabel.isHidden,
            titleLabel.frame.contains(convert(event.locationInWindow, from: nil)) {

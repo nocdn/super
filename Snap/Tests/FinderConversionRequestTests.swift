@@ -218,15 +218,6 @@ private enum FinderConversionRequestTests {
         expect(FinderConversionMenuCatalog.supportsMarkup(pathExtensions: ["M4A", "wav", "mov"]), equals: true)
         expect(FinderConversionMenuCatalog.supportsMarkup(pathExtensions: ["ogg"]), equals: false)
 
-        // AirDrop: any files or folders, every item in the selection.
-        let folder = URL(fileURLWithPath: "/tmp/a folder", isDirectory: true)
-        var airDrop = URLComponents(string: "snapsnap://airdrop")!
-        airDrop.queryItems = [first, folder, first].map { URLQueryItem(name: "source", value: $0.absoluteString) }
-        expect(FinderAirDropRequest.parse(airDrop.url!)?.sourceURLs, equals: [first, folder])
-        expect(FinderAirDropRequest.parse(markup.url!), equals: nil)
-        airDrop.queryItems = [URLQueryItem(name: "source", value: "https://example.com/a.txt")]
-        expect(FinderAirDropRequest.parse(airDrop.url!), equals: nil)
-
         print("Finder conversion request tests passed")
     }
 
