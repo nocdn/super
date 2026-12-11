@@ -48,7 +48,14 @@ final class StatusPillWindow: CursorFollowingPanel {
     var content: BottomPillMessageView.Content { pillView.content }
 
     func fadeIn(completion: @escaping @MainActor @Sendable () -> Void) {
+        // A conversion's pill, or Super's transcription, makes way.
+        BottomPillSlot.shared.occupy(self)
         present(completion: completion)
+    }
+
+    override func orderOut(_ sender: Any?) {
+        super.orderOut(sender)
+        BottomPillSlot.shared.vacate(self)
     }
 
     func fadeOut(completion: @escaping @MainActor @Sendable () -> Void) {

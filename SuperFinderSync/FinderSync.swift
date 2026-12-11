@@ -37,7 +37,7 @@ final class FinderSync: FIFinderSync {
         }
 
         if ContextMenuPreferences.isTranscribeEnabled(),
-           selectedURLs.allSatisfy(Self.isAudioFile) {
+           selectedURLs.allSatisfy(Self.hasSound) {
             let transcribeItem = menu.addItem(
                 withTitle: "Transcribe",
                 action: #selector(transcribeSelected(_:)),
@@ -96,8 +96,16 @@ final class FinderSync: FIFinderSync {
         "caf", "ogg", "oga", "opus",
     ]
 
-    private static func isAudioFile(_ url: URL) -> Bool {
-        audioExtensions.contains(url.pathExtension.lowercased())
+    /// Not .ts or .mts, which are more often TypeScript. Super reads the ones
+    /// macOS can't (from WebM on) with FFmpeg.
+    private static let videoExtensions: Set<String> = [
+        "mp4", "mov", "m4v", "qt", "3gp", "3g2", "mpg", "mpeg", "m2ts",
+        "webm", "mkv", "avi", "wmv", "flv",
+    ]
+
+    private static func hasSound(_ url: URL) -> Bool {
+        let pathExtension = url.pathExtension.lowercased()
+        return audioExtensions.contains(pathExtension) || videoExtensions.contains(pathExtension)
     }
 
     @objc private func transcribeSelected(_ sender: Any?) {

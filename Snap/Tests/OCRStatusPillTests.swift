@@ -62,7 +62,7 @@ private enum OCRStatusPillTests {
         window.showCopied()
         window.setSumFoundNumbers(true)
         expect(window.hostedView.accessibilityLabel() == "Recognition failed", "success must not overwrite a failure")
-        guard case let .label(text, _, textColor) = window.content else { fatalError("failure must be a label") }
+        guard case let .label(text, _, _, textColor) = window.content else { fatalError("failure must be a label") }
         expect(text == "Recognition failed" && textColor == .systemRed, "failure must stay red")
     }
 
@@ -79,7 +79,7 @@ private enum OCRStatusPillTests {
 
     @MainActor
     private static func symbolColor(_ window: StatusPillWindow) -> NSColor? {
-        guard case let .label(_, symbol, _) = window.content else { return nil }
+        guard case let .label(_, _, symbol, _) = window.content else { return nil }
         return symbol?.color
     }
 

@@ -66,7 +66,7 @@ final class DictateBottomPillView: NSView, DictatePillContentView {
     private static let latchedPillWidth = BottomPill.waveformWidth(
         barCount: latchedBarCount,
         barWidth: BottomPill.referenceBarWidth
-    ) + (controlInset * 2 + controlDiameter) * 2
+    ) + (BottomPill.controlInset * 2 + BottomPill.controlDiameter) * 2
     /// Room around the capsule for its drop shadow.
     static let shadowMargin = BottomPill.shadowMargin
     /// Sized for the widest pill so widening never resizes the window.
@@ -75,15 +75,10 @@ final class DictateBottomPillView: NSView, DictatePillContentView {
         height: pillHeight + shadowMargin * 2
     )
 
-    /// Latched controls sit with equal inset from the pill's top, bottom,
-    /// and ends.
-    private static let controlDiameter: CGFloat = 24
-    private static let controlInset = (pillHeight - controlDiameter) / 2
-
     private static let maximumBarHeight = 28.0
     private static let pollInterval: CFTimeInterval = 0.05
     private static let heightTransitionDuration: CFTimeInterval = 0.02
-    private static let latchTransitionDuration: CFTimeInterval = 0.22
+    private static let latchTransitionDuration = BottomPill.controlRevealDuration
     private static let widthTransitionDuration = BottomPill.widthTransitionDuration
 
     /// The copied morph: the waveform blurs out while the pill resizes and
@@ -93,8 +88,8 @@ final class DictateBottomPillView: NSView, DictatePillContentView {
     private let chrome = BottomPillChrome()
     private let bars = BottomPillBars()
     private let copiedLabel = BottomPillLabel(text: "Copied text")
-    private let cancelControl = ControlLayers()
-    private let confirmControl = ControlLayers()
+    private let cancelControl = BottomPillControl(.cancel)
+    private let confirmControl = BottomPillControl(.confirm)
 
     /// The cancel circle: discards the dictation, as Escape does.
     var onCancel: (() -> Void)?
@@ -102,8 +97,7 @@ final class DictateBottomPillView: NSView, DictatePillContentView {
     /// pressing the shortcut again does.
     var onConfirm: (() -> Void)?
 
-    private enum Control { case cancel, confirm }
-    private var hoveredControl: Control? {
+    private var hoveredControl: BottomPillControl.Kind? {
         didSet { if hoveredControl != oldValue { applyColors() } }
     }
     private var trackingArea: NSTrackingArea?
@@ -262,14 +256,9 @@ final class DictateBottomPillView: NSView, DictatePillContentView {
         processingStart == nil && controlProgress > 0.5
     }
 
-    private func control(at point: CGPoint) -> Control? {
+    private func control(at point: CGPoint) -> BottomPillControl.Kind? {
         guard controlsAreInteractive else { return nil }
-        let radius = Self.controlDiameter / 2 + 2
-        for (control, layers) in [(Control.cancel, cancelControl), (.confirm, confirmControl)] {
-            let center = layers.container.position
-            if hypot(point.x - center.x, point.y - center.y) <= radius { return control }
-        }
-        return nil
+        return [cancelControl, confirmControl].first { $0.contains(point) }?.kind
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -393,7 +382,7 @@ final class DictateBottomPillView: NSView, DictatePillContentView {
                 + (targetOpacities[index] - latchFromOpacities[index]) * eased
         }
         // The circles pop in once the outer bars have mostly cleared.
-        controlProgress = BottomPill.easeOut(min(1, max(0, (linear - 0.25) / 0.75)))
+        controlProgress = BottomPill.controlReveal(linear)
     }
 
     private func poll(at now: CFTimeInterval) {
@@ -498,24 +487,6 @@ final class DictateBottomPillView: NSView, DictatePillContentView {
 
     // MARK: - Layers
 
-    private final class ControlLayers {
-        let container = CALayer()
-        let circle = CAShapeLayer()
-        let glyph = CAShapeLayer()
-
-        init() {
-            container.actions = ["bounds": NSNull(), "position": NSNull(), "opacity": NSNull(), "transform": NSNull()]
-            circle.actions = ["path": NSNull(), "fillColor": NSNull()]
-            glyph.actions = ["path": NSNull(), "strokeColor": NSNull()]
-            glyph.fillColor = nil
-            glyph.lineCap = .round
-            glyph.lineJoin = .round
-            container.addSublayer(circle)
-            container.addSublayer(glyph)
-            container.opacity = 0
-        }
-    }
-
     private var pillRect: CGRect {
         CGRect(
             x: (bounds.width - pillWidth) / 2,
@@ -541,42 +512,13 @@ final class DictateBottomPillView: NSView, DictatePillContentView {
         root.addSublayer(bars.layer)
         copiedLabel.layer.opacity = 0
         root.addSublayer(copiedLabel.layer)
-        root.addSublayer(cancelControl.container)
-        root.addSublayer(confirmControl.container)
-        configureControlGlyphs()
+        root.addSublayer(cancelControl.layer)
+        root.addSublayer(confirmControl.layer)
         applyColors()
         layoutChrome()
         layoutBars()
         layoutControls()
         layoutCopied()
-    }
-
-    private func configureControlGlyphs() {
-        let diameter = Self.controlDiameter
-        let circleRect = CGRect(x: 0, y: 0, width: diameter, height: diameter)
-        for control in [cancelControl, confirmControl] {
-            control.container.bounds = circleRect
-            control.circle.frame = circleRect
-            control.circle.path = CGPath(ellipseIn: circleRect, transform: nil)
-            control.glyph.frame = circleRect
-        }
-
-        let crossHalf = diameter * 0.14
-        let center = diameter / 2
-        let cross = CGMutablePath()
-        cross.move(to: CGPoint(x: center - crossHalf, y: center - crossHalf))
-        cross.addLine(to: CGPoint(x: center + crossHalf, y: center + crossHalf))
-        cross.move(to: CGPoint(x: center - crossHalf, y: center + crossHalf))
-        cross.addLine(to: CGPoint(x: center + crossHalf, y: center - crossHalf))
-        cancelControl.glyph.path = cross
-        cancelControl.glyph.lineWidth = 1.5
-
-        let check = CGMutablePath()
-        check.move(to: CGPoint(x: diameter * 0.31, y: diameter * 0.50))
-        check.addLine(to: CGPoint(x: diameter * 0.44, y: diameter * 0.37))
-        check.addLine(to: CGPoint(x: diameter * 0.69, y: diameter * 0.63))
-        confirmControl.glyph.path = check
-        confirmControl.glyph.lineWidth = 1.75
     }
 
     private func layoutChrome() {
@@ -600,41 +542,18 @@ final class DictateBottomPillView: NSView, DictatePillContentView {
     }
 
     private func layoutControls() {
-        let rect = pillRect
-        let offset = Self.controlInset + Self.controlDiameter / 2
-        let scale = 0.72 + 0.28 * controlProgress
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        cancelControl.container.position = CGPoint(x: rect.minX + offset, y: rect.midY)
-        confirmControl.container.position = CGPoint(x: rect.maxX - offset, y: rect.midY)
         for control in [cancelControl, confirmControl] {
-            control.container.opacity = Float(controlProgress)
-            control.container.transform = CATransform3DMakeScale(scale, scale, 1)
+            control.layout(pillRect: pillRect, progress: controlProgress)
         }
-        CATransaction.commit()
     }
 
     private func applyColors() {
         let palette = BottomPillPalette(appearance: effectiveAppearance)
-        let isDark = palette.isDark
-        let fill = palette.fill
-        let bar = palette.foreground
         chrome.apply(palette)
         bars.apply(palette)
         copiedLabel.apply(palette)
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        // Cancel is a quiet tinted circle; confirm is the solid primary.
-        // Hover darkens cancel a little and lightens confirm a little.
-        let cancelAlpha: CGFloat = isDark
-            ? (hoveredControl == .cancel ? 0.09 : 0.14)
-            : (hoveredControl == .cancel ? 0.13 : 0.08)
-        cancelControl.circle.fillColor = bar.withAlphaComponent(cancelAlpha).cgColor
-        cancelControl.glyph.strokeColor = bar.cgColor
-        confirmControl.circle.fillColor = (hoveredControl == .confirm
-            ? bar.blended(withFraction: isDark ? 0.6 : 0.2, of: .white) ?? bar
-            : bar).cgColor
-        confirmControl.glyph.strokeColor = fill.cgColor
-        CATransaction.commit()
+        for control in [cancelControl, confirmControl] {
+            control.apply(palette, isHovered: hoveredControl == control.kind)
+        }
     }
 }

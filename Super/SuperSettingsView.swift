@@ -1997,7 +1997,7 @@ private struct ContextMenuSettingsView: View {
             SwitchSettingRow(
                 isOn: $settings.contextMenuTranscribeEnabled,
                 title: "Transcribe",
-                subtitle: "Shows Transcribe for audio files. It uses Dictate’s current provider and model, without cleanup, and copies the transcript to the clipboard."
+                subtitle: "Shows Transcribe for audio and video files. It uses Dictate’s current provider and model, without cleanup, and copies the transcript to the clipboard."
             )
         }
     }

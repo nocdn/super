@@ -6,36 +6,32 @@
 import AppKit
 import SharedUI
 
-/// "Converting 1/3" beside the cursor while Finder conversions run; the pill
-/// itself is shared with Super (CursorProgressPillPresenter).
+/// "Converting file", or "Converting files 1 / 3", in the pill near the
+/// bottom of the screen while Finder conversions run. It's the pill Super
+/// shows for file transcriptions, its cancel circle included.
 @MainActor
 final class FinderConversionProgressPresenter {
     static let shared = FinderConversionProgressPresenter()
 
-    private let pill = CursorProgressPillPresenter(
-        configuration: {
-            CursorFollowingPanelConfiguration(
-                followResponse: MotionSpec.cursorAttachmentFollowResponse,
-                fadeInDuration: MotionSpec.ocrFadeIn,
-                fadeOutDuration: MotionSpec.ocrFadeOut,
-                blurRadius: 0,
-                followsDuringFadeOut: false
-            )
-        },
-        configureWindow: { WindowConfiguration.apply(.passive, to: $0) }
-    )
+    private let pill = BottomPillMessagePresenter(stepsAside: true) { panel in
+        WindowConfiguration.apply(.passive, to: panel)
+    }
 
     private init() {}
 
-    func show(total: Int) {
-        pill.show(title: "Converting", count: 0, total: total, showsCountForSingleItem: true)
+    func show(index: Int, total: Int, onCancel: @escaping () -> Void) {
+        pill.showProgress(.working("Converting", onFile: index, of: total), onCancel: onCancel)
     }
 
-    func update(completed: Int) {
-        pill.update(count: completed)
+    /// Holds the last of them a moment, so a quick conversion can be read,
+    /// then fades away.
+    func finish(total: Int) async {
+        let hold: CFTimeInterval = 0.35
+        pill.show(.working("Converting", onFile: total - 1, of: total), holdFor: .seconds(hold))
+        try? await Task.sleep(for: .seconds(hold + BottomPill.panelConfiguration.fadeOutDuration))
     }
 
-    func finish() async {
-        await pill.finish()
+    func cancel() {
+        pill.fadeOut()
     }
 }

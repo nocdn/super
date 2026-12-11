@@ -34,9 +34,20 @@ public enum BottomPill {
     public static let symbolPointSize: CGFloat = 12
     public static let symbolSpacing: CGFloat = 4
 
+    // MARK: Controls
+
+    /// The cancel and confirm circles sit with equal inset from the pill's
+    /// top, bottom, and ends.
+    public static let controlDiameter: CGFloat = 24
+    public static let controlInset = (height - controlDiameter) / 2
+    /// Between a circle and a label beside it.
+    public static let controlLabelSpacing: CGFloat = 8
+
     // MARK: Motion
 
     public static let widthTransitionDuration: CFTimeInterval = 0.22
+    /// The circles appearing as the pill widens for them.
+    public static let controlRevealDuration: CFTimeInterval = 0.22
     /// A change of what the pill says: the old content blurs out while the
     /// pill resizes and the new content blurs in, overlapping so it reads
     /// as one motion.
@@ -117,6 +128,12 @@ public enum BottomPill {
     }
 
     // MARK: Curves
+
+    /// How far the circles have popped in, `progress` (0–1) into their
+    /// reveal: they wait until the pill has mostly made room.
+    public static func controlReveal(_ progress: Double) -> Double {
+        easeOut(min(1, max(0, (progress - 0.25) / 0.75)))
+    }
 
     /// CSS `ease-out`, cubic-bezier(0, 0, 0.58, 1).
     public static func easeOut(_ progress: Double) -> Double {
@@ -291,9 +308,111 @@ public final class BottomPillBars {
     }
 }
 
-/// A line of text in the pill, with an optional symbol after it, centred.
+/// A round button in the pill: dictation's cancel and confirm circles, and
+/// the cancel circle of anything else the pill says it's working on.
+@MainActor
+public final class BottomPillControl {
+    public enum Kind { case cancel, confirm }
+
+    public let kind: Kind
+    public let layer = CALayer()
+    private let circle = CAShapeLayer()
+    private let glyph = CAShapeLayer()
+
+    public init(_ kind: Kind) {
+        self.kind = kind
+        layer.actions = ["bounds": NSNull(), "position": NSNull(), "opacity": NSNull(), "transform": NSNull()]
+        circle.actions = ["path": NSNull(), "fillColor": NSNull()]
+        glyph.actions = ["path": NSNull(), "strokeColor": NSNull()]
+        glyph.fillColor = nil
+        glyph.lineCap = .round
+        glyph.lineJoin = .round
+        layer.addSublayer(circle)
+        layer.addSublayer(glyph)
+        layer.opacity = 0
+
+        let diameter = BottomPill.controlDiameter
+        let rect = CGRect(x: 0, y: 0, width: diameter, height: diameter)
+        layer.bounds = rect
+        circle.frame = rect
+        circle.path = CGPath(ellipseIn: rect, transform: nil)
+        glyph.frame = rect
+        let path = CGMutablePath()
+        switch kind {
+        case .cancel:
+            let half = diameter * 0.14
+            let center = diameter / 2
+            path.move(to: CGPoint(x: center - half, y: center - half))
+            path.addLine(to: CGPoint(x: center + half, y: center + half))
+            path.move(to: CGPoint(x: center - half, y: center + half))
+            path.addLine(to: CGPoint(x: center + half, y: center - half))
+            glyph.lineWidth = 1.5
+        case .confirm:
+            path.move(to: CGPoint(x: diameter * 0.31, y: diameter * 0.50))
+            path.addLine(to: CGPoint(x: diameter * 0.44, y: diameter * 0.37))
+            path.addLine(to: CGPoint(x: diameter * 0.69, y: diameter * 0.63))
+            glyph.lineWidth = 1.75
+        }
+        glyph.path = path
+    }
+
+    /// Puts the circle at its end of `pillRect` (cancel left, confirm
+    /// right), `progress` (0–1) of the way in.
+    public func layout(pillRect rect: CGRect, progress: Double) {
+        let offset = BottomPill.controlInset + BottomPill.controlDiameter / 2
+        let scale = 0.72 + 0.28 * progress
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.position = CGPoint(x: kind == .cancel ? rect.minX + offset : rect.maxX - offset, y: rect.midY)
+        layer.opacity = Float(progress)
+        layer.transform = CATransform3DMakeScale(scale, scale, 1)
+        CATransaction.commit()
+    }
+
+    public func contains(_ point: CGPoint) -> Bool {
+        hypot(point.x - layer.position.x, point.y - layer.position.y) <= BottomPill.controlDiameter / 2 + 2
+    }
+
+    /// Cancel is a quiet tinted circle; confirm is the solid primary. Hover
+    /// darkens cancel a little and lightens confirm a little.
+    public func apply(_ palette: BottomPillPalette, isHovered: Bool) {
+        let foreground = palette.foreground
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        switch kind {
+        case .cancel:
+            let alpha: CGFloat = palette.isDark ? (isHovered ? 0.09 : 0.14) : (isHovered ? 0.13 : 0.08)
+            circle.fillColor = foreground.withAlphaComponent(alpha).cgColor
+            glyph.strokeColor = foreground.cgColor
+        case .confirm:
+            circle.fillColor = (isHovered
+                ? foreground.blended(withFraction: palette.isDark ? 0.6 : 0.2, of: .white) ?? foreground
+                : foreground).cgColor
+            glyph.strokeColor = palette.fill.cgColor
+        }
+        CATransaction.commit()
+    }
+}
+
+/// A line of text in the pill, with an optional count ("2 / 3") and symbol
+/// after it, centred.
 @MainActor
 public final class BottomPillLabel {
+    /// How far through several things the pill has got.
+    public struct Count: Equatable, Sendable {
+        public var value: Int
+        public var total: Int
+
+        public init(value: Int, total: Int) {
+            self.value = value
+            self.total = total
+        }
+
+        /// Thin spaces: the slash stands apart from the numbers by about
+        /// half of a full space.
+        fileprivate var suffix: String { "\u{2009}/\u{2009}\(total)" }
+    }
+
     public struct Symbol: Equatable, Sendable {
         public var name: String
         public var color: NSColor
@@ -318,36 +437,108 @@ public final class BottomPillLabel {
     public let layer = CALayer()
     private let textLayer = CATextLayer()
     private let symbolLayer = CALayer()
+    private let countLayer = CATextLayer()
+    private let countSuffixLayer = CATextLayer()
     public let text: String
+    public private(set) var count: Count?
     public private(set) var symbol: Symbol?
     /// In place of the palette's foreground (red for a failure, say).
     public let textColor: NSColor?
     private var palette: BottomPillPalette?
 
-    public init(text: String, symbol: Symbol? = nil, textColor: NSColor? = nil) {
+    public init(text: String, count: Count? = nil, symbol: Symbol? = nil, textColor: NSColor? = nil) {
         self.text = text
+        self.count = count
         self.symbol = symbol
         self.textColor = textColor
         layer.actions = Self.containerActions
         layer.masksToBounds = false
-        textLayer.actions = ["bounds": NSNull(), "position": NSNull(), "contentsScale": NSNull(), "foregroundColor": NSNull()]
-        textLayer.string = text
-        textLayer.font = BottomPill.labelFont
-        textLayer.fontSize = BottomPill.labelFont.pointSize
-        textLayer.alignmentMode = .center
+        for (textLayer, string, font) in [
+            (textLayer, text, BottomPill.labelFont),
+            (countLayer, count.map { "\($0.value)" } ?? "", Self.countFont),
+            (countSuffixLayer, count?.suffix ?? "", Self.countFont),
+        ] {
+            Self.configure(textLayer, string: string, font: font)
+        }
         symbolLayer.actions = ["bounds": NSNull(), "position": NSNull(), "contents": NSNull(), "contentsScale": NSNull()]
         symbolLayer.contentsGravity = .resizeAspect
         layer.addSublayer(textLayer)
+        layer.addSublayer(countLayer)
+        layer.addSublayer(countSuffixLayer)
         layer.addSublayer(symbolLayer)
     }
 
-    private var textSize: CGSize {
-        let size = (text as NSString).size(withAttributes: [.font: BottomPill.labelFont])
+    /// Digits of one width, so the count keeps its place as it goes up.
+    private static var countFont: NSFont {
+        .monospacedDigitSystemFont(ofSize: BottomPill.labelFont.pointSize, weight: .medium)
+    }
+
+    private static let countSpacing: CGFloat = 4
+
+    private static func configure(_ layer: CATextLayer, string: String, font: NSFont) {
+        layer.actions = ["bounds": NSNull(), "position": NSNull(), "contentsScale": NSNull(), "foregroundColor": NSNull()]
+        layer.string = string
+        layer.font = font
+        layer.fontSize = font.pointSize
+        layer.alignmentMode = .center
+    }
+
+    private static func size(_ text: String, font: NSFont) -> CGSize {
+        let size = (text as NSString).size(withAttributes: [.font: font])
         return CGSize(width: ceil(size.width), height: ceil(size.height))
     }
 
+    private var textSize: CGSize { Self.size(text, font: BottomPill.labelFont) }
+    private var countWidth: CGFloat { count.map { Self.size("\($0.value)", font: Self.countFont).width } ?? 0 }
+    private var countSuffixWidth: CGFloat { count.map { Self.size($0.suffix, font: Self.countFont).width } ?? 0 }
+
     public var contentWidth: CGFloat {
-        textSize.width + (symbol == nil ? 0 : BottomPill.symbolSpacing + BottomPill.symbolPointSize)
+        textSize.width
+            + (count == nil ? 0 : Self.countSpacing + countWidth + countSuffixWidth)
+            + (symbol == nil ? 0 : BottomPill.symbolSpacing + BottomPill.symbolPointSize)
+    }
+
+    /// Rolls the number on to `count`'s, leaving the rest of the label
+    /// still. False when the label would change width, for the caller to
+    /// change the whole label instead.
+    func roll(to count: Count, animated: Bool) -> Bool {
+        guard let old = self.count, old.total == count.total,
+              "\(old.value)".count == "\(count.value)".count else { return false }
+        self.count = count
+        guard animated else {
+            countLayer.string = "\(count.value)"
+            return true
+        }
+        let outgoing = CATextLayer()
+        Self.configure(outgoing, string: "\(old.value)", font: Self.countFont)
+        outgoing.contentsScale = countLayer.contentsScale
+        outgoing.foregroundColor = countLayer.foregroundColor
+        outgoing.frame = countLayer.frame
+        outgoing.opacity = 0
+        layer.addSublayer(outgoing)
+        countLayer.string = "\(count.value)"
+        // Up and out as the next comes up from below; down when it falls.
+        let travel: CGFloat = count.value >= old.value ? 9 : -9
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { outgoing.removeFromSuperlayer() }
+        Self.animateRoll(outgoing, fromY: 0, toY: travel, fromOpacity: 1, toOpacity: 0)
+        Self.animateRoll(countLayer, fromY: -travel, toY: 0, fromOpacity: 0, toOpacity: 1)
+        CATransaction.commit()
+        return true
+    }
+
+    private static func animateRoll(_ layer: CALayer, fromY: CGFloat, toY: CGFloat, fromOpacity: Float, toOpacity: Float) {
+        let move = CABasicAnimation(keyPath: "transform.translation.y")
+        move.fromValue = fromY
+        move.toValue = toY
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = fromOpacity
+        fade.toValue = toOpacity
+        let group = CAAnimationGroup()
+        group.animations = [move, fade]
+        group.duration = BottomPill.widthTransitionDuration
+        group.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1, 0.36, 1)
+        layer.add(group, forKey: "roll")
     }
 
     /// The pill's width around this label.
@@ -378,17 +569,23 @@ public final class BottomPillLabel {
         let font = BottomPill.labelFont
         let baseline = bounds.midY - font.capHeight / 2
         let textTop = baseline + font.ascender
+        let textY = (((textTop - size.height) * scale).rounded()) / scale
+        var x = originX
         textLayer.contentsScale = scale
-        textLayer.frame = CGRect(
-            x: originX,
-            y: (((textTop - size.height) * scale).rounded()) / scale,
-            width: size.width,
-            height: size.height
-        )
+        textLayer.frame = CGRect(x: x, y: textY, width: size.width, height: size.height)
+        x += size.width
+        if count != nil {
+            x += Self.countSpacing
+            for (countLayer, width) in [(countLayer, countWidth), (countSuffixLayer, countSuffixWidth)] {
+                countLayer.contentsScale = scale
+                countLayer.frame = CGRect(x: x, y: textY, width: width, height: size.height)
+                x += width
+            }
+        }
         if let symbol {
             let side = BottomPill.symbolPointSize
             symbolLayer.frame = CGRect(
-                x: originX + size.width + BottomPill.symbolSpacing,
+                x: x + BottomPill.symbolSpacing,
                 y: ((bounds.midY - side / 2 + symbol.yOffset) * scale).rounded() / scale,
                 width: side,
                 height: side
@@ -406,7 +603,9 @@ public final class BottomPillLabel {
         self.palette = palette
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        textLayer.foregroundColor = (textColor ?? palette.foreground).cgColor
+        for textLayer in [textLayer, countLayer, countSuffixLayer] {
+            textLayer.foregroundColor = (textColor ?? palette.foreground).cgColor
+        }
         CATransaction.commit()
     }
 
@@ -432,13 +631,27 @@ public final class BottomPillLabel {
 /// label (and on to another), morphing between them as dictation's pill
 /// does when it says "Copied text". Host it on a CursorFollowingPanel with
 /// `BottomPill.panelConfiguration`, sized as the view is (`preferredSize`,
-/// or `preferredSize(fitting:)` for longer labels).
+/// or `preferredSize(fitting:)` for longer labels). Given an `onCancel`, it
+/// widens under the pointer to show dictation's cancel circle.
 @MainActor
 public final class BottomPillMessageView: NSView {
     public enum Content: Equatable {
         /// The processing scan, at the recording pill's width.
         case scanning
-        case label(text: String, symbol: BottomPillLabel.Symbol? = nil, textColor: NSColor? = nil)
+        case label(
+            text: String,
+            count: BottomPillLabel.Count? = nil,
+            symbol: BottomPillLabel.Symbol? = nil,
+            textColor: NSColor? = nil
+        )
+
+        /// "Transcribing file", or "Transcribing files 2 / 3" while on the
+        /// second (`index` 1) of three.
+        public static func working(_ verb: String, onFile index: Int, of total: Int) -> Content {
+            total == 1
+                ? .label(text: "\(verb) file")
+                : .label(text: "\(verb) files", count: .init(value: index + 1, total: total))
+        }
     }
 
     /// Wide enough for most labels; `preferredSize(fitting:)` makes room
@@ -463,7 +676,8 @@ public final class BottomPillMessageView: NSView {
     private var label: BottomPillLabel?
     /// What's fading out during a morph.
     private var outgoingLayer: CALayer?
-    private var pillWidth: CGFloat
+    /// The capsule's width around its content, without the cancel circle.
+    private var contentWidth: CGFloat
     /// The widest the capsule gets in this view.
     private let pillWidthLimit: CGFloat
     private var morph: (start: CFTimeInterval, fromWidth: CGFloat, toWidth: CGFloat, completion: (() -> Void)?)?
@@ -471,10 +685,44 @@ public final class BottomPillMessageView: NSView {
     private var displayLink: CADisplayLink?
     public private(set) var content: Content
 
+    /// Cancels what the pill says is under way. While set, the pill takes
+    /// the pointer: over it, it widens and shows the cancel circle.
+    public var onCancel: (() -> Void)? {
+        didSet {
+            setAccessibilityCustomActions(onCancel == nil ? [] : [
+                NSAccessibilityCustomAction(name: "Cancel") { [weak self] in
+                    self?.onCancel?()
+                    return self != nil
+                },
+            ])
+            updatePointerTracking()
+        }
+    }
+    /// Off while the pill is hidden or fading out; the circle stays as it is.
+    public var isInteractive = true {
+        didSet { updatePointerTracking() }
+    }
+    private let cancelControl = BottomPillControl(.cancel)
+    private var isCancelHovered = false {
+        didSet { if isCancelHovered != oldValue { applyColors() } }
+    }
+    private var pointerTimer: Timer?
+    /// Where the pointer is on screen; tests put it elsewhere.
+    var pointerLocation: () -> CGPoint = { NSEvent.mouseLocation }
+    private var isCancelRevealed = false
+    /// How far the pill has widened for the circle, and the circle popped in.
+    private var cancelWidthProgress: Double = 0
+    private var cancelControlProgress: Double = 0
+    private var reveal: (start: CFTimeInterval, fromWidth: Double, fromControl: Double)?
+    /// What the circle adds to the pill's width. The label moves over by
+    /// half of it, so the whole stays centred on the screen.
+    private static let cancelWidth = BottomPill.controlInset + BottomPill.controlDiameter
+        + BottomPill.controlLabelSpacing - BottomPill.labelSidePadding
+
     public init(content: Content, size: CGSize = preferredSize) {
         self.content = content
         pillWidthLimit = max(BottomPill.height, size.width - BottomPill.shadowMargin * 2)
-        pillWidth = min(pillWidthLimit, Self.naturalWidth(for: content))
+        contentWidth = min(pillWidthLimit, Self.naturalWidth(for: content))
         super.init(frame: CGRect(origin: .zero, size: size))
         wantsLayer = true
         // The morph blurs layers with a Core Image filter.
@@ -483,6 +731,7 @@ public final class BottomPillMessageView: NSView {
         layer?.masksToBounds = false
         if let root = layer { chrome.install(in: root) }
         install(content)
+        layer?.addSublayer(cancelControl.layer)
         applyColors()
         layoutAll()
         setAccessibilityElement(true)
@@ -514,6 +763,7 @@ public final class BottomPillMessageView: NSView {
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window != nil, scanStart != nil { ensureDisplayLink() }
+        updatePointerTracking()
     }
 
     /// Morphs to `content` (or just shows it, when `animated` is false or
@@ -524,9 +774,21 @@ public final class BottomPillMessageView: NSView {
             return
         }
         // A symbol changing colour alone needn't morph.
-        if case let .label(text, symbol, textColor) = content,
-           case let .label(oldText, oldSymbol, oldColor) = self.content,
-           text == oldText, textColor == oldColor, (symbol == nil) == (oldSymbol == nil), morph == nil {
+        if case let .label(text, count, symbol, textColor) = content,
+           case let .label(oldText, oldCount, oldSymbol, oldColor) = self.content,
+           text == oldText, textColor == oldColor, symbol == oldSymbol,
+           let count, oldCount != nil, let label,
+           label.roll(to: count, animated: animated && canAnimate) {
+            // Just the number changed: it rolls on, the rest stays still.
+            self.content = content
+            updateAccessibility()
+            completion?()
+            return
+        }
+        if case let .label(text, count, symbol, textColor) = content,
+           case let .label(oldText, oldCount, oldSymbol, oldColor) = self.content,
+           text == oldText, count == oldCount, textColor == oldColor,
+           (symbol == nil) == (oldSymbol == nil), morph == nil {
             self.content = content
             label?.setSymbol(symbol)
             updateAccessibility()
@@ -541,11 +803,11 @@ public final class BottomPillMessageView: NSView {
         applyColors()
         updateAccessibility()
         let toWidth = width(for: content)
-        guard animated, window != nil, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+        guard animated, canAnimate else {
             outgoing?.removeFromSuperlayer()
             outgoingBarsStorage = nil
             if wasScanning, bars == nil { scanStart = nil }
-            setPillWidth(toWidth)
+            contentWidth = toWidth
             layoutAll()
             completion?()
             return
@@ -555,7 +817,7 @@ public final class BottomPillMessageView: NSView {
         let incoming = label?.layer ?? bars?.layer
         incoming?.filters = [BottomPill.blurFilter()]
         incoming?.opacity = 0
-        morph = (CACurrentMediaTime(), pillWidth, toWidth, completion)
+        morph = (CACurrentMediaTime(), contentWidth, toWidth, completion)
         layoutAll()
         ensureDisplayLink()
     }
@@ -565,6 +827,12 @@ public final class BottomPillMessageView: NSView {
         displayLink = nil
         scanStart = nil
         morph = nil
+        reveal = nil
+        isInteractive = false
+    }
+
+    private var canAnimate: Bool {
+        window != nil && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     }
 
     /// Whether `content` shows whole in this view.
@@ -583,8 +851,8 @@ public final class BottomPillMessageView: NSView {
         switch content {
         case .scanning:
             return BottomPill.barsPillWidth
-        case let .label(text, symbol, textColor):
-            let width = BottomPillLabel(text: text, symbol: symbol, textColor: textColor).pillWidth
+        case let .label(text, count, symbol, textColor):
+            let width = BottomPillLabel(text: text, count: count, symbol: symbol, textColor: textColor).pillWidth
             return max(BottomPill.height, width)
         }
     }
@@ -599,11 +867,11 @@ public final class BottomPillMessageView: NSView {
             self.bars = bars
             if scanStart == nil { scanStart = CACurrentMediaTime() }
             ensureDisplayLink()
-        case let .label(text, symbol, textColor):
+        case let .label(text, count, symbol, textColor):
             // The scan keeps sweeping while it fades out.
             outgoingBarsStorage = bars
             bars = nil
-            let label = BottomPillLabel(text: text, symbol: symbol, textColor: textColor)
+            let label = BottomPillLabel(text: text, count: count, symbol: symbol, textColor: textColor)
             root.addSublayer(label.layer)
             self.label = label
         }
@@ -614,10 +882,94 @@ public final class BottomPillMessageView: NSView {
         case .scanning:
             setAccessibilityRole(.progressIndicator)
             setAccessibilityLabel("Working")
-        case let .label(text, _, _):
+        case let .label(text, count, _, _):
             setAccessibilityRole(.staticText)
-            setAccessibilityLabel(text)
+            setAccessibilityLabel(count.map { "\(text) \($0.value) of \($0.total)" } ?? text)
         }
+    }
+
+    // MARK: Cancel
+
+    private var showsCancel: Bool { onCancel != nil && isInteractive && window != nil }
+
+    /// The panel lets clicks through, so it isn't told where the pointer is;
+    /// the pill looks for itself, only while it can be cancelled, and takes
+    /// clicks only while the pointer is on the capsule.
+    private func updatePointerTracking() {
+        guard showsCancel else {
+            pointerTimer?.invalidate()
+            pointerTimer = nil
+            isCancelHovered = false
+            window?.ignoresMouseEvents = true
+            // Nothing left to cancel: the circle goes. Merely fading out or
+            // hidden, the pill keeps its shape.
+            if onCancel == nil { setCancelRevealed(false) }
+            return
+        }
+        guard pointerTimer == nil else { return }
+        let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.trackPointer() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        pointerTimer = timer
+        trackPointer()
+    }
+
+    private func trackPointer() {
+        guard let window else { return }
+        let point = convert(window.convertPoint(fromScreen: pointerLocation()), from: nil)
+        let isOver = pillRect.contains(point)
+        if window.ignoresMouseEvents == isOver { window.ignoresMouseEvents = !isOver }
+        setCancelRevealed(isOver)
+        isCancelHovered = isOver && isCancel(at: point)
+    }
+
+    private func isCancel(at point: CGPoint) -> Bool {
+        showsCancel && cancelControlProgress > 0.5 && cancelControl.contains(point)
+    }
+
+    /// Widens as dictation's pill does when it latches, and narrows as that
+    /// does when it starts processing.
+    private func setCancelRevealed(_ isRevealed: Bool) {
+        guard isRevealed != isCancelRevealed else { return }
+        isCancelRevealed = isRevealed
+        guard canAnimate else {
+            reveal = nil
+            cancelWidthProgress = isRevealed ? 1 : 0
+            cancelControlProgress = cancelWidthProgress
+            layoutAll()
+            return
+        }
+        reveal = (CACurrentMediaTime(), cancelWidthProgress, cancelControlProgress)
+        ensureDisplayLink()
+    }
+
+    private func updateReveal(at now: CFTimeInterval) {
+        guard let reveal else { return }
+        let elapsed = max(0, now - reveal.start)
+        let target: Double = isCancelRevealed ? 1 : 0
+        let width = BottomPill.swiftEase(min(1, elapsed / BottomPill.widthTransitionDuration))
+        cancelWidthProgress = reveal.fromWidth + (target - reveal.fromWidth) * width
+        let control = isCancelRevealed
+            ? BottomPill.controlReveal(elapsed / BottomPill.controlRevealDuration)
+            : BottomPill.easeOut(min(1, elapsed / BottomPill.settleDuration))
+        cancelControlProgress = reveal.fromControl + (target - reveal.fromControl) * control
+        if elapsed >= max(BottomPill.widthTransitionDuration, BottomPill.controlRevealDuration) {
+            self.reveal = nil
+        }
+    }
+
+    public override func hitTest(_ point: NSPoint) -> NSView? {
+        showsCancel && pillRect.contains(convert(point, from: superview)) ? self : nil
+    }
+
+    // The panel never becomes key, so the first click must act.
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    /// Acts on press, as dictation's circles do.
+    public override func mouseDown(with event: NSEvent) {
+        guard isCancel(at: convert(event.locationInWindow, from: nil)) else { return }
+        onCancel?()
     }
 
     // MARK: Frame loop
@@ -631,6 +983,7 @@ public final class BottomPillMessageView: NSView {
     }
 
     @objc private func displayLinkDidFire(_ link: CADisplayLink) {
+        let isResizing = morph != nil || reveal != nil
         if let morph {
             let elapsed = max(0, link.timestamp - morph.start)
             let out = BottomPill.easeOut(min(1, elapsed / BottomPill.contentOutDuration))
@@ -638,7 +991,7 @@ public final class BottomPillMessageView: NSView {
                 min(1, max(0, (elapsed - BottomPill.contentInDelay) / BottomPill.contentInDuration))
             )
             let widthProgress = BottomPill.swiftEase(min(1, elapsed / BottomPill.widthTransitionDuration))
-            setPillWidth(morph.fromWidth + (morph.toWidth - morph.fromWidth) * widthProgress)
+            contentWidth = morph.fromWidth + (morph.toWidth - morph.fromWidth) * widthProgress
             let scale = 0.97 + 0.03 * into
             let incoming = label?.layer ?? bars?.layer
             CATransaction.begin()
@@ -655,8 +1008,10 @@ public final class BottomPillMessageView: NSView {
                 finishMorph()
             }
         }
+        updateReveal(at: link.timestamp)
         layoutScan(at: link.timestamp)
-        if morph == nil, bars == nil {
+        if isResizing { layoutPill() }
+        if morph == nil, bars == nil, reveal == nil {
             link.invalidate()
             displayLink = nil
         }
@@ -676,7 +1031,7 @@ public final class BottomPillMessageView: NSView {
         incoming?.transform = CATransform3DIdentity
         CATransaction.commit()
         if bars == nil { scanStart = nil }
-        setPillWidth(morph.toWidth)
+        contentWidth = morph.toWidth
         layoutAll()
         morph.completion?()
     }
@@ -684,7 +1039,11 @@ public final class BottomPillMessageView: NSView {
     // MARK: Layout
 
     private var pillRect: CGRect {
-        CGRect(
+        let pillWidth = min(
+            bounds.width - BottomPill.shadowMargin * 2,
+            contentWidth + Self.cancelWidth * cancelWidthProgress
+        )
+        return CGRect(
             x: (bounds.width - pillWidth) / 2,
             y: (bounds.height - BottomPill.height) / 2,
             width: pillWidth,
@@ -696,16 +1055,28 @@ public final class BottomPillMessageView: NSView {
         max(1, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2)
     }
 
-    private func setPillWidth(_ width: CGFloat) {
-        guard abs(width - pillWidth) > 0.001 else { return }
-        pillWidth = width
-        chrome.layout(pillRect: pillRect, in: bounds, backingScale: backingScale)
-    }
-
     private func layoutAll() {
-        chrome.layout(pillRect: pillRect, in: bounds, backingScale: backingScale)
         label?.layout(in: bounds, backingScale: backingScale)
         layoutScan(at: CACurrentMediaTime())
+        layoutPill()
+    }
+
+    /// The capsule and its circle, with the content over to the circle's right.
+    private func layoutPill() {
+        let rect = pillRect
+        chrome.layout(pillRect: rect, in: bounds, backingScale: backingScale)
+        cancelControl.layout(pillRect: rect, progress: cancelControlProgress)
+        centerContent()
+    }
+
+    private func centerContent() {
+        let center = CGPoint(x: bounds.midX + Self.cancelWidth / 2 * cancelWidthProgress, y: bounds.midY)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for content in [label?.layer, bars?.layer, outgoingLayer] {
+            content?.position = center
+        }
+        CATransaction.commit()
     }
 
     /// The scan sweeps (and keeps sweeping as it fades out); a scan that
@@ -731,6 +1102,7 @@ public final class BottomPillMessageView: NSView {
             midY: pillRect.midY,
             backingScale: backingScale
         )
+        centerContent()
     }
 
     /// The bars that were scanning, while they fade out.
@@ -746,26 +1118,165 @@ public final class BottomPillMessageView: NSView {
         bars?.apply(palette)
         outgoingBars?.apply(palette)
         label?.apply(palette)
+        cancelControl.apply(palette, isHovered: isCancelHovered)
+    }
+}
+
+/// The place near the bottom of the screen that every pill shares, Super's
+/// and Snap's alike: each app tells the other when one of its pills takes
+/// the place. Dictation and passing messages just show; a pill for longer
+/// work (`BottomPillMessagePresenter(stepsAside: true)`) hides while any of
+/// them is up, or while newer work is, then comes back.
+@MainActor
+public final class BottomPillSlot {
+    public static let shared = BottomPillSlot()
+
+    private struct Claim {
+        var isWork: Bool
+        /// Seconds since startup, which both apps count alike.
+        var time: TimeInterval
+
+        func outranks(_ other: Claim) -> Bool {
+            isWork == other.isWork ? time > other.time : !isWork
+        }
+    }
+
+    /// The other app's are kept by its process, so they go if it quits.
+    private struct Owner: Hashable {
+        var process: pid_t
+        var id: Int
+    }
+
+    private static let notification = Notification.Name("bartoszbak.org.bottom-pill-slot")
+    private static let syncRequest = "sync"
+
+    private let process = ProcessInfo.processInfo.processIdentifier
+    private var claims: [Owner: Claim] = [:]
+    private var observers: [() -> Void] = []
+    /// Tells when the other app quits or crashes with a pill up. (The
+    /// workspace doesn't, for menu bar apps.)
+    private var exitWatchers: [pid_t: DispatchSourceProcess] = [:]
+
+    private init() {
+        DistributedNotificationCenter.default().addObserver(
+            forName: Self.notification, object: nil, queue: .main
+        ) { [weak self] notification in
+            let message = notification.object as? String
+            MainActor.assumeIsolated { self?.receive(message) }
+        }
+        // A pill may already be up in the other app.
+        post(Self.syncRequest)
+    }
+
+    public func occupy(_ occupant: AnyObject, isWork: Bool = false) {
+        let owner = owner(occupant)
+        let claim = Claim(isWork: isWork, time: ProcessInfo.processInfo.systemUptime)
+        claims[owner] = claim
+        announce(owner, claim)
+        observers.forEach { $0() }
+    }
+
+    public func vacate(_ occupant: AnyObject) {
+        let owner = owner(occupant)
+        guard claims.removeValue(forKey: owner) != nil else { return }
+        announce(owner, nil)
+        observers.forEach { $0() }
+    }
+
+    /// Whether another pill should show in place of `occupant`'s.
+    func isTaken(from occupant: AnyObject) -> Bool {
+        let owner = owner(occupant)
+        guard let own = claims[owner] else { return false }
+        return claims.contains { $0.key != owner && $0.value.outranks(own) }
+    }
+
+    func observe(_ observer: @escaping () -> Void) {
+        observers.append(observer)
+    }
+
+    private func owner(_ occupant: AnyObject) -> Owner {
+        Owner(process: process, id: Int(bitPattern: ObjectIdentifier(occupant)))
+    }
+
+    // MARK: The other app
+
+    /// "process id", then "work time" or "passing time", or nothing more
+    /// once the place is free.
+    private func announce(_ owner: Owner, _ claim: Claim?) {
+        post("\(owner.process) \(owner.id)" + (claim.map { " \($0.isWork ? "work" : "passing") \($0.time)" } ?? ""))
+    }
+
+    private func post(_ message: String) {
+        DistributedNotificationCenter.default().postNotificationName(
+            Self.notification, object: message, userInfo: nil, deliverImmediately: true
+        )
+    }
+
+    private func receive(_ message: String?) {
+        guard let message else { return }
+        if message == Self.syncRequest {
+            for (owner, claim) in claims where owner.process == process { announce(owner, claim) }
+            return
+        }
+        let parts = message.split(separator: " ")
+        guard parts.count >= 2, let sender = pid_t(parts[0]), sender != process, let id = Int(parts[1]) else { return }
+        let owner = Owner(process: sender, id: id)
+        if parts.count == 4, let time = TimeInterval(parts[3]), kill(sender, 0) == 0 {
+            watchForExit(of: sender)
+            claims[owner] = Claim(isWork: parts[2] == "work", time: time)
+        } else {
+            claims[owner] = nil
+        }
+        observers.forEach { $0() }
+    }
+
+    private func watchForExit(of process: pid_t) {
+        guard exitWatchers[process] == nil else { return }
+        let watcher = DispatchSource.makeProcessSource(identifier: process, eventMask: .exit, queue: .main)
+        watcher.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.exitWatchers.removeValue(forKey: process)?.cancel()
+                self.claims = self.claims.filter { $0.key.process != process }
+                self.observers.forEach { $0() }
+            }
+        }
+        exitWatchers[process] = watcher
+        watcher.activate()
     }
 }
 
 /// A message in the dictation pill near the bottom of the screen, which
 /// fades in, holds, then fades out as dictation's pill does. A new message
 /// while one shows morphs the pill to it. Super's dictionary feedback and
-/// Snap's colour and copy feedback use it.
+/// file transcriptions, and Snap's colour and copy feedback and Finder
+/// conversions, use it.
 @MainActor
 public final class BottomPillMessagePresenter {
+    private let stepsAside: Bool
     private let configureWindow: @MainActor (NSPanel) -> Void
     private var panel: CursorFollowingPanel?
     private var pillView: BottomPillMessageView?
+    /// How long the pill stays once settled; nil until something replaces it.
+    private var hold: Duration?
     private var holdTask: Task<Void, Never>?
     private var isDismissing = false
+    /// Hidden while another pill has the place.
+    private var isAside = false
     private var generation = 0
 
-    /// `configureWindow` lets an app set its panels up its own way (Snap
-    /// keeps them out of its captures).
-    public init(configureWindow: @escaping @MainActor (NSPanel) -> Void = { _ in }) {
+    /// `stepsAside` is for work that may outlast other pills: it hides while
+    /// another has the `BottomPillSlot`. `configureWindow` lets an app set
+    /// its panels up its own way (Snap keeps them out of its captures).
+    public init(
+        stepsAside: Bool = false,
+        configureWindow: @escaping @MainActor (NSPanel) -> Void = { _ in }
+    ) {
+        self.stepsAside = stepsAside
         self.configureWindow = configureWindow
+        if stepsAside {
+            BottomPillSlot.shared.observe { [weak self] in self?.slotDidChange() }
+        }
     }
 
     public func show(_ text: String, holdFor hold: Duration = .seconds(BottomPill.messageHoldDuration)) {
@@ -777,13 +1288,25 @@ public final class BottomPillMessagePresenter {
         _ content: BottomPillMessageView.Content,
         holdFor hold: Duration = .seconds(BottomPill.messageHoldDuration)
     ) {
+        show(content, hold: hold, onCancel: nil)
+    }
+
+    /// Stays until the next message, or until dismissed. Hovering the pill
+    /// shows a circle that calls `onCancel`.
+    public func showProgress(_ content: BottomPillMessageView.Content, onCancel: @escaping () -> Void) {
+        show(content, hold: nil, onCancel: onCancel)
+    }
+
+    private func show(_ content: BottomPillMessageView.Content, hold: Duration?, onCancel: (() -> Void)?) {
         generation &+= 1
         let current = generation
+        self.hold = hold
         holdTask?.cancel()
         holdTask = nil
         if let pillView, panel != nil, !isDismissing, pillView.fits(content) {
-            pillView.show(content) { [weak self] in
-                self?.scheduleDismiss(after: hold, generation: current)
+            pillView.onCancel = onCancel
+            pillView.show(content, animated: !isAside) { [weak self] in
+                self?.scheduleDismiss(generation: current)
             }
             return
         }
@@ -802,11 +1325,37 @@ public final class BottomPillMessagePresenter {
             configuration: BottomPill.panelConfiguration
         )
         configureWindow(panel)
+        BottomPillSlot.shared.occupy(self, isWork: stepsAside)
+        isAside = stepsAside && BottomPillSlot.shared.isTaken(from: self)
+        pillView.isInteractive = !isAside
+        pillView.onCancel = onCancel
         self.panel = panel
         self.pillView = pillView
-        panel.present { [weak self] in
-            guard let self, self.generation == current else { return }
-            self.scheduleDismiss(after: hold, generation: current)
+        if !isAside { present(panel) }
+    }
+
+    private func present(_ panel: CursorFollowingPanel) {
+        panel.present { [weak self, weak panel] in
+            guard let self, let panel, self.panel === panel else { return }
+            self.scheduleDismiss(generation: self.generation)
+        }
+    }
+
+    private func slotDidChange() {
+        guard let panel, let pillView, !isDismissing else { return }
+        let isTaken = BottomPillSlot.shared.isTaken(from: self)
+        guard isTaken != isAside else { return }
+        isAside = isTaken
+        pillView.isInteractive = !isTaken
+        holdTask?.cancel()
+        holdTask = nil
+        guard isTaken else {
+            present(panel)
+            return
+        }
+        panel.dismiss { [weak self, weak panel] in
+            guard let self, let panel, self.isAside, self.panel === panel else { return }
+            panel.orderOut(nil)
         }
     }
 
@@ -816,8 +1365,26 @@ public final class BottomPillMessagePresenter {
         dismissImmediately()
     }
 
-    private func scheduleDismiss(after hold: Duration, generation current: Int) {
-        guard generation == current else { return }
+    /// Fades the pill out now, whatever it was holding for.
+    public func fadeOut() {
+        generation &+= 1
+        holdTask?.cancel()
+        holdTask = nil
+        guard let panel, !isDismissing else { return }
+        guard !isAside else {
+            dismissImmediately()
+            return
+        }
+        isDismissing = true
+        pillView?.isInteractive = false
+        panel.dismiss { [weak self, weak panel] in
+            guard let self, let panel, self.isDismissing, self.panel === panel else { return }
+            self.dismissImmediately()
+        }
+    }
+
+    private func scheduleDismiss(generation current: Int) {
+        guard generation == current, let hold, !isAside, !isDismissing else { return }
         holdTask?.cancel()
         holdTask = Task { @MainActor [weak self] in
             do {
@@ -825,12 +1392,8 @@ public final class BottomPillMessagePresenter {
             } catch {
                 return
             }
-            guard let self, self.generation == current, let panel = self.panel else { return }
-            self.isDismissing = true
-            panel.dismiss { [weak self, weak panel] in
-                guard let self, let panel, self.generation == current, self.panel === panel else { return }
-                self.dismissImmediately()
-            }
+            guard let self, self.generation == current else { return }
+            self.fadeOut()
         }
     }
 
@@ -842,5 +1405,7 @@ public final class BottomPillMessagePresenter {
         panel?.dismissImmediately()
         panel = nil
         pillView = nil
+        isAside = false
+        BottomPillSlot.shared.vacate(self)
     }
 }

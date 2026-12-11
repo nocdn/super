@@ -3288,6 +3288,8 @@ private final class DictateIndicatorPresenter {
         }
         self.panel = panel
         self.waveformView = waveformView
+        // Pills for longer work, here and in Snap, make way for this one.
+        if style == .bottom { BottomPillSlot.shared.occupy(self) }
         panel.present { [weak self, weak panel] in
             guard let self, let panel, self.panel === panel else { return }
             let fullyVisibleTimestamp = CACurrentMediaTime()
@@ -3385,6 +3387,7 @@ private final class DictateIndicatorPresenter {
             // Reuse the same pill and placement for its Copied feedback.
             generation &+= 1
             isDismissing = false
+            if waveformView is DictateBottomPillView { BottomPillSlot.shared.occupy(self) }
             panel.dismissImmediately()
             panel.present()
         }
@@ -3418,6 +3421,7 @@ private final class DictateIndicatorPresenter {
                   self.panel === panel else { return }
             waveformView.stop()
             panel.orderOut(nil)
+            BottomPillSlot.shared.vacate(self)
             self.isDismissing = false
             if !self.awaitingPasteVerification {
                 self.panel = nil
@@ -3437,6 +3441,7 @@ private final class DictateIndicatorPresenter {
         panel?.dismissImmediately()
         panel = nil
         waveformView = nil
+        BottomPillSlot.shared.vacate(self)
     }
 }
 

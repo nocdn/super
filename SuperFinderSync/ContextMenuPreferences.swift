@@ -58,7 +58,7 @@ nonisolated enum ContextMenuPreferences {
         writeRequest(for: urls, fileName: airDropRequestFileName, notification: airDropRequestNotification)
     }
 
-    /// Asks Super to transcribe the audio files with Dictate's current
+    /// Asks Super to transcribe the audio or video files with Dictate's current
     /// provider and copy the transcript.
     static func requestTranscription(for urls: [URL]) {
         writeRequest(for: urls, fileName: transcribeRequestFileName, notification: transcribeRequestNotification)

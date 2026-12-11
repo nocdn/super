@@ -112,6 +112,7 @@ nonisolated enum FinderMediaConversionService {
             || (sourceKind == .video && format.kind == .audio)
     }
 
+    /// Cancelled, it stops at once and leaves no part of the copy.
     static func convertCopy(
         sourceURL: URL,
         to targetFormat: Format,
@@ -144,6 +145,10 @@ nonisolated enum FinderMediaConversionService {
                     destinationURL: destination
                 )
             }.value
+            if Task.isCancelled {
+                try? FileManager.default.removeItem(at: destination)
+                throw CancellationError()
+            }
             return Outcome(sourceURL: source, convertedURL: destination)
         }
 
@@ -186,6 +191,7 @@ nonisolated enum FinderMediaConversionService {
             )
         }
 
+        try Task.checkCancellation()
         if conversionDestination != destination {
             try FileManager.default.moveItem(
                 at: conversionDestination,
@@ -423,26 +429,57 @@ nonisolated enum FinderMediaConversionService {
         arguments: [String],
         failure: @escaping @Sendable (String?) -> ConversionError
     ) async throws {
-        try await Task.detached(priority: .userInitiated) {
-            let process = Process()
-            let errorPipe = Pipe()
-            process.executableURL = executableURL
-            process.arguments = arguments
-            process.standardOutput = FileHandle.nullDevice
-            process.standardError = errorPipe
-            do {
+        let process = CancellableProcess()
+        let errorPipe = Pipe()
+        process.process.executableURL = executableURL
+        process.process.arguments = arguments
+        process.process.standardOutput = FileHandle.nullDevice
+        process.process.standardError = errorPipe
+        try await withTaskCancellationHandler {
+            try await Task.detached(priority: .userInitiated) {
+                do {
+                    try process.run()
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    throw failure(error.localizedDescription)
+                }
+                let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
+                process.process.waitUntilExit()
+                guard process.process.terminationStatus == 0 else {
+                    let detail = String(data: errorData, encoding: .utf8)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    throw failure(detail?.isEmpty == false ? detail : nil)
+                }
+            }.value
+        } onCancel: {
+            process.cancel()
+        }
+        try Task.checkCancellation()
+    }
+
+    /// A process that can be cancelled from another thread, before or after
+    /// it has started.
+    private nonisolated final class CancellableProcess: @unchecked Sendable {
+        let process = Process()
+        private let lock = NSLock()
+        private var isCancelled = false
+
+        func run() throws {
+            try lock.withLock {
+                guard !isCancelled else { throw CancellationError() }
                 try process.run()
-            } catch {
-                throw failure(error.localizedDescription)
             }
-            let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0 else {
-                let detail = String(data: errorData, encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                throw failure(detail?.isEmpty == false ? detail : nil)
+        }
+
+        /// Killed rather than asked to stop: FFmpeg would first finish off
+        /// the part it has written, which is thrown away.
+        func cancel() {
+            lock.withLock {
+                isCancelled = true
+                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
             }
-        }.value
+        }
     }
 
     enum ConversionError: LocalizedError {

@@ -101,20 +101,32 @@ final class FinderConversionRequestHandler {
     }
 
     private func processPendingRequests() async {
-        while !pendingRequests.isEmpty {
+        while !Task.isCancelled, !pendingRequests.isEmpty {
             let request = pendingRequests.removeFirst()
             await process(request)
         }
+        // Cancelled, another run may already have taken over.
+        if !Task.isCancelled { worker = nil }
+    }
+
+    /// Stops the conversion under way, leaving nothing of it, and drops
+    /// those still to do. Files already converted stay.
+    private func cancel() {
+        SnapLog.info(.capture, "Finder conversion cancelled; reason=pill cancel button")
+        pendingRequests.removeAll()
+        worker?.cancel()
         worker = nil
+        FinderConversionProgressPresenter.shared.cancel()
     }
 
     private func process(_ request: Request) async {
         let total = request.sourceURLs.count
-        FinderConversionProgressPresenter.shared.show(total: total)
-
         var convertedURLs: [URL] = []
         var failures: [Failure] = []
         for (index, sourceURL) in request.sourceURLs.enumerated() {
+            FinderConversionProgressPresenter.shared.show(index: index, total: total) { [weak self] in
+                self?.cancel()
+            }
             do {
                 let outcome = try await FinderMediaConversionService.convertCopy(
                     sourceURL: sourceURL,
@@ -127,6 +139,7 @@ final class FinderConversionRequestHandler {
                     "Finder conversion completed: \(outcome.convertedURL.path)"
                 )
             } catch {
+                guard !Task.isCancelled else { return }
                 failures.append(
                     Failure(
                         sourceURL: sourceURL,
@@ -138,10 +151,10 @@ final class FinderConversionRequestHandler {
                     "Finder conversion failed for \(sourceURL.lastPathComponent): \(error.localizedDescription)"
                 )
             }
-            FinderConversionProgressPresenter.shared.update(completed: index + 1)
+            guard !Task.isCancelled else { return }
         }
 
-        await FinderConversionProgressPresenter.shared.finish()
+        await FinderConversionProgressPresenter.shared.finish(total: total)
         if !failures.isEmpty {
             Self.presentFailures(failures, total: total)
         }

@@ -150,7 +150,7 @@ final class SuperSettings: ObservableObject {
         }
     }
 
-    /// When enabled, Finder’s context menu for audio files offers Transcribe,
+    /// When enabled, Finder’s context menu for audio and video files offers Transcribe,
     /// which copies a Dictate transcript of them.
     @Published var contextMenuTranscribeEnabled: Bool {
         didSet {

@@ -1,24 +1,21 @@
-@preconcurrency import AVFoundation
 import AppKit
 import Foundation
 import SharedUI
 
-/// Receives Transcribe requests from the Finder Sync extension: each audio
-/// file is transcribed with Dictate's current provider and model (no
-/// cleanup), the transcripts are copied, and a "Transcribing 1/2" pill
-/// follows the cursor meanwhile.
+/// Receives Transcribe requests from the Finder Sync extension: the sound of
+/// each audio or video file is transcribed with Dictate's current provider and model (no
+/// cleanup) and the transcripts are copied. Meanwhile the pill near the
+/// bottom of the screen says "Transcribing file", or "Transcribing files
+/// 1 / 3"; hovering it shows a circle that cancels.
 @MainActor
 final class ContextMenuTranscribeService {
     static let shared = ContextMenuTranscribeService()
 
-    private static let title = "Transcribing"
-    private static let copiedTitle = "Copied"
-    private static let failedTitle = "Failed"
-
     private var observer: NSObjectProtocol?
     private var pendingBatches: [[URL]] = []
-    private var isProcessing = false
-    private let pill = CursorProgressPillPresenter()
+    private var processingTask: Task<Void, Never>?
+    /// Dictation's pill takes the same place, so this one steps aside for it.
+    private let pill = BottomPillMessagePresenter(stepsAside: true)
 
     private init() {}
 
@@ -40,59 +37,79 @@ final class ContextMenuTranscribeService {
         guard !paths.isEmpty else { return }
         SuperLog.info("Transcribe request for \(paths.count) file(s)")
         pendingBatches.append(paths.map { URL(fileURLWithPath: $0) })
-        guard !isProcessing else { return }
-        isProcessing = true
-        Task { await processBatches() }
+        guard processingTask == nil else { return }
+        processingTask = Task { await processBatches() }
     }
 
     private func processBatches() async {
-        while !pendingBatches.isEmpty {
+        while !Task.isCancelled, !pendingBatches.isEmpty {
             await process(pendingBatches.removeFirst())
         }
-        isProcessing = false
+        // Cancelled, another run may already have taken over.
+        if !Task.isCancelled { processingTask = nil }
+    }
+
+    /// Drops every file still to do, and the transcripts already made, as
+    /// cancelling a dictation does. The clipboard is left as it was.
+    private func cancel() {
+        SuperLog.info("Transcribe cancelled; reason=pill cancel button")
+        pendingBatches.removeAll()
+        processingTask?.cancel()
+        processingTask = nil
+        pill.fadeOut()
     }
 
     private func process(_ urls: [URL]) async {
         let configuration = DictatePreferences.shared.configuration()
-        pill.show(
-            title: Self.title,
-            count: 1,
-            total: urls.count,
-            showsCountForSingleItem: false,
-            reservingTitles: [Self.copiedTitle, Self.failedTitle]
-        )
-
         var transcripts: [String] = []
+        var failure = "Transcription failed"
         for (index, url) in urls.enumerated() {
-            pill.update(count: index + 1)
+            pill.showProgress(.working("Transcribing", onFile: index, of: urls.count)) { [weak self] in self?.cancel() }
             let startedAt = CACurrentMediaTime()
+            let transcription = Task.detached(priority: .userInitiated) {
+                try await Self.transcribe(url, configuration: configuration)
+            }
             do {
-                let transcript = try await Task.detached(priority: .userInitiated) {
-                    try await Self.transcribe(url, configuration: configuration)
-                }.value
+                let transcript = try await withTaskCancellationHandler {
+                    try await transcription.value
+                } onCancel: {
+                    transcription.cancel()
+                }
                 transcripts.append(transcript)
                 SuperLog.info(
                     "Transcribe finished; provider=\(configuration.provider.rawValue); characters=\(transcript.count); milliseconds=\(Int((CACurrentMediaTime() - startedAt) * 1000))"
                 )
             } catch {
-                SuperLog.error("Transcribe failed for \(url.lastPathComponent)", error: error)
+                if !Task.isCancelled {
+                    if let error = error as? TranscribeFileSound.Failure { failure = error.summary }
+                    SuperLog.error("Transcribe failed for \(url.lastPathComponent)", error: error)
+                }
             }
+            guard !Task.isCancelled else { return }
         }
 
         guard !transcripts.isEmpty else {
             NSSound.beep()
-            await pill.finish(title: Self.failedTitle, holdFor: .milliseconds(900))
+            await showResult(.label(
+                text: failure,
+                symbol: .init(name: "xmark", color: .systemRed),
+                textColor: .systemRed
+            ), holdFor: 1.2)
             return
         }
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(transcripts.joined(separator: "\n\n"), forType: .string)
         if transcripts.count < urls.count { NSSound.beep() }
-        await pill.finish(title: Self.copiedTitle, holdFor: .milliseconds(700))
+        await showResult(.label(text: "Copied"), holdFor: BottomPill.messageHoldDuration)
     }
 
-    /// Longest file accepted (decoded, two hours is about 460 MB).
-    private nonisolated static let maximumFileDuration: TimeInterval = 2 * 60 * 60
+    /// Leaves the result up long enough to read before any next batch.
+    private func showResult(_ content: BottomPillMessageView.Content, holdFor hold: TimeInterval) async {
+        pill.show(content, holdFor: .seconds(hold))
+        try? await Task.sleep(for: .seconds(BottomPill.contentMorphDuration + hold))
+    }
+
     /// Every provider takes this much per request (AssemblyAI caps at 120 s).
     private nonisolated static let maximumSegmentDuration: TimeInterval = 110
     /// A segment ends at the quietest moment in its last stretch this long.
@@ -105,7 +122,7 @@ final class ContextMenuTranscribeService {
         _ url: URL,
         configuration: DictateProviderConfiguration
     ) async throws -> String {
-        let samples = try decode(url)
+        let samples = try await TranscribeFileSound.samples(of: url)
         var transcripts: [String] = []
         for range in segmentRanges(of: samples) {
             try Task.checkCancellation()
@@ -167,82 +184,5 @@ final class ContextMenuTranscribeService {
         }
         ranges.append(start..<samples.count)
         return ranges
-    }
-
-    private nonisolated static func decode(_ url: URL) throws -> [Float] {
-        let file = try AVAudioFile(forReading: url)
-        let source = file.processingFormat
-        guard Double(file.length) / source.sampleRate <= maximumFileDuration else {
-            throw ContextMenuTranscribeError.fileTooLong
-        }
-        guard let target = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: DictateAudioProcessor.targetSampleRate,
-            channels: 1,
-            interleaved: false
-        ),
-            let converter = AVAudioConverter(from: source, to: target) else {
-            throw DictateAudioProcessorError.conversionFailed("No converter for \(source).")
-        }
-
-        let chunkFrames: AVAudioFrameCount = 32_768
-        guard let input = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: chunkFrames),
-              let output = AVAudioPCMBuffer(
-                pcmFormat: target,
-                frameCapacity: AVAudioFrameCount(
-                    (Double(chunkFrames) * target.sampleRate / source.sampleRate).rounded(.up)
-                ) + 1_024
-              ) else {
-            throw DictateAudioProcessorError.conversionFailed("Could not allocate buffers.")
-        }
-
-        var samples: [Float] = []
-        samples.reserveCapacity(Int(Double(file.length) * target.sampleRate / source.sampleRate) + 1)
-        var reachedEnd = false
-        while true {
-            output.frameLength = 0
-            var conversionError: NSError?
-            let status = converter.convert(to: output, error: &conversionError) { _, inputStatus in
-                if reachedEnd {
-                    inputStatus.pointee = .endOfStream
-                    return nil
-                }
-                do {
-                    try file.read(into: input, frameCount: chunkFrames)
-                } catch {
-                    reachedEnd = true
-                    inputStatus.pointee = .endOfStream
-                    return nil
-                }
-                if input.frameLength == 0 {
-                    reachedEnd = true
-                    inputStatus.pointee = .endOfStream
-                    return nil
-                }
-                inputStatus.pointee = .haveData
-                return input
-            }
-            if status == .error {
-                throw DictateAudioProcessorError.conversionFailed(
-                    conversionError?.localizedDescription ?? "Conversion failed."
-                )
-            }
-            if let channel = output.floatChannelData?[0], output.frameLength > 0 {
-                samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: Int(output.frameLength)))
-            }
-            if status == .endOfStream { break }
-            if status == .inputRanDry, reachedEnd { break }
-        }
-        return samples
-    }
-}
-
-private nonisolated enum ContextMenuTranscribeError: LocalizedError {
-    case fileTooLong
-
-    var errorDescription: String? {
-        switch self {
-        case .fileTooLong: "Files longer than two hours can't be transcribed."
-        }
     }
 }
