@@ -371,7 +371,10 @@ EXECUTABLE_NAME="$(
 EXECUTABLE_PATH="${INSTALLED_APP}/Contents/MacOS/${EXECUTABLE_NAME}"
 
 echo "==> Launching ${INSTALLED_APP}"
-open -n "${INSTALLED_APP}"
+# `open` hands this shell's environment to the app. T3 Code SIGKILLs anything
+# carrying its agent session's marker, so launch with a clean one, like Finder.
+env -i HOME="${HOME}" USER="$(id -un)" LOGNAME="$(id -un)" TMPDIR="${TMPDIR:-/tmp}" \
+  PATH=/usr/bin:/bin:/usr/sbin:/sbin open -n "${INSTALLED_APP}"
 for _ in {1..30}; do
   if pgrep -f -x "${EXECUTABLE_PATH}" >/dev/null 2>&1; then
     echo "==> Snap Snap is running from ${INSTALLED_APP}"

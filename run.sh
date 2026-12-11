@@ -390,7 +390,10 @@ fi
 /usr/bin/killall Finder >/dev/null 2>&1 || true
 
 echo "==> Launching ${INSTALLED_APP}"
-open -n "${INSTALLED_APP}"
+# `open` hands this shell's environment to the app. T3 Code SIGKILLs anything
+# carrying its agent session's marker, so launch with a clean one, like Finder.
+env -i HOME="${HOME}" USER="$(id -un)" LOGNAME="$(id -un)" TMPDIR="${TMPDIR:-/tmp}" \
+  PATH=/usr/bin:/bin:/usr/sbin:/sbin open -n "${INSTALLED_APP}"
 for _ in {1..30}; do
   if pgrep -f -x "${EXECUTABLE_PATH}" >/dev/null 2>&1; then
     echo "==> Super is running from ${INSTALLED_APP}"
