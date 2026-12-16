@@ -48,25 +48,32 @@ nonisolated final class DictateCohereProcess: @unchecked Sendable {
     private let directory: @Sendable (DictateCohereModel) -> URL
     private var child: Child?
     private var lastGPUWork: ContinuousClock.Instant?
+    /// The resident worker's pid, readable off the serial queue so app
+    /// termination can kill it without waiting behind queued work.
+    private let livePID = OSAllocatedUnfairLock<pid_t?>(initialState: nil)
+    private let abandoned = OSAllocatedUnfairLock(initialState: false)
+    private let limits: Limits
 
     init(
         executable: URL? = Bundle.main.url(forAuxiliaryExecutable: "SuperCohere"),
         kernels: URL? = DictateCohereFiles.assets?.appendingPathComponent("Kernels.metal"),
-        directory: @escaping @Sendable (DictateCohereModel) -> URL = { DictateCohereFiles.directory($0) }
+        directory: @escaping @Sendable (DictateCohereModel) -> URL = { DictateCohereFiles.directory($0) },
+        limits: Limits = .standard
     ) {
         self.executable = executable
         self.kernels = kernels
         self.directory = directory
+        self.limits = limits
     }
 
     func prepare(_ model: DictateCohereModel) async throws {
-        try await perform { _ = try self.load(model) }
+        try await perform("load", limit: limits.load) { _ = try self.load(model) }
     }
 
     /// Only warm a process that is already resident. If it exited or a model
     /// switch intervened, the actual request will load the correct model.
     func warm(_ model: DictateCohereModel) async throws -> Bool {
-        try await perform {
+        try await perform("warm-up", limit: limits.warm) {
             guard let child = self.child, child.model == model, child.process.isRunning else { return false }
             let reply = try self.warmRequest(child)
             return reply.event == "warm"
@@ -90,7 +97,7 @@ nonisolated final class DictateCohereProcess: @unchecked Sendable {
 
     private func transcribe(_ model: DictateCohereModel, audio input: Audio, recordingID: UUID?, phase: String) async throws -> String {
         let queuedAt = ContinuousClock.now
-        return try await perform {
+        return try await perform("transcription", limit: limits.transcription) {
             let started = ContinuousClock.now
             let identifier = recordingID.map(\.uuidString) ?? "-"
             do {
@@ -134,25 +141,76 @@ nonisolated final class DictateCohereProcess: @unchecked Sendable {
     }
 
     func isReady(_ model: DictateCohereModel) async -> Bool {
-        (try? await perform { self.child?.model == model && self.child?.process.isRunning == true }) ?? false
+        (try? await perform("status", limit: limits.short) { self.child?.model == model && self.child?.process.isRunning == true }) ?? false
     }
 
     func stop(_ model: DictateCohereModel? = nil, reason: String) async {
-        try? await perform {
+        try? await perform("stop", limit: limits.short) {
             guard let child = self.child, model == nil || model == child.model else { return }
             self.close(reason: reason)
         }
     }
 
-    private func perform<Value: Sendable>(_ operation: @escaping @Sendable () throws -> Value) async throws -> Value {
+    /// Kills the resident worker right away, from any thread. Used when the
+    /// app quits so an in-flight request fails at once instead of making
+    /// termination wait behind it on the serial queue.
+    func killImmediately() {
+        guard let pid = livePID.withLock({ $0 }), pid > 0 else { return }
+        _ = kill(pid, SIGKILL)
+    }
+
+    /// Whether this worker was given up on after a stall. Its queue may be
+    /// wedged, so its owner starts a fresh worker instead.
+    var isAbandoned: Bool { abandoned.withLock { $0 } }
+
+    /// Kills the worker and refuses further work. Anything still queued fails
+    /// at once, and a stuck job that returns later closes what it holds.
+    func abandon() {
+        abandoned.withLock { $0 = true }
+        killImmediately()
+    }
+
+    /// Time limits from when a call is queued. Load and requests already
+    /// kill the worker at 20 s each; these catch everything else, such as a
+    /// wedged queue, and on a stall the worker is killed.
+    struct Limits: Sendable {
+        var load: Duration
+        var transcription: Duration
+        var warm: Duration
+        var short: Duration
+
+        /// About ten times the slowest seen (13 s load, 3 s request).
+        static let standard = Limits(load: .seconds(60), transcription: .seconds(90), warm: .seconds(30), short: .seconds(15))
+    }
+
+    private func perform<Value: Sendable>(
+        _ name: String,
+        limit: Duration,
+        _ operation: @escaping @Sendable () throws -> Value
+    ) async throws -> Value {
+        try await DictateWorkerDeadline.run("Cohere Metal", limit: limit, onStall: { [self] in
+            Self.log(warning: true, "Dictate Cohere worker stalled; operation=\(name); limit=\(limit); killing it")
+            killImmediately()
+        }) { [self] in
+            try await enqueue(operation)
+        }
+    }
+
+    private func enqueue<Value: Sendable>(_ operation: @escaping @Sendable () throws -> Value) async throws -> Value {
         let cancelled = OSAllocatedUnfairLock(initialState: false)
         return try await withTaskCancellationHandler {
             let result: Value = try await withCheckedThrowingContinuation { continuation in
-                queue.async {
+                queue.async { [self] in
                     do {
                         guard !cancelled.withLock({ $0 }) else { throw CancellationError() }
-                        continuation.resume(returning: try operation())
+                        guard !isAbandoned else { throw DictateCohereError.worker("the speech worker was restarted") }
+                        let value = try operation()
+                        // A job that was stuck past its stall must not leave
+                        // a worker running inside an abandoned object.
+                        if isAbandoned { close(reason: "abandoned after a stall") }
+                        continuation.resume(returning: value)
                     } catch {
+                        if isAbandoned { close(reason: "abandoned after a stall") }
                         continuation.resume(throwing: error)
                     }
                 }
@@ -187,6 +245,7 @@ nonisolated final class DictateCohereProcess: @unchecked Sendable {
         do {
             try process.run()
             self.child = child
+            livePID.withLock { $0 = process.processIdentifier }
             let ready = try child.withTimeout(.seconds(20)) { try child.nextReply() }
             guard ready.event == "ready" else { throw DictateCohereError.worker("unexpected startup response") }
             Self.log("Dictate Cohere ready; model=\(model.rawValue); backend=Metal; encPrecision=\(ready.encoderPrecision ?? "fp16"); decoderBits=4; device=\(ready.device ?? "unknown"); pid=\(process.processIdentifier); loadMs=\(Self.ms(started.duration(to: .now))); engineLoadMs=\(Self.ms(ready.milliseconds))")
@@ -241,8 +300,11 @@ nonisolated final class DictateCohereProcess: @unchecked Sendable {
         guard let child else { return }
         self.child = nil
         lastGPUWork = nil
-        child.close()
-        Self.log("Dictate Cohere worker stopped; model=\(child.model.rawValue); reason=\(reason); status=\(child.process.terminationStatus)")
+        livePID.withLock { $0 = nil }
+        let exited = child.close()
+        // terminationStatus raises while Foundation still thinks the task runs.
+        let status = exited ? child.process.exitStatusIfKnown.map(String.init) ?? "gone" : "unconfirmed"
+        Self.log(warning: !exited, "Dictate Cohere worker stopped; model=\(child.model.rawValue); reason=\(reason); status=\(status)")
     }
 
     private static func log(warning: Bool = false, _ message: String) {
@@ -325,18 +387,20 @@ nonisolated final class DictateCohereProcess: @unchecked Sendable {
             return try result.get()
         }
 
-        func close() {
+        /// Stops the worker and waits a bounded time for it to exit. Never
+        /// waits indefinitely: Process.waitUntilExit() once never returned
+        /// for a worker that had already exited and been reaped, which wedged
+        /// this serial queue, every later dictation, and app termination.
+        /// Returns whether the exit was confirmed.
+        @discardableResult
+        func close() -> Bool {
             try? input.close()
-            if process.isRunning {
-                process.terminate()
-                let force = DispatchWorkItem { [process] in
-                    if process.isRunning { _ = kill(process.processIdentifier, SIGKILL) }
-                }
-                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .seconds(1), execute: force)
-                process.waitUntilExit()
-                force.cancel()
-            }
-            errors.readabilityHandler = nil
+            defer { errors.readabilityHandler = nil }
+            guard process.isRunning else { return true }
+            process.terminate()
+            if process.waitForExit(timeout: .seconds(1)) { return true }
+            _ = kill(process.processIdentifier, SIGKILL)
+            return process.waitForExit(timeout: .seconds(1))
         }
     }
 }

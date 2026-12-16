@@ -566,8 +566,11 @@ final class DictateS1MiniServer {
             return nil
         }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else { return nil }
+        guard process.waitForExit(timeout: .seconds(5)) else {
+            process.terminate()
+            return nil
+        }
+        guard process.exitStatusIfKnown == 0 else { return nil }
         return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 

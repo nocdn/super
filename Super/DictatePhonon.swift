@@ -175,14 +175,37 @@ final class DictatePhonon: ObservableObject {
     @Published private(set) var statusText = DictatePhononModel.isInstalled ? "Not loaded" : "Download needed (424 MB)"
     @Published private(set) var isPreparing = false
     @Published private(set) var isReady = false
-    private let worker = DictatePhononWorker()
+    /// Replaced after a stall: its queue may be wedged by a call that never
+    /// returns, and only a fresh worker (which reloads the model) can serve
+    /// the next dictation.
+    private var worker = DictatePhononWorker()
     private var startup: Task<Void, Error>?
     private let idleUnloadDelay: Duration
-    private lazy var residency = DictateLocalModelResidency(idleDelay: idleUnloadDelay) { [weak self, worker] reason in
-        self?.isReady = false
-        self?.statusText = reason == .idle ? "Not loaded · idle" : "Not loaded"
-        await worker.unload()
-        SuperLog.info("Dictate Phonon 2.5 unloaded after \(reason.rawValue)")
+    private lazy var residency = DictateLocalModelResidency(idleDelay: idleUnloadDelay) { [weak self] reason in
+        guard let self else { return }
+        isReady = false
+        statusText = reason == .idle ? "Not loaded · idle" : "Not loaded"
+        let worker = worker
+        do {
+            try await DictateWorkerDeadline.run(Self.name, limit: Self.unloadLimit) { await worker.unload() }
+            SuperLog.info("Dictate Phonon 2.5 unloaded after \(reason.rawValue)")
+        } catch {
+            replaceWorker(after: error, in: worker)
+        }
+    }
+
+    private static let name = "Phonon 2.5"
+    /// The first load compiles the model for this Mac, which can take minutes.
+    private static let loadLimit: Duration = .seconds(600)
+    private static let unloadLimit: Duration = .seconds(15)
+
+    private func replaceWorker(after error: any Error, in stalled: DictatePhononWorker) {
+        guard error is DictateWorkerStalled, stalled === worker else { return }
+        worker = DictatePhononWorker()
+        isReady = false
+        statusText = "Not loaded"
+        residency.didUnload()
+        SuperLog.error("Dictate Phonon 2.5 stopped responding; replaced its worker, and the next dictation reloads the model")
     }
 
     init(idleUnloadDelay: Duration = .seconds(60)) {
@@ -227,9 +250,12 @@ final class DictatePhonon: ObservableObject {
         guard DictatePhononModel.isInstalled else { throw DictatePhononError.needsDownload }
         isPreparing = true
         statusText = "Loading Phonon 2.5 on the Neural Engine…"
-        let task = Task { [worker] in
-            try await worker.prepare { [self] text in
-                Task { @MainActor in if isPreparing && !isReady { statusText = text } }
+        let worker = worker
+        let task = Task {
+            try await DictateWorkerDeadline.run(Self.name, limit: Self.loadLimit) {
+                try await worker.prepare { [self] text in
+                    Task { @MainActor in if isPreparing && !isReady { statusText = text } }
+                }
             }
         }
         startup = task
@@ -241,6 +267,7 @@ final class DictatePhonon: ObservableObject {
             residency.didLoad()
         } catch {
             statusText = error.localizedDescription
+            replaceWorker(after: error, in: worker)
             throw error
         }
     }
@@ -249,6 +276,15 @@ final class DictatePhonon: ObservableObject {
         residency.beginOperation()
         defer { residency.endOperation() }
         try await ensureReady()
-        return try await worker.transcribe(wavData: wavData)
+        let worker = worker
+        do {
+            return try await DictateWorkerDeadline.run(
+                Self.name,
+                limit: DictateWorkerDeadline.transcriptionLimit(wavByteCount: wavData.count)
+            ) { try await worker.transcribe(wavData: wavData) }
+        } catch {
+            replaceWorker(after: error, in: worker)
+            throw error
+        }
     }
 }

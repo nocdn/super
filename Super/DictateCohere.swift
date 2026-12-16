@@ -150,7 +150,20 @@ nonisolated enum DictateCohereFiles {
 final class DictateCohere: ObservableObject {
     static let nano = DictateCohere(model: .nano)
     static let full = DictateCohere(model: .full)
-    private static let worker = DictateCohereProcess()
+    /// Replaced after a stall: the old one is killed and abandoned, since
+    /// its serial queue may be wedged, and the next call starts afresh.
+    private static var worker = DictateCohereProcess()
+
+    private static func replaceWorker(after error: any Error, in stalled: DictateCohereProcess) {
+        guard error is DictateWorkerStalled, stalled === worker else { return }
+        stalled.abandon()
+        worker = DictateCohereProcess()
+        for backend in [nano, full] {
+            backend.residency.didUnload()
+            if backend.isInstalled { backend.statusText = "Not loaded" }
+        }
+        SuperLog.error("Dictate Cohere worker stopped responding; replaced it, and the next dictation reloads the model")
+    }
 
     static func backend(_ model: DictateCohereModel) -> DictateCohere { model == .nano ? nano : full }
 
@@ -205,14 +218,16 @@ final class DictateCohere: ObservableObject {
         residency.beginOperation()
         defer { residency.endOperation() }
         await residency.waitForUnload()
+        let worker = Self.worker
         do {
-            try await Self.worker.prepare(model)
+            try await worker.prepare(model)
             residency.didLoad()
             statusText = "Ready · Metal"
         } catch is CancellationError {
-            if await Self.worker.isReady(model) { residency.didLoad() }
+            if await worker.isReady(model) { residency.didLoad() }
         } catch {
             statusText = error.localizedDescription
+            Self.replaceWorker(after: error, in: worker)
         }
     }
 
@@ -225,43 +240,57 @@ final class DictateCohere: ObservableObject {
             backend.residency.didUnload()
             if backend.isInstalled { backend.statusText = "Not loaded" }
         }
+        // Kill first so termination never queues behind an in-flight request.
+        worker.killImmediately()
         await worker.stop(reason: "app termination")
     }
 
     func warm() async throws -> Bool {
-        try await Self.worker.warm(model)
+        let worker = Self.worker
+        do {
+            return try await worker.warm(model)
+        } catch {
+            Self.replaceWorker(after: error, in: worker)
+            throw error
+        }
     }
 
     func transcribe(wavData: Data, recordingID: UUID?, phase: String = "final") async throws -> String {
-        try await transcribe(recordingID: recordingID) {
-            try await Self.worker.transcribe(self.model, wav: wavData, recordingID: recordingID, phase: phase)
+        try await transcribe(recordingID: recordingID) { worker in
+            try await worker.transcribe(self.model, wav: wavData, recordingID: recordingID, phase: phase)
         }
     }
 
     func transcribe(pcmData: Data, recordingID: UUID?, phase: String) async throws -> String {
-        try await transcribe(recordingID: recordingID) {
-            try await Self.worker.transcribe(self.model, pcm: pcmData, recordingID: recordingID, phase: phase)
+        try await transcribe(recordingID: recordingID) { worker in
+            try await worker.transcribe(self.model, pcm: pcmData, recordingID: recordingID, phase: phase)
         }
     }
 
-    private func transcribe(recordingID: UUID?, operation: @escaping () async throws -> String) async throws -> String {
+    private func transcribe(recordingID: UUID?, operation: @escaping (DictateCohereProcess) async throws -> String) async throws -> String {
         guard DictateCohereFiles.isInstalled(model) else {
             throw DictateCohereError.needsDownload(model.title)
         }
         residency.beginOperation()
         defer { residency.endOperation() }
         await residency.waitForUnload()
+        let worker = Self.worker
         do {
-            let result = try await operation()
+            let result = try await operation(worker)
             residency.didLoad()
             statusText = "Ready · Metal"
             return result
         } catch is CancellationError {
-            if await Self.worker.isReady(model) { residency.didLoad() }
+            if await worker.isReady(model) { residency.didLoad() }
             throw CancellationError()
         } catch {
-            if await Self.worker.isReady(model) { residency.didLoad() }
-            else { residency.didUnload() }
+            if error is DictateWorkerStalled {
+                Self.replaceWorker(after: error, in: worker)
+            } else if await worker.isReady(model) {
+                residency.didLoad()
+            } else {
+                residency.didUnload()
+            }
             statusText = error.localizedDescription
             throw error
         }

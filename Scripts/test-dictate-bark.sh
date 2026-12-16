@@ -17,7 +17,7 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/super-bark-checks.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/Sources/Checks"
 cp "$ROOT/Super/DictateBarkModel.swift" "$ROOT/Super/DictateBark.swift" "$ROOT/Super/DictateFileDownload.swift" \
-    "$ROOT/Super/DictateLocalModelResidency.swift" \
+    "$ROOT/Super/DictateLocalModelResidency.swift" "$ROOT/Super/DictateWorkerDeadline.swift" \
     "$ROOT/Tests/DictateBarkIntegrationTests.swift" "$WORK/Sources/Checks/"
 cat > "$WORK/Package.swift" <<'SWIFT'
 // swift-tools-version: 6.0

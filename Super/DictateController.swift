@@ -2045,6 +2045,14 @@ final class DictateController {
         return cleaned
     }
 
+    /// Super Cleanup runs in this process and cannot be killed: a rewrite
+    /// that hangs fails (the raw transcript or the cloud cleanup is used)
+    /// instead of holding the dictation, and later dictations skip it at
+    /// once until the stuck rewrite returns. The limit is about ten times
+    /// the slowest load plus rewrite seen (6 s and 1.2 s).
+    nonisolated private static let superCleanupGate = DictateWorkerStallGate(worker: "Super Cleanup")
+    nonisolated private static let superCleanupRewriteLimit: Duration = .seconds(60)
+
     /// Super Cleanup's rewrite with the dictation's context, as prefilled at
     /// key-down, and the details for the log.
     private static func superCleanupRewrite(
@@ -2064,7 +2072,9 @@ final class DictateController {
         let dictionary = preferences.cleanupDictionaryTerms
         let promptContext = await dictation?.promptContext(screen: screenText)
             ?? DictateSuperCleanupModel.PromptContext(app: targetApp, dictionary: dictionary, screen: screenText)
-        let rewrite = try await DictateSuperCleanup.shared.rewrite(trimmed, context: promptContext)
+        let rewrite = try await superCleanupGate.run(limit: superCleanupRewriteLimit) {
+            try await DictateSuperCleanup.shared.rewrite(trimmed, context: promptContext)
+        }
         return (rewrite.text, "app=\(String(reflecting: targetApp ?? "")); windowTitle=\(String(reflecting: promptContext.windowTitle ?? "")); \(screenDetails); fieldChars=\(promptContext.field?.count ?? 0); recentDictations=\(promptContext.recent.count); dictionaryTerms=\(promptContext.dictionary.count); promptTokens=\(rewrite.promptTokens); prefilledTokens=\(rewrite.prefilledTokens); completionTokens=\(rewrite.completionTokens); modelPasses=\(rewrite.modelPasses); draftTokens=\(rewrite.draftedTokens); acceptedDraftTokens=\(rewrite.acceptedDraftTokens); decodeMilliseconds=\(Int(rewrite.decodeMilliseconds))")
     }
 
@@ -2081,7 +2091,8 @@ final class DictateController {
     ) async -> (text: String, details: String)? {
         guard DictatePreferences.shared.routesShortCleanupOnDevice,
               trimmed.count <= DictateCloudCleanup.onDeviceCharacterLimit else { return nil }
-        guard await DictateSuperCleanup.shared.isLoaded else {
+        // Asking a stuck actor whether it is loaded would wait behind it too.
+        guard !superCleanupGate.isStuck, await DictateSuperCleanup.shared.isLoaded else {
             SuperLog.info("Dictate short cleanup sent to the cloud; provider=\(provider.rawValue); Super Cleanup is not loaded yet")
             return nil
         }

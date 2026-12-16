@@ -340,6 +340,7 @@ private enum SettingsWindowPresenter {
 @MainActor
 final class SuperAppDelegate: NSObject, NSApplicationDelegate {
     private var terminationTask: Task<Void, Never>?
+    private var terminationWatchdog: Task<Void, Never>?
     private var terminationWasPrepared = false
     /// In the dictation pill near the bottom of the screen, as Snap's
     /// colour and copy feedback is.
@@ -368,6 +369,11 @@ final class SuperAppDelegate: NSObject, NSApplicationDelegate {
         SuperAppState.shared.applicationDidResignActive()
     }
 
+    /// `.terminateLater` must always be answered: an unanswered reply leaves
+    /// AppKit spinning in its terminate loop and the app can never quit. If
+    /// cleanup is still running after this long, quit anyway.
+    private static let terminationDeadline: Duration = .seconds(10)
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if terminationWasPrepared {
             return .terminateNow
@@ -376,16 +382,33 @@ final class SuperAppDelegate: NSObject, NSApplicationDelegate {
             return .terminateLater
         }
 
+        let started = ContinuousClock.now
         terminationTask = Task { @MainActor [weak self] in
             let shouldTerminate = await SuperAppState.shared.prepareForTermination()
             guard let self else {
                 sender.reply(toApplicationShouldTerminate: shouldTerminate)
                 return
             }
-            terminationWasPrepared = shouldTerminate
-            terminationTask = nil
-            sender.reply(toApplicationShouldTerminate: shouldTerminate)
+            guard !Task.isCancelled else { return }
+            SuperLog.info("app termination prepared; terminate=\(shouldTerminate); elapsed=\(started.duration(to: .now))")
+            finishTermination(sender, shouldTerminate: shouldTerminate)
+        }
+        terminationWatchdog = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.terminationDeadline)
+            guard !Task.isCancelled, let self, terminationTask != nil else { return }
+            SuperLog.error("app termination preparation did not finish within \(Self.terminationDeadline); quitting anyway")
+            terminationTask?.cancel()
+            finishTermination(sender, shouldTerminate: true)
         }
         return .terminateLater
+    }
+
+    private func finishTermination(_ sender: NSApplication, shouldTerminate: Bool) {
+        guard terminationTask != nil else { return }
+        terminationTask = nil
+        terminationWatchdog?.cancel()
+        terminationWatchdog = nil
+        terminationWasPrepared = shouldTerminate
+        sender.reply(toApplicationShouldTerminate: shouldTerminate)
     }
 }

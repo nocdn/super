@@ -39,6 +39,7 @@ xcrun swiftc \
   "${ROOT}/Super/DictateCohere.swift" \
   "${ROOT}/Super/DictateCohereProcess.swift" \
   "${ROOT}/Super/DictateGraniteSetup.swift" \
+  "${ROOT}/Super/DictateWorkerDeadline.swift" \
   "${ROOT}/Super/DictateGraniteProcess.swift" \
   "${ROOT}/Super/DictateGraniteStream.swift" \
   "${ROOT}/Super/DictateLocalChunkedTranscription.swift" \

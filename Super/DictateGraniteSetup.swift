@@ -35,8 +35,9 @@ nonisolated enum DictateGraniteSetup {
                     }
                     if pending.count > 65_536 { pending.removeAll() }
                 }
-                process.waitUntilExit()
-                guard process.terminationStatus == 0 else {
+                // Output closed, so the script is ending; never wait forever.
+                if !process.waitForExit(timeout: .seconds(60)) { process.terminate() }
+                guard process.exitStatusIfKnown == 0 else {
                     throw DictateGraniteError.unavailable(
                         String(decoding: tail, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
                     )

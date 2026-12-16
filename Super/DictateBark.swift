@@ -174,15 +174,38 @@ final class DictateBark: ObservableObject {
     @Published private(set) var statusText = DictateBarkFiles.isInstalled ? "Not loaded" : "Not downloaded"
     @Published private(set) var isPreparing = false
     @Published private(set) var isReady = false
-    private let worker = DictateBarkWorker()
+    /// Replaced after a stall: its queue may be wedged by a call that never
+    /// returns, and only a fresh worker (which reloads the model) can serve
+    /// the next dictation.
+    private var worker = DictateBarkWorker()
     private var startup: Task<Void, Error>?
     private var downloadTask: Task<Void, Never>?
     private let idleUnloadDelay: Duration
-    private lazy var residency = DictateLocalModelResidency(idleDelay: idleUnloadDelay) { [weak self, worker] reason in
-        self?.isReady = false
-        self?.statusText = reason == .idle ? "Not loaded · idle" : "Not loaded"
-        await worker.unload()
-        SuperLog.info("Dictate Bark 3.0 Pro unloaded after \(reason.rawValue)")
+    private lazy var residency = DictateLocalModelResidency(idleDelay: idleUnloadDelay) { [weak self] reason in
+        guard let self else { return }
+        isReady = false
+        statusText = reason == .idle ? "Not loaded · idle" : "Not loaded"
+        let worker = worker
+        do {
+            try await DictateWorkerDeadline.run(Self.name, limit: Self.unloadLimit) { await worker.unload() }
+            SuperLog.info("Dictate Bark 3.0 Pro unloaded after \(reason.rawValue)")
+        } catch {
+            replaceWorker(after: error, in: worker)
+        }
+    }
+
+    private static let name = "Bark 3.0 Pro"
+    /// About thirty times the slowest load seen (4 s, compiling kernels).
+    private static let loadLimit: Duration = .seconds(120)
+    private static let unloadLimit: Duration = .seconds(15)
+
+    private func replaceWorker(after error: any Error, in stalled: DictateBarkWorker) {
+        guard error is DictateWorkerStalled, stalled === worker else { return }
+        worker = DictateBarkWorker()
+        isReady = false
+        statusText = "Not loaded"
+        residency.didUnload()
+        SuperLog.error("Dictate Bark 3.0 Pro stopped responding; replaced its worker, and the next dictation reloads the model")
     }
 
     /// The model holds about 1.3 GB of GPU memory; it is freed after this
@@ -246,7 +269,10 @@ final class DictateBark: ObservableObject {
         guard DictateBarkFiles.isInstalled else { throw DictateBarkError.needsDownload }
         isPreparing = true
         statusText = "Loading…"
-        let task = Task { [worker] in try await worker.prepare() }
+        let worker = worker
+        let task = Task {
+            try await DictateWorkerDeadline.run(Self.name, limit: Self.loadLimit) { try await worker.prepare() }
+        }
         startup = task
         defer { startup = nil; isPreparing = false }
         do {
@@ -256,6 +282,7 @@ final class DictateBark: ObservableObject {
             residency.didLoad()
         } catch {
             statusText = error.localizedDescription
+            replaceWorker(after: error, in: worker)
             throw error
         }
     }
@@ -264,6 +291,15 @@ final class DictateBark: ObservableObject {
         residency.beginOperation()
         defer { residency.endOperation() }
         try await ensureReady()
-        return try await worker.transcribe(wavData: wavData)
+        let worker = worker
+        do {
+            return try await DictateWorkerDeadline.run(
+                Self.name,
+                limit: DictateWorkerDeadline.transcriptionLimit(wavByteCount: wavData.count)
+            ) { try await worker.transcribe(wavData: wavData) }
+        } catch {
+            replaceWorker(after: error, in: worker)
+            throw error
+        }
     }
 }

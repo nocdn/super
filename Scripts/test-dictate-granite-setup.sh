@@ -7,6 +7,7 @@ xcrun swiftc -parse-as-library -swift-version 5 -strict-concurrency=complete \
   -warnings-as-errors \
   "$ROOT/Super/DictateGraniteProcess.swift" \
   "$ROOT/Super/DictateGraniteSetup.swift" \
+  "$ROOT/Super/DictateWorkerDeadline.swift" \
   "$ROOT/Tests/DictateGraniteSetupTests.swift" \
   -o "$TEMP_DIRECTORY/tests"
 "$TEMP_DIRECTORY/tests"
