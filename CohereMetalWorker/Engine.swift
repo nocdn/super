@@ -2,8 +2,18 @@ import Darwin
 import Foundation
 import Metal
 
-/// Cohere Transcribe 2 on the GPU: audio in, text out. Not thread-safe; one transcription at a time.
-public final class Engine {
+/// What the worker needs from either engine.
+protocol SpeechEngine {
+    var model: Model { get }
+    var device: MTLDevice { get }
+    var precision: String { get }
+    func transcribe(_ audio: [Float], mode: Engine.Mode) throws -> (text: String, timing: Engine.Timing)
+    func warmPulse() throws
+}
+
+/// Cohere Transcribe 2 on the GPU from the full-precision export: audio in, text out. Not thread-safe; one transcription at
+/// a time.
+public final class Engine: SpeechEngine {
     public enum Mode: String { case verbatim, clean }
 
     public struct Timing {
@@ -16,8 +26,10 @@ public final class Engine {
     public let model: Model
     public var device: MTLDevice { gpu.device }
     /// Selected encoder compute precision after the startup micro-probe (`"w8a8"` on M5+, `"w8a16"` if faster on Apple8/9).
-    public private(set) var encoderPrecision: String = "w8a8"
+    public private(set) var precision: String = "w8a8"
     private var useW8A8: Bool = true
+    /// Measured only on GPUs with neural accelerators, so the others keep to pulses.
+    private let clocks: ClockHold?
     private let detok: Detokenizer
     private let cfg: Model.Config
 
@@ -72,6 +84,7 @@ public final class Engine {
 
     public init(folder: URL, kernels: URL) throws {
         gpu = try GPU(kernels: kernels)
+        clocks = gpu.device.supportsFamily(.apple10) ? try ClockHold(gpu) : nil
         model = try Model(device: gpu.device, folder: folder)
         cfg = model.config
         detok = try Detokenizer(folder: folder)
@@ -148,16 +161,7 @@ public final class Engine {
         vocabMapBuf = vmb
 
         func ropeTables(_ positions: Int, _ headDim: Int, _ theta: Double) throws -> (MTLBuffer, MTLBuffer) {
-            let half = headDim / 2
-            var c = [Float](repeating: 0, count: positions * half), s = c
-            for p in 0..<positions {
-                for i in 0..<half {
-                    let inv = 1.0 / pow(theta, Double(2 * i) / Double(headDim))
-                    let a = Double(p) * Double(Float(inv))  // torch computes inv_freq in fp32
-                    c[p * half + i] = Float(cos(Double(Float(a))))
-                    s[p * half + i] = Float(sin(Double(Float(a))))
-                }
-            }
+            let (c, s) = Self.ropeTables(positions: positions, headDim: headDim, theta: theta)
             guard let cos = device.makeBuffer(bytes: c, length: c.count * 4),
                   let sin = device.makeBuffer(bytes: s, length: s.count * 4) else { throw EngineError.allocation }
             return (cos, sin)
@@ -169,6 +173,20 @@ public final class Engine {
         try selectEncoderPrecision()
         try warmPipelines()
         gpu.persistBinaryArchive()
+    }
+
+    static func ropeTables(positions: Int, headDim: Int, theta: Double) -> (cos: [Float], sin: [Float]) {
+        let half = headDim / 2
+        var c = [Float](repeating: 0, count: positions * half), s = c
+        for p in 0..<positions {
+            for i in 0..<half {
+                let inv = 1.0 / pow(theta, Double(2 * i) / Double(headDim))
+                let a = Double(p) * Double(Float(inv))  // torch computes inv_freq in fp32
+                c[p * half + i] = Float(cos(Double(Float(a))))
+                s[p * half + i] = Float(sin(Double(Float(a))))
+            }
+        }
+        return (c, s)
     }
 
     private struct VocabFile: Decodable { let pieces: [String]; let special: [Int] }
@@ -361,9 +379,12 @@ public final class Engine {
     private func selectEncoderPrecision() throws {
         if ProcessInfo.processInfo.environment["COHERE_FORCE_W8A16"] == "1" {
             useW8A8 = false
-            encoderPrecision = "w8a16"
+            precision = "w8a16"
             return
         }
+        // GPUs with neural accelerators always run INT8xINT8 fastest. Timing it picked the slow mode whenever another app kept
+        // the GPU busy at launch.
+        if gpu.device.supportsFamily(.apple10) { return }
         let D = cfg.encoder.dim, M = 160, N = 3 * D, K = D
         guard let ref = encRefs["enc.0.attn.qkv.w"] else { return }
         let p8 = try gpu.pipeline("w8a8_tge_64x64_4", ints: [0: Epi.store.rawValue], bools: [1: false])
@@ -413,7 +434,7 @@ public final class Engine {
         let t16 = try measure(w8a8: false)
         // Prefer W8A8 when it clears the small dynamic-quantization overhead (~5%).
         useW8A8 = t8 < t16 * 0.95
-        encoderPrecision = useW8A8 ? "w8a8" : "w8a16"
+        precision = useW8A8 ? "w8a8" : "w8a16"
     }
 
     /// Compiles every pipeline needed by the selected precision up front so the first transcription never stalls.
@@ -467,13 +488,19 @@ public final class Engine {
 
     /// Transcribes 16 kHz mono samples in [-1, 1).
     public func transcribe(_ audio: [Float], mode: Mode = .clean) throws -> (text: String, timing: Timing) {
+        clocks?.release()
+        return try Self.transcribeChunks(audio, config: cfg.mel) { try transcribeChunk($0, mode: mode) }
+    }
+
+    static func transcribeChunks(_ audio: [Float], config: Model.Config.Mel,
+                                 _ transcribe: ([Float]) throws -> (String, Timing)) throws -> (text: String, timing: Timing) {
         var timing = Timing()
-        let limit = Int((cfg.mel.max_clip_s - cfg.mel.overlap_s) * 16000)
-        let chunks = audio.count <= limit ? [audio[...]] : Engine.split(audio, config: cfg.mel)
+        let limit = Int((config.max_clip_s - config.overlap_s) * 16000)
+        let chunks = audio.count <= limit ? [audio[...]] : split(audio, config: config)
         var texts: [String] = []
         for chunk in chunks {
             if chunk.allSatisfy({ $0 == 0 }) { continue }
-            let (text, t) = try transcribeChunk(Array(chunk), mode: mode)
+            let (text, t) = try transcribe(Array(chunk))
             timing.mel += t.mel; timing.encoder += t.encoder; timing.decoder += t.decoder
             timing.tokens += t.tokens; timing.steps += t.steps; timing.cpuEncode += t.cpuEncode; timing.capped += t.capped
             if !text.isEmpty { texts.append(text) }
@@ -518,7 +545,12 @@ public final class Engine {
     /// Conformer layers on 0.2 s of silence with no decoder work (~2 ms when
     /// warm), keeping Apple silicon GPU clocks boosted while recording without
     /// blocking release-time transcription.
-    public func warmPulse(layers: Int = 2) throws {
+    public func warmPulse() throws {
+        try warmPulse(layers: 2)
+        clocks?.extend(milliseconds: 300)
+    }
+
+    func warmPulse(layers: Int) throws {
         let count = 3_200
         let T = count / cfg.mel.hop
         let T1 = (T - 1) / 2 + 1, T2 = (T1 - 1) / 2 + 1, T3 = (T2 - 1) / 2 + 1

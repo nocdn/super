@@ -1,28 +1,39 @@
 @preconcurrency import Foundation
 import Combine
+import Metal
 
 nonisolated enum DictateCohereModel: String, CaseIterable, Sendable {
     case nano = "cohere-transcribe-2.0-nano"
     case full = "cohere-transcribe-2.0"
 
     var title: String { self == .nano ? "Cohere Transcribe 2 Nano" : "Cohere Transcribe 2 2B" }
-    var downloadSize: String { self == .nano ? "886 MB" : "4.27 GB" }
+    var downloadSize: String {
+        switch DictateCohereFiles.package(self) {
+        case .standard: self == .nano ? "886 MB" : "4.27 GB"
+        case .compact: "1.13 GB"
+        }
+    }
+}
+
+/// What the worker runs: the full-precision export, or the 4-bit package with a drafter that needs an M5 or later.
+nonisolated enum DictateCoherePackage: Sendable {
+    case standard, compact
 }
 
 nonisolated enum DictateCohereFiles {
-    struct File: Decodable {
+    struct File: Decodable, Sendable {
         let name: String
         let bytes: Int
         let sha256: String
     }
 
-    struct Download: Decodable {
+    struct Download: Decodable, Sendable {
         let url: URL
         let bytes: Int
         let sha256: String
     }
 
-    struct Manifest: Decodable {
+    struct Manifest: Decodable, Sendable {
         let version: Int
         let files: [File]
         let downloads: [String: [Download]]
@@ -33,8 +44,33 @@ nonisolated enum DictateCohereFiles {
     static let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("bartoszbak.org.Super/CohereMetal", isDirectory: true)
 
-    static func directory(_ model: DictateCohereModel) -> URL {
-        root.appendingPathComponent(model.rawValue + "-v1", isDirectory: true)
+    static func directory(_ model: DictateCohereModel) -> URL { directory(model, package(model)) }
+
+    private static func directory(_ model: DictateCohereModel, _ package: DictateCoherePackage) -> URL {
+        root.appendingPathComponent(resource(model, package) + "-v1", isDirectory: true)
+    }
+
+    /// Matches FastEngine.isSupported in the worker.
+    private static let runsCompact: Bool = {
+        if #available(macOS 27, *) { return MTLCreateSystemDefaultDevice()?.supportsFamily(.apple10) == true }
+        return false
+    }()
+
+    /// The package a download gets: the compact one where the GPU can run it.
+    private static func offered(_ model: DictateCohereModel) -> DictateCoherePackage {
+        guard model == .full, runsCompact, let compact = try? manifest(model, .compact), !compact.downloads.isEmpty else { return .standard }
+        return .compact
+    }
+
+    /// The package this Mac uses: the compact one, unless only the standard one is there already.
+    static func package(_ model: DictateCohereModel) -> DictateCoherePackage {
+        if model == .full, runsCompact, isInstalled(model, .compact) { return .compact }
+        return isInstalled(model, .standard) ? .standard : offered(model)
+    }
+
+    /// Whether the standard package is in use on a Mac that could run the faster compact one.
+    static func hasUpgrade(_ model: DictateCohereModel) -> Bool {
+        isInstalled(model, .standard) && package(model) == .standard && offered(model) == .compact
     }
 
     static func supported() -> Bool {
@@ -44,11 +80,25 @@ nonisolated enum DictateCohereFiles {
         return false
     }
 
-    private static func manifest(_ model: DictateCohereModel) throws -> Manifest {
-        guard let url = assets?.appendingPathComponent(model.rawValue + ".json") else {
-            throw DictateCohereError.unavailable
+    /// Bundled manifests, read once: every dictation asks whether its model is installed.
+    private static let manifests: [String: Manifest] = {
+        var found: [String: Manifest] = [:]
+        for model in DictateCohereModel.allCases {
+            for package in [DictateCoherePackage.standard, .compact] {
+                let name = resource(model, package)
+                guard let url = assets?.appendingPathComponent(name + ".json"), let data = try? Data(contentsOf: url) else { continue }
+                found[name] = try? JSONDecoder().decode(Manifest.self, from: data)
+            }
         }
-        let manifest = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: url))
+        return found
+    }()
+
+    private static func resource(_ model: DictateCohereModel, _ package: DictateCoherePackage) -> String {
+        model.rawValue + (package == .compact ? "-compact" : "")
+    }
+
+    private static func manifest(_ model: DictateCohereModel, _ package: DictateCoherePackage) throws -> Manifest {
+        guard let manifest = manifests[resource(model, package)] else { throw DictateCohereError.unavailable }
         guard manifest.version == 1, Set(manifest.files.map(\.name)) == ["weights.bin", "index.json", "vocab.json"],
               manifest.files.count == 3 else { throw DictateCohereError.badDownload("invalid model manifest") }
         return manifest
@@ -59,19 +109,22 @@ nonisolated enum DictateCohereFiles {
         return (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) == file.bytes
     }
 
-    static func isInstalled(_ model: DictateCohereModel) -> Bool {
-        guard let manifest = try? manifest(model) else { return false }
-        let location = directory(model)
+    static func isInstalled(_ model: DictateCohereModel) -> Bool { isInstalled(model, package(model)) }
+
+    private static func isInstalled(_ model: DictateCohereModel, _ package: DictateCoherePackage) -> Bool {
+        guard let manifest = try? manifest(model, package) else { return false }
+        let location = directory(model, package)
         return FileManager.default.fileExists(atPath: location.appendingPathComponent("verified-v1").path)
             && manifest.files.allSatisfy { matchesSize($0, in: location) }
     }
 
     static func install(_ model: DictateCohereModel, progress: @escaping @Sendable (String) -> Void) async throws {
         guard supported() else { throw DictateCohereError.unavailable }
-        let manifest = try manifest(model)
+        let package = offered(model)
+        let manifest = try manifest(model, package)
         let manager = FileManager.default
-        let target = directory(model)
-        let staging = root.appendingPathComponent(model.rawValue + "-v1-download", isDirectory: true)
+        let target = directory(model, package)
+        let staging = root.appendingPathComponent(target.lastPathComponent + "-download", isDirectory: true)
         try manager.createDirectory(at: staging, withIntermediateDirectories: true)
         let total = manifest.files.reduce(0) { $0 + $1.bytes }
         var completed = 0
@@ -116,6 +169,8 @@ nonisolated enum DictateCohereFiles {
         } else {
             try manager.moveItem(at: staging, to: target)
         }
+        // The compact package replaces the standard one. A worker still using it keeps its open files until it stops.
+        if package == .compact { try? manager.removeItem(at: directory(model, .standard)) }
     }
 
     private static func assemble(_ parts: [URL], to destination: URL) throws {
@@ -171,6 +226,8 @@ final class DictateCohere: ObservableObject {
     @Published private(set) var isInstalled: Bool
     @Published private(set) var statusText: String
     @Published private(set) var isInstalling = false
+    /// The faster package for this Mac is ready to download in place of the installed one.
+    @Published private(set) var hasUpgrade: Bool
     private var downloadTask: Task<Void, Never>?
     private lazy var residency = DictateLocalModelResidency(idleDelay: .seconds(120)) { [weak self] reason in
         guard let self else { return }
@@ -182,6 +239,7 @@ final class DictateCohere: ObservableObject {
         self.model = model
         let installed = DictateCohereFiles.isInstalled(model)
         isInstalled = installed
+        hasUpgrade = DictateCohereFiles.hasUpgrade(model)
         statusText = installed ? "Not loaded" : "Not downloaded"
     }
 
@@ -190,6 +248,8 @@ final class DictateCohere: ObservableObject {
         isInstalling = true
         statusText = "Preparing download…"
         let model = model
+        let upgrading = isInstalled
+        var downloading = true
         downloadTask = Task { [weak self] in
             guard let self else { return }
             defer { isInstalling = false; downloadTask = nil }
@@ -197,18 +257,28 @@ final class DictateCohere: ObservableObject {
             do {
                 try await DictateCohereFiles.install(model) { state in
                     Task { @MainActor in
-                        guard self.isInstalling, !self.isInstalled else { return }
+                        guard downloading else { return }
                         self.statusText = state
                     }
                 }
+                downloading = false
                 isInstalled = true
-                SuperLog.info("Dictate Cohere model installed; model=\(model.rawValue); elapsed=\(started.duration(to: .now))")
+                hasUpgrade = DictateCohereFiles.hasUpgrade(model)
+                if upgrading { await unloadForUpgrade() }
+                SuperLog.info("Dictate Cohere model installed; model=\(model.rawValue); upgrade=\(upgrading); elapsed=\(started.duration(to: .now))")
                 await prepareIfInstalled()
             } catch {
+                downloading = false
                 statusText = error.localizedDescription
                 SuperLog.warning("Dictate Cohere installation failed; model=\(model.rawValue); error=\(error.localizedDescription)")
             }
         }
+    }
+
+    /// The worker keeps running the package it started with, so it has to stop before the new one is used.
+    private func unloadForUpgrade() async {
+        residency.didUnload()
+        await Self.worker.stop(model, reason: "model upgraded")
     }
 
     func prepareIfInstalled() async {

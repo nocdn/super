@@ -7,6 +7,8 @@ management, silence handling, and a native worker protocol.
 
 Cohere Transcribe 2 and Transcribe 2 Nano model weights are by Cohere Labs,
 licensed under Apache License 2.0. Super's downloads are converted to
-FP16 Metal weights and omit the timestamp heads.
+FP16 Metal weights and omit the timestamp heads. The compact download of the
+2B model is also modified: its weights are rounded to 4 bits (GPTQ), and it
+adds a small draft head that is not part of Cohere's model.
 https://huggingface.co/CohereLabs/cohere-transcribe-2.0
 https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano

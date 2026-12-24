@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "files": [
+    {
+      "name": "index.json",
+      "bytes": 131945,
+      "sha256": "44748a097414b24fea5817def58716a00f10924be4fefdeb16ec764796b153ac"
+    },
+    {
+      "name": "vocab.json",
+      "bytes": 170589,
+      "sha256": "71fdbd5e26b07d5310d59ab46e3dda6e2bc9f143e9ed21a4c47b14ab1604517e"
+    },
+    {
+      "name": "weights.bin",
+      "bytes": 1129168896,
+      "sha256": "ee4fa2766c09b86d2ebfeac91cbcb5e387d64388297d322efece657060e30e6c"
+    }
+  ],
+  "downloads": {
+    "index.json": [
+      {
+        "url": "https://huggingface.co/Kayetic/cohere-transcribe-2.0-metal-int4/resolve/f6e0b5cb9cc3fc06206fcbdc226d4c4412e90a9d/index.json",
+        "bytes": 131945,
+        "sha256": "44748a097414b24fea5817def58716a00f10924be4fefdeb16ec764796b153ac"
+      }
+    ],
+    "vocab.json": [
+      {
+        "url": "https://huggingface.co/Kayetic/cohere-transcribe-2.0-metal-int4/resolve/f6e0b5cb9cc3fc06206fcbdc226d4c4412e90a9d/vocab.json",
+        "bytes": 170589,
+        "sha256": "71fdbd5e26b07d5310d59ab46e3dda6e2bc9f143e9ed21a4c47b14ab1604517e"
+      }
+    ],
+    "weights.bin": [
+      {
+        "url": "https://huggingface.co/Kayetic/cohere-transcribe-2.0-metal-int4/resolve/f6e0b5cb9cc3fc06206fcbdc226d4c4412e90a9d/weights.bin",
+        "bytes": 1129168896,
+        "sha256": "ee4fa2766c09b86d2ebfeac91cbcb5e387d64388297d322efece657060e30e6c"
+      }
+    ]
+  }
+}

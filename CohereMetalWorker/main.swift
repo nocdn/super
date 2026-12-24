@@ -39,10 +39,12 @@ private func run() throws {
         throw EngineError.badModel("missing worker arguments")
     }
     let loadStart = DispatchTime.now().uptimeNanoseconds
-    let engine = try Engine(folder: URL(fileURLWithPath: args[1]), kernels: URL(fileURLWithPath: args[2]))
+    let folder = URL(fileURLWithPath: args[1]), kernels = URL(fileURLWithPath: args[2])
+    let compact = try Model.config(at: folder).format == Model.compactFormat
+    let engine: SpeechEngine = compact ? try FastEngine(folder: folder, kernels: kernels) : try Engine(folder: folder, kernels: kernels)
     guard engine.model.config.model == args[3] else { throw EngineError.badModel("wrong checkpoint") }
     try send(Reply(event: "ready", device: engine.device.name,
-                   encoderPrecision: engine.encoderPrecision,
+                   encoderPrecision: engine.precision,
                    milliseconds: elapsed(from: loadStart)))
     // stdin requests are a little-endian UInt32 sample count and PCM32F.
     // A zero count runs a lightweight GPU clock pulse with no PCM payload.

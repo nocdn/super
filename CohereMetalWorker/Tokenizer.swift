@@ -30,6 +30,11 @@ final class Detokenizer {
         isByte = flags
     }
 
+    var count: Int { pieces.count }
+    func isSpecial(_ id: Int) -> Bool { special.contains(id) }
+    /// A token's bytes, with "▁" as a space.
+    func piece(_ id: Int) -> [UInt8] { pieces[id] }
+
     func decode(_ ids: [Int]) -> String {
         var out: [UInt8] = []
         for id in ids where id >= 0 && id < pieces.count && !special.contains(id) {

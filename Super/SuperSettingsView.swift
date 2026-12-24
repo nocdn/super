@@ -753,7 +753,9 @@ private struct DictateSettingsView: View {
                 SettingLabel(
                     title: "\(model.title) status",
                     subtitle: supported
-                        ? "English · Apple silicon GPU · \(model.downloadSize) download. Audio stays on this Mac."
+                        ? backend.hasUpgrade
+                            ? "A version that is about twice as fast is ready for this Mac. It downloads 1.13 GB and replaces the current 4.27 GB."
+                            : "English · Apple silicon GPU · \(model.downloadSize) download. Audio stays on this Mac."
                         : "Requires an Apple silicon Mac."
                 )
                 Spacer()
@@ -762,8 +764,8 @@ private struct DictateSettingsView: View {
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                         .lineLimit(3)
-                    if !backend.isInstalled {
-                        Button("Download model") { backend.install() }
+                    if !backend.isInstalled || backend.hasUpgrade {
+                        Button(backend.isInstalled ? "Get faster version" : "Download model") { backend.install() }
                             .disabled(backend.isInstalling)
                     }
                 }
