@@ -2,8 +2,8 @@ import Darwin
 import Foundation
 import Metal
 
-/// Cohere Transcribe 2 from the compact INT4 package, for GPUs with neural accelerators (M5 and later): a precompiled
-/// encoder, then a drafted transcript checked by the decoder. Not thread-safe; one transcription at a time.
+/// Cohere Transcribe 2 from the compact INT4 package: a precompiled encoder, then a drafted transcript checked by the
+/// decoder. Built for GPUs with neural accelerators (M5 and later), and also faster and lighter on the M2 family. Not thread-safe; one transcription at a time.
 public final class FastEngine: SpeechEngine {
     let gpu: GPU
     public let model: Model
@@ -19,15 +19,16 @@ public final class FastEngine: SpeechEngine {
     private let clocks: ClockHold
     private var ticket: UInt64 = 0
 
-    /// Whether this Mac's GPU and system can run the compact package.
+    /// The Macs this has been measured on: M5 and later, and the M2 family. DictateCohereFiles.runsCompact in the app
+    /// must match.
     public static func isSupported(_ device: MTLDevice) -> Bool {
-        if #available(macOS 27, *) { return device.supportsFamily(.apple10) }
-        return false
+        guard #available(macOS 27, *) else { return false }
+        return device.supportsFamily(.apple10) || (device.supportsFamily(.apple8) && !device.supportsFamily(.apple9))
     }
 
     public init(folder: URL, kernels: URL) throws {
         gpu = try GPU(kernels: kernels)
-        guard Self.isSupported(gpu.device) else { throw EngineError.badModel("the compact package needs an M5 or later and macOS 27") }
+        guard Self.isSupported(gpu.device) else { throw EngineError.badModel("the compact package needs macOS 27 and an M2, or an M5 or later") }
         model = try Model(device: gpu.device, folder: folder, resident: true)
         cfg = model.config
         guard cfg.format == Model.compactFormat else { throw EngineError.badModel("not a compact package") }

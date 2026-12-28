@@ -6,10 +6,10 @@ Measured 2026-12-23 on an M5 Pro (16 GPU cores, 24 GB, macOS 27.2). After a reco
 
 `SuperCohere` picks an engine from the `format` in the model folder's `index.json`.
 
-- **`Engine`** runs the full-precision export: weights are quantized at launch (INT8 encoder, 4-bit decoder) and text is decoded token by token. Nano uses it on every Mac, and 2B uses it on Macs before M5.
-- **`FastEngine`** runs the compact package of the 2B model on GPUs with neural accelerators (`MTLGPUFamily.apple10`) and macOS 27. The package is 1.13 GB instead of 4.27 GB and loads in about 0.3 s instead of 1.3 s.
+- **`Engine`** runs the full-precision export: weights are quantized at launch (INT8 encoder, 4-bit decoder) and text is decoded token by token. Nano uses it on every Mac, and 2B uses it on M1, M3 and M4 Macs and before macOS 27.
+- **`FastEngine`** runs the compact package of the 2B model on macOS 27, on GPUs with neural accelerators (`MTLGPUFamily.apple10`, M5 and later) and on the M2 family (`.apple8`). M3 and M4 are left out only because nobody has measured them. The package is 1.13 GB instead of 4.27 GB and loads in about 0.3 s instead of 1.3 s.
 
-`DictateCohereFiles.package(_:)` chooses on the app side. An M5 Mac that only has the standard export keeps using it until the user chooses "Get faster version" in settings, which then removes the export.
+`DictateCohereFiles.package(_:)` chooses on the app side. A Mac that could run the compact package but only has the standard export keeps using it until the user chooses "Get faster version" in settings, which then removes the export.
 
 The package is published at [Kayetic/cohere-transcribe-2.0-metal-int4](https://huggingface.co/Kayetic/cohere-transcribe-2.0-metal-int4). `cohere-transcribe-2.0-compact.json` pins its revision and hashes. The draft head and the GPTQ calibration used the AMI corpus and private dictation recordings.
 
@@ -50,6 +50,24 @@ Back to back, with the GPU already at full clocks. Five interleaved runs per cli
 | All | 36.1 ms | 17.5 ms | 1.98× |
 
 Clips over about 8 s are limited by the encoder's arithmetic, which already runs near the measured peak of the tensor units.
+
+## M2 family
+
+Measured 2026-12-28 on an M2 Pro (19 GPU cores, 32 GB, macOS 27.3.1) with public recordings, 21 clips from 3 to 25 s.
+
+| | Before | After |
+| --- | ---: | ---: |
+| Worker memory while transcribing | 2.13 GB | 1.23 GB |
+| Median after a simulated recording | 177 ms | 151 ms |
+| 4–8 s clips | 174 ms | 118 ms |
+| 15–25 s clips | 353 ms | 333 ms |
+| Word error rate, 360 public clips | 2.69 % | 2.61 % |
+
+Its tensor operations peak at about 2.4 TMAC/s against 22 on the M5 Pro, so the encoder stays compute-bound and INT4 brings memory rather than speed there: long clips cost up to 10 % more in the encoder. The gain comes from the drafted decoder and the clock hold. A hand-written `simdgroup_matrix` kernel was slower than the system one (1.5 TMAC/s).
+
+Two things differ from the M5. Flat matrices use 32×16 split tiles up to 240 frames. After a correction the decoder checks about twice the usual run of agreed tokens instead of everything left, because every extra row costs time there. Without that, a 35 s clip of difficult text took 723 ms, slower than the 538 ms of the standard engine; now it takes about 590 ms. The worst case left is a short sound looped for 35 s, where the draft fails and each token needs its own pass (1.6 s against 0.6 s).
+
+Of 390 clips, 380 have the same text as on the M5. The rest differ in single words, casing or punctuation, with the same number of errors. 300 repeats were identical.
 
 ## Accuracy
 

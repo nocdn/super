@@ -19,9 +19,13 @@ final class FastDecoder {
     private static let spans = [64, 128, 256, 448]
 
     private unowned let e: FastEngine
+    private var gpu: GPU { e.gpu }
     private let layers: [Layer]
     private let crossKV: Matrix, head: Matrix
     private let maxLength: Int, eos: Int32
+    /// Rows checked after a correction, at least. With neural accelerators a pass costs about the same whatever its size, so
+    /// everything left is checked again; other GPUs pay for every row.
+    let smallestWindow: Int
     private let ropeCos: MTLBuffer, ropeSin: MTLBuffer
     private let crossRaw: MTLBuffer, crossK: MTLBuffer, crossV: MTLBuffer, crossScale: MTLBuffer
     private let cacheK: MTLBuffer, cacheV: MTLBuffer
@@ -32,7 +36,7 @@ final class FastDecoder {
     private let draftLayers: [(norm: Int, taps: Int, bias: Int, mix: DraftMatrix)]
     private let draftX: MTLBuffer, draftNormed: MTLBuffer, frames: MTLBuffer
 
-    private let pNorm, pQuantD, pQuantF, pPrep, pSelf, pQNorm, pArgmax, pArgmaxBias, pRowBest, pEmbed, pCrossKV, pCrossNorm: MTLComputePipelineState
+    private let pNorm, pQuantD, pQuantF, pPrep, pSelf, pQNorm, pArgmax, pArgmaxSmall, pArgmaxBias, pRowBest, pEmbed, pCrossKV, pCrossNorm: MTLComputePipelineState
     private let pDraftNorm, pDraftConv, pDraftLast: MTLComputePipelineState
     private let pCross: [MTLComputePipelineState]
     private let text: DraftText
@@ -84,15 +88,17 @@ final class FastDecoder {
         pNorm = try g.pipeline("rmsnorm_q8_1024"); pQuantD = try g.pipeline("quant_q8_1024"); pQuantF = try g.pipeline("quant_q8_3072")
         pPrep = try g.pipeline("seq_prep"); pSelf = try g.pipeline("seq_self"); pQNorm = try g.pipeline("seq_qnorm")
         pCross = try Self.spans.map { try g.pipeline("seq_cross_\($0)") }
-        pArgmax = try g.pipeline("argmax_tiles", bools: [1: false]); pArgmaxBias = try g.pipeline("argmax_tiles", bools: [1: true])
+        pArgmax = try g.pipeline("argmax_tiles_64", bools: [1: false]); pArgmaxSmall = try g.pipeline("argmax_tiles_16", bools: [1: false])
+        pArgmaxBias = try g.pipeline("argmax_tiles_64", bools: [1: true])
+        smallestWindow = g.accelerated ? Self.maxRows : 16
         pRowBest = try g.pipeline("row_best"); pEmbed = try g.pipeline("seq_embed"); pCrossNorm = try g.pipeline("cross_kv_norm_q8")
         pCrossKV = try g.pipeline("tile4_32x64_2", ints: [0: Epilogue.store.rawValue], bools: [1: false])
         pDraftNorm = try g.pipeline("rmsnorm_f16_768"); pDraftConv = try g.pipeline("dwconv_q8_v768"); pDraftLast = try g.pipeline("rmsnorm_q8_768")
         for M in GemmShape.sampleRows {
             _ = try g.gemm(.paired(rows: M, bits: 4), .swiglu, bias: false)
-            for (N, K) in [(2 * D, D), (D, D), (D, c.ffn)] { for epi in [Epilogue.store, .residual] { _ = try g.gemm(.flat(rows: M, N: N, K: K, bits: 4), epi, bias: false) } }
-            _ = try g.gemm(.flat(rows: M, N: H, K: draftIn.K, bits: 8), .float, bias: true)
-            _ = try g.gemm(.flat(rows: M, N: H, K: H, bits: 8), .residual, bias: true)
+            for (N, K) in [(2 * D, D), (D, D), (D, c.ffn)] { for epi in [Epilogue.store, .residual] { _ = try g.gemm(.flat(rows: M, N: N, K: K, bits: 4, accelerated: gpu.accelerated), epi, bias: false) } }
+            _ = try g.gemm(.flat(rows: M, N: H, K: draftIn.K, bits: 8, accelerated: gpu.accelerated), .float, bias: true)
+            _ = try g.gemm(.flat(rows: M, N: H, K: H, bits: 8, accelerated: gpu.accelerated), .residual, bias: true)
         }
     }
 
@@ -121,7 +127,7 @@ final class FastDecoder {
         func rows() { c.dispatchThreadgroups(MTLSize(width: S, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)) }
         func gemm(_ m: DraftMatrix, _ epi: Epilogue) throws {
             var par = (t, Int32(m.N), Int32(m.K), Float(1))
-            let shape = GemmShape.flat(rows: S, N: m.N, K: m.K, bits: 8)
+            let shape = GemmShape.flat(rows: S, N: m.N, K: m.K, bits: 8, accelerated: gpu.accelerated)
             c.setComputePipelineState(try e.gpu.gemm(shape, epi, bias: true))
             c.setBuffer(e.actQ8, offset: 0, index: 0); c.setBuffer(weights, offset: m.q, index: 1); c.setBuffer(e.actScale, offset: 0, index: 2); c.setBuffer(weights, offset: m.s, index: 3)
             c.setBuffer(weights, offset: m.bias, index: 4); c.setBuffer(draftX, offset: 0, index: 5); c.setBytes(&par, length: 16, index: 6)
@@ -162,10 +168,10 @@ final class FastDecoder {
         let P = prompt.count, limit = maxLength - 1
         var sequence = Array((prompt + draft).prefix(limit)), start = 0
         // The draft after the last solid agreement, and what has been accepted since then.
-        var rest = draft, since: [Int32] = [], result = Result(tokens: [])
+        var rest = draft, since: [Int32] = [], result = Result(tokens: []), window = Self.maxRows
         let input = ids.contents().assumingMemoryBound(to: Int32.self), output = picked.contents().assumingMemoryBound(to: Int32.self)
         while true {
-            let M = min(sequence.count - start, Self.maxRows)
+            let M = min(sequence.count - start, window)
             for i in 0..<M { input[i] = sequence[start + i] }
             guard let command = e.gpu.queue.makeCommandBuffer(), let c = command.makeComputeCommandEncoder() else { throw EngineError.allocation }
             do { try encodePass(c, rows: M, start: start, frames: S) } catch { c.endEncoding(); throw error }
@@ -176,7 +182,7 @@ final class FastDecoder {
             let first = max(start, P - 1)
             var at = first
             while at < start + M, at + 1 < sequence.count, output[at - start] == sequence[at + 1] { at += 1 }
-            if at == start + M { start = at; continue }  // a full window agreed; check the next one
+            if at == start + M { start = at; window = min(window * 2, Self.maxRows); continue }  // a full window agreed; check the next one
             let next = output[at - start]
             if next == eos || at + 1 >= limit {
                 result.tokens = Array(sequence[P...].prefix(at + 1 - P)); result.capped = next != eos
@@ -191,6 +197,8 @@ final class FastDecoder {
             let tail = text.align(since, rest)
             sequence = Array((sequence + (tail.isEmpty ? repetition(in: sequence[P...]) : tail)).prefix(limit))
             start = at + 1
+            // About twice the usual run between corrections, in the kernels' steps of 16 rows.
+            window = min(max(smallestWindow, (2 * (at - P) / result.passes + 15) / 16 * 16), Self.maxRows)
         }
     }
 
@@ -245,7 +253,7 @@ final class FastDecoder {
         }
         func gemm(_ m: Matrix, _ out: MTLBuffer, _ epi: Epilogue) throws {
             var par = (Int32(M), Int32(m.N), Int32(m.K), Float(1))
-            let shape: GemmShape = m.paired ? .paired(rows: M, bits: 4) : .flat(rows: M, N: m.N, K: m.K, bits: 4)
+            let shape: GemmShape = m.paired ? .paired(rows: M, bits: 4) : .flat(rows: M, N: m.N, K: m.K, bits: 4, accelerated: gpu.accelerated)
             c.setComputePipelineState(try e.gpu.gemm(shape, epi, bias: false))
             c.setBuffer(e.actQ8, offset: 0, index: 0); c.setBuffer(model, offset: m.q, index: 1); c.setBuffer(e.actScale, offset: 0, index: 2); c.setBuffer(model, offset: m.s, index: 3)
             c.setBuffer(model, offset: 0, index: 4); c.setBuffer(out, offset: 0, index: 5); c.setBytes(&par, length: 16, index: 6)
@@ -288,10 +296,11 @@ final class FastDecoder {
     private func encodeArgmax(_ c: MTLComputeCommandEncoder, q: Int, s: Int, bias: Int?, N: Int, K: Int, rows: Int, ids: String, out: MTLBuffer) {
         let model = e.model.buffer, tiles = (N + 63) / 64
         var par = (Int32(rows), Int32(N), Int32(K), Float(1)), size = SIMD2<Int32>(Int32(rows), Int32(tiles))
-        c.setComputePipelineState(bias == nil ? pArgmax : pArgmaxBias)
+        let small = bias == nil && rows <= 16, tile = small ? 16 : 64
+        c.setComputePipelineState(small ? pArgmaxSmall : bias == nil ? pArgmax : pArgmaxBias)
         c.setBuffer(e.actQ8, offset: 0, index: 0); c.setBuffer(model, offset: q, index: 1); c.setBuffer(e.actScale, offset: 0, index: 2); c.setBuffer(model, offset: s, index: 3)
         c.setBuffer(model, offset: bias ?? 0, index: 4); c.setBuffer(best, offset: 0, index: 5); c.setBytes(&par, length: 16, index: 6)
-        c.dispatchThreadgroups(MTLSize(width: (rows + 63) / 64, height: tiles, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        c.dispatchThreadgroups(MTLSize(width: (rows + tile - 1) / tile, height: tiles, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         c.setComputePipelineState(pRowBest)
         c.setBuffer(best, offset: 0, index: 0); c.setBuffer(model, offset: e.model.offset(ids), index: 1); c.setBuffer(out, offset: 0, index: 2); c.setBytes(&size, length: 8, index: 3)
         c.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))

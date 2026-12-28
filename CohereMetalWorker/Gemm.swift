@@ -1,11 +1,14 @@
 import Metal
 
-/// Tile shapes for matmuls with INT8 activations on the GPU's neural accelerators, chosen by row count from measurements
-/// on an M5 Pro with 16 cores.
+/// Tile shapes for matmuls with INT8 activations, chosen by row count from measurements on an M5 Pro with 16 cores and, for
+/// GPUs without neural accelerators, an M2 Pro with 19.
 struct GemmShape {
     let rows: Int, cols: Int, simdgroups: Int, name: String
 
-    static func flat(rows M: Int, N: Int, K: Int, bits: Int) -> GemmShape {
+    static func flat(rows M: Int, N: Int, K: Int, bits: Int, accelerated: Bool) -> GemmShape {
+        if !accelerated, M > 16 || N <= 2 * K {
+            return M <= 240 ? .init(rows: 32, cols: 16, simdgroups: 4, name: "split\(bits)_32x16_4") : .init(rows: 32, cols: 32, simdgroups: 4, name: "split\(bits)_32x32_4")
+        }
         if N > 2 * K {
             return M <= 16 ? .init(rows: 16, cols: 32, simdgroups: 2, name: "tile\(bits)_16x32_2") : .init(rows: 32, cols: 64, simdgroups: 2, name: "tile\(bits)_32x64_2")
         }
@@ -21,7 +24,7 @@ struct GemmShape {
     }
 
     /// One row count per distinct choice, for compiling pipelines up front.
-    static let sampleRows = [8, 24, 48, 100]
+    static let sampleRows = [8, 24, 48, 100, 300]
 
     func dispatch(_ c: MTLComputeCommandEncoder, M: Int, N: Int) {
         c.dispatchThreadgroups(MTLSize(width: (M + rows - 1) / rows, height: (N + cols - 1) / cols, depth: 1),
@@ -30,6 +33,9 @@ struct GemmShape {
 }
 
 extension GPU {
+    /// Matrix hardware in every GPU core: M5 and later.
+    var accelerated: Bool { device.supportsFamily(.apple10) }
+
     func gemm(_ shape: GemmShape, _ epilogue: FastEncoder.Epilogue, bias: Bool) throws -> MTLComputePipelineState {
         try pipeline(shape.name, ints: [0: epilogue.rawValue], bools: [1: bias])
     }

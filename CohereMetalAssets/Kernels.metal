@@ -1826,12 +1826,13 @@ kernel void seq_cross_block(device half *Q [[buffer(0)]], device int8_t *Kb [[bu
 CROSS_BLOCK(64) CROSS_BLOCK(128) CROSS_BLOCK(256) CROSS_BLOCK(448)
 
 // Row-wise argmax of X·Wᵀ (+ bias), one winner per 64-column tile; row_best then reduces the tiles.
+template <int TM>
 kernel void argmax_tiles(device int8_t *X [[buffer(0)]], device int8_t *W [[buffer(1)]], device const float *xScale [[buffer(2)]],
                          device const float *wScale [[buffer(3)]], device const float *bias [[buffer(4)]], device float2 *best [[buffer(5)]],
                          constant GemmParams &p [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
                          uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]])
 {
-    constexpr int TM = 64, TN = 64, NSG = 4;
+    constexpr int TN = 64, NSG = 4;
     const int m0 = tg.x * TM, n0 = tg.y * TN, tiles = (p.N + TN - 1) / TN;
     threadgroup int32_t tmp[TM * TN];
     auto tX = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(X, dextents<int32_t, 2>(p.K, p.M));
@@ -1858,6 +1859,9 @@ kernel void argmax_tiles(device int8_t *X [[buffer(0)]], device int8_t *W [[buff
         if (lane == 0) best[size_t(m) * tiles + tg.y] = float2(top, as_type<float>(at));
     }
 }
+
+#define ARGMAX(TM) template [[host_name("argmax_tiles_" #TM)]] kernel void argmax_tiles<TM>(device int8_t *, device int8_t *, device const float *, device const float *, device const float *, device float2 *, constant GemmParams &, uint2, uint, uint);
+ARGMAX(16) ARGMAX(64)
 
 kernel void row_best(device const float2 *best [[buffer(0)]], device const int *idMap [[buffer(1)]], device int *ids [[buffer(2)]],
                      constant int2 &MT [[buffer(3)]], uint m [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]])

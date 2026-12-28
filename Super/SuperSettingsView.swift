@@ -754,7 +754,7 @@ private struct DictateSettingsView: View {
                     title: "\(model.title) status",
                     subtitle: supported
                         ? backend.hasUpgrade
-                            ? "A version that is about twice as fast is ready for this Mac. It downloads 1.13 GB and replaces the current 4.27 GB."
+                            ? "A faster version that uses about half the memory is ready for this Mac. It downloads 1.13 GB and replaces the current 4.27 GB."
                             : "English · Apple silicon GPU · \(model.downloadSize) download. Audio stays on this Mac."
                         : "Requires an Apple silicon Mac."
                 )

@@ -15,7 +15,7 @@ nonisolated enum DictateCohereModel: String, CaseIterable, Sendable {
     }
 }
 
-/// What the worker runs: the full-precision export, or the 4-bit package with a drafter that needs an M5 or later.
+/// What the worker runs: the full-precision export, or the 4-bit package with a drafter for the M2 family, and M5 and later.
 nonisolated enum DictateCoherePackage: Sendable {
     case standard, compact
 }
@@ -52,8 +52,8 @@ nonisolated enum DictateCohereFiles {
 
     /// Matches FastEngine.isSupported in the worker.
     private static let runsCompact: Bool = {
-        if #available(macOS 27, *) { return MTLCreateSystemDefaultDevice()?.supportsFamily(.apple10) == true }
-        return false
+        guard #available(macOS 27, *), let gpu = MTLCreateSystemDefaultDevice() else { return false }
+        return gpu.supportsFamily(.apple10) || (gpu.supportsFamily(.apple8) && !gpu.supportsFamily(.apple9))
     }()
 
     /// The package a download gets: the compact one where the GPU can run it.

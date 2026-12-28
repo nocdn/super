@@ -56,7 +56,7 @@ final class FastEncoder {
         layers = try (0..<c.layers).map { i in
             let o = "enc.\(i)."
             func matrix(_ n: String, _ N: Int, _ K: Int, _ epi: Epilogue, bias: Bool = true, scale: Float = 1, paired: Bool = false) throws -> Matrix {
-                if i == 0 { for M in GemmShape.sampleRows { _ = try g.gemm(paired ? .paired(rows: M, bits: 4) : .flat(rows: M, N: N, K: K, bits: 4), epi, bias: bias) } }
+                if i == 0 { for M in GemmShape.sampleRows { _ = try g.gemm(paired ? .paired(rows: M, bits: 4) : .flat(rows: M, N: N, K: K, bits: 4, accelerated: g.accelerated), epi, bias: bias) } }
                 return Matrix(q: m.offset(o + n + ".q4"), s: m.offset(o + n + ".s"), bias: bias ? m.offset(o + n + ".b") : 0,
                               N: N, K: K, scale: scale, paired: paired, epilogue: epi, hasBias: bias)
             }
@@ -130,7 +130,7 @@ final class FastEncoder {
         func rows(_ threads: Int) { c.dispatchThreadgroups(MTLSize(width: T3, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1)) }
         // Each matmul has the same shape in every layer, so its tiling is settled once per request.
         func tiling(_ m: Matrix) throws -> (GemmShape, MTLComputePipelineState) {
-            let s: GemmShape = m.paired ? .paired(rows: T3, bits: 4) : .flat(rows: T3, N: m.N, K: m.K, bits: 4)
+            let s: GemmShape = m.paired ? .paired(rows: T3, bits: 4) : .flat(rows: T3, N: m.N, K: m.K, bits: 4, accelerated: e.gpu.accelerated)
             return (s, try e.gpu.gemm(s, m.epilogue, bias: m.hasBias))
         }
         let kFF = try tiling(first.ff1), kDown = try tiling(first.down1), kQKV = try tiling(first.qkv), kO = try tiling(first.o), kPw1 = try tiling(first.pw1), kPw2 = try tiling(first.pw2)
