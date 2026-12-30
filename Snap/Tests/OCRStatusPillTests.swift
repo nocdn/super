@@ -12,6 +12,7 @@ private enum OCRStatusPillTests {
         lineBreakPolicyIsSaidInWords()
         sumOutcomeIsRetainedThroughCopied()
         failureCannotBeOverwrittenBySuccess()
+        preparingReplacesAnEarlyCopied()
         print("OCR status pill tests passed")
     }
 
@@ -64,6 +65,35 @@ private enum OCRStatusPillTests {
         expect(window.hostedView.accessibilityLabel() == "Recognition failed", "success must not overwrite a failure")
         guard case let .label(text, _, _, textColor) = window.content else { fatalError("failure must be a label") }
         expect(text == "Recognition failed" && textColor == .systemRed, "failure must stay red")
+    }
+
+    @MainActor
+    private static func preparingReplacesAnEarlyCopied() {
+        let window = makeWindow(.lineBreaks(preserves: false), isRecognizing: false)
+        defer { tearDown(window) }
+        expect(window.content == .label(text: "Copied without Line Breaks"), "local OCR starts out as copied")
+        window.showPreparingModel()
+        expect(window.content == .label(text: "Preparing OCR model"), "the early Copied must give way")
+        expect(window.hostedView.accessibilityLabel() == "Preparing OCR model", "preparing accessibility")
+        window.showCopied()
+        expect(window.content == .label(text: "Copied without Line Breaks"), "then the text is copied")
+        window.showPreparingModel()
+        expect(window.content == .label(text: "Copied without Line Breaks"), "a late notice must not undo Copied")
+
+        let sum = makeWindow(.summedNumbers, isRecognizing: false)
+        defer { tearDown(sum) }
+        sum.showPreparingModel()
+        sum.setSumFoundNumbers(false)
+        expect(sum.content == .label(text: "Preparing OCR model"), "a sum waits for its text too")
+        sum.showCopied()
+        expect(symbolColor(sum) == .systemRed, "then says how the sum went")
+
+        let failed = makeWindow(.lineBreaks(preserves: true), isRecognizing: false)
+        defer { tearDown(failed) }
+        failed.showPreparingModel()
+        failed.showRecognitionFailed()
+        failed.showPreparingModel()
+        expect(failed.hostedView.accessibilityLabel() == "Recognition failed", "a late notice must not undo a failure")
     }
 
     @MainActor

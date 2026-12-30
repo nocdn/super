@@ -212,8 +212,9 @@ enum SystemScreenshotService {
     /// The saved line-break behavior is inverted while Option is held at mouse-up.
     /// Holding Control (when enabled in Settings) sums real numbers in OCR text.
     ///
-    /// Local OCR shows optimistic feedback; LLM OCR waits for the network result
-    /// before expanding the loading spinner into "Copied".
+    /// Local OCR shows optimistic feedback, or "Preparing OCR model" while macOS
+    /// rebuilds the model; LLM OCR waits for the network result before expanding
+    /// the loading spinner into "Copied".
     /// `togglesLineBreaks`: the shortcut pressed with Option, for the
     /// other line-break setting.
     static func recognizeSelectionToClipboard(togglesLineBreaks: Bool = false) async {
@@ -238,7 +239,8 @@ enum SystemScreenshotService {
             let text = try await TextRecognitionService.recognizeText(
                 in: image,
                 preservesLineBreaks: options.ocrRecognitionMode == .llm || !options.automaticallyStripOCRLineBreaks,
-                recognitionMode: options.ocrRecognitionMode
+                recognitionMode: options.ocrRecognitionMode,
+                onPreparingModel: { StatusPillPresenter.shared.showPreparingOCRModel() }
             )
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 StatusPillPresenter.shared.show(text: "No text found")
@@ -301,6 +303,9 @@ enum SystemScreenshotService {
             let recognizeQRCodes = AppSettings.shared.ocrRecognizeQRCodes
                 && !selection.sumsRecognizedNumbers
             let recognitionMode = AppSettings.shared.captureOptions.ocrRecognitionMode
+            let showPreparingModel: @MainActor () -> Void = {
+                AreaScreenshotController.shared.showOCRPreparingModel(for: selectionID)
+            }
             var qrResult: QRCodeRecognitionService.DecodeResult?
             let text: String
 
@@ -323,7 +328,8 @@ enum SystemScreenshotService {
                 async let ocrTask = TextRecognitionService.recognizeText(
                     in: image,
                     preservesLineBreaks: selection.preservesLineBreaks,
-                    recognitionMode: recognitionMode
+                    recognitionMode: recognitionMode,
+                    onPreparingModel: showPreparingModel
                 )
                 do {
                     qrResult = try await qrTask
@@ -333,6 +339,12 @@ enum SystemScreenshotService {
                         "QR detect error (falling back to OCR): \(error.localizedDescription)"
                     )
                     qrResult = nil
+                }
+                // It wins whatever the text says, so it needn't wait for an
+                // OCR model that may take half a minute to prepare.
+                if let qrResult, qrResult.prefersOverOCR {
+                    deliverQR(qrResult, selectionID: selectionID, rect: selection.rect, note: nil)
+                    return
                 }
                 do {
                     text = try await ocrTask
@@ -354,7 +366,8 @@ enum SystemScreenshotService {
                 text = try await TextRecognitionService.recognizeText(
                     in: image,
                     preservesLineBreaks: selection.preservesLineBreaks,
-                    recognitionMode: recognitionMode
+                    recognitionMode: recognitionMode,
+                    onPreparingModel: showPreparingModel
                 )
             }
 

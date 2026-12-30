@@ -8,15 +8,29 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import SharedUI
 import Vision
 
 enum TextRecognitionService {
-    /// Recognizes the selected screen image off the main actor. ScreenCaptureKit
-    /// returns upright CGImages, so the Vision handler uses `.up` explicitly.
+    private static let localRecognizer = LocalTextRecognizer(
+        inProcess: { image, mode in
+            try await Task.detached(priority: .userInitiated) {
+                try recognizedLines(in: image, recognitionMode: mode)
+            }.value
+        },
+        inHelper: { image, mode in
+            try await TextRecognitionHelper.shared.lines(in: image, mode: mode.rawValue)
+        }
+    )
+
+    /// Recognizes the selected screen image off the main actor.
+    /// `onPreparingModel` is called if on-device text will take a while
+    /// because macOS is rebuilding its model.
     static func recognizeText(
         in image: CGImage,
         preservesLineBreaks: Bool = false,
-        recognitionMode: OCRRecognitionMode = .defaultValue
+        recognitionMode: OCRRecognitionMode = .defaultValue,
+        onPreparingModel: @escaping @MainActor () -> Void = {}
     ) async throws -> String {
         if recognitionMode == .llm {
             let text = try await OpenAITextRecognitionService.recognizeText(
@@ -31,53 +45,60 @@ enum TextRecognitionService {
             )
         }
 
-        return try await Task.detached(priority: .userInitiated) {
-            let width = image.width
-            let height = image.height
-            // Prefer auto language detection; if Vision returns nothing (common
-            // on some macOS builds when detection is unsure), fall back to a
-            // fixed English + preferred-locale set so UI text still copies.
-            var lines = try performRecognition(
-                in: image,
-                recognitionMode: recognitionMode,
-                automaticallyDetectsLanguage: true,
-                recognitionLanguages: nil
+        let lines = try await localRecognizer.lines(
+            in: image,
+            mode: recognitionMode,
+            onPreparingModel: onPreparingModel
+        )
+        let text = normalizedClipboardText(
+            lines,
+            preservesLineBreaks: preservesLineBreaks
+        )
+        if text.isEmpty {
+            SnapLog.warning(
+                .capture,
+                "OCR empty for \(image.width)×\(image.height) image "
+                    + "(\(lines.count) raw line(s))"
             )
-            if lines.isEmpty {
-                var languages = ["en-US"]
-                let preferred = Locale.preferredLanguages
-                    .prefix(3)
-                    .map { $0.replacingOccurrences(of: "_", with: "-") }
-                for language in preferred where !languages.contains(language) {
-                    languages.append(language)
-                }
-                lines = try performRecognition(
-                    in: image,
-                    recognitionMode: recognitionMode,
-                    automaticallyDetectsLanguage: false,
-                    recognitionLanguages: languages
-                )
-            }
+        } else {
+            SnapLog.info(
+                .capture,
+                "OCR recognized \(lines.count) line(s), "
+                    + "\(text.count) characters from \(image.width)×\(image.height)"
+            )
+        }
+        return text
+    }
 
-            let text = normalizedClipboardText(
-                lines,
-                preservesLineBreaks: preservesLineBreaks
-            )
-            if text.isEmpty {
-                SnapLog.warning(
-                    .capture,
-                    "OCR empty for \(width)×\(height) image "
-                        + "(\(lines.count) raw line(s))"
-                )
-            } else {
-                SnapLog.info(
-                    .capture,
-                    "OCR recognized \(lines.count) line(s), "
-                        + "\(text.count) characters from \(width)×\(height)"
-                )
-            }
-            return text
-        }.value
+    /// Vision's lines of text in `image`, in this process: the app, or the
+    /// `TextRecognitionHelper` it started.
+    nonisolated static func recognizedLines(
+        in image: CGImage,
+        recognitionMode: OCRRecognitionMode
+    ) throws -> [String] {
+        // Prefer auto language detection; if Vision returns nothing (common
+        // on some macOS builds when detection is unsure), fall back to a
+        // fixed English + preferred-locale set so UI text still copies.
+        let lines = try performRecognition(
+            in: image,
+            recognitionMode: recognitionMode,
+            automaticallyDetectsLanguage: true,
+            recognitionLanguages: nil
+        )
+        guard lines.isEmpty else { return lines }
+        var languages = ["en-US"]
+        let preferred = Locale.preferredLanguages
+            .prefix(3)
+            .map { $0.replacingOccurrences(of: "_", with: "-") }
+        for language in preferred where !languages.contains(language) {
+            languages.append(language)
+        }
+        return try performRecognition(
+            in: image,
+            recognitionMode: recognitionMode,
+            automaticallyDetectsLanguage: false,
+            recognitionLanguages: languages
+        )
     }
 
     private nonisolated static func performRecognition(
@@ -104,6 +125,7 @@ enum TextRecognitionService {
         // Allow small UI labels relative to tall selections.
         request.minimumTextHeight = 0.01
 
+        // ScreenCaptureKit returns upright CGImages.
         let handler = VNImageRequestHandler(
             cgImage: image,
             orientation: .up,

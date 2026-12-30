@@ -2,12 +2,40 @@ import AppKit
 import ApplicationServices
 @preconcurrency import AVFoundation
 import Foundation
+import Vision
 
 /// Links the real logger, OCR snapshot, and audio accumulator with stubs only
 /// for app preferences, model lookup and UI access. No production preferences,
 /// Keychain, microphone, screen capture, model or network is accessed.
 @main
 private enum DictateDictationRecordTests {
+    /// Vision's error once macOS has deleted the model under a running app,
+    /// and its refusal of a picture too small to read.
+    private static func screenTextSurvivesALostModel() async throws {
+        let space = CGColorSpaceCreateDeviceRGB()
+        let info = CGImageAlphaInfo.premultipliedLast.rawValue
+        let picture = CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 0, space: space, bitmapInfo: info)!.makeImage()!
+        let lostModel = NSError(domain: "TextRecognition.CRImageReaderError", code: 1)
+        let tooSmall = NSError(domain: VNErrorDomain, code: VNErrorCode.invalidImage.rawValue)
+
+        let direct = try await DictateScreenContext.readLines(
+            in: picture, inProcess: { _ in ["direct"] }, inHelper: { _ in preconditionFailure("a working read needs no helper") }
+        )
+        precondition(direct == ["direct"])
+        let rescued = try await DictateScreenContext.readLines(
+            in: picture, inProcess: { _ in throw lostModel }, inHelper: { _ in ["helper"] }
+        )
+        precondition(rescued == ["helper"], "a lost model must fall back to the helper")
+        do {
+            _ = try await DictateScreenContext.readLines(
+                in: picture, inProcess: { _ in throw tooSmall }, inHelper: { _ in preconditionFailure("no process can read it") }
+            )
+            preconditionFailure("Vision's refusal must reach the caller")
+        } catch {
+            precondition((error as NSError).domain == VNErrorDomain)
+        }
+    }
+
     static func main() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("super-record-tests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -24,6 +52,8 @@ private enum DictateDictationRecordTests {
         precondition(oversized.text.isEmpty && oversized.truncated && oversized.fullText == oversizedLine + "\ntail")
         let whitespace = DictateScreenContext.Snapshot(recognizedLines: ["  café  ", "", "café"], captureMilliseconds: 0, ocrMilliseconds: 0)
         precondition(whitespace.text == "café" && whitespace.fullText == "  café  \n\ncafé", "full OCR must preserve original recognized whitespace too")
+
+        try await screenTextSurvivesALostModel()
 
         var samples = (0..<96_000).map { frame -> Float in
             let time = Double(frame) / 48_000

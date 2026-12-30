@@ -11,6 +11,19 @@ import SharedUI
 import SwiftUI
 
 @main
+enum SnapMain {
+    static func main() {
+        // Started by Snap itself to read text: no menu bar icon, no shortcuts.
+        TextRecognitionHelper.runIfRequested { image, mode in
+            try TextRecognitionService.recognizedLines(
+                in: image,
+                recognitionMode: mode == OCRRecognitionMode.fast.rawValue ? .fast : .accurate
+            )
+        }
+        SnapApp.main()
+    }
+}
+
 struct SnapApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @ObservedObject private var state = AppState.shared

@@ -22,6 +22,12 @@ final class StatusPillPresenter {
         presenter.dismiss()
     }
 
+    /// Stays up until the next message. The hold is only a backstop, longer
+    /// than the OCR helper is given to finish.
+    func showPreparingOCRModel() {
+        presenter.show("Preparing OCR model", holdFor: .seconds(300))
+    }
+
     func show(text: String) {
         presenter.show(text, holdFor: AppSettings.shared.colorPillDuration.duration)
     }

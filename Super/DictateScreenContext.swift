@@ -4,6 +4,7 @@ import CoreText
 import Foundation
 import os
 @preconcurrency import ScreenCaptureKit
+import SharedUI
 import Vision
 
 /// Text on the user's screen at key-down, read with on-device OCR so the
@@ -78,7 +79,7 @@ nonisolated enum DictateScreenContext {
         let startedAt = Date()
         let image = try await captureDisplayUnderPointer()
         let capturedAt = Date()
-        let lines = try recognizeLines(in: image)
+        let lines = try await readLines(in: image)
         let ocrFinishedAt = Date()
 
         return Snapshot(
@@ -113,8 +114,31 @@ nonisolated enum DictateScreenContext {
         return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
     }
 
+    /// Reads in this process, which is quickest, or in `TextRecognitionHelper`
+    /// when that fails: macOS deletes the OCR model when the disk runs low,
+    /// and Super could then read nothing until it was relaunched. The helper
+    /// may first take half a minute to rebuild the model. The dictation goes
+    /// ahead without its screen text, and the next one has it again.
+    static func readLines(
+        in image: CGImage,
+        inProcess: @Sendable (CGImage) throws -> [String] = { try recognizeLines(in: $0) },
+        inHelper: @Sendable (CGImage) async throws -> [String] = {
+            try await TextRecognitionHelper.shared.lines(in: $0)
+        }
+    ) async throws -> [String] {
+        do {
+            return try inProcess(image)
+        } catch where TextRecognitionHelper.canHelp(after: error) {
+            try Task.checkCancellation()
+            DictateLog.warning(
+                "Dictate screen text failed in this process, trying the helper; error=\(error.localizedDescription)"
+            )
+            return try await inHelper(image)
+        }
+    }
+
     /// Lines in reading order: top to bottom, then left to right within a row.
-    private static func recognizeLines(in image: CGImage) throws -> [String] {
+    static func recognizeLines(in image: CGImage) throws -> [String] {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true

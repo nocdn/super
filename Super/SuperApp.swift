@@ -9,6 +9,10 @@ struct SuperApp: App {
     @StateObject private var appState: SuperAppState
 
     init() {
+        // Started by Super itself to read the screen's text.
+        TextRecognitionHelper.runIfRequested { image, _ in
+            try DictateScreenContext.recognizeLines(in: image)
+        }
         if DictateClipboardHelperRunner.shouldRun {
             exit(Int32(DictateClipboardHelperRunner.runFromStandardInput()))
         }

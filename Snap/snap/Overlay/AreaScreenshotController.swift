@@ -513,6 +513,12 @@ final class AreaScreenshotController: NSObject {
         statusWindow?.setSumFoundNumbers(foundNumbers)
     }
 
+    /// The text will take a while because macOS is rebuilding the OCR model.
+    func showOCRPreparingModel(for selectionID: Int) {
+        guard isActiveOCRSelection(selectionID) else { return }
+        statusWindow?.showPreparingModel()
+    }
+
     /// Whether this selection is still the live OCR turn (pill + phase).
     /// Used to drop superseded recognition tasks before clipboard writes.
     func isActiveOCRSelection(_ selectionID: Int) -> Bool {

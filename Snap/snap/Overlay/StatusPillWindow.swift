@@ -16,6 +16,9 @@ final class StatusPillWindow: CursorFollowingPanel {
     private var foundNumbers = true
     private(set) var isRecognizing: Bool
     private(set) var isTerminalStatus = false
+    private var isPreparingModel = false
+    /// Recognition has finished, so nothing may put the pill back to waiting.
+    private var hasOutcome = false
     /// Drops completions of morphs that were cut short.
     private var generation = 0
 
@@ -81,15 +84,30 @@ final class StatusPillWindow: CursorFollowingPanel {
         updateAccessibility()
     }
 
+    /// The text will take a while: macOS is rebuilding the OCR model. In
+    /// place of a "Copied" that isn't true yet.
+    func showPreparingModel() {
+        guard !hasOutcome, !isPreparingModel else { return }
+        isRecognizing = true
+        isPreparingModel = true
+        reveal(.label(text: Self.preparingModelText), completion: {})
+    }
+
+    private static let preparingModelText = "Preparing OCR model"
+
     func showCopied(completion: @escaping @MainActor () -> Void = {}) {
         guard !isTerminalStatus else { return }
+        hasOutcome = true
         isRecognizing = false
+        isPreparingModel = false
         text = "Copied"
         reveal(resultContent, completion: completion)
     }
 
     func showRecognitionFailed(completion: @escaping @MainActor () -> Void = {}) {
+        hasOutcome = true
         isRecognizing = false
+        isPreparingModel = false
         isTerminalStatus = true
         text = "Recognition failed"
         reveal(
@@ -146,7 +164,9 @@ final class StatusPillWindow: CursorFollowingPanel {
     }
 
     private func updateAccessibility() {
-        if isRecognizing {
+        if isPreparingModel {
+            pillView.setAccessibilityLabel(Self.preparingModelText)
+        } else if isRecognizing {
             pillView.setAccessibilityLabel("Recognizing text")
         } else if isTerminalStatus {
             pillView.setAccessibilityLabel(text)
