@@ -1747,7 +1747,7 @@ private struct TrackpadCornersSettingsView: View {
 
             sizeRow
 
-            TrackpadPadView(layout: settings.trackpadCornerLayout)
+            TrackpadPadView(layout: settings.trackpadCornerLayout, actions: settings.trackpadCornerActions)
                 .aspectRatio(TrackpadPadView.aspectRatio, contentMode: .fit)
         }
     }

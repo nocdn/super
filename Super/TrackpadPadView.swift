@@ -8,6 +8,7 @@ import SwiftUI
 /// as usual. Look inspired by Receptor (github.com/flewgg/Receptor).
 struct TrackpadPadView: NSViewRepresentable {
     let layout: TrackpadCornerLayout
+    let actions: [TrackpadCorner: TrackpadCornerAction]
 
     static var aspectRatio: CGFloat {
         let surface = MultitouchDeviceListener.shared.surfaceSize
@@ -15,11 +16,12 @@ struct TrackpadPadView: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> TrackpadPadNSView {
-        TrackpadPadNSView(surface: MultitouchDeviceListener.shared.surfaceSize, layout: layout)
+        TrackpadPadNSView(surface: MultitouchDeviceListener.shared.surfaceSize, layout: layout, actions: actions)
     }
 
     func updateNSView(_ view: TrackpadPadNSView, context: Context) {
         view.cornerLayout = layout
+        view.actions = actions
     }
 
     static func dismantleNSView(_ view: TrackpadPadNSView, coordinator: ()) {
@@ -208,6 +210,14 @@ final class TrackpadPadNSView: NSView {
         }
     }
 
+    var actions: [TrackpadCorner: TrackpadCornerAction] {
+        didSet {
+            if actions != oldValue {
+                needsDisplay = true
+            }
+        }
+    }
+
     private let surface: SIMD2<Float>
     private var activity: TrackpadActivity?
     private var occlusionObserver: NSObjectProtocol?
@@ -218,9 +228,10 @@ final class TrackpadPadNSView: NSView {
     /// Follows the entered size, so a change grows or shrinks the corners smoothly.
     private var shownCornerSize: CGFloat
 
-    init(surface: CGSize, layout: TrackpadCornerLayout) {
+    init(surface: CGSize, layout: TrackpadCornerLayout, actions: [TrackpadCorner: TrackpadCornerAction]) {
         self.surface = SIMD2(Float(surface.width), Float(surface.height))
         cornerLayout = layout
+        self.actions = actions
         shownCornerSize = layout.size
         dots = TrackpadDots(surface: self.surface)
         super.init(frame: .zero)
@@ -327,9 +338,7 @@ final class TrackpadPadNSView: NSView {
 
     private static let palette: [NSColor] = [.systemBlue, .systemPink, .systemOrange, .systemPurple, .systemTeal]
     /// In millimetres.
-    private static let cornerRadius: CGFloat = 3.2
-    /// The dots mark each corner this much larger than it is; it reads better between two rows.
-    private static let extraShownSize: CGFloat = 1
+    static let cornerRadius: CGFloat = 3.2
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
@@ -354,18 +363,28 @@ final class TrackpadPadNSView: NSView {
         let now = ProcessInfo.processInfo.systemUptime
         context.setFillColor(NSColor.quaternarySystemFill.cgColor)
         context.fill(bounds)
-        dots.draw(in: context, scale: scale, palette: Self.palette, corners: activeCorners(at: now))
+        let keys = cornerKeys(at: now)
+        dots.drawResting(in: context, scale: scale, keys: keys)
+        for key in keys {
+            key.drawFace(in: context, scale: scale)
+        }
+        dots.drawLit(in: context, scale: scale, palette: Self.palette)
+        for key in keys {
+            key.drawIcon(scale: scale)
+        }
     }
 
-    private func activeCorners(at now: TimeInterval) -> [TrackpadCornerHighlight] {
+    private func cornerKeys(at now: TimeInterval) -> [TrackpadCornerKey] {
         var layout = cornerLayout
-        layout.size = shownCornerSize + Self.extraShownSize
-        return layout.activeCorners.map { corner in
+        layout.size = shownCornerSize
+        return TrackpadCorner.allCases.map { corner in
             func secondsSinceFlash(isDoubleTap: Bool) -> TimeInterval {
                 snapshot.flashes.last { $0.corner == corner && $0.isDoubleTap == isDoubleTap }
                     .map { now - $0.startTime } ?? .infinity
             }
-            return TrackpadCornerHighlight(
+            return TrackpadCornerKey(
+                corner: corner,
+                action: actions[corner] ?? .disabled,
                 area: layout.area(of: corner, on: CGSize(width: CGFloat(surface.x), height: CGFloat(surface.y))),
                 sinceTap: secondsSinceFlash(isDoubleTap: false),
                 sinceDoubleTap: secondsSinceFlash(isDoubleTap: true)
@@ -374,58 +393,11 @@ final class TrackpadPadNSView: NSView {
     }
 }
 
-/// How a corner that responds to double-taps stands out: its dots are larger and red. A double-tap
-/// turns them green, spreading from the trackpad's corner.
-struct TrackpadCornerHighlight {
-    /// In millimetres, like every position here.
-    let area: CGRect
-    /// Seconds, or infinity.
-    let sinceTap: TimeInterval
-    let sinceDoubleTap: TimeInterval
-
-    private static let swellDuration: TimeInterval = 0.32
-    private static let spreadDuration: TimeInterval = 0.18
-
-    /// Rises and falls quickly after each tap.
-    private var swell: CGFloat {
-        let sinceTouch = min(sinceTap, sinceDoubleTap)
-        guard sinceTouch < Self.swellDuration else { return 0 }
-        return CGFloat(sin(.pi * pow(sinceTouch / Self.swellDuration, 0.6)))
-    }
-
-    /// 1 when a double-tap's green arrives, fading to 0. `distance` is from the trackpad's corner,
-    /// as a share of the area's side.
-    private func success(atDistance distance: CGFloat) -> CGFloat {
-        let sinceArrival = sinceDoubleTap - Double(distance) * Self.spreadDuration
-        guard sinceArrival >= 0 else { return 0 }
-        return CGFloat(max(0, 1 - sinceArrival / (TrackpadActivity.flashDuration - Self.spreadDuration * 1.5)))
-    }
-
-    /// The color of a dot in the area and how much larger than elsewhere it is, or nil outside.
-    func style(forDotAt point: CGPoint, spacing: CGFloat) -> (color: NSColor, growth: CGFloat)? {
-        guard area.contains(point) else { return nil }
-        let fromEdges = CGSize(
-            width: area.minX == 0 ? point.x : area.maxX - point.x,
-            height: area.minY == 0 ? point.y : area.maxY - point.y
-        )
-        // Smaller towards the area's inner sides, so every millimetre of size shows.
-        let room = area.width - max(fromEdges.width, fromEdges.height)
-        let fullness = min(1, 0.35 + 0.65 * room / spacing)
-        let success = success(atDistance: hypot(fromEdges.width, fromEdges.height) / area.width)
-        let color = NSColor.systemRed.blended(withFraction: min(1, success * 1.6), of: .systemGreen) ?? .systemRed
-        return (
-            color.withAlphaComponent(0.35 + 0.65 * fullness),
-            (1.3 + 0.5 * swell + 1.2 * success * success) * fullness
-        )
-    }
-}
-
-/// The grid of dots. Fingers push them aside and light them up, ripples ripple
-/// through them, and spripples pull them back.
+/// The grid of dots. Fingers push them aside and light them up, taps send waves through them, and
+/// springs pull them back.
 struct TrackpadDots {
     private struct Dot {
         let rest: SIMD2<Float>
-        let isInCorner: Bool
         var offset = SIMD2<Float>.zero
         var velocity = SIMD2<Float>.zero
         var light: Float = 0
@@ -434,11 +406,9 @@ struct TrackpadDots {
 
     private static let spacing: Float = 3.2
     private static let edgeInset: Float = 2.4
-    /// The four corner dots sit slightly off the grid, away from the rounded outline, and their
-    /// highlight is slightly fainter.
-    private static let cornerDotShift: Float = 0.3
-    private static let cornerDotOpacity: CGFloat = 0.82
     private static let radius: CGFloat = 0.27
+    /// Below this a dot counts as resting.
+    private static let leastLight: Float = 0.02
     private static let fingerReach: Float = 17
     private static let maxOffset: Float = 3
     private static let stiffness: Float = 180
@@ -453,12 +423,7 @@ struct TrackpadDots {
         let gap = SIMD2(room.x / Float(columns - 1), room.y / Float(rows - 1))
         dots = (0..<rows).flatMap { row in
             (0..<columns).map { column in
-                var rest = SIMD2(Float(column), Float(row)) * gap + Self.edgeInset
-                let isInCorner = (column == 0 || column == columns - 1) && (row == 0 || row == rows - 1)
-                if isInCorner {
-                    rest += SIMD2(column == 0 ? 1 : -1, row == 0 ? 1 : -1) * Self.cornerDotShift
-                }
-                return Dot(rest: rest, isInCorner: isInCorner)
+                Dot(rest: SIMD2(Float(column), Float(row)) * gap + Self.edgeInset)
             }
         }
     }
@@ -522,7 +487,7 @@ struct TrackpadDots {
             }
 
             dot.light += (light - dot.light) * (light > dot.light ? rise : fall)
-            // Two short steps keep the spripples stable at 60 Hz.
+            // Two short steps keep the springs stable at 60 Hz.
             for _ in 0..<2 {
                 dot.velocity += (push - dot.offset * Self.stiffness - dot.velocity * Self.damping) * (elapsed / 2)
                 dot.offset += dot.velocity * (elapsed / 2)
@@ -543,38 +508,33 @@ struct TrackpadDots {
         return isMoving
     }
 
-    func draw(in context: CGContext, scale: CGFloat, palette: [NSColor], corners: [TrackpadCornerHighlight]) {
-        func fill(_ dot: Dot, growth: CGFloat) {
-            let center = dot.rest + dot.offset
-            let radius = Self.radius * (1 + growth) * scale
-            context.fillEllipse(in: CGRect(
-                x: CGFloat(center.x) * scale - radius,
-                y: CGFloat(center.y) * scale - radius,
-                width: radius * 2,
-                height: radius * 2
-            ))
-        }
+    private func fill(_ dot: Dot, growth: CGFloat, in context: CGContext, scale: CGFloat) {
+        let center = dot.rest + dot.offset
+        let radius = Self.radius * (1 + growth) * scale
+        context.fillEllipse(in: CGRect(
+            x: CGFloat(center.x) * scale - radius,
+            y: CGFloat(center.y) * scale - radius,
+            width: radius * 2,
+            height: radius * 2
+        ))
+    }
 
-        let resting = NSColor.labelColor.withAlphaComponent(0.22).cgColor
-        let colors = palette.map(\.cgColor)
-        for dot in dots {
-            let light = dot.light > 0.02 ? CGFloat(min(dot.light, 1)) : 0
+    func drawResting(in context: CGContext, scale: CGFloat, keys: [TrackpadCornerKey]) {
+        context.setFillColor(NSColor.labelColor.withAlphaComponent(0.22).cgColor)
+        for dot in dots where dot.light <= Self.leastLight {
             let point = CGPoint(x: CGFloat(dot.rest.x), y: CGFloat(dot.rest.y))
-            let corner = corners.lazy.compactMap { $0.style(forDotAt: point, spacing: CGFloat(Self.spacing)) }.first
-            if let corner {
-                let opacity = corner.color.alphaComponent * (dot.isInCorner ? Self.cornerDotOpacity : 1)
-                let base = corner.color.withAlphaComponent(opacity)
-                // Under a finger, its color wins over the corner's.
-                let color = base.blended(withFraction: min(1, light * 2), of: palette[dot.slot % palette.count])
-                context.setFillColor((color ?? base).cgColor)
-                fill(dot, growth: corner.growth + 1.1 * light)
-            } else if light > 0 {
-                context.setFillColor(colors[dot.slot % colors.count].copy(alpha: 0.25 + 0.75 * light) ?? colors[0])
-                fill(dot, growth: 1.1 * light)
-            } else {
-                context.setFillColor(resting)
-                fill(dot, growth: 0)
+            if !keys.contains(where: { $0.covers(point, radius: Self.radius) }) {
+                fill(dot, growth: 0, in: context, scale: scale)
             }
+        }
+    }
+
+    func drawLit(in context: CGContext, scale: CGFloat, palette: [NSColor]) {
+        let colors = palette.map(\.cgColor)
+        for dot in dots where dot.light > Self.leastLight {
+            let light = CGFloat(min(dot.light, 1))
+            context.setFillColor(colors[dot.slot % colors.count].copy(alpha: 0.25 + 0.75 * light) ?? colors[0])
+            fill(dot, growth: 1.1 * light, in: context, scale: scale)
         }
     }
 }

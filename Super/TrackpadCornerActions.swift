@@ -73,6 +73,38 @@ nonisolated enum TrackpadCornerAction: String, CaseIterable, Sendable {
         }
     }
 
+    var iconName: String {
+        switch self {
+        case .disabled: return "circle.slash"
+        case .volumeUp: return "speaker.plus.fill"
+        case .volumeDown: return "speaker.minus.fill"
+        case .volumeHalf: return "speaker.wave.1.fill"
+        case .silenceVolume: return "speaker.fill"
+        case .toggleMute: return "speaker.slash.fill"
+        case .toggleMicrophoneMute: return "mic.slash.fill"
+        case .playPause: return "playpause.fill"
+        case .nextTrack: return "forward.end.fill"
+        case .previousTrack: return "backward.end.fill"
+        case .toggleExtraBrightness, .brightnessUp: return "sun.max.fill"
+        case .brightnessDown: return "sun.min.fill"
+        case .toggleDarkMode: return "circle.lefthalf.filled"
+        case .lockScreen: return "lock.fill"
+        case .turnDisplayOff: return "display"
+        case .startScreenSaver: return "sparkles.tv"
+        case .sleepMac: return "moon.fill"
+        case .toggleNoSleep: return "cup.and.saucer.fill"
+        case .timedNoSleep: return "timer"
+        case .missionControl: return "rectangle.3.group.fill"
+        case .appWindows: return "macwindow.on.rectangle"
+        case .showDesktop: return "menubar.dock.rectangle"
+        case .screenshotTools: return "camera.viewfinder"
+        case .quickChat: return "bubble.left.fill"
+        case .miniBrowser: return "globe"
+        case .toggleMaxFanSpeed, .toggleLowerFanSpeed: return "fan.fill"
+        case .agentQuotaUsage: return "chart.bar.fill"
+        }
+    }
+
     /// The menu's sections, after "Disabled".
     static let sections: [(title: String, actions: [TrackpadCornerAction])] = [
         ("Volume", [.volumeUp, .volumeDown, .volumeHalf, .silenceVolume, .toggleMute, .toggleMicrophoneMute]),
