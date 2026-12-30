@@ -25,6 +25,7 @@ automatic versions, required changelog entries, and the one-time Apple setup.
 - Floating AI Quick Chat with streaming Markdown, attachments, history, and optional web search
 - Hold-to-dictate text insertion and a floating mini browser
 - Keyboard window positioning, three-finger middle click, and mouse/scrolling improvements
+- Trackpad corners: double-tap one to change the volume, lock the Mac, toggle No Sleep, and more
 - App Wheel, a radial app switcher opened by a held shortcut or four fingers on the trackpad
 - Plain-text paste, automatic clipboard cleanup, and custom JavaScript transformations
 - Extra display brightness, lid-close sleep prevention, and maximum fan speed on supported hardware

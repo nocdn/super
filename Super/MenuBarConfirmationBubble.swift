@@ -2,15 +2,28 @@ import AppKit
 import SwiftUI
 
 struct MenuBarConfirmationText: Equatable {
+    enum Status: Equatable {
+        /// Green when turning on, red when turning off.
+        case colored(String)
+        case plain(String)
+    }
+
     var feature: String
     var isEnabled: Bool
     var detail: String?
+    var status: Status?
 
     /// The line's parts in reading order; each can change on its own.
     fileprivate var words: [(string: String, color: NSColor)] {
-        [
+        let color: NSColor = isEnabled ? .systemGreen : .systemRed
+        let state: (String, NSColor) = switch status {
+        case .colored(let word): (word, color)
+        case .plain(let word): (word, .labelColor)
+        case nil: (isEnabled ? "enabled" : "disabled", color)
+        }
+        return [
             ("\(feature) ", .labelColor),
-            (isEnabled ? "enabled" : "disabled", isEnabled ? .systemGreen : .systemRed),
+            state,
             (detail.map { " \($0)" } ?? "", .labelColor),
         ]
     }

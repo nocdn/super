@@ -14,6 +14,7 @@ final class SuperAppState: ObservableObject {
     @Published private(set) var dictateEnabled: Bool
     @Published private(set) var dictateMicrophoneStatusText: String
     @Published private(set) var middleClickEnabled: Bool
+    @Published private(set) var trackpadCornersEnabled: Bool
     @Published private(set) var stableMouseEnabled: Bool
     @Published private(set) var appWheelEnabled: Bool
     @Published private(set) var windowManagementEnabled: Bool
@@ -54,6 +55,7 @@ final class SuperAppState: ObservableObject {
     private let dictateController: DictateController
     private let globalHotKeyController: SuperGlobalHotKeyController
     private let middleClickController: MiddleClickController
+    private let trackpadCornersController: TrackpadCornersController
     private let stableMouseController: StableMouseController
     private let appWheelController: AppWheelController
     private let windowManagementController: WindowManagementController
@@ -93,6 +95,7 @@ final class SuperAppState: ObservableObject {
     private let quickChatDefaultsKey = "quickChatEnabled"
     private let dictateDefaultsKey = "dictateEnabled"
     private let middleClickDefaultsKey = "middleClickEnabled"
+    private let trackpadCornersDefaultsKey = "trackpadCornersEnabled"
     private let stableMouseDefaultsKey = "stableMouseEnabled"
     private let appWheelDefaultsKey = "appWheelEnabled"
     private let windowManagementDefaultsKey = "windowManagementEnabled"
@@ -118,6 +121,7 @@ final class SuperAppState: ObservableObject {
         dictateController: DictateController? = nil,
         globalHotKeyController: SuperGlobalHotKeyController = .shared,
         middleClickController: MiddleClickController = MiddleClickController(),
+        trackpadCornersController: TrackpadCornersController = TrackpadCornersController(),
         stableMouseController: StableMouseController = StableMouseController(),
         appWheelController: AppWheelController = AppWheelController(),
         windowManagementController: WindowManagementController = WindowManagementController(),
@@ -140,6 +144,7 @@ final class SuperAppState: ObservableObject {
         self.dictateController = dictateController
         self.globalHotKeyController = globalHotKeyController
         self.middleClickController = middleClickController
+        self.trackpadCornersController = trackpadCornersController
         self.stableMouseController = stableMouseController
         self.appWheelController = appWheelController
         self.windowManagementController = windowManagementController
@@ -171,6 +176,7 @@ final class SuperAppState: ObservableObject {
         self.dictateMicrophoneStatusText = dictateController.microphoneAuthorizationStatusText
 
         self.middleClickEnabled = UserDefaults.standard.bool(forKey: middleClickDefaultsKey)
+        self.trackpadCornersEnabled = UserDefaults.standard.bool(forKey: trackpadCornersDefaultsKey)
         self.stableMouseEnabled = UserDefaults.standard.bool(forKey: stableMouseDefaultsKey)
         self.appWheelEnabled = UserDefaults.standard.bool(forKey: appWheelDefaultsKey)
 
@@ -235,6 +241,11 @@ final class SuperAppState: ObservableObject {
         self.brightScreenReminderController.onSnoozeRequested = { [weak self] in
             self?.snoozeBrightScreenReminder()
         }
+        self.trackpadCornersController.onDoubleTap = { [weak self] corner in
+            let action = SuperSettings.shared.trackpadCornerActions[corner] ?? .disabled
+            SuperLog.info("trackpad corner double-tapped; corner=\(corner.rawValue); action=\(action.rawValue)")
+            self?.perform(action)
+        }
         self.noSleepLidCloseReminderController.onDisableRequested = { [weak self] in
             self?.setNoSleepLidCloseEnabled(false)
         }
@@ -265,6 +276,12 @@ final class SuperAppState: ObservableObject {
         self.purePasteController.setStripLeadingTrailingSpaces(settings.purePasteStripSpaces)
         self.purePasteController.setAutomaticallyPurify(settings.purePasteAutomaticallyPurify)
         self.purePasteController.setConvertHEICImages(settings.purePasteConvertHEICImages)
+        settings.$trackpadCornerActions
+            .combineLatest(settings.$trackpadCornerSize)
+            .sink { [weak self] actions, size in
+                self?.trackpadCornersController.layout = SuperSettings.trackpadCornerLayout(actions: actions, size: size)
+            }
+            .store(in: &settingsCancellables)
         settings.$brightScreenReminderDelay
             .dropFirst()
             .sink { [weak self] delay in
@@ -318,7 +335,7 @@ final class SuperAppState: ObservableObject {
 
         SuperLog.info(
             """
-            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); privilegedHelper=\(privilegedHelperStatusText); permissions=\(initialPermissionState.logDescription); miniBrowserEnabled=\(miniBrowserEnabled); quickChatEnabled=\(quickChatEnabled); dictateEnabled=\(dictateEnabled); middleClickEnabled=\(middleClickEnabled); stableMouseEnabled=\(stableMouseEnabled); windowManagementEnabled=\(windowManagementEnabled); brightScreenEnabled=\(brightScreenEnabled); noSleepLidCloseEnabled=\(noSleepLidCloseEnabled); maxFanSpeedEnabled=\(maxFanSpeedEnabled); clipboardJSEnabled=\(clipboardJSEnabled); purePasteEnabled=\(purePasteEnabled); agentQuotaUsageEnabled=\(agentQuotaUsageEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
+            app state initialized; bundleIdentifier=\(Bundle.main.bundleIdentifier ?? "unknown"); executablePath=\(Bundle.main.executablePath ?? "unknown"); processIdentifier=\(ProcessInfo.processInfo.processIdentifier); osVersion=\(ProcessInfo.processInfo.operatingSystemVersionString); loginItemStatus=\(loginItemStatus.logDescription); privilegedHelper=\(privilegedHelperStatusText); permissions=\(initialPermissionState.logDescription); miniBrowserEnabled=\(miniBrowserEnabled); quickChatEnabled=\(quickChatEnabled); dictateEnabled=\(dictateEnabled); middleClickEnabled=\(middleClickEnabled); trackpadCornersEnabled=\(trackpadCornersEnabled); stableMouseEnabled=\(stableMouseEnabled); windowManagementEnabled=\(windowManagementEnabled); brightScreenEnabled=\(brightScreenEnabled); noSleepLidCloseEnabled=\(noSleepLidCloseEnabled); maxFanSpeedEnabled=\(maxFanSpeedEnabled); clipboardJSEnabled=\(clipboardJSEnabled); purePasteEnabled=\(purePasteEnabled); agentQuotaUsageEnabled=\(agentQuotaUsageEnabled); monitorCopyFolderEnabled=\(monitorCopyFolderEnabled)
             """
         )
 
@@ -413,6 +430,17 @@ final class SuperAppState: ObservableObject {
         middleClickEnabled = isEnabled
         UserDefaults.standard.set(isEnabled, forKey: middleClickDefaultsKey)
         middleClickController.setEnabled(isEnabled)
+    }
+
+    func setTrackpadCornersEnabled(_ isEnabled: Bool) {
+        guard canSetFeatureEnabled(isEnabled, featureName: "trackpad corners") else {
+            return
+        }
+
+        SuperLog.info("trackpad corners toggle requested; isEnabled=\(isEnabled)")
+        trackpadCornersEnabled = isEnabled
+        UserDefaults.standard.set(isEnabled, forKey: trackpadCornersDefaultsKey)
+        trackpadCornersController.setEnabled(isEnabled)
     }
 
     func setStableMouseEnabled(_ isEnabled: Bool) {
@@ -1163,6 +1191,7 @@ final class SuperAppState: ObservableObject {
             quickChatController.setEnabled(false)
             dictateController.setEnabled(false)
             middleClickController.setEnabled(false)
+            trackpadCornersController.setEnabled(false)
             appWheelController.setEnabled(false)
             windowManagementController.setEnabled(false)
             purePasteController.setEnabled(false)
@@ -1179,6 +1208,7 @@ final class SuperAppState: ObservableObject {
             dictateController.requestMicrophoneAccess()
         }
         middleClickController.setEnabled(middleClickEnabled)
+        trackpadCornersController.setEnabled(trackpadCornersEnabled)
         appWheelController.setEnabled(appWheelEnabled)
         windowManagementController.setEnabled(windowManagementEnabled)
         purePasteController.setEnabled(purePasteEnabled)

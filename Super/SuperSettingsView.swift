@@ -19,6 +19,7 @@ enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
     case dictate
     case appWheel
     case middleClick
+    case trackpadCorners
     case stableMouse
     case windowManagement
     case brightScreen
@@ -43,6 +44,7 @@ enum SettingsDestination: String, CaseIterable, Identifiable, Hashable {
         case .dictate: return "Dictate"
         case .appWheel: return "App Wheel"
         case .middleClick: return "Middle Click"
+        case .trackpadCorners: return "Trackpad Corners"
         case .stableMouse: return "Stable Mouse"
         case .windowManagement: return "Window Management"
         case .brightScreen: return "Extra brightness"
@@ -153,6 +155,8 @@ struct SuperSettingsView: View {
             AppWheelSettingsView()
         case .middleClick:
             MiddleClickSettingsView()
+        case .trackpadCorners:
+            TrackpadCornersSettingsView()
         case .stableMouse:
             StableMouseSettingsView()
         case .windowManagement:
@@ -1684,6 +1688,107 @@ private struct MiddleClickSettingsView: View {
                 subtitle: "Converts a quick three-finger trackpad tap into a middle click."
             )
             .disabled(!appState.featurePermissionsGranted)
+        }
+    }
+}
+
+private struct TrackpadCornersSettingsView: View {
+    @ObservedObject private var appState = SuperAppState.shared
+    @ObservedObject private var settings = SuperSettings.shared
+    @State private var sizeInput = String(SuperSettings.shared.trackpadCornerSize)
+
+    private static let actionSections = [
+        StableMenuPicker<TrackpadCornerAction>.Section(
+            items: [(id: .disabled, title: TrackpadCornerAction.disabled.title)]
+        ),
+    ] + TrackpadCornerAction.sections.map { section in
+        StableMenuPicker<TrackpadCornerAction>.Section(
+            title: section.title,
+            items: section.actions.map { (id: $0, title: $0.title) }
+        )
+    }
+
+    private var validSize: Int? {
+        Int(sizeInput).flatMap { TrackpadCornerLayout.sizeRange.contains($0) ? $0 : nil }
+    }
+
+    var body: some View {
+        SettingsPage {
+            SwitchSettingRow(
+                isOn: Binding(
+                    get: { appState.trackpadCornersEnabled },
+                    set: { appState.setTrackpadCornersEnabled($0) }
+                ),
+                title: "Enable trackpad corners",
+                subtitle: "Double-tap a corner of the built-in trackpad with one finger."
+            )
+            .disabled(!appState.featurePermissionsGranted)
+
+            ForEach(TrackpadCorner.allCases, id: \.self) { corner in
+                HStack {
+                    Image(systemName: corner.symbolName)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 16)
+                        .accessibilityHidden(true)
+                    Text(corner.title)
+                    Spacer()
+                    StableMenuPicker(
+                        label: "\(corner.title) corner",
+                        sections: Self.actionSections,
+                        selection: Binding(
+                            get: { settings.trackpadCornerActions[corner] ?? .disabled },
+                            set: { settings.trackpadCornerActions[corner] = $0 }
+                        ),
+                        maximumWidth: 240
+                    )
+                    .fixedSize()
+                }
+            }
+
+            sizeRow
+
+            TrackpadPadView(layout: settings.trackpadCornerLayout)
+                .aspectRatio(TrackpadPadView.aspectRatio, contentMode: .fit)
+        }
+    }
+
+    private var sizeRow: some View {
+        HStack {
+            SettingLabel(
+                title: "Corner size",
+                subtitle: "How far each corner’s area reaches along the edges."
+            )
+            Spacer()
+            HStack(spacing: 4) {
+                TextField("5–35", text: $sizeInput)
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.trailing)
+                    .foregroundStyle(validSize == nil ? Color.red : Color.primary)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 5)
+                            .stroke(Color.red, lineWidth: validSize == nil ? 1 : 0)
+                            .allowsHitTesting(false)
+                    }
+                    .frame(width: 48)
+                    .settingsResignsFocusOnCommit()
+                    .accessibilityLabel("Corner size in millimetres")
+                    .accessibilityHint("Enter a whole number from 5 to 35.")
+                Text("mm")
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                Stepper("Corner size", value: $settings.trackpadCornerSize, in: TrackpadCornerLayout.sizeRange)
+                    .labelsHidden()
+            }
+        }
+        .onChange(of: sizeInput) { _, _ in
+            if let validSize, validSize != settings.trackpadCornerSize {
+                settings.trackpadCornerSize = validSize
+            }
+        }
+        .onChange(of: settings.trackpadCornerSize) { _, size in
+            if validSize != size {
+                sizeInput = String(size)
+            }
         }
     }
 }

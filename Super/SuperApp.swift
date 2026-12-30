@@ -111,6 +111,16 @@ private struct SuperMenuBarContent: View {
         .help("Converts a quick three-finger trackpad tap into a middle mouse click using native input events.")
 
         Toggle(
+            "Trackpad corners",
+            isOn: Binding(
+                get: { appState.trackpadCornersEnabled },
+                set: { appState.setTrackpadCornersEnabled($0) }
+            )
+        )
+        .disabled(!appState.featurePermissionsGranted)
+        .help("Double-tap a corner of the trackpad to perform the action you picked for it in Settings.")
+
+        Toggle(
             "Window management",
             isOn: Binding(
                 get: { appState.windowManagementEnabled },

@@ -48,6 +48,8 @@ nonisolated struct TrackpadTouch {
     let y: Float
     let total: Float
     let pressure: Float
+    /// Length of the contact in millimetres.
+    var majorAxis: Float = 0
 
     var isContact: Bool {
         state == MTTouchState.makeTouch.rawValue || state == MTTouchState.touching.rawValue

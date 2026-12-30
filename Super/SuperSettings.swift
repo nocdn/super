@@ -24,6 +24,8 @@ nonisolated enum SuperPreferenceKey {
     static let lowerFanSpeedShortcut = "super.shortcuts.lower-fan-speed"
     static let agentQuotaUsageShortcut = "super.shortcuts.agent-quota-usage"
     static let addToDictationDictionaryShortcut = "super.shortcuts.add-to-dictation-dictionary"
+    static let trackpadCornerActions = "super.trackpad-corners.actions"
+    static let trackpadCornerSize = "super.trackpad-corners.size-millimetres"
     static let appWheelShortcut = "super.shortcuts.app-wheel"
     static let appWheelFourFingerHold = "super.app-wheel.four-finger-hold"
     static let appWheelPlacementMemory = "super.app-wheel.placement-memory"
@@ -232,11 +234,39 @@ final class SuperSettings: ObservableObject {
     }
 
     /// Nil means the wheel has no keyboard shortcut.
+    @Published var trackpadCornerActions: [TrackpadCorner: TrackpadCornerAction] {
+        didSet {
+            let stored = Dictionary(uniqueKeysWithValues: trackpadCornerActions.map { ($0.rawValue, $1.rawValue) })
+            defaults.set(stored, forKey: SuperPreferenceKey.trackpadCornerActions)
+        }
+    }
+
+    /// Side of each corner's area, in millimetres.
+    @Published var trackpadCornerSize: Int {
+        didSet {
+            defaults.set(trackpadCornerSize, forKey: SuperPreferenceKey.trackpadCornerSize)
+        }
+    }
+
     @Published var appWheelShortcut: AppWheelShortcut? {
         didSet {
             let data = try? JSONEncoder().encode(StoredAppWheelShortcut(shortcut: appWheelShortcut))
             defaults.set(data, forKey: SuperPreferenceKey.appWheelShortcut)
         }
+    }
+
+    var trackpadCornerLayout: TrackpadCornerLayout {
+        Self.trackpadCornerLayout(actions: trackpadCornerActions, size: trackpadCornerSize)
+    }
+
+    static func trackpadCornerLayout(
+        actions: [TrackpadCorner: TrackpadCornerAction],
+        size: Int
+    ) -> TrackpadCornerLayout {
+        TrackpadCornerLayout(
+            size: CGFloat(size),
+            activeCorners: Set(actions.filter { $0.value != .disabled }.keys)
+        )
     }
 
     @Published var appWheelFourFingerHoldEnabled: Bool {
@@ -314,6 +344,15 @@ final class SuperSettings: ObservableObject {
         ) as? Bool ?? ContextMenuPreferences.isTranscribeEnabled()
         clipboardJSScript = defaults.string(forKey: SuperPreferenceKey.clipboardJSScript)
             ?? Self.defaultClipboardJSScript
+
+        let storedCornerActions = defaults.dictionary(forKey: SuperPreferenceKey.trackpadCornerActions) as? [String: String]
+        trackpadCornerActions = Dictionary(uniqueKeysWithValues: TrackpadCorner.allCases.map { corner in
+            let action = storedCornerActions?[corner.rawValue].flatMap(TrackpadCornerAction.init(rawValue:))
+            return (corner, action ?? corner.defaultAction)
+        })
+        let storedCornerSize = defaults.object(forKey: SuperPreferenceKey.trackpadCornerSize) as? Int
+        trackpadCornerSize = storedCornerSize.flatMap { TrackpadCornerLayout.sizeRange.contains($0) ? $0 : nil }
+            ?? TrackpadCornerLayout.defaultSize
 
         if let data = defaults.data(forKey: SuperPreferenceKey.appWheelShortcut),
            let stored = try? JSONDecoder().decode(StoredAppWheelShortcut.self, from: data) {

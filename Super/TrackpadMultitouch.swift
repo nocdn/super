@@ -1,11 +1,20 @@
 import AppKit
 import Darwin
+import os
 
 protocol MultitouchDeviceListenerDelegate: AnyObject {
     func multitouchDeviceListener(_ listener: MultitouchDeviceListener, didReceive frame: TrackpadTouchFrame)
 }
 
-struct TrackpadTouchFrame {
+/// Gets every frame straight away on the trackpad's own thread, for work that can't wait for the
+/// main thread. Implementations must be quick.
+nonisolated protocol TrackpadFrameReceiver: AnyObject, Sendable {
+    func receive(_ frame: TrackpadTouchFrame)
+    /// Any touches in progress are gone.
+    func trackpadDidRestart()
+}
+
+nonisolated struct TrackpadTouchFrame {
     let touches: [TrackpadTouch]
     let timestamp: Double
     let frame: Int
@@ -21,6 +30,7 @@ final class MultitouchDeviceListener {
     }
 
     private var observers: [WeakObserver] = []
+    private nonisolated let frameReceivers = OSAllocatedUnfairLock<[TrackpadFrameReceiver]>(initialState: [])
     private var wakeObserver: NSObjectProtocol?
     private var api: MultitouchSupportAPI?
     private var device: MTDeviceRef?
@@ -44,7 +54,46 @@ final class MultitouchDeviceListener {
 
     func removeObserver(_ observer: MultitouchDeviceListenerDelegate) {
         observers.removeAll { $0.value == nil || $0.value === observer }
-        if observers.isEmpty {
+        stopIfUnused()
+    }
+
+    /// Returns false if the device couldn't be started. Keeps the receiver until it is removed.
+    func addFrameReceiver(_ receiver: TrackpadFrameReceiver) -> Bool {
+        frameReceivers.withLock { receivers in
+            if !receivers.contains(where: { $0 === receiver }) {
+                receivers.append(receiver)
+            }
+        }
+        guard start() else {
+            removeFrameReceiver(receiver)
+            return false
+        }
+        return true
+    }
+
+    func removeFrameReceiver(_ receiver: TrackpadFrameReceiver) {
+        frameReceivers.withLock { $0.removeAll { $0 === receiver } }
+        stopIfUnused()
+    }
+
+    /// The built-in trackpad's surface in millimetres.
+    var surfaceSize: CGSize {
+        let fallback = CGSize(width: 125, height: 77)
+        guard let api = try? MultitouchSupportAPI.load(),
+              let dimensions = api.surfaceDimensions,
+              let device = device ?? api.createDefaultDevice() else { return fallback }
+        defer {
+            if self.device == nil { api.releaseDevice(device) }
+        }
+        var width: Int32 = 0
+        var height: Int32 = 0
+        // Reported in hundredths of a millimetre.
+        guard dimensions(device, &width, &height) == 0, width > 5_000, height > 3_000 else { return fallback }
+        return CGSize(width: CGFloat(width) / 100, height: CGFloat(height) / 100)
+    }
+
+    private func stopIfUnused() {
+        if observers.isEmpty, frameReceivers.withLock({ $0.isEmpty }) {
             stop()
         }
     }
@@ -57,6 +106,7 @@ final class MultitouchDeviceListener {
         _ = start()
         let noTouches = TrackpadTouchFrame(touches: [], timestamp: ProcessInfo.processInfo.systemUptime, frame: 0)
         observers.forEach { $0.value?.multitouchDeviceListener(self, didReceive: noTouches) }
+        frameReceivers.withLock { $0 }.forEach { $0.trackpadDidRestart() }
     }
 
     private func start() -> Bool {
@@ -191,7 +241,8 @@ final class MultitouchDeviceListener {
                 x: touch.normalizedPosition.position.x,
                 y: touch.normalizedPosition.position.y,
                 total: touch.total,
-                pressure: touch.pressure
+                pressure: touch.pressure,
+                majorAxis: touch.majorAxis
             )
         }
         let copiedFrame = TrackpadTouchFrame(
@@ -199,6 +250,7 @@ final class MultitouchDeviceListener {
             timestamp: timestamp,
             frame: Int(frame)
         )
+        frameReceivers.withLock { $0 }.forEach { $0.receive(copiedFrame) }
 
         DispatchQueue.main.async { [weak self] in
             guard let self else {
@@ -235,6 +287,7 @@ private struct MultitouchSupportAPI {
     let releaseDevice: MTDeviceReleaseFunction
     let registerContactFrameCallback: MTRegisterContactFrameCallbackFunction
     let unregisterContactFrameCallback: MTUnregisterContactFrameCallbackFunction?
+    let surfaceDimensions: MTDeviceGetSensorSurfaceDimensionsFunction?
 
     static func load() throws -> MultitouchSupportAPI {
         if let loadedAPI {
@@ -255,7 +308,8 @@ private struct MultitouchSupportAPI {
                 stopDevice: symbol("MTDeviceStop", from: handle),
                 releaseDevice: symbol("MTDeviceRelease", from: handle),
                 registerContactFrameCallback: symbol("MTRegisterContactFrameCallback", from: handle),
-                unregisterContactFrameCallback: optionalSymbol("MTUnregisterContactFrameCallback", from: handle)
+                unregisterContactFrameCallback: optionalSymbol("MTUnregisterContactFrameCallback", from: handle),
+                surfaceDimensions: optionalSymbol("MTDeviceGetSensorSurfaceDimensions", from: handle)
             )
             loadedAPI = api
             SuperLog.info("MultitouchSupport private framework loaded from \(frameworkPath)")
@@ -312,6 +366,11 @@ private typealias MTDeviceIsAvailableFunction = @convention(c) () -> Bool
 private typealias MTDeviceCreateDefaultFunction = @convention(c) () -> MTDeviceRef?
 private typealias MTDeviceStartFunction = @convention(c) (MTDeviceRef?, Int32) -> Int32
 private typealias MTDeviceStopFunction = @convention(c) (MTDeviceRef?) -> Int32
+private typealias MTDeviceGetSensorSurfaceDimensionsFunction = @convention(c) (
+    MTDeviceRef?,
+    UnsafeMutablePointer<Int32>,
+    UnsafeMutablePointer<Int32>
+) -> Int32
 private typealias MTDeviceReleaseFunction = @convention(c) (MTDeviceRef?) -> Void
 private typealias MTRegisterContactFrameCallbackFunction = @convention(c) (MTDeviceRef?, MTFrameCallbackFunction?) -> Void
 private typealias MTUnregisterContactFrameCallbackFunction = @convention(c) (MTDeviceRef?, MTFrameCallbackFunction?) -> Void

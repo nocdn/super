@@ -22,14 +22,15 @@ final class MenuBarConfirmationPopover {
 
     private init() {}
 
-    func show(feature: String, isEnabled: Bool, detail: String? = nil) {
+    /// `status` replaces the word "enabled" or "disabled".
+    func show(feature: String, isEnabled: Bool, detail: String? = nil, status: MenuBarConfirmationText.Status? = nil) {
         guard let button = Self.menuBarButton() else {
             SuperLog.warning("menu bar confirmation skipped; status item button not found")
             return
         }
         NoSleepTimerPopover.shared.dismiss()
 
-        let text = MenuBarConfirmationText(feature: feature, isEnabled: isEnabled, detail: detail)
+        let text = MenuBarConfirmationText(feature: feature, isEnabled: isEnabled, detail: detail, status: status)
         let present = DispatchWorkItem { [weak self, weak button] in
             guard let self, let button else { return }
             self.pendingShow = nil

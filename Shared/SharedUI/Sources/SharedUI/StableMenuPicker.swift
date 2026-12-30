@@ -3,8 +3,19 @@ import SwiftUI
 
 /// A native menu picker whose closed width depends only on its selected title.
 public struct StableMenuPicker<Selection: Hashable>: NSViewRepresentable {
+    /// Items under an optional heading.
+    public struct Section {
+        let title: String?
+        let items: [(id: Selection, title: String)]
+
+        public init(title: String? = nil, items: [(id: Selection, title: String)]) {
+            self.title = title
+            self.items = items
+        }
+    }
+
     let label: String
-    let items: [(id: Selection, title: String)]
+    let sections: [Section]
     @Binding var selection: Selection
     let maximumWidth: CGFloat
 
@@ -14,8 +25,17 @@ public struct StableMenuPicker<Selection: Hashable>: NSViewRepresentable {
         selection: Binding<Selection>,
         maximumWidth: CGFloat = 180
     ) {
+        self.init(label: label, sections: [Section(items: items)], selection: selection, maximumWidth: maximumWidth)
+    }
+
+    public init(
+        label: String,
+        sections: [Section],
+        selection: Binding<Selection>,
+        maximumWidth: CGFloat = 180
+    ) {
         self.label = label
-        self.items = items
+        self.sections = sections
         _selection = selection
         self.maximumWidth = maximumWidth
     }
@@ -45,19 +65,28 @@ public struct StableMenuPicker<Selection: Hashable>: NSViewRepresentable {
         @unknown default: button.controlSize = .regular
         }
         button.font = .systemFont(ofSize: NSFont.systemFontSize(for: button.controlSize))
-        let menuMatches = button.numberOfItems == items.count
-            && zip(button.itemArray, items).allSatisfy { item, option in
-                item.representedObject as? Selection == option.id && item.title == option.title
+        // A nil id is a section's heading.
+        let entries: [(id: Selection?, title: String)] = sections.flatMap { section in
+            (section.title.map { [(id: nil, title: $0)] } ?? []) + section.items.map { (id: $0.id, title: $0.title) }
+        }
+        let menuMatches = button.numberOfItems == entries.count
+            && zip(button.itemArray, entries).allSatisfy { item, entry in
+                item.representedObject as? Selection == entry.id && item.title == entry.title
             }
         if !menuMatches {
             button.removeAllItems()
-            for option in items {
-                let item = NSMenuItem(title: option.title, action: nil, keyEquivalent: "")
-                item.representedObject = option.id
+            for entry in entries {
+                let item: NSMenuItem
+                if let id = entry.id {
+                    item = NSMenuItem(title: entry.title, action: nil, keyEquivalent: "")
+                    item.representedObject = id
+                } else {
+                    item = .sectionHeader(title: entry.title)
+                }
                 button.menu?.addItem(item)
             }
         }
-        button.selectItem(at: items.firstIndex(where: { $0.id == selection }) ?? -1)
+        button.selectItem(at: entries.firstIndex(where: { $0.id == selection }) ?? -1)
         button.isEnabled = context.environment.isEnabled
         button.invalidateIntrinsicContentSize()
     }
