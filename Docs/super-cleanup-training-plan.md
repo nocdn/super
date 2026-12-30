@@ -119,7 +119,7 @@ A `"event": "dictation"` line:
 | `app`, `bundleID`, `windowTitle` | target app and focused window title at key-down |
 | `dictionary` | the dictionary terms the cleanup was given |
 | `screen` | existing compact OCR at key-down: whitespace trimmed per line, duplicate lines removed, capped at 6,000 characters; prompt builders can shorten this further |
-| `screenFull` | all Vision-recognized lines in reading order, joined by newlines, with repetitions and recognized whitespace preserved and no text-length cap; stored locally, not substituted into cleanup prompts |
+| `screenFull` | all recognized lines in reading order (Apple Vision until 2026-12-30, then PP-OCRv6, see [Reading text on the screen](screen-text.md)), joined by newlines, with repetitions and recognized whitespace preserved and no text-length cap; stored locally, not substituted into cleanup prompts |
 | `screenLineCount`, `screenFullLineCount`, `screenTruncated` | compact/full OCR line counts and whether the compact version was capped (present when capture succeeded) |
 | `screenCaptureMilliseconds`, `screenOCRMilliseconds` | screen capture and recognition timings |
 | `screenAccessibility` | the focused window's own text read through Accessibility at key-down (values, titles and descriptions of elements inside the window, secure fields skipped, de-duplicated, in tree order). Exact characters where OCR misreads (`mlx-lm` → `mlx-Im`), but apps expose different amounts, so it is saved alongside OCR, not instead of it. Training data only: never in cleanup prompts |

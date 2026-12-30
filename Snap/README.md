@@ -163,5 +163,5 @@ This stays fast on 4K/Retina because full-frame work is rare and per-frame work 
 
 - Global hotkeys require the app to be running (menu bar icon present).
 - Captures are written to `~/Desktop` as `Snap-….png` and also copied to the pasteboard.
-- On-device OCR reads in the app. If that fails, usually because macOS deleted the compiled model when the disk ran low, Snap reads the selection in a second, headless copy of itself (`TextRecognitionHelper`), which rebuilds the model. That takes about 30 seconds, and the pill says "Preparing OCR model".
+- On-device OCR runs PP-OCRv6 on the GPU ([how it works](../Docs/screen-text.md)). Apple's Vision reads the scripts it doesn't know, such as Cyrillic and Korean, and Fast mode. If macOS deleted Vision's compiled model, which happens when the disk runs low, a second, headless copy of Snap (`TextRecognitionHelper`) rebuilds it. That takes about 30 seconds, and the pill says "Preparing OCR model".
 - Sandbox is off so ScreenCaptureKit and global event monitors work reliably as a system utility.

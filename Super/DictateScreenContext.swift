@@ -1,11 +1,9 @@
 import AppKit
 import CoreGraphics
-import CoreText
 import Foundation
 import os
 @preconcurrency import ScreenCaptureKit
-import SharedUI
-import Vision
+import ScreenText
 
 /// Text on the user's screen at key-down, read with on-device OCR so the
 /// cloud cleanup can fix misheard names and terms it can see (e.g. "Grock"
@@ -72,14 +70,22 @@ nonisolated enum DictateScreenContext {
     @discardableResult
     static func requestPermission() -> Bool { CGRequestScreenCaptureAccess() }
 
+    private static let recognizer = TextRecognizer { DictateLog.warning("Dictate screen text: \($0)") }
+
+    /// Loads the model in the background. It unloads after two idle minutes,
+    /// but is quick to load once this has run after an update.
+    static func warmUpRecognition() { recognizer.prepare() }
+
     /// Captures the display under the mouse pointer and reads every line of
-    /// text on it with Vision's accurate recognizer.
+    /// text on it.
     static func capture() async throws -> Snapshot {
         guard hasPermission else { throw CaptureError.permissionDenied }
         let startedAt = Date()
-        let image = try await captureDisplayUnderPointer()
+        // While the capture is on its way.
+        recognizer.prepare()
+        let (image, scale) = try await captureDisplayUnderPointer()
         let capturedAt = Date()
-        let lines = try await readLines(in: image)
+        let lines = try await recognizer.lines(in: image, pixelsPerPoint: scale)
         let ocrFinishedAt = Date()
 
         return Snapshot(
@@ -89,7 +95,7 @@ nonisolated enum DictateScreenContext {
         )
     }
 
-    private static func captureDisplayUnderPointer() async throws -> CGImage {
+    private static func captureDisplayUnderPointer() async throws -> (image: CGImage, scale: CGFloat) {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let pointer = await MainActor.run { NSEvent.mouseLocation }
         let (displayID, scale) = await MainActor.run { () -> (CGDirectDisplayID?, CGFloat) in
@@ -111,56 +117,7 @@ nonisolated enum DictateScreenContext {
         configuration.height = Int(CGFloat(display.height) * scale)
         configuration.showsCursor = false
         configuration.captureResolution = .best
-        return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
-    }
-
-    /// Reads in this process, which is quickest, or in `TextRecognitionHelper`
-    /// when that fails: macOS deletes the OCR model when the disk runs low,
-    /// and Super could then read nothing until it was relaunched. The helper
-    /// may first take half a minute to rebuild the model. The dictation goes
-    /// ahead without its screen text, and the next one has it again.
-    static func readLines(
-        in image: CGImage,
-        inProcess: @Sendable (CGImage) throws -> [String] = { try recognizeLines(in: $0) },
-        inHelper: @Sendable (CGImage) async throws -> [String] = {
-            try await TextRecognitionHelper.shared.lines(in: $0)
-        }
-    ) async throws -> [String] {
-        do {
-            return try inProcess(image)
-        } catch where TextRecognitionHelper.canHelp(after: error) {
-            try Task.checkCancellation()
-            DictateLog.warning(
-                "Dictate screen text failed in this process, trying the helper; error=\(error.localizedDescription)"
-            )
-            return try await inHelper(image)
-        }
-    }
-
-    /// Lines in reading order: top to bottom, then left to right within a row.
-    static func recognizeLines(in image: CGImage) throws -> [String] {
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        request.usesLanguageCorrection = true
-        request.automaticallyDetectsLanguage = true
-        try VNImageRequestHandler(cgImage: image).perform([request])
-        let observations = (request.results ?? []).compactMap { observation -> (box: CGRect, text: String)? in
-            guard let candidate = observation.topCandidates(1).first else { return nil }
-            return (observation.boundingBox, candidate.string)
-        }
-        return sortedInReadingOrder(observations)
-    }
-
-    /// Vision boxes are normalized with the origin at the bottom left.
-    static func sortedInReadingOrder(_ items: [(box: CGRect, text: String)]) -> [String] {
-        items.sorted { a, b in
-            let rowTolerance = min(a.box.height, b.box.height) / 2
-            if abs(a.box.midY - b.box.midY) > rowTolerance {
-                return a.box.midY > b.box.midY
-            }
-            return a.box.minX < b.box.minX
-        }
-        .map(\.text)
+        return (try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration), scale)
     }
 
     /// Awaits a capture started at key-down, but no longer than the release
@@ -203,54 +160,6 @@ nonisolated enum DictateScreenContext {
             }
             pending?.resume(returning: snapshot)
         }
-    }
-
-    private static let warmUpStarted = OSAllocatedUnfairLock(initialState: false)
-
-    /// The recognizer's first run after launch loads its models and has taken
-    /// close to a minute, so run it once on a small drawn sample in the
-    /// background instead of during the first dictation.
-    static func warmUpRecognition() {
-        let alreadyStarted = warmUpStarted.withLock { started in
-            defer { started = true }
-            return started
-        }
-        guard !alreadyStarted else { return }
-        Task.detached(priority: .utility) {
-            let startedAt = Date()
-            guard let image = recognitionSample() else { return }
-            let lines = (try? recognizeLines(in: image)) ?? []
-            DictateLog.info(
-                "Dictate screen text recognizer warmed; milliseconds=\(milliseconds(startedAt, Date())); lines=\(lines.count)"
-            )
-        }
-    }
-
-    /// A line of black text on white, drawn without AppKit so it is safe
-    /// off the main thread.
-    private static func recognitionSample() -> CGImage? {
-        let width = 480
-        let height = 96
-        guard let context = CGContext(
-            data: nil,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return nil }
-        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
-        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        let font = CTFontCreateUIFontForLanguage(.system, 36, nil)
-        let attributes: [NSAttributedString.Key: Any] = [
-            NSAttributedString.Key(kCTFontAttributeName as String): font as Any,
-            NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(red: 0, green: 0, blue: 0, alpha: 1),
-        ]
-        let line = CTLineCreateWithAttributedString(NSAttributedString(string: "Super Dictate 2026", attributes: attributes))
-        context.textPosition = CGPoint(x: 24, y: 32)
-        CTLineDraw(line, context)
-        return context.makeImage()
     }
 
     private static func milliseconds(_ start: Date, _ end: Date) -> Int {

@@ -212,8 +212,8 @@ enum SystemScreenshotService {
     /// The saved line-break behavior is inverted while Option is held at mouse-up.
     /// Holding Control (when enabled in Settings) sums real numbers in OCR text.
     ///
-    /// Local OCR shows optimistic feedback, or "Preparing OCR model" while macOS
-    /// rebuilds the model; LLM OCR waits for the network result before expanding
+    /// Local OCR shows optimistic feedback, or "Preparing OCR model" if a model
+    /// isn't ready; LLM OCR waits for the network result before expanding
     /// the loading spinner into "Copied".
     /// `togglesLineBreaks`: the shortcut pressed with Option, for the
     /// other line-break setting.
@@ -238,6 +238,7 @@ enum SystemScreenshotService {
             let options = AppSettings.shared.captureOptions
             let text = try await TextRecognitionService.recognizeText(
                 in: image,
+                pixelsPerPoint: screen.backingScaleFactor,
                 preservesLineBreaks: options.ocrRecognitionMode == .llm || !options.automaticallyStripOCRLineBreaks,
                 recognitionMode: options.ocrRecognitionMode,
                 onPreparingModel: { StatusPillPresenter.shared.showPreparingOCRModel() }
@@ -261,6 +262,7 @@ enum SystemScreenshotService {
         let focusRestoration = prepareMeasurementSession()
         defer { focusRestoration?.restore() }
         guard await ensurePermission() else { return }
+        TextRecognitionService.prepare(for: AppSettings.shared.captureOptions.ocrRecognitionMode)
         guard let selection = await AreaScreenshotController.shared.selectTextRegion(
             togglesLineBreaks: togglesLineBreaks
         ) else {
@@ -303,6 +305,10 @@ enum SystemScreenshotService {
             let recognizeQRCodes = AppSettings.shared.ocrRecognizeQRCodes
                 && !selection.sumsRecognizedNumbers
             let recognitionMode = AppSettings.shared.captureOptions.ocrRecognitionMode
+            let pixelsPerPoint = ScreenGeometry.screen(
+                displayID: selection.displayID,
+                intersecting: selection.rect
+            )?.backingScaleFactor ?? 2
             let showPreparingModel: @MainActor () -> Void = {
                 AreaScreenshotController.shared.showOCRPreparingModel(for: selectionID)
             }
@@ -327,6 +333,7 @@ enum SystemScreenshotService {
                 }
                 async let ocrTask = TextRecognitionService.recognizeText(
                     in: image,
+                    pixelsPerPoint: pixelsPerPoint,
                     preservesLineBreaks: selection.preservesLineBreaks,
                     recognitionMode: recognitionMode,
                     onPreparingModel: showPreparingModel
@@ -365,6 +372,7 @@ enum SystemScreenshotService {
                 qrResult = nil
                 text = try await TextRecognitionService.recognizeText(
                     in: image,
+                    pixelsPerPoint: pixelsPerPoint,
                     preservesLineBreaks: selection.preservesLineBreaks,
                     recognitionMode: recognitionMode,
                     onPreparingModel: showPreparingModel

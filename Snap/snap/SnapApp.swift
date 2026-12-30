@@ -7,6 +7,7 @@
 
 import AppKit
 import CoreGraphics
+import ScreenText
 import SharedUI
 import SwiftUI
 
@@ -14,12 +15,7 @@ import SwiftUI
 enum SnapMain {
     static func main() {
         // Started by Snap itself to read text: no menu bar icon, no shortcuts.
-        TextRecognitionHelper.runIfRequested { image, mode in
-            try TextRecognitionService.recognizedLines(
-                in: image,
-                recognitionMode: mode == OCRRecognitionMode.fast.rawValue ? .fast : .accurate
-            )
-        }
+        TextRecognitionHelper.runIfRequested()
         SnapApp.main()
     }
 }

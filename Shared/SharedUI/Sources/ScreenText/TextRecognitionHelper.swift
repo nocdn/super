@@ -4,7 +4,7 @@ import ImageIO
 import os
 import Vision
 
-/// On-device OCR in a fresh copy of the app's own executable, without its UI.
+/// Vision's OCR in a fresh copy of the app's own executable, without its UI.
 ///
 /// macOS deletes compiled Vision models when the disk runs low. A process
 /// that had already loaded one keeps pointing at the missing files, and every
@@ -12,37 +12,33 @@ import Vision
 /// is the app's executable, not a separate tool, so that macOS sees the same
 /// app and rebuilds the same model cache.
 public actor TextRecognitionHelper {
-    /// The lines of text in a picture, read in the mode the app asked for.
-    public typealias Recognize = @Sendable (_ image: CGImage, _ mode: String) throws -> [String]
-
-    public static let shared = TextRecognitionHelper()
-    public static let argument = "--recognize-text"
+    static let shared = TextRecognitionHelper()
+    static let argument = "--recognize-text"
 
     /// Rebuilding the models takes about 30 seconds on a fast Mac.
     private let timeout: TimeInterval
     private var latest: Task<Void, Never>?
 
-    public init(timeout: TimeInterval = 180) {
+    init(timeout: TimeInterval = 180) {
         self.timeout = timeout
     }
 
     /// Whether a new process might read what this one failed to: anything but
     /// a picture Vision won't read at all, such as one two pixels tall.
-    public static func canHelp(after error: any Error) -> Bool {
+    static func canHelp(after error: any Error) -> Bool {
         if error is CancellationError { return false }
         let error = error as NSError
         return !(error.domain == VNErrorDomain && error.code == VNErrorCode.invalidImage.rawValue)
     }
 
-    /// The lines of text in `image`. `mode` is passed on to the app's own
-    /// recogniser. Runs one helper at a time. Cancelling stops the wait but
-    /// not a helper already at work: what it's rebuilding is what the next
-    /// read needs.
-    public func lines(in image: CGImage, mode: String = "accurate") async throws -> [String] {
+    /// The lines of text in `image`. Runs one helper at a time. Cancelling
+    /// stops the wait but not a helper already at work: what it's rebuilding
+    /// is what the next read needs.
+    func lines(in image: CGImage, mode: TextRecognizer.Mode = .accurate) async throws -> [ScreenTextLine] {
         let previous = latest
         let timeout = timeout
         let isAbandoned = OSAllocatedUnfairLock(initialState: false)
-        let (results, continuation) = AsyncThrowingStream<[String], Error>.makeStream()
+        let (results, continuation) = AsyncThrowingStream<[ScreenTextLine], Error>.makeStream()
         continuation.onTermination = { reason in
             if case .cancelled = reason { isAbandoned.withLock { $0 = true } }
         }
@@ -64,9 +60,9 @@ public actor TextRecognitionHelper {
 
     private static func run(
         _ image: CGImage,
-        mode: String,
+        mode: TextRecognizer.Mode,
         timeout: TimeInterval
-    ) throws -> [String] {
+    ) throws -> [ScreenTextLine] {
         guard let executable = Bundle.main.executableURL else { throw HelperError.unavailable }
         // Through a pipe, so the picture never touches the disk.
         let picture = try encoded(image)
@@ -74,7 +70,7 @@ public actor TextRecognitionHelper {
         let input = Pipe()
         let output = Pipe()
         process.executableURL = executable
-        process.arguments = [argument, mode]
+        process.arguments = [argument, mode.rawValue]
         process.standardInput = input
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
@@ -121,20 +117,24 @@ public actor TextRecognitionHelper {
     /// Reads a picture from standard input, replies on standard output and
     /// exits, if this process was started as the helper. Call it before
     /// anything else in the app starts.
-    public static func runIfRequested(recognize: Recognize) {
+    public static func runIfRequested() {
+        runIfRequested { try AppleTextReader.lines(in: $0, isFast: $1 == .fast) }
+    }
+
+    static func runIfRequested(recognize: (CGImage, TextRecognizer.Mode) throws -> [ScreenTextLine]) {
         let arguments = CommandLine.arguments
         guard arguments.count > 1, arguments[1] == argument else { return }
         // The reply has standard output to itself, whatever frameworks print.
         let reply = FileHandle(fileDescriptor: dup(STDOUT_FILENO), closeOnDealloc: true)
         dup2(STDERR_FILENO, STDOUT_FILENO)
-        guard arguments.count == 3 else { exit(EX_USAGE) }
+        guard arguments.count == 3, let mode = TextRecognizer.Mode(rawValue: arguments[2]) else { exit(EX_USAGE) }
         do {
             guard let data = try FileHandle.standardInput.readToEnd(),
                   let source = CGImageSourceCreateWithData(data as CFData, nil),
                   let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
                 throw HelperError.unreadablePicture
             }
-            try send(Reply(lines: recognize(image, arguments[2])), to: reply)
+            try send(Reply(lines: recognize(image, mode)), to: reply)
             exit(EXIT_SUCCESS)
         } catch {
             try? send(Reply(error: error.localizedDescription), to: reply)
@@ -147,18 +147,18 @@ public actor TextRecognitionHelper {
     }
 
     private struct Reply: Codable {
-        var lines: [String]?
+        var lines: [ScreenTextLine]?
         var error: String?
     }
 
-    public enum HelperError: LocalizedError, Equatable {
+    enum HelperError: LocalizedError, Equatable {
         case unavailable
         case unreadablePicture
         case timedOut
         case stopped(Int32)
         case failed(String)
 
-        public var errorDescription: String? {
+        var errorDescription: String? {
             switch self {
             case .unavailable: return "The app's executable could not be found."
             case .unreadablePicture: return "The picture could not be passed to the OCR helper."
