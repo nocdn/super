@@ -36,6 +36,42 @@ nonisolated final class NoSleepLidCloseController: @unchecked Sendable {
         try SuperPrivilegedHelperClient.shared.setSleepDisabled(sleepDisabled)
     }
 
+    /// Reads the current state and changes it when it differs from the request.
+    /// `fallbackState` is reported only when neither the change nor a read succeeds.
+    func applySleepDisabled(_ requested: Bool, fallbackState: Bool) -> NoSleepLidCloseChange {
+        let stateBefore: Bool?
+        let readFailure: Error?
+        do {
+            stateBefore = try sleepDisabledState()
+            readFailure = nil
+        } catch {
+            stateBefore = nil
+            readFailure = error
+        }
+        guard stateBefore != requested else {
+            return NoSleepLidCloseChange(stateBefore: stateBefore, state: requested, readFailure: nil, failure: nil)
+        }
+
+        do {
+            try setSleepDisabled(requested)
+            return NoSleepLidCloseChange(
+                stateBefore: stateBefore,
+                state: requested,
+                readFailure: readFailure,
+                failure: nil
+            )
+        } catch {
+            // A failed reply can follow an applied write (e.g. an interrupted
+            // connection), so read again before reporting the state.
+            return NoSleepLidCloseChange(
+                stateBefore: stateBefore,
+                state: (try? sleepDisabledState()) ?? stateBefore ?? fallbackState,
+                readFailure: readFailure,
+                failure: error
+            )
+        }
+    }
+
     /// Best-effort restore of normal lid sleep without showing an install prompt.
     @discardableResult
     func tryRestoreSleepWithoutPrompt() -> Bool {
@@ -107,6 +143,17 @@ nonisolated final class NoSleepLidCloseController: @unchecked Sendable {
         }
         return nil
     }
+}
+
+/// What one `applySleepDisabled` call found and left behind.
+nonisolated struct NoSleepLidCloseChange: Sendable {
+    /// Nil when the state could not be read before the change.
+    let stateBefore: Bool?
+    let state: Bool
+    let readFailure: Error?
+    let failure: Error?
+
+    var wasAlreadyApplied: Bool { failure == nil && stateBefore == state }
 }
 
 nonisolated enum NoSleepLidCloseError: LocalizedError {

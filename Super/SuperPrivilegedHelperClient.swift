@@ -109,7 +109,11 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
     }
 
     nonisolated static var statusText: String {
-        switch registrationStatus {
+        statusText(for: registrationStatus)
+    }
+
+    nonisolated static func statusText(for status: SMAppService.Status) -> String {
+        switch status {
         case .enabled:
             return "Installed"
         case .requiresApproval:
@@ -128,7 +132,11 @@ final class SuperPrivilegedHelperClient: @unchecked Sendable {
     }
 
     nonisolated static var actionTitle: String? {
-        switch registrationStatus {
+        actionTitle(for: registrationStatus)
+    }
+
+    nonisolated static func actionTitle(for status: SMAppService.Status) -> String? {
+        switch status {
         case .enabled:
             return nil
         case .requiresApproval:

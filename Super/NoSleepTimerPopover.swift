@@ -32,6 +32,11 @@ final class NoSleepTimerPopover: NSObject, NSPopoverDelegate {
         }
     }
 
+    /// Makes way for another popover under the same icon.
+    func dismiss() {
+        popover?.close()
+    }
+
     func popoverDidClose(_ notification: Notification) {
         guard popover === notification.object as? NSPopover else { return }
         popover = nil

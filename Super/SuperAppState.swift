@@ -73,6 +73,8 @@ final class SuperAppState: ObservableObject {
     private var noSleepLidCloseRefreshInFlight = false
     private var noSleepLidCloseStateRevision = UUID()
     private var noSleepLidCloseDeadlineTimer: Timer?
+    /// The timer an unfinished off request replaced, restored if it fails.
+    private var noSleepLidCloseDeadlineBeforeOff: Date?
     private var fanSpeedTask: Task<Void, Never>?
     private var settingsCancellables = Set<AnyCancellable>()
     private var noSleepLidCloseEnabledBySuper = false
@@ -82,6 +84,8 @@ final class SuperAppState: ObservableObject {
     private var hasRequestedInputMonitoringPermission = false
     private var hasRequestedPrivilegedHelperInstall = false
     private var privilegedHelperApprovalTimer: Timer?
+    private var privilegedHelperStatusRefreshInFlight = false
+    private var privilegedHelperStatusRefreshQueued = false
     private var isRelaunchingForPermissionTransition = false
     /// A timed No Sleep session's end, kept so it survives a restart.
     private let noSleepLidCloseDeadlineDefaultsKey = "noSleepLidCloseDeadline"
@@ -647,11 +651,44 @@ final class SuperAppState: ObservableObject {
         alert.runModal()
     }
 
+    /// Reading the status re-verifies Super's code signature, which takes most
+    /// of a second. Keep that off the main thread: it runs after every fan and
+    /// No Sleep change, and shortcuts pressed meanwhile would have to wait.
     func refreshPrivilegedHelperStatus() {
-        privilegedHelperStatusText = SuperPrivilegedHelperClient.statusText
-        privilegedHelperActionTitle = SuperPrivilegedHelperClient.actionTitle
-        if SuperPrivilegedHelperClient.registrationStatus == .requiresApproval {
+        guard !privilegedHelperStatusRefreshInFlight else {
+            privilegedHelperStatusRefreshQueued = true
+            return
+        }
+        privilegedHelperStatusRefreshInFlight = true
+        Task.detached(priority: .utility) { [weak self] in
+            let status = SuperPrivilegedHelperClient.registrationStatus
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.privilegedHelperStatusRefreshInFlight = false
+                self.applyPrivilegedHelperStatus(status)
+                if self.privilegedHelperStatusRefreshQueued {
+                    self.privilegedHelperStatusRefreshQueued = false
+                    self.refreshPrivilegedHelperStatus()
+                }
+            }
+        }
+    }
+
+    private func applyPrivilegedHelperStatus(_ status: SMAppService.Status) {
+        let statusText = SuperPrivilegedHelperClient.statusText(for: status)
+        if privilegedHelperStatusText != statusText {
+            privilegedHelperStatusText = statusText
+        }
+        let actionTitle = SuperPrivilegedHelperClient.actionTitle(for: status)
+        if privilegedHelperActionTitle != actionTitle {
+            privilegedHelperActionTitle = actionTitle
+        }
+
+        if status == .requiresApproval {
             startPrivilegedHelperApprovalPolling()
+        } else if status == .enabled, privilegedHelperApprovalTimer != nil {
+            SuperLog.info("privileged helper approval detected while polling")
+            stopPrivilegedHelperApprovalPolling()
         }
     }
 
@@ -661,15 +698,7 @@ final class SuperAppState: ObservableObject {
         }
         SuperLog.info("started privileged helper approval polling")
         privilegedHelperApprovalTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            guard let self else {
-                return
-            }
-            self.privilegedHelperStatusText = SuperPrivilegedHelperClient.statusText
-            self.privilegedHelperActionTitle = SuperPrivilegedHelperClient.actionTitle
-            if SuperPrivilegedHelperClient.registrationStatus == .enabled {
-                SuperLog.info("privileged helper approval detected while polling")
-                self.stopPrivilegedHelperApprovalPolling()
-            }
+            self?.refreshPrivilegedHelperStatus()
         }
     }
 
@@ -690,11 +719,11 @@ final class SuperAppState: ObservableObject {
     /// Turns No Sleep on for a picked duration, or indefinitely for `∞`.
     /// Picking again while it is on replaces the current timer. The timer
     /// popover shows its own confirmation, so it passes `showsConfirmation:
-    /// false`. False when a change is already in progress.
+    /// false`. False until the launch state is known.
     @discardableResult
     func startNoSleepLidCloseTimer(_ duration: NoSleepTimerDuration, showsConfirmation: Bool = true) -> Bool {
-        guard !noSleepLidCloseIsBusy else {
-            SuperLog.info("no sleep lid close timer ignored because a change is already in progress")
+        guard !noSleepLidCloseLaunchCheckPending else {
+            SuperLog.info("no sleep lid close timer ignored until the launch state is known")
             NSSound.beep()
             return false
         }
@@ -717,20 +746,25 @@ final class SuperAppState: ObservableObject {
         return true
     }
 
+    /// Shows the requested state immediately and applies it in the background.
+    /// Pressing again before that finishes replaces the request.
     func setNoSleepLidCloseEnabled(
         _ isEnabled: Bool,
         confirmationDetail: String? = nil,
         confirmWhenUnchanged: Bool = false,
         showsConfirmation: Bool = true
     ) {
-        guard !noSleepLidCloseIsBusy else {
-            SuperLog.info("no sleep lid close toggle ignored because a change is already in progress")
+        guard !noSleepLidCloseLaunchCheckPending else {
+            SuperLog.info("no sleep lid close toggle ignored until the launch state is known")
             return
         }
 
         let previousEnabled = noSleepLidCloseEnabled
-        let previousDeadline = noSleepLidCloseDeadline
-        noSleepLidCloseIsBusy = true
+        if isEnabled {
+            noSleepLidCloseDeadlineBeforeOff = nil
+        } else if previousEnabled {
+            noSleepLidCloseDeadlineBeforeOff = noSleepLidCloseDeadline
+        }
         noSleepLidCloseStateRevision = UUID()
         noSleepLidCloseEnabled = isEnabled
         if showsConfirmation, previousEnabled != isEnabled || confirmWhenUnchanged {
@@ -740,76 +774,78 @@ final class SuperAppState: ObservableObject {
                 detail: isEnabled ? confirmationDetail : nil
             )
         }
+
+        // One worker at a time; it applies the latest request before it ends.
+        guard !noSleepLidCloseIsBusy else {
+            SuperLog.info("no sleep lid close change queued behind the current one; isEnabled=\(isEnabled)")
+            return
+        }
+        noSleepLidCloseIsBusy = true
+        Task { @MainActor [weak self] in
+            await self?.applyRequestedNoSleepLidCloseState(previousState: previousEnabled)
+        }
+    }
+
+    private func applyRequestedNoSleepLidCloseState(previousState: Bool) async {
         let controller = noSleepLidCloseController
-        Task.detached(priority: .userInitiated) { [weak self] in
-            // pmset reads take ~100ms; keep them off the main thread so the
-            // toggle reacts instantly instead of blocking the click.
-            let currentlyEnabled: Bool?
-            let readFailure: Error?
-            do {
-                currentlyEnabled = try controller.sleepDisabledState()
-                readFailure = nil
-            } catch {
-                currentlyEnabled = nil
-                readFailure = error
-            }
-            guard currentlyEnabled != isEnabled else {
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    SuperLog.info("no sleep lid close already at requested state; isEnabled=\(isEnabled)")
-                    self.noSleepLidCloseReminderController.setNoSleepEnabled(isEnabled)
-                    self.noSleepLidCloseIsBusy = false
-                }
-                return
-            }
+        var lastKnownState = previousState
+        while true {
+            let requested = noSleepLidCloseEnabled
+            let fallbackState = lastKnownState
+            // pmset reads take ~100ms and helper calls longer; keep them off
+            // the main thread so the toggle reacts instantly.
+            let change = await Task.detached(priority: .userInitiated) {
+                controller.applySleepDisabled(requested, fallbackState: fallbackState)
+            }.value
+            lastKnownState = change.state
 
-            let failure: Error?
-            do {
-                try controller.setSleepDisabled(isEnabled)
-                failure = nil
-            } catch {
-                failure = error
+            if let readFailure = change.readFailure {
+                SuperLog.error("could not read no sleep lid close state before toggle", error: readFailure)
             }
-            // A failed reply can follow an applied write (e.g. an interrupted
-            // connection). Re-read off the main thread before rolling back UI.
-            let state = failure == nil ? isEnabled
-                : ((try? controller.sleepDisabledState()) ?? currentlyEnabled ?? previousEnabled)
-
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                if let readFailure {
-                    SuperLog.error("could not read no sleep lid close state before toggle", error: readFailure)
-                }
-                SuperLog.info("no sleep lid close toggle requested; isEnabled=\(isEnabled); currentlyEnabled=\(currentlyEnabled.map { String($0) } ?? "unknown")")
-                if let failure {
+            if change.wasAlreadyApplied {
+                SuperLog.info("no sleep lid close already at requested state; isEnabled=\(requested)")
+            } else {
+                SuperLog.info("no sleep lid close toggle requested; isEnabled=\(requested); currentlyEnabled=\(change.stateBefore.map { String($0) } ?? "unknown")")
+                if let failure = change.failure {
                     SuperLog.error("no sleep lid close privileged change failed", error: failure)
                 } else {
-                    SuperLog.info("no sleep lid close privileged change succeeded; requested=\(isEnabled)")
+                    SuperLog.info("no sleep lid close privileged change succeeded; requested=\(requested)")
                 }
-                if !state {
-                    self.noSleepLidCloseEnabledBySuper = false
-                } else if failure == nil || (isEnabled && currentlyEnabled != true) {
-                    self.noSleepLidCloseEnabledBySuper = true
+                if !change.state {
+                    noSleepLidCloseEnabledBySuper = false
+                } else if change.failure == nil || (requested && change.stateBefore != true) {
+                    noSleepLidCloseEnabledBySuper = true
                 }
-                if self.noSleepLidCloseEnabled != state {
-                    self.noSleepLidCloseEnabled = state
-                }
-                if failure != nil, !isEnabled, state,
-                   let previousDeadline, previousDeadline > Date() {
-                    // An unsuccessful off request must not discard a live timer.
-                    self.noSleepLidCloseDeadline = previousDeadline
-                }
-                self.noSleepLidCloseReminderController.setNoSleepEnabled(state)
-                if let failure {
-                    MenuBarConfirmationPopover.shared.dismiss()
-                    // runModal alerts from a background menu-bar app stay
-                    // hidden behind other windows unless activated first.
-                    NSApp.activate(ignoringOtherApps: true)
-                    self.presentNoSleepLidCloseError(failure)
-                }
-                self.noSleepLidCloseIsBusy = false
-                self.refreshPrivilegedHelperStatus()
             }
+
+            // The result belongs to the request that started it, not to a
+            // newer press.
+            if noSleepLidCloseEnabled != requested {
+                continue
+            }
+
+            if noSleepLidCloseEnabled != change.state {
+                noSleepLidCloseEnabled = change.state
+            }
+            if change.failure != nil, !requested, change.state,
+               let deadline = noSleepLidCloseDeadlineBeforeOff, deadline > Date() {
+                // An unsuccessful off request must not discard a live timer.
+                noSleepLidCloseDeadline = deadline
+            }
+            noSleepLidCloseDeadlineBeforeOff = nil
+            noSleepLidCloseReminderController.setNoSleepEnabled(change.state)
+            noSleepLidCloseIsBusy = false
+            if !change.wasAlreadyApplied {
+                refreshPrivilegedHelperStatus()
+            }
+            if let failure = change.failure {
+                MenuBarConfirmationPopover.shared.dismiss()
+                // runModal alerts from a background menu-bar app stay
+                // hidden behind other windows unless activated first.
+                NSApp.activate(ignoringOtherApps: true)
+                presentNoSleepLidCloseError(failure)
+            }
+            return
         }
     }
 
