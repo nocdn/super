@@ -26,6 +26,8 @@ DEVELOPMENT_TEAM="${DEVELOPMENT_TEAM:-7CAU3XFRLQ}"
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 IDENTITY_STATE_DIR="${HOME}/Library/Application Support/${BUNDLE_ID}"
 IDENTITY_STATE_FILE="${IDENTITY_STATE_DIR}/dev-tcc-identity"
+ACTIVE_DICTATION_FILE="${IDENTITY_STATE_DIR}/active-dictation.json"
+WAIT_FOR_DICTATION="${WAIT_FOR_DICTATION:-1}"
 RESET_PERMISSIONS=0
 RESET_REASON=""
 RESET_PRIVILEGED_HELPER=0
@@ -52,6 +54,9 @@ Environment:
   DEVELOPMENT_TEAM  Apple Team ID (default: 7CAU3XFRLQ).
   ALLOW_ADHOC       Set to 1 to explicitly allow unstable ad-hoc signing when
                     no matching Apple identity is available (default: 0).
+  WAIT_FOR_DICTATION
+                    Set to 0 to stop Super immediately without waiting for an
+                    in-progress dictation to finish (default: 1).
 EOF
 }
 
@@ -278,27 +283,86 @@ install_app() {
   codesign --verify --deep --strict "${installed}"
 }
 
-choose_signing_args
+wait_for_active_dictation() {
+  [[ "${WAIT_FOR_DICTATION}" == "1" ]] || return 0
+  local waited=0
+  local last_phase=""
+  local content pid phase comm
 
-echo "==> Stopping previous Super instances..."
-# Leave SuperPrivilegedHelper running until Super exits so quit-time
-# XPC restore can still put fans / SleepDisabled back.
-pkill -x Super 2>/dev/null || true
-pkill -x SuperFinderSync 2>/dev/null || true
-pkill -f "Super.app/Contents/MacOS/Super" 2>/dev/null || true
-pkill -f "SuperFinderSync.appex" 2>/dev/null || true
+  while [[ -f "${ACTIVE_DICTATION_FILE}" ]]; do
+    content="$(cat "${ACTIVE_DICTATION_FILE}" 2>/dev/null || true)"
+    if [[ -z "${content}" ]]; then
+      break
+    fi
+    pid="$(printf '%s' "${content}" | sed -nE 's/.*"pid"[[:space:]]*:[[:space:]]*([0-9]+).*/\1/p')"
+    phase="$(printf '%s' "${content}" | sed -nE 's/.*"phase"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p')"
 
-for _ in {1..20}; do
-  if ! pgrep -x Super >/dev/null 2>&1; then
-    break
+    # Ignore stale lock files from crashed or exited Super processes.
+    if [[ -z "${pid}" ]] || ! kill -0 "${pid}" 2>/dev/null; then
+      rm -f "${ACTIVE_DICTATION_FILE}" 2>/dev/null || true
+      break
+    fi
+    comm="$(ps -p "${pid}" -o comm= 2>/dev/null || true)"
+    if [[ "${comm}" != *Super* ]]; then
+      rm -f "${ACTIVE_DICTATION_FILE}" 2>/dev/null || true
+      break
+    fi
+
+    if [[ "${waited}" -eq 0 ]]; then
+      echo "==> Super dictation in progress (${phase:-active}, pid ${pid}) — holding restart until pasted or copied to clipboard..."
+      waited=1
+      last_phase="${phase}"
+    elif [[ -n "${phase}" && "${phase}" != "${last_phase}" ]]; then
+      echo "    dictation phase: ${phase}..."
+      last_phase="${phase}"
+    fi
+    sleep 0.2
+  done
+
+  if [[ "${waited}" -eq 1 ]]; then
+    echo "==> Dictation finished — continuing restart."
   fi
-  sleep 0.1
-done
+}
 
-if pgrep -x Super >/dev/null 2>&1; then
-  echo "error: an old Super process would not stop" >&2
-  exit 1
-fi
+stop_previous_super() {
+  wait_for_active_dictation
+
+  echo "==> Stopping previous Super instances..."
+  # Leave SuperPrivilegedHelper running until Super exits so quit-time
+  # XPC restore can still put fans / SleepDisabled back.
+  if pgrep -x Super >/dev/null 2>&1; then
+    # Ask Super to quit cleanly first so applicationShouldTerminate flushes
+    # clipboard restoration and restores fan/sleep state.
+    osascript -e "tell application id \"${BUNDLE_ID}\" to quit" >/dev/null 2>&1 || true
+    for _ in {1..30}; do
+      if ! pgrep -x Super >/dev/null 2>&1; then
+        break
+      fi
+      sleep 0.1
+    done
+  fi
+
+  if pgrep -x Super >/dev/null 2>&1; then
+    pkill -x Super 2>/dev/null || true
+    pkill -f "Super.app/Contents/MacOS/Super" 2>/dev/null || true
+    for _ in {1..20}; do
+      if ! pgrep -x Super >/dev/null 2>&1; then
+        break
+      fi
+      sleep 0.1
+    done
+  fi
+
+  pkill -x SuperFinderSync 2>/dev/null || true
+  pkill -f "SuperFinderSync.appex" 2>/dev/null || true
+
+  if pgrep -x Super >/dev/null 2>&1; then
+    echo "error: an old Super process would not stop" >&2
+    exit 1
+  fi
+}
+
+choose_signing_args
 
 echo "==> Clean building ${CONFIG} with ${SIGNING_DESC}..."
 xcodebuild \
@@ -344,6 +408,8 @@ if [[ "${APP_NAME}" != *.app ]]; then
 fi
 
 INSTALLED_APP="${INSTALL_DIR}/${APP_NAME}"
+
+stop_previous_super
 
 install_app "${BUILT_APP}" "${INSTALLED_APP}"
 

@@ -28,8 +28,11 @@ private enum DictateNetworkingTests {
         assemblyAICatalogContainsOnlyDictation()
         assemblyAIResponsesPreferTheRewrite()
         assemblyAILiveFramingIsConfigFirst()
+        assemblyAILiveCapRefusalRequiresAudioTooLarge()
+        assemblyAIRewriteModeDefaultsToSmart()
         assemblyAILivePCMConversionIsClampedLE()
         assemblyAILiveUploadValidatesBeforeNetworking()
+        try await AssemblyAIDictationLiveMock.runTests()
         assemblyAISyncCatalogContainsOnlyLocalRewrite()
         assemblyAISyncRequestsSendAudioOnly()
         assemblyAISyncResponsesDecodeVerbatim()
@@ -928,12 +931,12 @@ private enum DictateNetworkingTests {
         )
         expect(
             assemblyAI.url?.absoluteString
-                == "https://dictation.assemblyai.com/v1/transcribe/live",
-            "AssemblyAI Dictation endpoint changed"
+                == "https://dictation.assemblyai.com/v1/transcribe",
+            "AssemblyAI Dictation finished-recording endpoint changed"
         )
         expect(assemblyAI.httpMethod == "POST", "AssemblyAI must use POST")
         expect(
-            assemblyAI.timeoutInterval == 90,
+            assemblyAI.timeoutInterval == 180,
             "AssemblyAI transcription timeout changed"
         )
         expect(
@@ -960,7 +963,7 @@ private enum DictateNetworkingTests {
             "Content-Disposition: form-data; name=\"config\"\r\n",
             "Content-Type: application/json\r\n",
             "\r\n",
-            "{}\r\n",
+            #"{"rewrite_mode":"smart"}"# + "\r\n",
             "--\(boundary)\r\n",
             "Content-Disposition: form-data; name=\"audio\"; filename=\"audio.wav\"\r\n",
             "Content-Type: audio/wav\r\n",
@@ -971,12 +974,22 @@ private enum DictateNetworkingTests {
         expectedAssemblyBody.append(Data("\r\n--\(boundary)--\r\n".utf8))
         expect(
             assemblyAI.httpBody == expectedAssemblyBody,
-            "AssemblyAI must send config first, then the WAV audio part"
+            "AssemblyAI must send config first with rewrite_mode smart by default, then the WAV audio part"
         )
         expect(
             assemblyAI.value(forHTTPHeaderField: "Content-Length")
                 == String(expectedAssemblyBody.count),
             "AssemblyAI content length changed"
+        )
+        expect(
+            DictateTranscriptionClient.maximumAssemblyAIAudioBytes
+                == 20 * 60 * 16_000 * 2 + 8_192,
+            "AssemblyAI finished-recording limit must allow up to 20 minutes"
+        )
+        expect(
+            DictateTranscriptionClient.maximumAssemblyAISyncAudioBytes
+                == 120 * 16_000 * 2 + 8_192,
+            "AssemblyAI Sync limit must remain 2 minutes"
         )
     }
 
@@ -1132,6 +1145,94 @@ private enum DictateNetworkingTests {
         expect(
             DictateAssemblyAILiveUpload.maximumStreamedSamples == 1_920_000,
             "Live upload must cap streamed audio at 120 seconds of 16 kHz"
+        )
+        expect(
+            String(
+                data: DictateAssemblyAILiveUpload.configJSONData(rewriteMode: .smart),
+                encoding: .utf8
+            ) == #"{"sample_rate":16000,"channels":1,"rewrite_mode":"smart"}"#,
+            "Live upload config must include rewrite_mode smart for Dictation"
+        )
+        expect(
+            String(
+                data: DictateAssemblyAILiveUpload.configJSONData(
+                    keyterms: ["Super"],
+                    rewriteMode: .fast
+                ),
+                encoding: .utf8
+            ) == #"{"sample_rate":16000,"channels":1,"rewrite_mode":"fast","keyterms_prompt":["Super"]}"#,
+            "Live upload config must serialize rewrite_mode fast alongside keyterms"
+        )
+    }
+
+    private static func assemblyAILiveCapRefusalRequiresAudioTooLarge() {
+        expect(
+            DictateTranscriptionClient.isAssemblyAILiveCapRefusal(
+                statusCode: 413,
+                data: Data(#"{"error":"Audio exceeds 120 seconds","error_code":"audio_too_large"}"#.utf8)
+            ),
+            "413 audio_too_large must trigger the /v1/transcribe fallback"
+        )
+        expect(
+            !DictateTranscriptionClient.isAssemblyAILiveCapRefusal(
+                statusCode: 413,
+                data: Data(#"{"error":"Payload too large","error_code":"payload_too_large"}"#.utf8)
+            ),
+            "413 with a different error_code must not trigger live-cap fallback"
+        )
+        expect(
+            !DictateTranscriptionClient.isAssemblyAILiveCapRefusal(
+                statusCode: 413,
+                data: Data("not json".utf8)
+            ),
+            "413 with a non-JSON body must not trigger live-cap fallback"
+        )
+        expect(
+            !DictateTranscriptionClient.isAssemblyAILiveCapRefusal(
+                statusCode: 400,
+                data: Data(#"{"error_code":"audio_too_large"}"#.utf8)
+            ),
+            "Non-413 status codes must never match the live-cap refusal"
+        )
+    }
+
+    private static func assemblyAIRewriteModeDefaultsToSmart() {
+        expect(
+            DictateAssemblyAIRewriteMode.allCases == [.smart, .fast],
+            "Rewrite modes must offer Smart first, then Fast"
+        )
+        expect(
+            DictateAssemblyAIRewriteMode.smart.rawValue == "smart"
+                && DictateAssemblyAIRewriteMode.smart.displayName == "Smart",
+            "Smart rewrite mode wire and UI values changed"
+        )
+        expect(
+            DictateAssemblyAIRewriteMode.fast.rawValue == "fast"
+                && DictateAssemblyAIRewriteMode.fast.displayName == "Fast",
+            "Fast rewrite mode wire and UI values changed"
+        )
+        let config = DictateProviderConfiguration(
+            provider: .assemblyAI,
+            modelID: DictateProviderCatalog.assemblyDictation.id,
+            apiKey: "k"
+        )
+        expect(
+            config.assemblyAIRewriteMode == .smart,
+            "DictateProviderConfiguration must default to rewrite_mode smart"
+        )
+        let fast = DictateTranscriptionClient.assemblyAIRequest(
+            audioData: Data([1]),
+            format: "wav",
+            mimeType: "audio/wav",
+            keyterms: ["Super"],
+            rewriteMode: .fast,
+            apiKey: "k",
+            boundary: "B"
+        )
+        expect(
+            String(decoding: fast.httpBody ?? Data(), as: UTF8.self)
+                .contains(#"{"rewrite_mode":"fast","keyterms_prompt":["Super"]}"#),
+            "AssemblyAI finished-recording request must send fast rewrite_mode with keyterms"
         )
     }
 
@@ -1787,8 +1888,8 @@ private enum DictateNetworkingTests {
         )
         expect(
             String(decoding: assembly.httpBody ?? Data(), as: UTF8.self)
-                .contains(#"{"keyterms_prompt":["Bartek Bak","Kumo/Kit"]}"#),
-            "AssemblyAI Dictation sends keyterms_prompt in config"
+                .contains(#"{"rewrite_mode":"smart","keyterms_prompt":["Bartek Bak","Kumo/Kit"]}"#),
+            "AssemblyAI Dictation sends rewrite_mode and keyterms_prompt in config"
         )
         let sync = DictateTranscriptionClient.assemblyAISyncRequest(
             audioData: Data([1]), format: "wav", mimeType: "audio/wav", keyterms: words, apiKey: "k", boundary: "B"
@@ -1991,6 +2092,11 @@ private enum DictateNetworkingTests {
 /// only ask it to load ahead of a dictation.
 actor DictateSuperCleanup {
     static let shared = DictateSuperCleanup()
+    func ensureReady() async throws {}
+}
+
+actor DictateSuperCleanupNanbeige {
+    static let shared = DictateSuperCleanupNanbeige()
     func ensureReady() async throws {}
 }
 

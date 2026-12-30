@@ -468,6 +468,23 @@ nonisolated enum DictateAssemblyAIMode: String, CaseIterable, Identifiable, Send
     }
 }
 
+/// Rewrite model tier for the AssemblyAI Dictation API (`rewrite_mode`).
+/// `smart` (default) resolves self-corrections and editing commands more
+/// accurately; `fast` gives a lighter cleanup at the lowest latency.
+nonisolated enum DictateAssemblyAIRewriteMode: String, CaseIterable, Identifiable, Sendable {
+    case smart
+    case fast
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .smart: return "Smart"
+        case .fast: return "Fast"
+        }
+    }
+}
+
 /// Mutually exclusive visual feedback while recording and processing dictation.
 nonisolated enum DictateIndicatorStyle: String, CaseIterable, Identifiable, Sendable {
     case bottom
@@ -752,6 +769,7 @@ nonisolated struct DictateProviderConfiguration: Sendable {
     var cartesiaLanguage: DictateCartesiaLanguage = .english
     var mistralLanguage: DictateMistralLanguage = .english
     var geminiLanguage: DictateGeminiLanguage = .english
+    var assemblyAIRewriteMode: DictateAssemblyAIRewriteMode = .smart
     /// Apple speech locale; empty follows the system language.
     var appleLocaleIdentifier = ""
 
@@ -981,7 +999,9 @@ final class DictatePreferences: ObservableObject {
         guard let service = cleanupModel.service else {
             // The Modal worker is woken by each dictation's key-down instead.
             if cleanupModel == .modalGemma { return }
-            if cleanupModel == .superCleanup {
+            if cleanupModel == .superCleanupV11 {
+                Task { try? await DictateSuperCleanupNanbeige.shared.ensureReady() }
+            } else if cleanupModel == .superCleanup {
                 Task { try? await DictateSuperCleanup.shared.ensureReady() }
             } else {
                 Task { await DictateS1MiniServer.shared.ensureReady() }
@@ -1071,6 +1091,12 @@ final class DictatePreferences: ObservableObject {
         }
     }
 
+    @Published var assemblyAIRewriteMode: DictateAssemblyAIRewriteMode {
+        didSet {
+            defaults.set(assemblyAIRewriteMode.rawValue, forKey: PreferenceKey.assemblyAIRewriteMode)
+        }
+    }
+
     @Published private(set) var openRouterModels: [DictateModel]
     @Published private(set) var openRouterModelID: String
     @Published private(set) var smallestAIModelID: String
@@ -1125,6 +1151,7 @@ final class DictatePreferences: ObservableObject {
     @Published private(set) var assemblyAIAPIKey: String
     @Published private(set) var s1MiniStatusText: String
     @Published private(set) var superCleanupStatusText: String
+    @Published private(set) var superCleanupV11StatusText: String
     @Published private(set) var parakeetStatusText: String
     private(set) var lastOnlineProvider: DictateProvider
 
@@ -1330,6 +1357,9 @@ final class DictatePreferences: ObservableObject {
         fishAudioTurnMode = DictateFishAudioTurnMode(
             rawValue: defaults.string(forKey: PreferenceKey.fishAudioTurnMode) ?? ""
         ) ?? .smart
+        assemblyAIRewriteMode = DictateAssemblyAIRewriteMode(
+            rawValue: defaults.string(forKey: PreferenceKey.assemblyAIRewriteMode) ?? ""
+        ) ?? .smart
         let realtimeModel = defaults.string(forKey: PreferenceKey.assemblyAIRealtimeModel) ?? ""
         assemblyAIRealtimeModelID = DictateProviderCatalog.models(for: .assemblyAIRealtime)
             .first(where: { $0.id == realtimeModel })?.id ?? DictateAssemblyAIRealtime.modelID
@@ -1360,6 +1390,7 @@ final class DictatePreferences: ObservableObject {
         apiKeyStorageErrors = keyStoreErrors
         s1MiniStatusText = "Local rewrite is not running."
         superCleanupStatusText = "Super Cleanup is not loaded."
+        superCleanupV11StatusText = "Super Cleanup v11 is not loaded."
         parakeetStatusText = "On-device transcription is not running."
 
         if defaults.string(forKey: PreferenceKey.smallestAIModel)
@@ -1733,6 +1764,7 @@ final class DictatePreferences: ObservableObject {
         configuration.cartesiaLanguage = cartesiaLanguage
         configuration.mistralLanguage = mistralLanguage
         configuration.geminiLanguage = geminiLanguage
+        configuration.assemblyAIRewriteMode = assemblyAIRewriteMode
         configuration.appleLocaleIdentifier = appleLocaleIdentifier
         configuration.dictionary = dictionaryTerms(for: provider)
         configuration.microsoftMAITarget = microsoftMAITarget
@@ -1910,6 +1942,10 @@ final class DictatePreferences: ObservableObject {
         superCleanupStatusText = text
     }
 
+    func setSuperCleanupV11StatusText(_ text: String) {
+        superCleanupV11StatusText = text
+    }
+
     /// Dictionary terms to send to a provider; empty when the dictionary is
     /// switched off, the provider has no dictionary input, or (for
     /// Deepgram) the model is not Nova-3.
@@ -1974,6 +2010,7 @@ final class DictatePreferences: ObservableObject {
         static let geminiLanguage = "super.dictate.gemini.language"
         static let fishAudioTurnMode = "super.dictate.fish-audio.turn-mode"
         static let assemblyAIModel = "super.dictate.assemblyai.model"
+        static let assemblyAIRewriteMode = "super.dictate.assemblyai.rewrite-mode"
         static let assemblyAIRealtimeModel = "super.dictate.assemblyai-realtime.model"
         static let assemblyAISyncModel = "super.dictate.assemblyai-sync.model"
         static let appleModel = "super.dictate.apple.model"

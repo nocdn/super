@@ -49,6 +49,9 @@ final class DictateController {
     private var dictationContext: DictateDictationContext?
     /// The app being dictated into, read at key-down for the cleanup prompt.
     private var targetAppName: String?
+    /// Last dictation activity phase written to `active-dictation.json` so
+    /// `./run.sh` can hold restarts until an in-progress dictation finishes.
+    private var activeActivityPhase: String?
 
     init() {
         textInserter = DictateTextInserter(pasteTargetChecker: DictateAccessibilityPasteTargetChecker(
@@ -77,6 +80,10 @@ final class DictateController {
             guard let self, activeHoldID != nil || capturingHoldID != nil else { return }
             startClipboardPreparation()
         }
+        textInserter.onRestorationTaskSettled = { [weak self] in
+            self?.syncActivityFile()
+        }
+        Self.clearStaleActivityFileIfNeeded()
         holdMonitor.onHoldBegan = { [weak self] triggerTimestamp in
             self?.beginHold(triggerTimestamp: triggerTimestamp)
         }
@@ -226,6 +233,7 @@ final class DictateController {
         connectionWarmupTask = nil
         holdMonitor.stop()
         cancelCurrentHold(immediate: true)
+        clearActivityFile()
         DictateS1MiniServer.shared.stop()
         DictateParakeetServer.shared.stop()
         DictateGranite.shared.stop()
@@ -298,8 +306,10 @@ final class DictateController {
         activeHoldID = holdID
         capturingHoldID = nil
         releaseGraceStartedAt = nil
+        syncActivityFile()
         guard indicatorPresenter.showWaiting(triggerTimestamp: triggerTimestamp) else {
             activeHoldID = nil
+            syncActivityFile()
             holdMonitor.cancelUntilRelease()
             return
         }
@@ -463,22 +473,27 @@ final class DictateController {
     /// the user speaks. Nil (single POST) unless a streaming AssemblyAI
     /// provider is selected and an API key is stored.
     private static func makeLiveUploadIfSupported() -> DictateAssemblyAILiveUpload? {
-        let provider = DictatePreferences.shared.provider
+        let preferences = DictatePreferences.shared
+        let provider = preferences.provider
         let target: DictateLiveUploadTarget
+        let rewriteMode: DictateAssemblyAIRewriteMode?
         switch provider {
         case .assemblyAI:
             target = .assemblyAIDictation
+            rewriteMode = preferences.assemblyAIRewriteMode
         case .assemblyAISync:
             target = .assemblyAISync
+            rewriteMode = nil
         default:
             return nil
         }
-        let apiKey = DictatePreferences.shared.apiKey(for: provider)
+        let apiKey = preferences.apiKey(for: provider)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return DictateAssemblyAILiveUpload.start(
             apiKey: apiKey,
             target: target,
-            keyterms: DictatePreferences.shared.dictionaryTerms(for: provider)
+            keyterms: preferences.dictionaryTerms(for: provider),
+            rewriteMode: rewriteMode
         )
     }
 
@@ -707,6 +722,12 @@ final class DictateController {
                 Task { await DictateSuperCleanup.shared.extendPrefill(transcriptSoFar: transcript) }
             }
         } else if preferences.cleanupActive,
+                  preferences.cleanupModel == .superCleanupV11,
+                  preferences.isCleanupEnabled(for: .localParakeet) {
+            onProgress = { transcript in
+                Task { await DictateSuperCleanupNanbeige.shared.extendPrefill(transcriptSoFar: transcript) }
+            }
+        } else if preferences.cleanupActive,
                   preferences.cleanupModel == .modalGemma,
                   preferences.isCleanupEnabled(for: .localParakeet) {
             // The Modal worker prefills each finished block the same way.
@@ -842,7 +863,9 @@ final class DictateController {
               preferences.cleanupModel.service == nil,
               preferences.cleanupModel != .modalGemma else { return }
         Task {
-            if preferences.cleanupModel == .superCleanup {
+            if preferences.cleanupModel == .superCleanupV11 {
+                try? await DictateSuperCleanupNanbeige.shared.ensureReady()
+            } else if preferences.cleanupModel == .superCleanup {
                 try? await DictateSuperCleanup.shared.ensureReady()
             } else {
                 await DictateS1MiniServer.shared.ensureReady()
@@ -860,14 +883,20 @@ final class DictateController {
         dictation: DictateDictationContext?
     ) {
         let preferences = DictatePreferences.shared
+        let useV11 = preferences.cleanupModel == .superCleanupV11
         guard preferences.cleanupActive,
-              preferences.cleanupModel == .superCleanup || preferences.routesShortCleanupOnDevice,
+              useV11 || preferences.cleanupModel == .superCleanup || preferences.routesShortCleanupOnDevice,
               preferences.isCleanupEnabled(for: preferences.provider),
               let dictation else { return }
         Task.detached(priority: .userInitiated) {
             // The OCR takes about half a second, well within most dictations.
             let screen = await screenContext?.value?.text
-            await DictateSuperCleanup.shared.prefill(dictation.promptContext(screen: screen))
+            let promptContext = await dictation.promptContext(screen: screen)
+            if useV11 {
+                await DictateSuperCleanupNanbeige.shared.prefill(promptContext)
+            } else {
+                await DictateSuperCleanup.shared.prefill(promptContext)
+            }
         }
     }
 
@@ -1172,6 +1201,7 @@ final class DictateController {
                 discardClipboardPreparation()
                 DictateModalGemmaSession.endCurrent(reason: "hold ended without a transcription")
             }
+            syncActivityFile()
         }
         guard activeHoldID != nil
                 || capturingHoldID != nil
@@ -1255,6 +1285,33 @@ final class DictateController {
             indicatorPresenter.dismiss()
             return
         }
+        // Sync streams live only within the server deadline budget; longer
+        // recordings finalize a stream the server would 504 on arrival, so
+        // they go single-POST instead of paying for a doomed upload.
+        // Dictation live uploads stop at 120 seconds; longer recordings go
+        // straight to the 20-minute finished-recording `/v1/transcribe` route.
+        let streamableUpload: DictateAssemblyAILiveUpload?
+        if configuration.provider == .assemblyAISync,
+           !DictateAssemblyAISync.streamsLive(audioDuration: recording.duration) {
+            liveUpload?.cancel()
+            SuperLog.info(
+                "Dictate live upload skipped; recording exceeds the Sync stream budget"
+            )
+            streamableUpload = nil
+        } else if configuration.provider == .assemblyAI,
+                  liveUpload?.didExceedLiveCap == true
+                    || recording.duration > DictateAssemblyAILiveUpload.maximumStreamedDuration {
+            liveUpload?.cancel()
+            SuperLog.info(
+                "Dictate live upload exceeded the 120 s limit; falling back to finished-recording endpoint"
+            )
+            streamableUpload = nil
+        } else {
+            streamableUpload = liveUpload
+            // Close the multipart body now so AssemblyAI finishes transcribing
+            // and rewriting while the fallback WAV and clipboard prepare.
+            streamableUpload?.endAudio()
+        }
         let keepInClipboard = DictatePreferences.shared.copyTranscriptToClipboard
         let offlineFallback = DictatePreferences.shared.offlineFallbackConfiguration()
         if let dictation,
@@ -1272,20 +1329,6 @@ final class DictateController {
         let cueStartedAt = CACurrentMediaTime()
         DictateRecordingCue.playSuccess()
         let cueDuration = CACurrentMediaTime() - cueStartedAt
-        // Sync streams live only within the server deadline budget; longer
-        // recordings finalize a stream the server would 504 on arrival, so
-        // they go single-POST instead of paying for a doomed upload.
-        let streamableUpload: DictateAssemblyAILiveUpload?
-        if configuration.provider == .assemblyAISync,
-           !DictateAssemblyAISync.streamsLive(audioDuration: recording.duration) {
-            liveUpload?.cancel()
-            SuperLog.info(
-                "Dictate live upload skipped; recording exceeds the Sync stream budget"
-            )
-            streamableUpload = nil
-        } else {
-            streamableUpload = liveUpload
-        }
         startTranscription(
             processingStartedAt: processingStartedAt,
             handoffStartedAt: handoffStartedAt,
@@ -1314,7 +1357,10 @@ final class DictateController {
     }
 
     private func cancelCurrentHold(immediate: Bool = false) {
-        defer { endLocalTranscriptionRecording() }
+        defer {
+            endLocalTranscriptionRecording()
+            syncActivityFile()
+        }
         stopCohereWarmup()
         guard activeHoldID != nil
                 || capturingHoldID != nil
@@ -2020,6 +2066,8 @@ final class DictateController {
                 result = (rewrite.text, "serverMilliseconds=\(rewrite.serverMilliseconds.map(String.init) ?? "unavailable"); promptTokens=\(rewrite.promptTokens.map(String.init) ?? "unavailable"); cachedTokens=\(rewrite.cachedTokens.map(String.init) ?? "unavailable"); completionTokens=\(rewrite.completionTokens.map(String.init) ?? "unavailable")")
             } else if model == .superCleanup {
                 result = try await superCleanupRewrite(trimmed, screenContext: screenContext, dictation: dictation, targetApp: targetApp)
+            } else if model == .superCleanupV11 {
+                result = try await superCleanupRewrite(trimmed, screenContext: screenContext, dictation: dictation, targetApp: targetApp, useV11: true)
             } else {
                 guard let s1BaseURL = DictateS1MiniServer.shared.baseURL else {
                     SuperLog.warning("Dictate cleanup unavailable; provider=\(provider.rawValue); S1-mini is not ready; using raw text")
@@ -2051,6 +2099,7 @@ final class DictateController {
     /// once until the stuck rewrite returns. The limit is about ten times
     /// the slowest load plus rewrite seen (6 s and 1.2 s).
     nonisolated private static let superCleanupGate = DictateWorkerStallGate(worker: "Super Cleanup")
+    nonisolated private static let superCleanupV11Gate = DictateWorkerStallGate(worker: "Super Cleanup v11")
     nonisolated private static let superCleanupRewriteLimit: Duration = .seconds(60)
 
     /// Super Cleanup's rewrite with the dictation's context, as prefilled at
@@ -2059,7 +2108,8 @@ final class DictateController {
         _ trimmed: String,
         screenContext: Task<DictateScreenContext.Snapshot?, Never>?,
         dictation: DictateDictationContext?,
-        targetApp: String?
+        targetApp: String?,
+        useV11: Bool = false
     ) async throws -> (text: String, details: String) {
         let preferences = DictatePreferences.shared
         var screenText: String?
@@ -2072,8 +2122,10 @@ final class DictateController {
         let dictionary = preferences.cleanupDictionaryTerms
         let promptContext = await dictation?.promptContext(screen: screenText)
             ?? DictateSuperCleanupModel.PromptContext(app: targetApp, dictionary: dictionary, screen: screenText)
-        let rewrite = try await superCleanupGate.run(limit: superCleanupRewriteLimit) {
-            try await DictateSuperCleanup.shared.rewrite(trimmed, context: promptContext)
+        let rewrite = try await (useV11 ? superCleanupV11Gate : superCleanupGate).run(limit: superCleanupRewriteLimit) {
+            useV11
+                ? try await DictateSuperCleanupNanbeige.shared.rewrite(trimmed, context: promptContext)
+                : try await DictateSuperCleanup.shared.rewrite(trimmed, context: promptContext)
         }
         return (rewrite.text, "app=\(String(reflecting: targetApp ?? "")); windowTitle=\(String(reflecting: promptContext.windowTitle ?? "")); \(screenDetails); fieldChars=\(promptContext.field?.count ?? 0); recentDictations=\(promptContext.recent.count); dictionaryTerms=\(promptContext.dictionary.count); promptTokens=\(rewrite.promptTokens); prefilledTokens=\(rewrite.prefilledTokens); completionTokens=\(rewrite.completionTokens); modelPasses=\(rewrite.modelPasses); draftTokens=\(rewrite.draftedTokens); acceptedDraftTokens=\(rewrite.acceptedDraftTokens); decodeMilliseconds=\(Int(rewrite.decodeMilliseconds))")
     }
@@ -2157,12 +2209,18 @@ final class DictateController {
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as DictateTranscriptionError
-            where error.isLiveUploadTerminal {
+            where error.isLiveUploadTerminal && !liveUpload.didExceedLiveCap {
             throw error
         } catch {
-            SuperLog.warning(
-                "Dictate live upload failed; falling back to single POST; error=\(DictateOperationFailure(error).message)"
-            )
+            if liveUpload.didExceedLiveCap {
+                SuperLog.info(
+                    "Dictate live upload exceeded the 120 s limit; falling back to finished-recording endpoint"
+                )
+            } else {
+                SuperLog.warning(
+                    "Dictate live upload failed; falling back to single POST; error=\(DictateOperationFailure(error).message)"
+                )
+            }
             return try await DictateTranscriptionClient.transcribe(
                 audioData: preparedAudio.data,
                 format: preparedAudio.format,
@@ -2329,6 +2387,7 @@ final class DictateController {
                 apiKey: configuration.apiKey
             )
             fallback.dictionary = configuration.dictionary
+            fallback.assemblyAIRewriteMode = configuration.assemblyAIRewriteMode
             return try await DictateTranscriptionClient.transcribe(
                 audioData: preparedAudio.data,
                 format: preparedAudio.format,
@@ -2446,7 +2505,7 @@ final class DictateController {
             insertionStartedAt: insertionStartedAt
         )
 
-        finishTranscription(operationID: operationID)
+        finishTranscription(operationID: operationID, syncActivity: false)
         switch insertionOutcome {
         case .inserted:
             DictatePreferences.shared.clearRuntimeError()
@@ -2468,6 +2527,7 @@ final class DictateController {
         case .copiedToClipboard:
             indicatorPresenter.showCopied()
         }
+        syncActivityFile()
     }
 
     private func transcriptionFailed(
@@ -2519,7 +2579,7 @@ final class DictateController {
         indicatorPresenter.dismiss()
     }
 
-    private func finishTranscription(operationID: UUID) {
+    private func finishTranscription(operationID: UUID, syncActivity: Bool = true) {
         guard transcriptionID == operationID else { return }
         transcriptionID = nil
         transcriptionTask = nil
@@ -2527,6 +2587,9 @@ final class DictateController {
         discardClipboardPreparation()
         DictateModalGemmaSession.endCurrent(reason: "dictation finished")
         refreshMonitor()
+        if syncActivity {
+            syncActivityFile()
+        }
     }
 
     private func cancelTranscription() {
@@ -2541,6 +2604,7 @@ final class DictateController {
         lastConnectionWarmup = nil
         discardClipboardPreparation()
         refreshMonitor()
+        syncActivityFile()
     }
 
     private func discardClipboardPreparation() {
@@ -2552,6 +2616,72 @@ final class DictateController {
 
     private var isProcessingTranscription: Bool {
         transcriptionID != nil || transcriptionTask != nil
+    }
+
+    private var currentActivityPhase: String? {
+        if activeHoldID != nil || capturingHoldID != nil {
+            return "recording"
+        }
+        if isProcessingTranscription {
+            return "processing"
+        }
+        if textInserter.hasPendingRestoration {
+            return "restoring-clipboard"
+        }
+        return nil
+    }
+
+    private static var activityFileURL: URL? {
+        guard let appSupport = FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        ).first else {
+            return nil
+        }
+        let bundleID = Bundle.main.bundleIdentifier ?? "bartoszbak.org.Super"
+        return appSupport
+            .appendingPathComponent(bundleID, isDirectory: true)
+            .appendingPathComponent("active-dictation.json")
+    }
+
+    private func syncActivityFile() {
+        let phase = currentActivityPhase
+        guard phase != activeActivityPhase else { return }
+        activeActivityPhase = phase
+        guard let url = Self.activityFileURL else { return }
+        guard let phase else {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
+        let payload = "{\"pid\":\(ProcessInfo.processInfo.processIdentifier),\"phase\":\"\(phase)\",\"updatedAt\":\(Int(Date().timeIntervalSince1970))}\n"
+        do {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try Data(payload.utf8).write(to: url, options: .atomic)
+        } catch {
+            SuperLog.warning("Dictate activity state write failed; error=\(error.localizedDescription)")
+        }
+    }
+
+    private func clearActivityFile() {
+        activeActivityPhase = nil
+        guard let url = Self.activityFileURL else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    private static func clearStaleActivityFileIfNeeded() {
+        guard let url = activityFileURL,
+              let data = try? Data(contentsOf: url),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let pidNumber = json["pid"] as? NSNumber else {
+            return
+        }
+        let pid = pid_t(pidNumber.int32Value)
+        if pid <= 0 || pid == ProcessInfo.processInfo.processIdentifier || kill(pid, 0) != 0 {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     private static func discard(_ recording: DictateAudioAccumulator.SealedCapture) {

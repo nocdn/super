@@ -462,17 +462,19 @@ nonisolated enum DictateTranscriptionClient {
         string: "https://api.deepgram.com/v1/listen"
     )!
     private static let assemblyAIEndpoint = URL(
-        string: "https://dictation.assemblyai.com/v1/transcribe/live"
+        string: "https://dictation.assemblyai.com/v1/transcribe"
     )!
     private static let requestTimeout: TimeInterval = 120
-    private static let assemblyAIRequestTimeout: TimeInterval = 90
-    /// Dictation accepts at most 120 seconds of 16-bit mono WAV per call.
-    /// Fail fast instead of uploading audio the server would reject with 413.
-    private static let maximumAssemblyAIAudioBytes =
-        120 * 16_000 * 2 + 8_192
+    private static let assemblyAIRequestTimeout: TimeInterval = 180
+    /// Finished recordings on `/v1/transcribe` accept up to 20 minutes
+    /// (256 MB). Fail fast before uploading 16-bit mono WAV past that bound.
+    static let maximumAssemblyAIAudioBytes =
+        20 * 60 * 16_000 * 2 + 8_192
     private static let maximumResponseBytes = 2_000_000
     private static let maximumErrorBytes = 4_096
-    private static let session = DictateURLSessionFactory.makeSession()
+    /// Shared across warmup, single-POST, and live-upload requests so
+    /// `/warm` connections and TLS sessions are reused on the live path too.
+    static let session = DictateURLSessionFactory.makeSession()
 
     /// Sync accepts at most 2 minutes per request; same fail-fast bound.
     static let maximumAssemblyAISyncAudioBytes =
@@ -813,6 +815,7 @@ nonisolated enum DictateTranscriptionClient {
                     format: format,
                     mimeType: mimeType,
                     keyterms: configuration.dictionary,
+                    rewriteMode: configuration.assemblyAIRewriteMode,
                     apiKey: apiKey
                 )
             case .assemblyAISync, .assemblyAIRealtime:
@@ -1029,6 +1032,7 @@ nonisolated enum DictateTranscriptionClient {
         format: String,
         mimeType: String,
         keyterms: [String],
+        rewriteMode: DictateAssemblyAIRewriteMode,
         apiKey: String
     ) async throws -> String {
         let boundary = "Super-Dictate-\(UUID().uuidString)"
@@ -1037,6 +1041,7 @@ nonisolated enum DictateTranscriptionClient {
             format: format,
             mimeType: mimeType,
             keyterms: keyterms,
+            rewriteMode: rewriteMode,
             apiKey: apiKey,
             boundary: boundary
         )
@@ -1213,14 +1218,15 @@ nonisolated enum DictateTranscriptionClient {
         return transcript
     }
 
-    /// Dictation takes one POST with two multipart parts: the `config` JSON
-    /// object first, then the audio. Config `{}` means defaults, including
-    /// the default cleanup rewrite. Auth is the raw API key, no `Bearer`.
+    /// Finished-recording Dictation POST (`/v1/transcribe`, up to 20 minutes)
+    /// with two multipart parts: `config` JSON first, then the audio. Auth is
+    /// the raw API key, no `Bearer`.
     static func assemblyAIRequest(
         audioData: Data,
         format: String,
         mimeType: String,
         keyterms: [String] = [],
+        rewriteMode: DictateAssemblyAIRewriteMode = .smart,
         apiKey: String,
         boundary: String
     ) -> URLRequest {
@@ -1228,7 +1234,10 @@ nonisolated enum DictateTranscriptionClient {
             audioData: audioData,
             format: format,
             mimeType: mimeType,
-            configJSON: assemblyAIConfigJSON(keyterms: keyterms),
+            configJSON: assemblyAIConfigJSON(
+                keyterms: keyterms,
+                rewriteMode: rewriteMode
+            ),
             boundary: boundary
         )
         var request = URLRequest(
@@ -1246,6 +1255,26 @@ nonisolated enum DictateTranscriptionClient {
         request.setValue(String(body.count), forHTTPHeaderField: "Content-Length")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         return request
+    }
+
+    /// True for the one `/v1/transcribe/live` 413 response that signals the
+    /// 120-second live cap (`error_code == "audio_too_large"`), which should
+    /// fall back to `/v1/transcribe`. Any other 413 is surfaced as an error.
+    static func isAssemblyAILiveCapRefusal(
+        statusCode: Int,
+        data: Data
+    ) -> Bool {
+        guard statusCode == 413, !data.isEmpty else { return false }
+        struct ErrorBody: Decodable {
+            let errorCode: String?
+            enum CodingKeys: String, CodingKey {
+                case errorCode = "error_code"
+            }
+        }
+        guard let body = try? JSONDecoder().decode(ErrorBody.self, from: data) else {
+            return false
+        }
+        return body.errorCode == "audio_too_large"
     }
 
     /// The cleaned-up dictation in `llm_response`, falling back to the
@@ -1369,14 +1398,18 @@ nonisolated enum DictateTranscriptionClient {
         Task { @MainActor in SuperLog.info(message) }
     }
 
-    /// AssemblyAI config JSON (Dictation and Sync share the field): `{}`
-    /// without a dictionary, else `keyterms_prompt`, after any `leading`
-    /// fields such as the live stream's audio format.
+    /// AssemblyAI config JSON (Dictation and Sync share the keyterms field):
+    /// `{}` when nothing is set, else `leading` fields, optional `rewrite_mode`
+    /// (Dictation only), and optional `keyterms_prompt`.
     static func assemblyAIConfigJSON(
         leading: String = "",
-        keyterms: [String]
+        keyterms: [String],
+        rewriteMode: DictateAssemblyAIRewriteMode? = nil
     ) -> String {
         var fields = leading.isEmpty ? [] : [leading]
+        if let rewriteMode {
+            fields.append(#""rewrite_mode":"\#(rewriteMode.rawValue)""#)
+        }
         if !keyterms.isEmpty {
             let encoder = JSONEncoder()
             encoder.outputFormatting = .withoutEscapingSlashes

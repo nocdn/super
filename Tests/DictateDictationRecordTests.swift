@@ -160,9 +160,12 @@ final class DictatePreferences {
     var saveDictationsForTraining = true
     var saveDictationAudio = true
 }
-enum DictateCleanupModel: String { case superCleanup = "super-cleanup" }
+enum DictateCleanupModel: String { case superCleanup = "super-cleanup", superCleanupV11 = "super-cleanup-v11" }
 enum DictateSuperCleanup {
     static func modelDirectory() -> URL { URL(fileURLWithPath: "/nonexistent-test-model") }
+}
+enum DictateSuperCleanupNanbeige {
+    static func modelDirectory() -> URL { URL(fileURLWithPath: "/nonexistent-test-model-v11") }
 }
 enum DictateSuperCleanupModel {
     static let maximumRecentDictations = 2

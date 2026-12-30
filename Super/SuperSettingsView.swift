@@ -929,7 +929,7 @@ private struct DictateSettingsView: View {
             }
             return base + " Deepgram uses the first 100 terms, up to about 500 tokens."
         case .openRouter, .smallestAI, .localParakeet, .microsoftMAI, .apple, .elevenLabs:
-            return base + (preferences.cleanupModel == .superCleanup
+            return base + (preferences.cleanupModel == .superCleanup || preferences.cleanupModel == .superCleanupV11
                 ? " Here it goes to Super Cleanup, which spells these words as written."
                 : " Here it goes to the cloud cleanup, which spells these words as written.")
         }
@@ -1177,6 +1177,19 @@ private struct DictateSettingsView: View {
                 modelPicker
             }
 
+            if preferences.provider == .assemblyAI {
+                SettingsMenuRow(
+                    title: "Rewrite mode",
+                    subtitle: "Smart (default) resolves self-corrections and editing commands more accurately. Fast gives a lighter cleanup at the lowest latency.",
+                    selection: $preferences.assemblyAIRewriteMode,
+                    menuWidth: 160
+                ) {
+                    ForEach(DictateAssemblyAIRewriteMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+            }
+
             if preferences.provider == .assemblyAIRealtime {
                 SettingsMenuRow(
                     title: "Realtime model",
@@ -1366,6 +1379,8 @@ private struct DictateSettingsView: View {
                             "Qwen3.8 27B on \($0.displayName), reasoning off. Catches more, but the transcript is sent to \($0.displayName)."
                         } ?? (preferences.cleanupModel == .superCleanup
                             ? "Super's own Qwen3.5-2B fine-tune runs on this Mac with MLX, with the app, dictionary and screen text as context; transcripts never leave it."
+                            : preferences.cleanupModel == .superCleanupV11
+                            ? "Super's v11 Nanbeige 3B RPO fine-tune runs on this Mac with Metal 4, with the app, window, dictionary, screen and recent context; transcripts never leave it."
                             : preferences.cleanupModel == .modalGemma
                             ? "Experimental. Each dictation wakes a Gemma 4 26B GPU worker on your Modal account and sends it the transcript and context. The pill gives a small bump once it is ready; release before that and the transcript is pasted as is."
                             : "S1-mini by Superwhisper runs on this Mac; transcripts never leave it."),
@@ -1381,6 +1396,29 @@ private struct DictateSettingsView: View {
                         cloudCleanupSettings(service)
                     } else if preferences.cleanupModel == .modalGemma {
                         modalGemmaSettings
+                    } else if preferences.cleanupModel == .superCleanupV11 {
+                        HStack {
+                            SettingLabel(
+                                title: "Local rewrite status",
+                                subtitle: DictateSuperCleanupNanbeige.isInstalled()
+                                    ? "Super Cleanup v11 (Nanbeige 3B RPO) stays loaded while Super runs."
+                                    : "Place the packed Nanbeige 3B Q4 bundle in \(DictateSuperCleanupNanbeige.modelDirectory().lastPathComponent) under Application Support."
+                            )
+                            Spacer()
+                            Text(preferences.superCleanupV11StatusText)
+                                .foregroundStyle(.secondary)
+                        }
+                        .task {
+                            if DictateSuperCleanupNanbeige.isInstalled() {
+                                try? await DictateSuperCleanupNanbeige.shared.ensureReady()
+                            }
+                        }
+                        screenTextSettings(
+                            subtitle: "Reads your screen with on-device OCR when you start dictating, so Super Cleanup v11 spells names and terms on screen right. The text never leaves this Mac."
+                        )
+                        if DictateDictionary.limits(for: preferences.provider, modelID: preferences.currentModelID) == nil {
+                            dictionaryEditor
+                        }
                     } else if preferences.cleanupModel == .superCleanup {
                         HStack {
                             SettingLabel(

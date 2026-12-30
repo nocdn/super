@@ -128,14 +128,131 @@ nonisolated enum DictateSuperCleanupModel {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    private static let screenTechTermRegex = try! NSRegularExpression(
+        pattern: #"(?:\b[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z0-9_-]+)+\b|\b[a-z]+[A-Z][A-Za-z0-9]*\b|\b[A-Z][a-z]+[A-Z][A-Za-z0-9]*\b|\b[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+\b|\b[A-Z]{2,8}(?:[0-9]+)?\b|--[a-zA-Z0-9][a-zA-Z0-9-]+\b)"#
+    )
+    private static let screenStopAcronyms: Set<String> = [
+        "THE", "AND", "FOR", "NOT", "ARE", "BUT", "YOU", "ALL", "CAN", "HAS", "WAS",
+        "ONE", "OUR", "OUT", "NEW", "NOW", "YES", "OFF", "END", "TOP", "MAY", "USE",
+        "ANY", "HOW", "WHO", "WHY", "ITS", "GET", "SET", "ADD", "RUN", "SAT", "SUN",
+        "MON", "TUE", "WED", "THU", "FRI", "JAN", "FEB", "MAR", "APR", "JUN", "JUL",
+        "AUG", "SEP", "OCT", "NOV", "DEC", "AM", "PM", "OK", "NO", "IN", "ON", "AT",
+        "TO", "OF", "OR", "AS", "IS", "IT", "BY", "BE", "IF", "SO", "DO", "UP", "GO",
+        "WE", "ME", "MY", "US", "HE",
+    ]
+
     /// Trimmed screen text within `maximumScreenCharacters`, or nil.
+    ///
+    /// When the full OCR capture exceeds `maximumScreenCharacters` (2,500 chars),
+    /// prioritizes the bottom of the screen (most recent chat/terminal/editor lines)
+    /// alongside the top window header, and extracts deduplicated high-signal
+    /// technical identifiers (`camelCase`, `PascalCase`, `snake_case`, `ALLCAPS`,
+    /// domains/filenames, CLI flags) from the omitted middle so identifiers are
+    /// never lost to top-down truncation.
     static func screenContext(_ text: String?) -> String? {
         let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !trimmed.isEmpty else { return nil }
-        guard trimmed.count > maximumScreenCharacters else { return trimmed }
-        let head = trimmed.prefix(maximumScreenCharacters)
-        let cut = head.lastIndex(of: "\n").map { head[..<$0] } ?? head
-        return cut.trimmingCharacters(in: .whitespacesAndNewlines)
+        let limit = maximumScreenCharacters
+        guard trimmed.count > limit else { return trimmed }
+
+        // Barely over budget (<= +150 chars): keep the newest bottom lines cleanly.
+        if trimmed.count <= limit + 150 {
+            let tailRaw = trimmed.suffix(limit)
+            if let nl = tailRaw.firstIndex(of: "\n"),
+               tailRaw.distance(from: nl, to: tailRaw.endIndex) > 200 {
+                return String(tailRaw[tailRaw.index(after: nl)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return String(tailRaw).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let headBudget = 650
+        let tailBudget = 1_550
+
+        let headRaw = trimmed.prefix(headBudget)
+        let headEnd: String.Index
+        if let nl = headRaw.lastIndex(of: "\n"),
+           headRaw.distance(from: headRaw.startIndex, to: nl) > 100 {
+            headEnd = nl
+        } else {
+            headEnd = headRaw.endIndex
+        }
+        let head = String(trimmed[..<headEnd]).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let tailRawStart = trimmed.index(trimmed.endIndex, offsetBy: -min(tailBudget, trimmed.count))
+        let clampedTailStart = max(headEnd, tailRawStart)
+        let tailRaw = trimmed[clampedTailStart...]
+        let tailStart: String.Index
+        if let nl = tailRaw.firstIndex(of: "\n"),
+           tailRaw.distance(from: nl, to: tailRaw.endIndex) > 200 {
+            tailStart = tailRaw.index(after: nl)
+        } else {
+            tailStart = clampedTailStart
+        }
+        var tail = String(trimmed[tailStart...]).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let keptExact = head + "\n" + tail
+        let middle = tailStart > headEnd ? String(trimmed[headEnd..<tailStart]) : ""
+
+        var terms: [String] = []
+        var seen = Set<String>()
+        if !middle.isEmpty {
+            let nsMiddle = middle as NSString
+            let matches = screenTechTermRegex.matches(
+                in: middle,
+                range: NSRange(location: 0, length: nsMiddle.length)
+            )
+            for match in matches {
+                guard let range = Range(match.range, in: middle) else { continue }
+                let tok = String(middle[range]).trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                guard tok.count >= 2 && tok.count <= 40 else { continue }
+                if tok.allSatisfy({ $0.isNumber || $0 == "." }) { continue }
+                if tok == tok.uppercased(), screenStopAcronyms.contains(tok) { continue }
+                let lower = tok.lowercased()
+                guard !keptExact.contains(tok), seen.insert(lower).inserted else { continue }
+                terms.append(tok)
+            }
+        }
+
+        let remaining = limit - (head.count + tail.count + 2)
+        var termsLine = ""
+        if !terms.isEmpty, remaining > 25 {
+            let maxTermsLen = min(remaining - 2, 300)
+            var buf = "Terms: "
+            for term in terms {
+                let candidate = buf == "Terms: " ? (buf + term) : (buf + ", " + term)
+                if candidate.count > maxTermsLen { break }
+                buf = candidate
+            }
+            if buf != "Terms: " {
+                termsLine = buf
+            }
+        }
+
+        // Expand the bottom/recent window upward into any remaining character budget.
+        let used = head.count + tail.count + (termsLine.isEmpty ? 1 : termsLine.count + 2)
+        let spare = limit - used
+        if spare > 80 && tailStart > headEnd {
+            let extraBudget = spare - 1 // reserve 1 char for the joining "\n"
+            let midCount = trimmed.distance(from: headEnd, to: tailStart)
+            let extraStart = trimmed.index(tailStart, offsetBy: -min(extraBudget, midCount))
+            let extraRaw = trimmed[extraStart..<tailStart]
+            let extraText: String
+            if let nl = extraRaw.firstIndex(of: "\n") {
+                extraText = String(extraRaw[extraRaw.index(after: nl)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                extraText = String(extraRaw).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if !extraText.isEmpty && extraText.count <= extraBudget {
+                tail = extraText + "\n" + tail
+            }
+        }
+
+        let parts = [head, termsLine, tail].filter { !$0.isEmpty }
+        var output = parts.joined(separator: "\n")
+        if output.count > limit {
+            output = String(output.suffix(limit)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return output.isEmpty ? nil : output
     }
 
     static func promptTokens(_ tokenizer: any MLXLMCommon.Tokenizer, context: PromptContext, sections: [Section], transcript: String) throws -> [Int] {

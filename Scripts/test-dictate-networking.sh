@@ -52,6 +52,7 @@ xcrun swiftc \
   "${ROOT}/Tests/GeminiRealtimeMock.swift" \
   "${ROOT}/Tests/AssemblyAIRealtimeMock.swift" \
   "${ROOT}/Tests/AssemblyAIRealtimeManualMock.swift" \
+  "${ROOT}/Tests/AssemblyAIDictationLiveMock.swift" \
   -o "${OUTPUT}"
 
 "${OUTPUT}"

@@ -14,11 +14,9 @@ import Foundation
 /// Only the tap thread touches `appendTapBuffer`; conversion, stream writes
 /// and teardown all happen on the private worker queue or under the lock.
 ///
-/// The upload runs on its own session: `uploadTask(withStreamedRequest:)` is
-/// the only API that truly streams a request body, and it needs a delegate.
-/// Sharing the warmup pool would be nice, but the handshake overlaps the
-/// recording anyway, so a fresh connection costs nothing on the critical
-/// path after key-up.
+/// The upload shares `DictateTranscriptionClient.session` via a per-task
+/// delegate so `/warm` keep-alive connections and TLS sessions carry directly
+/// into `POST /v1/transcribe/live` without a fresh handshake per dictation.
 /// Target selects the endpoint. Both endpoints take the same streamed
 /// framing: the config part first (PCM needs its sample rate declared),
 /// then raw audio. Verified against Sync directly: config-first PCM is
@@ -71,7 +69,8 @@ nonisolated final class DictateAssemblyAILiveUpload: @unchecked Sendable {
     static func start(
         apiKey: String,
         target: DictateLiveUploadTarget = .assemblyAIDictation,
-        keyterms: [String] = []
+        keyterms: [String] = [],
+        rewriteMode: DictateAssemblyAIRewriteMode? = nil
     ) -> DictateAssemblyAILiveUpload? {
         guard !apiKey.isEmpty,
               apiKey.unicodeScalars.allSatisfy({ (33...126).contains($0.value) }),
@@ -82,6 +81,7 @@ nonisolated final class DictateAssemblyAILiveUpload: @unchecked Sendable {
             apiKey: apiKey,
             target: target,
             keyterms: keyterms,
+            rewriteMode: target.provider == .assemblyAI ? rewriteMode : nil,
             boundary: "Super-Dictate-Live-\(UUID().uuidString)"
         )
     }
@@ -96,11 +96,15 @@ nonisolated final class DictateAssemblyAILiveUpload: @unchecked Sendable {
     }
 
     /// `{"sample_rate":16000,"channels":1}` — no spaces, byte-exact on wire —
-    /// plus `keyterms_prompt` when the dictionary has terms.
-    static func configJSONData(keyterms: [String] = []) -> Data {
+    /// plus `rewrite_mode` (Dictation only) and `keyterms_prompt` when set.
+    static func configJSONData(
+        keyterms: [String] = [],
+        rewriteMode: DictateAssemblyAIRewriteMode? = nil
+    ) -> Data {
         Data(DictateTranscriptionClient.assemblyAIConfigJSON(
             leading: #""sample_rate":16000,"channels":1"#,
-            keyterms: keyterms
+            keyterms: keyterms,
+            rewriteMode: rewriteMode
         ).utf8)
     }
 
@@ -156,7 +160,7 @@ nonisolated final class DictateAssemblyAILiveUpload: @unchecked Sendable {
     private let lock = NSLock()
     private let inputStream: InputStream
     private let outputStream: OutputStream
-    private var session: URLSession?
+    private var uploadTask: URLSessionUploadTask?
     private var outcome: Result<Data, any Error>?
     private var waiter: CheckedContinuation<Data, any Error>?
     private var boundFormat: AVAudioFormat?
@@ -164,9 +168,11 @@ nonisolated final class DictateAssemblyAILiveUpload: @unchecked Sendable {
     private var pendingFrameCount = 0
     private var finishing = false
     private var terminalError: (any Error)?
+    private var liveCapExceeded = false
     private var convertedSampleCount = 0
 
     // Worker queue only.
+    private var finalized = false
     private var converter: AVAudioConverter?
     private var converterInput: AVAudioPCMBuffer?
     private var converterOutput: AVAudioPCMBuffer?
@@ -178,6 +184,7 @@ nonisolated final class DictateAssemblyAILiveUpload: @unchecked Sendable {
         apiKey: String,
         target: DictateLiveUploadTarget,
         keyterms: [String],
+        rewriteMode: DictateAssemblyAIRewriteMode?,
         boundary: String
     ) {
         var input: InputStream?
@@ -221,20 +228,22 @@ nonisolated final class DictateAssemblyAILiveUpload: @unchecked Sendable {
             provider: provider,
             phase: provider == .assemblyAI ? "transcription-live" : "sync-live"
         )
-        let session = URLSession(
-            configuration: DictateURLSessionFactory.makeConfiguration(),
-            delegate: delegate,
-            delegateQueue: nil
+        let task = DictateTranscriptionClient.session.uploadTask(
+            withStreamedRequest: request
         )
-        self.session = session
+        task.delegate = delegate
+        self.uploadTask = task
         // The output side is ours to write. The input side must stay
         // unopened: URLSession opens and schedules its body streams itself,
         // and a pre-opened bound input is never drained (silent hang).
         outputStream.open()
-        session.uploadTask(withStreamedRequest: request).resume()
+        task.resume()
         worker.async { [weak self] in
             self?.writeData(Self.multipartPrefix(
-                configJSON: Self.configJSONData(keyterms: keyterms),
+                configJSON: Self.configJSONData(
+                    keyterms: keyterms,
+                    rewriteMode: rewriteMode
+                ),
                 boundary: boundary
             ))
         }
@@ -249,6 +258,15 @@ nonisolated final class DictateAssemblyAILiveUpload: @unchecked Sendable {
         let count = convertedSampleCount
         lock.unlock()
         return Double(count) / Self.sampleRate
+    }
+
+    /// True when a Dictation live upload hit the 120-second cap (either
+    /// locally or via the server's `413 audio_too_large`), signalling the
+    /// controller to fall back to the 20-minute `/v1/transcribe` endpoint.
+    var didExceedLiveCap: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return liveCapExceeded
     }
 
     /// Realtime audio thread: copy only, never convert or block on network.
@@ -336,11 +354,28 @@ nonisolated final class DictateAssemblyAILiveUpload: @unchecked Sendable {
         }
     }
 
+    /// Marks audio complete and flushes the closing multipart boundary right
+    /// at key-up so the server finishes transcribing and rewriting while the
+    /// fallback WAV and clipboard prepare.
+    func endAudio() {
+        lock.lock()
+        let shouldDispatch = !finishing && terminalError == nil && outcome == nil
+        if shouldDispatch {
+            finishing = true
+        }
+        lock.unlock()
+        if shouldDispatch {
+            worker.async { [weak self] in self?.drainPending() }
+        }
+    }
+
     /// Finalizes the stream and awaits the single JSON response.
     func finish() async throws -> String {
-        try beginFinish()
+        let shouldDispatch = try beginFinish()
         let provider = self.provider
-        worker.async { [weak self] in self?.drainPending() }
+        if shouldDispatch {
+            worker.async { [weak self] in self?.drainPending() }
+        }
         do {
             return try await withThrowingTaskGroup(of: String.self) { group in
                 group.addTask { [weak self] in
@@ -368,7 +403,7 @@ nonisolated final class DictateAssemblyAILiveUpload: @unchecked Sendable {
         }
     }
 
-    private func beginFinish() throws {
+    private func beginFinish() throws -> Bool {
         lock.lock()
         defer { lock.unlock() }
         if let terminalError {
@@ -377,7 +412,9 @@ nonisolated final class DictateAssemblyAILiveUpload: @unchecked Sendable {
         if case let .failure(error)? = outcome {
             throw error
         }
+        let shouldDispatch = !finishing
         finishing = true
+        return shouldDispatch
     }
 
     private func responseData() async throws -> Data {
@@ -406,8 +443,15 @@ nonisolated final class DictateAssemblyAILiveUpload: @unchecked Sendable {
         fail(CancellationError())
     }
 
-    fileprivate func complete(with result: Result<Data, any Error>) {
+    fileprivate func complete(
+        with result: Result<Data, any Error>,
+        exceededLiveCap: Bool = false
+    ) {
         lock.lock()
+        if exceededLiveCap {
+            liveCapExceeded = true
+        }
+        let outcomeAlreadySet = outcome != nil
         if outcome == nil {
             outcome = result
         }
@@ -417,28 +461,35 @@ nonisolated final class DictateAssemblyAILiveUpload: @unchecked Sendable {
         }
         let continuation = waiter
         waiter = nil
-        let session = session
+        uploadTask = nil
         lock.unlock()
-        if let continuation {
+        if let continuation, !outcomeAlreadySet {
             continuation.resume(with: result)
         }
-        if case .success = result {
-            session?.finishTasksAndInvalidate()
+        if case .failure = result {
+            outputStream.close()
+            inputStream.close()
         }
     }
 
-    private func fail(_ error: any Error) {
+    private func fail(_ error: any Error, exceededLiveCap: Bool = false) {
         lock.lock()
+        if exceededLiveCap {
+            liveCapExceeded = true
+        }
         if terminalError == nil {
             terminalError = error
         }
-        let session = session
-        self.session = nil
+        let outcomeAlreadySet = outcome != nil
+        if outcome == nil {
+            outcome = .failure(error)
+        }
+        let task = uploadTask
+        uploadTask = nil
         let continuation = waiter
         waiter = nil
-        let outcomeAlreadySet = outcome != nil
         lock.unlock()
-        session?.invalidateAndCancel()
+        task?.cancel()
         outputStream.close()
         inputStream.close()
         if let continuation, !outcomeAlreadySet {
@@ -488,22 +539,33 @@ nonisolated final class DictateAssemblyAILiveUpload: @unchecked Sendable {
         sourceFormat: AVAudioFormat
     ) -> Bool {
         do {
-            let frames = try convertedFrames(from: chunk, sourceFormat: sourceFormat)
-            lock.lock()
-            convertedSampleCount += frames.count
-            let overLimit = convertedSampleCount > Self.maximumStreamedSamples
-            lock.unlock()
-            if overLimit {
-                fail(
-                    DictateTranscriptionError.recordingTooLarge(provider)
+            let maxBytes = Self.inputChunkCapacity * MemoryLayout<Float>.size
+            var offset = 0
+            while offset < chunk.count {
+                let end = min(chunk.count, offset + maxBytes)
+                let frames = try convertedFrames(
+                    from: chunk[offset..<end],
+                    sourceFormat: sourceFormat
                 )
-                return false
+                lock.lock()
+                convertedSampleCount += frames.count
+                let overLimit = convertedSampleCount > Self.maximumStreamedSamples
+                lock.unlock()
+                if overLimit {
+                    fail(
+                        DictateTranscriptionError.recordingTooLarge(provider),
+                        exceededLiveCap: provider == .assemblyAI
+                    )
+                    return false
+                }
+                var pcm = Data()
+                frames.withUnsafeBufferPointer {
+                    Self.appendInt16LE($0, to: &pcm)
+                }
+                guard writeData(pcm) else { return false }
+                offset = end
             }
-            var pcm = Data()
-            frames.withUnsafeBufferPointer {
-                Self.appendInt16LE($0, to: &pcm)
-            }
-            return writeData(pcm)
+            return true
         } catch {
             fail(error)
             return false
@@ -606,19 +668,25 @@ nonisolated final class DictateAssemblyAILiveUpload: @unchecked Sendable {
             }
             return
         }
-        guard let targetFormat = AVAudioFormat(
+        // `appendTapBuffer` already downmixes multi-channel taps to mono Float32.
+        guard let monoSourceFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: sourceFormat.sampleRate,
+            channels: 1,
+            interleaved: false
+        ), let targetFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
             sampleRate: Self.sampleRate,
             channels: AVAudioChannelCount(Self.channelCount),
             interleaved: false
         ), let converterInput = AVAudioPCMBuffer(
-            pcmFormat: sourceFormat,
+            pcmFormat: monoSourceFormat,
             frameCapacity: AVAudioFrameCount(Self.inputChunkCapacity)
         ), let converterOutput = AVAudioPCMBuffer(
             pcmFormat: targetFormat,
             frameCapacity: AVAudioFrameCount(Self.inputChunkCapacity)
         ), let converter = AVAudioConverter(
-            from: sourceFormat,
+            from: monoSourceFormat,
             to: targetFormat
         ) else {
             throw DictateAudioProcessorError.conversionFailed(
@@ -633,6 +701,8 @@ nonisolated final class DictateAssemblyAILiveUpload: @unchecked Sendable {
     }
 
     private func finalizeStream() {
+        guard !finalized else { return }
+        finalized = true
         do {
             try drainConverterTail()
         } catch {
@@ -849,13 +919,19 @@ private nonisolated final class LiveUploadDelegate: NSObject, URLSessionDataDele
             return
         }
         guard (200...299).contains(http.statusCode) else {
+            let exceededLiveCap = provider == .assemblyAI
+                && DictateTranscriptionClient.isAssemblyAILiveCapRefusal(
+                    statusCode: http.statusCode,
+                    data: data
+                )
             owner?.complete(
                 with: .failure(
                     DictateTranscriptionClient.httpError(
                         statusCode: http.statusCode,
                         provider: provider
                     )
-                )
+                ),
+                exceededLiveCap: exceededLiveCap
             )
             return
         }

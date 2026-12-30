@@ -172,6 +172,7 @@ final class DictateDictationLog {
         guard preferences.saveDictationsForTraining else { return }
         let saveAudio = preferences.saveDictationAudio
         let superCleanupVersion = DictateSuperCleanupModel.version(in: DictateSuperCleanup.modelDirectory())
+        let superCleanupV11Version = DictateSuperCleanupModel.version(in: DictateSuperCleanupNanbeige.modelDirectory())
         let writer = writer
         let directory = directory
         Task.detached(priority: .utility) {
@@ -222,6 +223,8 @@ final class DictateDictationLog {
                 record["cleanupMilliseconds"] = cleanup.milliseconds
                 if cleanup.model == DictateCleanupModel.superCleanup.rawValue {
                     record["superCleanupVersion"] = superCleanupVersion ?? ""
+                } else if cleanup.model == DictateCleanupModel.superCleanupV11.rawValue {
+                    record["superCleanupVersion"] = superCleanupV11Version ?? ""
                 }
             }
             if let audio = context.audio {

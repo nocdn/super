@@ -49,6 +49,21 @@ private enum DictateSuperCleanupDecoderTests {
         let longField = DictateSuperCleanupModel.fieldContext(String(repeating: "word ", count: 200) + "end")!
         precondition(longField.count <= DictateSuperCleanupModel.maximumFieldCharacters && longField.hasPrefix("word") && longField.hasSuffix("end"))
 
+        // Screen text: short passes unchanged; long screens keep top header + newest bottom
+        // scrollback + deduplicated technical Terms from the omitted middle, strictly <= 2,500 chars.
+        precondition(DictateSuperCleanupModel.screenContext("   \n ") == nil)
+        precondition(DictateSuperCleanupModel.screenContext("Short OCR") == "Short OCR")
+        let smartScreen = DictateSuperCleanupModel.screenContext(
+            "TopWindowHeader\n"
+                + (0..<80).map { "middle log line \($0) mentioning docs.example.org and encFlashNax and OpenCode and NAX --reset" }.joined(separator: "\n")
+                + "\nNewestBottomPromptLine"
+        )!
+        precondition(smartScreen.count <= DictateSuperCleanupModel.maximumScreenCharacters)
+        precondition(smartScreen.contains("TopWindowHeader"))
+        precondition(smartScreen.contains("NewestBottomPromptLine"))
+        precondition(smartScreen.contains("docs.example.org"))
+        precondition(smartScreen.contains("encFlashNax"))
+
         // Prompt layout: the v5 sections give exactly the v5 prompt, and the
         // v6 ones add the window title and recent dictations, one per line.
         let sample = DictateSuperCleanupModel.PromptContext(

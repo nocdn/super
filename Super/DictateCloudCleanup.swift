@@ -6,6 +6,8 @@ nonisolated enum DictateCleanupModel: String, CaseIterable, Identifiable, Sendab
     case s1Mini = "s1-mini"
     /// Super's own Qwen3.5-2B fine-tune on this Mac, run with MLX.
     case superCleanup = "super-cleanup"
+    /// Super's v11 Nanbeige4.3-3B RPO fine-tune on this Mac, run with Metal 4.
+    case superCleanupV11 = "super-cleanup-v11"
     /// Qwen3.8 27B on Groq, reasoning off.
     case groqQwen = "groq-qwen3.8-27b"
     /// The same Qwen3.8 27B on Cerebras, reasoning off.
@@ -20,6 +22,7 @@ nonisolated enum DictateCleanupModel: String, CaseIterable, Identifiable, Sendab
         switch self {
         case .s1Mini: return "S1-mini (on-device)"
         case .superCleanup: return "Super Cleanup (on-device)"
+        case .superCleanupV11: return "Super Cleanup v11 (on-device)"
         case .groqQwen: return "Qwen3.8 27B (Groq)"
         case .cerebrasQwen: return "Qwen3.8 27B (Cerebras)"
         case .modalGemma: return "Gemma 4 26B (Modal GPU, experimental)"
@@ -29,7 +32,7 @@ nonisolated enum DictateCleanupModel: String, CaseIterable, Identifiable, Sendab
     /// The cloud service behind the model; nil for the on-device models.
     var service: DictateCloudCleanup.Service? {
         switch self {
-        case .s1Mini, .superCleanup, .modalGemma: return nil
+        case .s1Mini, .superCleanup, .superCleanupV11, .modalGemma: return nil
         case .groqQwen: return .groq
         case .cerebrasQwen: return .cerebras
         }
@@ -37,7 +40,7 @@ nonisolated enum DictateCleanupModel: String, CaseIterable, Identifiable, Sendab
 
     /// Whether this cleanup reads the app, window, field and recent
     /// dictations at key-down, besides the dictionary and screen.
-    var usesDictationContext: Bool { self == .superCleanup || self == .modalGemma }
+    var usesDictationContext: Bool { self == .superCleanup || self == .superCleanupV11 || self == .modalGemma }
 }
 
 /// A Modal proxy-auth token (Modal dashboard → Settings → Proxy Auth

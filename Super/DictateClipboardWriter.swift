@@ -199,6 +199,14 @@ final class DictateTextInserter {
     /// so an in-progress back-to-back dictation can warm its clipboard snapshot
     /// while recording instead of waiting at key-up.
     var onRestorationFinished: (@MainActor () -> Void)?
+    /// Fires on the main actor whenever a delayed clipboard restoration task
+    /// ends (completed, abandoned, failed, or cancelled) or clipboard fallback
+    /// takes over, so `DictateController` can clear its active-dictation state.
+    var onRestorationTaskSettled: (@MainActor () -> Void)?
+
+    var hasPendingRestoration: Bool {
+        restorationTask != nil
+    }
 
     init(
         pasteboard: NSPasteboard = .general,
@@ -931,12 +939,14 @@ final class DictateTextInserter {
         restorationTask = nil
         restorationTaskID = nil
         restorationState.abandonSeries()
+        onRestorationTaskSettled?()
     }
 
     private func clearRestorationTask(id: UUID) {
         guard restorationTaskID == id else { return }
         restorationTask = nil
         restorationTaskID = nil
+        onRestorationTaskSettled?()
     }
 
     private func pollForPasteAcceptance(
